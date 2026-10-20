@@ -73,6 +73,10 @@ if (chunkCount === 0) {
 	console.log(`No markdown content found to index. Removed ${result.removed} obsolete wiki chunks.`);
 	process.exit(0);
 }
+if (result.skipped) {
+	console.log(`Skipped: Qdrant collection "${qdrant.collection}" was removed while the vault was being prepared (${result.skipped}); nothing was written.`);
+	process.exit(0);
+}
 console.log(
 	`Indexed ${result.upserted} chunks and removed ${result.removed} obsolete wiki chunks ` +
 		`from Qdrant collection "${qdrant.collection}".`,

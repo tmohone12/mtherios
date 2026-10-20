@@ -3129,6 +3129,9 @@ export async function executeEngineCommand(
 			...(error instanceof MutationError ? { errorDetails: { code: error.code, details: error.details } } : {}),
 			updatedAt: nowIso(),
 		} satisfies EngineCommandResponse;
+		// The browser shows a failed command as an error toast; keep the cause in the server log too
+		// (command, story and message only: no arguments, which can hold player text or keys).
+		console.warn(`[engine] ${request.command} failed for ${request.storyId}: ${response.error.slice(0, 300)}`);
 		publishEngineEvent({
 			storyId: request.storyId,
 			type: 'command.failed',

@@ -45,7 +45,9 @@ export class TerminalRequestError extends Error {
 
 export function isTerminalReachabilityError(error: unknown): boolean {
 	if (error instanceof TerminalRequestError) {
-		return error.code === 'BACKEND_NOT_CONFIGURED' || error.status === 502 || error.status === 504;
+		// A command the server ran and rejected is not an unreachable server, whatever its status.
+		if (error.code === 'ENGINE_COMMAND_FAILED') return false;
+		return error.code === 'BACKEND_NOT_CONFIGURED' || error.status === 502 || error.status === 503 || error.status === 504;
 	}
 	return error instanceof TypeError;
 }
@@ -59,7 +61,12 @@ async function postJson(url: string, payload: unknown): Promise<unknown> {
 	if (!response.ok) {
 		const body = await response.json().catch(() => ({})) as { error?: unknown; code?: unknown };
 		throw new TerminalRequestError(
-			typeof body.error === 'string' ? body.error : `Terminal request failed: ${response.status}`,
+			typeof body.error === 'string'
+				? body.error
+				: response.status === 502 || response.status === 503 || response.status === 504
+					// A proxy in front of the app (Tailscale Serve, nginx) answers this while the app is restarting or down.
+					? `The story server did not answer (HTTP ${response.status}); it may be restarting. Try again in a moment.`
+					: `Terminal request failed: ${response.status}`,
 			response.status,
 			typeof body.code === 'string' ? body.code : null,
 		);

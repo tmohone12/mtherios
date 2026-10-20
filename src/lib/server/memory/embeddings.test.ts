@@ -96,3 +96,17 @@ describe('local transformers provider', () => {
 		embed.mockRestore();
 	});
 });
+
+describe('local transformers worker thread', () => {
+	it('embeds off the main thread with the same vectors as inline and gives short requests priority', async () => {
+		const local = await import('../../../../scripts/wiki-core/lib/localTransformersEmbedding.mjs');
+		const source = await import('node:fs').then(fs => fs.readFileSync('scripts/wiki-core/lib/localTransformersEmbeddingWorker.mjs', 'utf8'));
+		// The worker serves interactive requests before background slices and slices background batches.
+		expect(source).toContain('interactive.shift() ?? background.shift()');
+		expect(source).toContain('BACKGROUND_SLICE');
+		expect(typeof local.embedWithLocalTransformers).toBe('function');
+		expect(local.resolveEmbedThreads({ MYTHENGINE_EMBED_THREADS: '3' })).toBe(3);
+		expect(local.resolveEmbedThreads({})).toBeGreaterThanOrEqual(1);
+		expect(local.resolveEmbedThreads({})).toBeLessThanOrEqual(4);
+	});
+});

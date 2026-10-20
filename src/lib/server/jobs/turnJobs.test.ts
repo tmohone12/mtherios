@@ -172,3 +172,23 @@ describe('turn jobs', () => {
 		expect(backgroundJobTypes).toContain('index_canonical_records');
 	});
 });
+
+describe('startup catch-up', () => {
+	it('kicks each queued scope once, memory before world, and projects on their own lane', async () => {
+		const { jobs, calls } = harness({ queue: { memory: 1, world: 1, project: 1 } });
+		const kicked = jobs.catchUp([{ storyId: 'story_1' }, { storyId: 'story_1' }, { projectId: 'project_1' }]);
+		expect(kicked).toBe(2);
+		await jobs.settleStoryMemory('story_1');
+		await settle();
+		await settle();
+		expect(calls.map(call => [call.group, call.scope.storyId ?? call.scope.projectId])).toEqual(expect.arrayContaining([
+			['memory', 'story_1'], ['world', 'story_1'], ['project', 'project_1'],
+		]));
+	});
+
+	it('does nothing while turn jobs are off', () => {
+		const { jobs, calls } = harness({ enabled: () => false, queue: { memory: 3 } });
+		expect(jobs.catchUp([{ storyId: 'story_1' }])).toBe(0);
+		expect(calls).toEqual([]);
+	});
+});

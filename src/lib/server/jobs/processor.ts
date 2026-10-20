@@ -1639,24 +1639,56 @@ async function loadMemoryNodesForEmbedding(job: BackendJobRow, limit = 100) {
 		.limit(limit);
 }
 
-/** A whole-story embedding pass stops after this long and continues in a follow-up job (a turn waits for memory jobs). */
+/** A whole-story embedding pass stops after this long and continues in a follow-up job. */
 const EMBED_MEMORY_NODES_TIME_BUDGET_MS = 90_000;
 
+/** Vectors from another model or width cannot share a cosine query with the current ones. */
+function foreignEmbeddingCondition(config: NonNullable<ReturnType<typeof memoryEmbeddingConfig>>) {
+	return sql`(coalesce(${memoryNodes.metadata}->'embedding'->>'model', '') <> ${config.model} or vector_dims(${memoryNodes.embedding}) <> ${config.dimensions})`;
+}
+
+/** Queues the story's whole-story pass in the background lane (a turn never waits for it); repeats coalesce. */
+export async function enqueueMemoryEmbeddingBackfill(storyId: string, reason: string, extra: Record<string, unknown> = {}): Promise<string> {
+	const config = memoryEmbeddingConfig();
+	return enqueueBackendJob({
+		storyId,
+		type: 'backfill_memory_embeddings',
+		dedupeKey: `backfill-embed-${storyId}-${config?.model ?? 'none'}-${config?.dimensions ?? 0}`,
+		payload: { reason, ...extra },
+		maxAttempts: 3,
+	});
+}
+
+/**
+ * `embed_memory_nodes` embeds the nodes a turn or chapter named (memory lane: the next turn waits
+ * for it). `backfill_memory_embeddings`, and an `embed_memory_nodes` row without node IDs, is the
+ * whole-story pass: it clears vectors from another model or width, embeds every node without a
+ * vector for up to 90 seconds and continues in a follow-up backfill (background lane).
+ */
 async function embedMemoryNodes(job: BackendJobRow): Promise<Record<string, unknown>> {
 	const config = memoryEmbeddingConfig();
 	if (!config) {
 		return { deferred: true, reason: 'Memory embedding provider/model is not configured.' };
 	}
-	// Vectors from another model or width cannot share a cosine query with the current ones:
-	// clear them so this and later jobs re-embed the story, oldest model first.
-	const stale = await getDb().update(memoryNodes).set({ embedding: null, updatedAt: nowIso() }).where(and(
-		eq(memoryNodes.storyId, job.storyId),
-		sql`${memoryNodes.embedding} is not null`,
-		sql`(coalesce(${memoryNodes.metadata}->'embedding'->>'model', '') <> ${config.model} or vector_dims(${memoryNodes.embedding}) <> ${config.dimensions})`,
-	)).returning({ id: memoryNodes.id });
 	const explicitNodeIds = asStringArray(asRecord(job.payload).memoryNodeIds);
-	// A whole-story job (no explicit node IDs) keeps going until nothing is left or its time
-	// budget runs out; a turn waits for memory jobs, so the remainder continues in a follow-up job.
+	const wholeStory = explicitNodeIds.length === 0;
+	let stale: Array<{ id: string }> = [];
+	let backfillJobId: string | null = null;
+	if (wholeStory) {
+		stale = await getDb().update(memoryNodes).set({ embedding: null, updatedAt: nowIso() }).where(and(
+			eq(memoryNodes.storyId, job.storyId),
+			sql`${memoryNodes.embedding} is not null`,
+			foreignEmbeddingCondition(config),
+		)).returning({ id: memoryNodes.id });
+	} else {
+		// A per-turn job never clears other nodes; it hands a model change to the background backfill.
+		const [foreign] = await getDb().select({ id: memoryNodes.id }).from(memoryNodes).where(and(
+			eq(memoryNodes.storyId, job.storyId),
+			sql`${memoryNodes.embedding} is not null`,
+			foreignEmbeddingCondition(config),
+		)).limit(1);
+		if (foreign) backfillJobId = await enqueueMemoryEmbeddingBackfill(job.storyId, 'model_changed', { detectedBy: job.id });
+	}
 	const startedAt = Date.now();
 	let embedded = 0;
 	let skipped = 0;
@@ -1667,7 +1699,7 @@ async function embedMemoryNodes(job: BackendJobRow): Promise<Record<string, unkn
 		passes += 1;
 		for (let i = 0; i < nodes.length; i += config.batchSize) {
 			const batch = nodes.slice(i, i + config.batchSize);
-			const vectors = await embedMemoryTexts(batch.map(memoryNodeEmbeddingText), config);
+			const vectors = await embedMemoryTexts(batch.map(memoryNodeEmbeddingText), config, undefined, 'background');
 			for (let j = 0; j < batch.length; j += 1) {
 				const node = batch[j];
 				let vector: number[];
@@ -1709,21 +1741,22 @@ async function embedMemoryNodes(job: BackendJobRow): Promise<Record<string, unkn
 	}
 	let remaining = 0;
 	let continuedJobId: string | null = null;
-	if (explicitNodeIds.length === 0) {
+	if (wholeStory) {
 		const [row] = await getDb().select({ count: sql<number>`count(*)::int` }).from(memoryNodes)
 			.where(and(eq(memoryNodes.storyId, job.storyId), sql`${memoryNodes.embedding} is null`));
 		remaining = Number(row?.count ?? 0);
 		if (remaining > 0 && embedded > 0) {
 			continuedJobId = await enqueueBackendJob({
 				storyId: job.storyId,
-				type: 'embed_memory_nodes',
+				type: 'backfill_memory_embeddings',
 				dedupeKey: `embed-continue-${job.storyId}-${remaining}`,
 				payload: { serverVersion: asRecord(job.payload).serverVersion ?? null, continuedFrom: job.id, reason: 'time_budget' },
+				maxAttempts: 3,
 			});
 		}
 	}
 	if (embedded === 0 && stale.length === 0 && passes === 0) {
-		return { embedded: 0, skipped: 0, cleared: 0, reason: 'No memory nodes need embeddings.' };
+		return { embedded: 0, skipped: 0, cleared: 0, ...(backfillJobId ? { backfillJobId } : {}), reason: 'No memory nodes need embeddings.' };
 	}
 	return {
 		embedded,
@@ -1731,6 +1764,7 @@ async function embedMemoryNodes(job: BackendJobRow): Promise<Record<string, unkn
 		cleared: stale.length,
 		remaining,
 		...(continuedJobId ? { continuedJobId } : {}),
+		...(backfillJobId ? { backfillJobId } : {}),
 		durationMs: Date.now() - startedAt,
 		provider: config.provider,
 		model: config.model,
@@ -4237,6 +4271,7 @@ async function processBackendJob(job: BackendJobRow, recorder?: TimingRecorder):
 			case 'update_faction_pressure':
 				return updateFactionPressure(job, recorder);
 			case 'embed_memory_nodes':
+			case 'backfill_memory_embeddings':
 				return embedMemoryNodes(job);
 			case 'rebuild_summaries': {
 				const { rebuildStorySummaries } = await import('./summaryRebuild');
@@ -4536,7 +4571,7 @@ export async function recoverMemoryCoverage(input: { storyId: string; limit?: nu
 const MEMORY_STAGE_JOB_TYPES: Record<keyof MemoryStageFreshnessReport, readonly string[]> = {
 	checkpoint: ['refresh_scene_checkpoint'],
 	consolidation: ['summarize_chapter', 'rollup_arc', 'rollup_saga'],
-	optionalIndex: ['embed_memory_nodes', 'rebuild_retrieval_projection', 'index_canonical_records', 'sync_story_vault'],
+	optionalIndex: ['embed_memory_nodes', 'backfill_memory_embeddings', 'rebuild_retrieval_projection', 'index_canonical_records', 'sync_story_vault'],
 };
 
 const UNKNOWN_MEMORY_STAGE_FRESHNESS: MemoryStageFreshness = {
@@ -4735,7 +4770,7 @@ export function isSupersededJobFailure(
 ): boolean {
 	if (row.status !== 'failed' && row.status !== 'retry') return false;
 	// A successful later turn does not repair a different turn's missing evidence.
-	if (['extract_turn_state', 'create_memory_nodes_from_events', 'embed_memory_nodes'].includes(row.type)) return false;
+	if (['extract_turn_state', 'create_memory_nodes_from_events', 'embed_memory_nodes', 'backfill_memory_embeddings'].includes(row.type)) return false;
 	const completedCreatedAt = latestCompletedCreatedAt.get(jobFamilyKey(row));
 	return Boolean(completedCreatedAt && Date.parse(completedCreatedAt) > Date.parse(row.createdAt));
 }

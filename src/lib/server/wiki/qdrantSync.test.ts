@@ -228,7 +228,7 @@ describe('wiki Qdrant synchronization', () => {
 		expect(secondEntered).toBe(true);
 	});
 
-	it('holds the collection lock from vault preparation through sync before replacement cleanup can delete it', async () => {
+	it('prepares outside the collection lock and never recreates a collection that replacement cleanup removed meanwhile', async () => {
 		const lockDir = await mkdtemp(resolve(os.tmpdir(), 'mtherios-qdrant-lock-'));
 		tempRoots.push(lockDir);
 		vi.stubEnv('MTHERIOS_QDRANT_LOCK_DIR', lockDir);
@@ -248,12 +248,13 @@ describe('wiki Qdrant synchronization', () => {
 		let preparationStarted!: () => void;
 		const preparationGate = new Promise<void>((resolveGate) => { releasePreparation = resolveGate; });
 		const preparationSeen = new Promise<void>((resolveSeen) => { preparationStarted = resolveSeen; });
+		let collectionDeleted = false;
 		const fetchMock = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
 			const url = String(input);
 			const method = init?.method ?? 'GET';
 			if (method === 'GET' && url.endsWith(`/collections/${collection}`)) {
-				operations.push('sync:ensure');
-				return jsonResponse({ result: { config: { params: { vectors: { size: 2 } } } } });
+				operations.push('sync:exists');
+				return collectionDeleted ? new Response('', { status: 404 }) : jsonResponse({ result: { config: { params: { vectors: { size: 2 } } } } });
 			}
 			if (url.endsWith('/points?wait=true')) {
 				operations.push('sync:upsert');
@@ -265,6 +266,7 @@ describe('wiki Qdrant synchronization', () => {
 			}
 			if (method === 'DELETE' && url.endsWith(`/collections/${collection}`)) {
 				operations.push('cleanup:delete');
+				collectionDeleted = true;
 				return jsonResponse({ result: true });
 			}
 			throw new Error(`Unexpected Qdrant request: ${method} ${url}`);
@@ -280,13 +282,47 @@ describe('wiki Qdrant synchronization', () => {
 			};
 		}, lockedConfig);
 		await preparationSeen;
+		// The lock is free while the vault is being embedded, so the replacement cleanup proceeds at once.
 		const cleanup = deleteStoryVaultArtifacts(storyId, appConfig);
-		await new Promise((resolveWait) => setTimeout(resolveWait, 40));
-		expect(operations).toEqual([]);
+		await cleanup;
+		expect(operations).toEqual(['sync:exists', 'cleanup:delete']);
 
 		releasePreparation();
-		await Promise.all([sync, cleanup]);
-		expect(operations).toEqual(['sync:ensure', 'sync:upsert', 'sync:scroll', 'cleanup:delete']);
+		const result = await sync;
+		// The sync sees the collection gone and writes nothing rather than resurrecting it.
+		expect(result).toEqual({ upserted: 0, removed: 0, skipped: 'collection_removed' });
+		expect(operations).toEqual(['sync:exists', 'cleanup:delete', 'sync:exists']);
+	});
+
+	it('retries a dropped or timed-out Qdrant request before failing the sync', async () => {
+		let upsertAttempts = 0;
+		const fetchMock = vi.fn(async (input: string | URL | Request) => {
+			const url = String(input);
+			if (url.endsWith('/points?wait=true')) {
+				upsertAttempts += 1;
+				if (upsertAttempts === 1) throw new TypeError('fetch failed');
+				if (upsertAttempts === 2) return new Response('', { status: 408 });
+				return jsonResponse({ result: { status: 'completed' } });
+			}
+			if (url.endsWith('/points/scroll')) return jsonResponse({ result: { points: [], next_page_offset: null } });
+			throw new Error(`Unexpected Qdrant request: ${url}`);
+		});
+		vi.stubGlobal('fetch', fetchMock);
+		const lockDir = await mkdtemp(resolve(os.tmpdir(), 'mtherios-qdrant-lock-'));
+		tempRoots.push(lockDir);
+		const result = await syncWikiPoints([{ id: 'wiki-current', vector: [0.1], payload: { kind: 'wiki_chunk' } }], { ...config, lockDir, lockPollMs: 5, lockTimeoutMs: 2_000 });
+		expect(result).toEqual({ upserted: 1, removed: 0 });
+		expect(upsertAttempts).toBe(3);
+	});
+
+	it('does not retry a Qdrant client error', async () => {
+		let attempts = 0;
+		vi.stubGlobal('fetch', vi.fn(async () => { attempts += 1; return new Response('bad vector', { status: 400 }); }));
+		const lockDir = await mkdtemp(resolve(os.tmpdir(), 'mtherios-qdrant-lock-'));
+		tempRoots.push(lockDir);
+		await expect(syncWikiPoints([{ id: 'wiki-current', vector: [0.1], payload: { kind: 'wiki_chunk' } }], { ...config, lockDir, lockPollMs: 5, lockTimeoutMs: 2_000 }))
+			.rejects.toThrow('failed (400)');
+		expect(attempts).toBe(1);
 	});
 
 	it('serializes canonical collection creation behind an active wiki sync', async () => {

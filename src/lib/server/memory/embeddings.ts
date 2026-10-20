@@ -68,26 +68,34 @@ function clipEmbeddingText(value: string, max = MEMORY_EMBEDDING_TEXT_CHAR_LIMIT
 	return `${text.slice(0, Math.max(0, max - 3)).trimEnd()}...`;
 }
 
+/**
+ * `interactive` (a turn's query, a search) runs before `background` (indexing) on the local model;
+ * omitted, short requests count as interactive. Remote providers ignore it.
+ */
+export type EmbeddingPriority = 'interactive' | 'background';
+
 export async function embedMemoryTexts(
 	texts: string[],
 	config = memoryEmbeddingConfig(),
 	signal?: AbortSignal,
+	priority?: EmbeddingPriority,
 ): Promise<number[][]> {
 	signal?.throwIfAborted();
 	if (!config) throw new Error('Memory embeddings are not configured.');
 	if (texts.length === 0) return [];
 	return reuseQueryEmbedding({ texts, config, ollamaGpu: process.env.OLLAMA_EMBED_NUM_GPU ?? null },
-		signal ?? currentServerProviderHooks()?.signal, () => dispatchMemoryTexts(texts, config, signal));
+		signal ?? currentServerProviderHooks()?.signal, () => dispatchMemoryTexts(texts, config, signal, priority));
 }
 
-async function dispatchMemoryTexts(texts: string[], config: MemoryEmbeddingConfig, signal?: AbortSignal): Promise<number[][]> {
+async function dispatchMemoryTexts(texts: string[], config: MemoryEmbeddingConfig, signal?: AbortSignal, priority?: EmbeddingPriority): Promise<number[][]> {
 	if (config.customUrl) return embedCustom(texts, config, signal);
 	if (config.provider === 'local' || config.provider === 'local-hash') {
 		return texts.map((text) => localHashEmbedding(text, config.dimensions));
 	}
 	if (isLocalTransformersProvider(config.provider)) {
 		// In-process ONNX inference: no request, no run budget, no local-AI opt-in (that gate is for Ollama).
-		return embedWithLocalTransformers(texts, { model: config.model, dimensions: config.dimensions, cacheDir: resolveModelCacheDir(), signal });
+		// The app embeds in a worker thread so tokenization never blocks request handling.
+		return embedWithLocalTransformers(texts, { model: config.model, dimensions: config.dimensions, cacheDir: resolveModelCacheDir(), signal, offThread: true, priority });
 	}
 	if (config.provider === 'openai' || config.provider === 'openai-compatible' || config.provider === 'openrouter') {
 		return embedOpenAiCompatible(texts, config, signal);
@@ -120,8 +128,8 @@ export function localHashEmbedding(text: string, dimensions: number): number[] {
 	return Array.from(vector, (value) => value / norm);
 }
 
-export async function embedMemoryText(text: string, config = memoryEmbeddingConfig(), signal?: AbortSignal): Promise<number[]> {
-	const [vector] = await embedMemoryTexts([text], config, signal);
+export async function embedMemoryText(text: string, config = memoryEmbeddingConfig(), signal?: AbortSignal, priority?: EmbeddingPriority): Promise<number[]> {
+	const [vector] = await embedMemoryTexts([text], config, signal, priority);
 	return vector;
 }
 

@@ -97,7 +97,7 @@ export const reindexStoryRequestSchema = z.object({
 	recreate: z.boolean().default(false),
 	provider: z.string().nullable().default(null),
 	model: z.string().nullable().default(null),
-	/** Also queue a whole-story `embed_memory_nodes` pass (vectors from another model are cleared and rebuilt). */
+	/** Also queue a whole-story `backfill_memory_embeddings` pass in the background lane (vectors from another model are cleared and rebuilt). */
 	memoryNodes: z.boolean().default(false),
 });
 

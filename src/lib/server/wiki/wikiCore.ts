@@ -1,6 +1,7 @@
 import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import fs from 'node:fs/promises';
+import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import {
@@ -391,8 +392,9 @@ export async function indexWiki(input: WikiIndexInput): Promise<{ ok: boolean; o
 	if (input.model) args.push('--model', input.model);
 
 	return runWithFreshStoryVault(target.storyId, config, async () => {
-		// A large vault (tens of thousands of chunks) embedded in-process on CPU can take most of an hour.
-		const output = await runScript('index.mjs', args, config, 90 * 60_000);
+		// A large vault (tens of thousands of chunks) embedded in-process on CPU can take most of an hour,
+		// and each child loads its own model, so vault indexing runs one child at a time per process.
+		const output = await withIndexChildSlot(() => runScript('index.mjs', args, config, 90 * 60_000, { background: true }));
 		if (target.storyId && !input.dryRun) {
 			await markStoryVaultIndexed({
 				storyId: target.storyId,
@@ -416,17 +418,35 @@ async function runJsonScript(scriptName: string, args: string[], config: Mtherio
 	}
 }
 
-async function runScript(scriptName: string, args: string[], config: MtheriosAppConfig, timeout: number): Promise<string> {
+/** Vault-index children run one at a time in this process; waiting callers queue in arrival order. */
+let indexChildSlot: Promise<void> = Promise.resolve();
+function withIndexChildSlot<T>(work: () => Promise<T>): Promise<T> {
+	const turn = indexChildSlot.then(work);
+	indexChildSlot = turn.then(() => undefined, () => undefined);
+	return turn;
+}
+
+/** Background children (vault indexing) run below normal priority, so the app and the rest of the machine stay responsive. */
+function lowerChildPriority(pid: number | undefined): void {
+	if (!pid) return;
+	try { os.setPriority(pid, os.constants.priority.PRIORITY_BELOW_NORMAL); } catch { /* not permitted here: keep the default priority */ }
+}
+
+async function runScript(scriptName: string, args: string[], config: MtheriosAppConfig, timeout: number, options: { background?: boolean } = {}): Promise<string> {
 	const scriptPath = path.resolve(process.cwd(), 'scripts', 'wiki-core', scriptName);
 	try {
-		const { stdout, stderr } = await withWikiQueryEmbedding(scriptName, args, wikiRuntimeEnv(config), env => execFileAsync(process.execPath, [scriptPath, ...args], {
-			cwd: process.cwd(),
-			env,
-			signal: currentServerProviderHooks()?.signal,
-			maxBuffer: MAX_BUFFER,
-			timeout,
-			windowsHide: true,
-		}));
+		const { stdout, stderr } = await withWikiQueryEmbedding(scriptName, args, wikiRuntimeEnv(config), env => {
+			const run = execFileAsync(process.execPath, [scriptPath, ...args], {
+				cwd: process.cwd(),
+				env,
+				signal: currentServerProviderHooks()?.signal,
+				maxBuffer: MAX_BUFFER,
+				timeout,
+				windowsHide: true,
+			});
+			if (options.background) lowerChildPriority(run.child.pid);
+			return run;
+		});
 		if (stderr.trim()) console.warn(`[wiki-core:${scriptName}] ${stderr.trim()}`);
 		return stdout.trim();
 	} catch (error) {

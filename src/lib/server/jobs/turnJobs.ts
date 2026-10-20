@@ -1,5 +1,5 @@
 import { outsideRequestScopes } from '$lib/server/requestScopes';
-import { backgroundJobTypes, historyJobTypes, memoryJobTypes, nextBackendJobDueAt, projectJobTypes, releaseEarlierTurnStateExtractions, worldJobTypes, type BackendJobType } from './outbox';
+import { backgroundJobTypes, historyJobTypes, listBackendJobScopesQueued, memoryJobTypes, nextBackendJobDueAt, projectJobTypes, releaseEarlierTurnStateExtractions, requeueJobsOfDeadLanes, worldJobTypes, type BackendJobType } from './outbox';
 
 /** Story jobs that run after memory and never hold up a turn. */
 const afterMemoryJobTypes: readonly BackendJobType[] = [...historyJobTypes, ...worldJobTypes, ...backgroundJobTypes];
@@ -109,6 +109,21 @@ export function createTurnJobs(deps: TurnJobDeps) {
 	return {
 		/** Runs a story's or project's due jobs now, memory before world. */
 		kick,
+		/**
+		 * Startup catch-up: kicks every lane that already has queued work. A fresh process would
+		 * otherwise run such jobs only at that story's next turn, since only an enqueue kicks a lane.
+		 */
+		catchUp(scopes: TurnJobScope[]): number {
+			if (!deps.enabled()) return 0;
+			const seen = new Set<string>();
+			for (const scope of scopes) {
+				const key = scopeKey(scope);
+				if (seen.has(key)) continue;
+				seen.add(key);
+				kick(scope);
+			}
+			return seen.size;
+		},
 		/** Kick shortly, after the enqueuing transaction has committed; repeated calls coalesce. */
 		scheduleKick(scope: TurnJobScope): void {
 			if (!deps.enabled()) return;
@@ -158,6 +173,26 @@ const turnJobs = createTurnJobs({
 export const kickStoryJobs = (storyId: string) => turnJobs.kick({ storyId });
 export const scheduleJobKick = turnJobs.scheduleKick;
 export const settleStoryMemory = turnJobs.settleStoryMemory;
+
+/**
+ * Called once when the server starts (hooks.server.ts): every story or project with queued or
+ * retrying jobs gets its lanes kicked, so work queued before a restart runs without a turn or a
+ * manual `jobs.runDue`. Failures are logged and never stop the server from starting.
+ */
+export async function catchUpQueuedJobs(): Promise<number> {
+	if (!turnJobsEnabled()) return 0;
+	try {
+		const requeued = await requeueJobsOfDeadLanes();
+		if (requeued) console.log(`[jobs] startup requeued ${requeued} job${requeued === 1 ? '' : 's'} left running by a stopped process`);
+		const scopes = await listBackendJobScopesQueued();
+		const kicked = turnJobs.catchUp(scopes.map(scope => scope.storyId ? { storyId: scope.storyId } : { projectId: scope.projectId }));
+		if (kicked) console.log(`[jobs] startup catch-up kicked ${kicked} lane${kicked === 1 ? '' : 's'} with queued work`);
+		return kicked;
+	} catch (error) {
+		console.error('[jobs] startup catch-up could not list queued work', error instanceof Error ? error.message : error);
+		return 0;
+	}
+}
 
 /**
  * What a turn waits for before it reads context: the story's due memory jobs, then any extraction

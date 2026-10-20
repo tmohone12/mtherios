@@ -1093,7 +1093,7 @@ export async function runReindexStoryJobCommand(input: unknown): Promise<JsonRec
 	if (request.memoryNodes) {
 		embeddingJobId = await enqueueBackendJob({
 			storyId: request.storyId,
-			type: 'embed_memory_nodes',
+			type: 'backfill_memory_embeddings',
 			dedupeKey: `manual-embed-${request.storyId}-${Date.now()}`,
 			payload: { reason: 'manual_reindex_api' },
 			maxAttempts: 3,
