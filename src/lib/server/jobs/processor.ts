@@ -1639,59 +1639,99 @@ async function loadMemoryNodesForEmbedding(job: BackendJobRow, limit = 100) {
 		.limit(limit);
 }
 
+/** A whole-story embedding pass stops after this long and continues in a follow-up job (a turn waits for memory jobs). */
+const EMBED_MEMORY_NODES_TIME_BUDGET_MS = 90_000;
+
 async function embedMemoryNodes(job: BackendJobRow): Promise<Record<string, unknown>> {
 	const config = memoryEmbeddingConfig();
 	if (!config) {
 		return { deferred: true, reason: 'Memory embedding provider/model is not configured.' };
 	}
-	const nodes = await loadMemoryNodesForEmbedding(job, Math.max(1, config.batchSize * 8));
-	if (nodes.length === 0) return { embedded: 0, skipped: 0, reason: 'No memory nodes need embeddings.' };
-
+	// Vectors from another model or width cannot share a cosine query with the current ones:
+	// clear them so this and later jobs re-embed the story, oldest model first.
+	const stale = await getDb().update(memoryNodes).set({ embedding: null, updatedAt: nowIso() }).where(and(
+		eq(memoryNodes.storyId, job.storyId),
+		sql`${memoryNodes.embedding} is not null`,
+		sql`(coalesce(${memoryNodes.metadata}->'embedding'->>'model', '') <> ${config.model} or vector_dims(${memoryNodes.embedding}) <> ${config.dimensions})`,
+	)).returning({ id: memoryNodes.id });
+	const explicitNodeIds = asStringArray(asRecord(job.payload).memoryNodeIds);
+	// A whole-story job (no explicit node IDs) keeps going until nothing is left or its time
+	// budget runs out; a turn waits for memory jobs, so the remainder continues in a follow-up job.
+	const startedAt = Date.now();
 	let embedded = 0;
 	let skipped = 0;
-	for (let i = 0; i < nodes.length; i += config.batchSize) {
-		const batch = nodes.slice(i, i + config.batchSize);
-		const vectors = await embedMemoryTexts(batch.map(memoryNodeEmbeddingText), config);
-		for (let j = 0; j < batch.length; j += 1) {
-			const node = batch[j];
-			let vector: number[];
-			try {
-				vector = validateMemoryEmbeddingVector(vectors[j], config.dimensions);
-			} catch (error) {
-				const message = error instanceof Error ? error.message : String(error);
-				if (message.includes('dimensions')) {
-					return {
-						embedded,
-						skipped: skipped + (nodes.length - embedded),
-						reason: message,
-						expectedDimensions: config.dimensions,
-						provider: config.provider,
-						model: config.model,
-					};
+	let passes = 0;
+	while (true) {
+		const nodes = await loadMemoryNodesForEmbedding(job, Math.max(1, config.batchSize * 8));
+		if (nodes.length === 0) break;
+		passes += 1;
+		for (let i = 0; i < nodes.length; i += config.batchSize) {
+			const batch = nodes.slice(i, i + config.batchSize);
+			const vectors = await embedMemoryTexts(batch.map(memoryNodeEmbeddingText), config);
+			for (let j = 0; j < batch.length; j += 1) {
+				const node = batch[j];
+				let vector: number[];
+				try {
+					vector = validateMemoryEmbeddingVector(vectors[j], config.dimensions);
+				} catch (error) {
+					const message = error instanceof Error ? error.message : String(error);
+					if (message.includes('dimensions')) {
+						return {
+							embedded,
+							skipped: skipped + (nodes.length - embedded),
+							reason: message,
+							expectedDimensions: config.dimensions,
+							provider: config.provider,
+							model: config.model,
+						};
+					}
+					throw error;
 				}
-				throw error;
-			}
-			const updatedAt = nowIso();
-			await getDb().update(memoryNodes).set({
-				embedding: vector,
-				metadata: {
-					...asRecord(node.metadata),
-					embedding: {
-						provider: config.provider,
-						model: config.model,
-						dimensions: vector.length,
-						jobId: job.id,
-						updatedAt,
+				const updatedAt = nowIso();
+				await getDb().update(memoryNodes).set({
+					embedding: vector,
+					metadata: {
+						...asRecord(node.metadata),
+						embedding: {
+							provider: config.provider,
+							model: config.model,
+							dimensions: vector.length,
+							jobId: job.id,
+							updatedAt,
+						},
 					},
-				},
-				updatedAt,
-			}).where(and(eq(memoryNodes.storyId, job.storyId), eq(memoryNodes.id, node.id)));
-			embedded += 1;
+					updatedAt,
+				}).where(and(eq(memoryNodes.storyId, job.storyId), eq(memoryNodes.id, node.id)));
+				embedded += 1;
+			}
 		}
+		if (explicitNodeIds.length > 0 || Date.now() - startedAt > EMBED_MEMORY_NODES_TIME_BUDGET_MS) break;
+	}
+	let remaining = 0;
+	let continuedJobId: string | null = null;
+	if (explicitNodeIds.length === 0) {
+		const [row] = await getDb().select({ count: sql<number>`count(*)::int` }).from(memoryNodes)
+			.where(and(eq(memoryNodes.storyId, job.storyId), sql`${memoryNodes.embedding} is null`));
+		remaining = Number(row?.count ?? 0);
+		if (remaining > 0 && embedded > 0) {
+			continuedJobId = await enqueueBackendJob({
+				storyId: job.storyId,
+				type: 'embed_memory_nodes',
+				dedupeKey: `embed-continue-${job.storyId}-${remaining}`,
+				payload: { serverVersion: asRecord(job.payload).serverVersion ?? null, continuedFrom: job.id, reason: 'time_budget' },
+			});
+		}
+	}
+	if (embedded === 0 && stale.length === 0 && passes === 0) {
+		return { embedded: 0, skipped: 0, cleared: 0, reason: 'No memory nodes need embeddings.' };
 	}
 	return {
 		embedded,
 		skipped,
+		cleared: stale.length,
+		remaining,
+		...(continuedJobId ? { continuedJobId } : {}),
+		durationMs: Date.now() - startedAt,
 		provider: config.provider,
 		model: config.model,
 		dimensions: config.dimensions,

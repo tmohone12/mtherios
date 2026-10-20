@@ -4,6 +4,11 @@ import { reuseQueryEmbedding } from '$lib/server/engine/queryEmbeddingReuse';
 import { getServerMemoryConfig } from '$lib/server/env';
 import { currentServerProviderHooks, normalizeServerProviderUsage } from '$lib/server/turn/provider';
 import { countTokens } from '$lib/utils/tokens';
+import {
+	embedWithLocalTransformers,
+	isLocalTransformersProvider,
+	resolveModelCacheDir,
+} from '../../../../scripts/wiki-core/lib/localTransformersEmbedding.mjs';
 
 const MEMORY_EMBEDDING_TEXT_CHAR_LIMIT = 6000;
 const MEMORY_EMBEDDING_SUMMARY_CHAR_LIMIT = 2200;
@@ -79,6 +84,10 @@ async function dispatchMemoryTexts(texts: string[], config: MemoryEmbeddingConfi
 	if (config.customUrl) return embedCustom(texts, config, signal);
 	if (config.provider === 'local' || config.provider === 'local-hash') {
 		return texts.map((text) => localHashEmbedding(text, config.dimensions));
+	}
+	if (isLocalTransformersProvider(config.provider)) {
+		// In-process ONNX inference: no request, no run budget, no local-AI opt-in (that gate is for Ollama).
+		return embedWithLocalTransformers(texts, { model: config.model, dimensions: config.dimensions, cacheDir: resolveModelCacheDir(), signal });
 	}
 	if (config.provider === 'openai' || config.provider === 'openai-compatible' || config.provider === 'openrouter') {
 		return embedOpenAiCompatible(texts, config, signal);

@@ -2,6 +2,7 @@ import { and, desc, eq, inArray, or, sql } from 'drizzle-orm';
 import { mergeCampaignState, readCampaignState } from '$lib/contracts/campaignState';
 import { createHash } from 'node:crypto';
 import { NPC_AGENCY_FIELDS, readNpcAgency } from '$lib/contracts/npcAgency';
+import { readFactionStanding, shiftFactionStanding } from '$lib/contracts/factionStanding';
 import { AGREEMENT_ACTION_STATUS, agreementPartiesKey, isCurrentAgreement, resolveAgreementTarget } from '$lib/contracts/agreements';
 import { z } from 'zod';
 import { getDb } from '$lib/server/db/client';
@@ -804,6 +805,7 @@ function makeOperations(update: WorldStateUpdate): Array<Record<string, unknown>
 	const operations: Array<Record<string, unknown>> = [];
 	for (const fact of update.campaign_state ?? []) operations.push({ op: 'upsert', path: '/stories/metadata/campaignState', value: fact });
 	if (update.player_reputation) operations.push({ op: 'replace', path: '/stories/playerReputation', value: update.player_reputation });
+	for (const standing of update.faction_standing ?? []) operations.push({ op: 'replace', path: '/factions/playerStanding', value: standing });
 	for (const character of update.characters) operations.push({ op: 'upsert', path: '/entities/character', value: character });
 	for (const location of update.locations) operations.push({ op: 'upsert', path: '/entities/location', value: location });
 	for (const item of update.items) operations.push({ op: 'upsert', path: '/entities/item', value: item });
@@ -1092,6 +1094,39 @@ export async function applyValidatedTurnUpdate(
 				}).where(eq(stories.id, input.storyId));
 			} else {
 				warnings.push(`Player reputation update skipped: reputation was updated less than ${PLAYER_REPUTATION_UPDATE_TURN_CADENCE} turns ago.`);
+			}
+		}
+
+		// Per-faction standing: one step per faction per turn, resolved by name or alias; unknown factions are skipped.
+		if (primaryScene && input.update.faction_standing?.length) {
+			const factionRows = await tx.select().from(factions).where(eq(factions.storyId, input.storyId)).limit(2000);
+			const aliasRows = factionRows.some(row => row.entityId)
+				? await tx.select({ entityId: entityAliases.entityId, alias: entityAliases.alias }).from(entityAliases)
+					.where(and(eq(entityAliases.storyId, input.storyId), inArray(entityAliases.entityId, factionRows.flatMap(row => row.entityId ? [row.entityId] : []))))
+				: [];
+			const byName = new Map<string, typeof factionRows[number]>();
+			for (const row of factionRows) byName.set(normalizeName(row.name), row);
+			for (const alias of aliasRows) {
+				const row = factionRows.find(candidate => candidate.entityId === alias.entityId);
+				if (row && !byName.has(normalizeName(alias.alias))) byName.set(normalizeName(alias.alias), row);
+			}
+			const changed = new Set<string>();
+			for (const change of input.update.faction_standing) {
+				const faction = byName.get(normalizeName(change.faction));
+				if (!faction) { warnings.push(`Faction standing skipped: unknown faction "${change.faction}".`); continue; }
+				if (changed.has(faction.id)) continue;
+				if (!input.narration.includes(change.quote.trim())) { warnings.push(`Faction standing skipped for ${faction.name}: the quote is not in the narration.`); continue; }
+				const metadata = recordValue(faction.metadata);
+				const next = shiftFactionStanding(readFactionStanding(metadata), {
+					delta: change.delta, reason: change.reason, turn: currentTurn, at: createdAt, by: 'classifier', entryId: input.assistantEntryId,
+				});
+				if (!next) continue;
+				await tx.update(factions).set({
+					metadata: { ...metadata, playerStanding: next },
+					sourceEntryIds: sourceIds(...(faction.sourceEntryIds ?? []), input.assistantEntryId),
+					serverVersion: input.serverVersion, updatedAt: createdAt,
+				}).where(and(eq(factions.storyId, input.storyId), eq(factions.id, faction.id)));
+				changed.add(faction.id);
 			}
 		}
 

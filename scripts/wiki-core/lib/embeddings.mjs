@@ -1,16 +1,38 @@
+// @ts-nocheck
 import { createHash } from 'node:crypto';
+import {
+	DEFAULT_LOCAL_TRANSFORMERS_DIMENSIONS,
+	DEFAULT_LOCAL_TRANSFORMERS_MODEL,
+	embedWithLocalTransformers,
+	isLocalTransformersProvider,
+	resolveModelCacheDir,
+} from './localTransformersEmbedding.mjs';
+
+/** Providers that never leave the process: no request allowance, API key or local-AI opt-in involved. */
+export function isInProcessEmbeddingProvider(provider) {
+	return provider === 'local' || provider === 'local-hash' || isLocalTransformersProvider(provider);
+}
+
+export function defaultEmbeddingModel(provider) {
+	if (isLocalTransformersProvider(provider)) return DEFAULT_LOCAL_TRANSFORMERS_MODEL;
+	return provider === 'openrouter' ? 'openai/text-embedding-3-small' : 'nomic-embed-text';
+}
+
+export function defaultEmbeddingDimensions(provider) {
+	return isLocalTransformersProvider(provider) ? DEFAULT_LOCAL_TRANSFORMERS_DIMENSIONS : 768;
+}
 
 export function embeddingConfig(overrides = {}) {
 	const provider = overrides.provider ?? process.env.WIKI_EMBED_PROVIDER ?? 'openrouter';
 	return {
 		provider,
-		model: overrides.model ?? process.env.WIKI_EMBED_MODEL ?? process.env.EMBED_MODEL ?? (provider === 'openrouter' ? 'openai/text-embedding-3-small' : 'nomic-embed-text'),
+		model: overrides.model ?? process.env.WIKI_EMBED_MODEL ?? process.env.EMBED_MODEL ?? defaultEmbeddingModel(provider),
 		ollamaUrl: overrides.ollamaUrl ?? process.env.OLLAMA_URL ?? 'http://127.0.0.1:11434',
 		openAiBaseUrl: overrides.openAiBaseUrl ?? process.env.WIKI_EMBED_BASE_URL ?? process.env.OPENAI_BASE_URL ?? (provider === 'openrouter' ? 'https://openrouter.ai/api/v1' : 'http://127.0.0.1:1234/v1'),
 		openAiApiKey: overrides.openAiApiKey ?? process.env.WIKI_EMBED_API_KEY ?? (provider === 'openrouter' ? process.env.OPENROUTER_API_KEY : '') ?? process.env.OPENAI_API_KEY ?? '',
 		customUrl: overrides.customUrl ?? process.env.WIKI_EMBED_URL ?? '',
-		batchSize: Number(overrides.batchSize ?? process.env.WIKI_EMBED_BATCH ?? 8),
-		dimensions: Math.max(1, Number(overrides.dimensions ?? process.env.WIKI_EMBED_DIMENSIONS ?? 768)),
+		batchSize: Number(overrides.batchSize ?? process.env.WIKI_EMBED_BATCH ?? (isLocalTransformersProvider(provider) ? 32 : 8)),
+		dimensions: Math.max(1, Number(overrides.dimensions ?? process.env.WIKI_EMBED_DIMENSIONS ?? defaultEmbeddingDimensions(provider))),
 	};
 }
 
@@ -21,9 +43,12 @@ export async function embedText(text, config = embeddingConfig()) {
 
 export async function embedMany(texts, config = embeddingConfig()) {
 	if (texts.length === 0) return [];
-	if (process.env.MYTHENGINE_WIKI_EMBED_MAX_REQUESTS === '0' && (config.customUrl || !['local', 'local-hash'].includes(config.provider))) throw new Error('Scoped wiki query has no external embedding request allowance.');
+	if (process.env.MYTHENGINE_WIKI_EMBED_MAX_REQUESTS === '0' && (config.customUrl || !isInProcessEmbeddingProvider(config.provider))) throw new Error('Scoped wiki query has no external embedding request allowance.');
 	if (config.customUrl) return embedCustom(texts, config);
 	if (config.provider === 'local' || config.provider === 'local-hash') return texts.map((text) => localHashEmbedding(text, config.dimensions));
+	if (isLocalTransformersProvider(config.provider)) {
+		return embedWithLocalTransformers(texts, { model: config.model, dimensions: config.dimensions, cacheDir: resolveModelCacheDir() });
+	}
 	if (config.provider === 'openai' || config.provider === 'openai-compatible' || config.provider === 'openrouter') return embedOpenAi(texts, config);
 	if (config.provider === 'ollama') {
 		if (process.env.MYTHENGINE_LOCAL_EMBEDDINGS !== 'true' && process.env.MTHERIOS_LOCAL_EMBEDDINGS !== 'true') throw new Error('Local embeddings are off for this session.');

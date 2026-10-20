@@ -145,3 +145,33 @@ test('Compose owns only MythEngine resources and never drops volumes on down', t
 	assert.ok(!composeCommand('down',config).args.includes('--volumes'));
 	assert.throws(()=>composeCommand('prune',config),/Use backend/);
 });
+
+test('the transformers provider defaults to the local bekko model at its native width', t => {
+	const context = fixture(t);
+	fs.writeFileSync(path.join(context.cwd, 'mythengine.config.json'), JSON.stringify({
+		memoryEmbeddingProvider: 'transformers', wikiEmbedProvider: 'transformers', qdrantCollection: 'mythengine_wiki_bekko',
+	}));
+	const config = resolveRuntimeOptions([], context);
+	assert.equal(config.memoryEmbeddingProvider, 'transformers');
+	assert.equal(config.memoryEmbeddingModel, 'hotchpotch/bekko-embedding-v1-a25m');
+	assert.equal(config.memoryEmbeddingDimensions, 384);
+	assert.equal(config.wikiEmbedModel, 'hotchpotch/bekko-embedding-v1-a25m');
+	assert.equal(config.wikiEmbedDimensions, 384);
+	assert.equal(config.modelCacheDir, path.join(context.cwd, 'data', 'models'));
+	const env = buildRuntimeEnv(config);
+	assert.equal(env.MEMORY_EMBEDDING_DIMENSIONS, '384');
+	assert.equal(env.WIKI_EMBED_DIMENSIONS, '384');
+	assert.equal(env.MYTHENGINE_MODEL_CACHE_DIR, config.modelCacheDir);
+	// The in-process provider is not the Ollama opt-in: it stays configured without --local-embeddings.
+	assert.equal(config.localEmbeddingsEnabled, false);
+	assert.equal(config.wikiEmbedProvider, 'transformers');
+});
+
+test('other providers keep their previous model and width defaults', t => {
+	const context = fixture(t);
+	const config = resolveRuntimeOptions([], context);
+	assert.equal(config.wikiEmbedModel, 'openai/text-embedding-3-small');
+	assert.equal(config.wikiEmbedDimensions, 768);
+	assert.equal(config.memoryEmbeddingModel, '');
+	assert.equal(config.memoryEmbeddingDimensions, 1536);
+});

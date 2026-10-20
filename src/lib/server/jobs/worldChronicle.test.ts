@@ -50,7 +50,8 @@ function context(overrides: Partial<WorldChronicleContext> = {}, payload: Partia
 		history: history({ chapters: [chapter(1), chapter(2)] }),
 		threads: [{ id: 'thread_grain', status: 'open', significance: 'major', description: 'The southern granaries are running low.', playerOwned: false },
 			{ id: 'thread_oath', status: 'open', significance: 'major', description: 'Aric swore to find his sister.', playerOwned: true }],
-		factions: [{ id: 'faction_guild', name: 'Salt Guild', pressure: 4, goals: [{ id: 'goal_tolls', goal: 'Raise the river tolls.', secret: false }], projects: [] }],
+		factions: [{ id: 'faction_guild', name: 'Salt Guild', pressure: 4, standing: null, goals: [{ id: 'goal_tolls', goal: 'Raise the river tolls.', secret: false }], projects: [] }],
+		agendas: [],
 		forecasts: [{ id: 'forecast_unrest', development: 'Bread riots in Varn.', condition: 'grain stays scarce', uncertainty: null }],
 		recentEvents: [{ id: 'event_1', type: 'faction_move', title: 'Guild seizes a barge', body: 'The Salt Guild seized a grain barge.', worldTime: 'Day 3' }],
 		pendingDrafts: [],
@@ -64,7 +65,7 @@ function context(overrides: Partial<WorldChronicleContext> = {}, payload: Partia
 const happening = (overrides: Partial<WorldHappeningDraft> = {}): WorldHappeningDraft => ({
 	title: 'Grain prices double in Varn', account: 'Merchants in Varn doubled the price of grain after the barge seizure.',
 	kind: 'economic', stakes: 'low', whereName: 'Varn', factionNames: [], actorNames: [], seed: { type: 'event', ref: 'event_1' },
-	visibility: 'regional', reach: 'Any market gossip carries it.', dayOffset: 1, ...overrides,
+	visibility: 'regional', reach: 'Any market gossip carries it.', dayOffset: 1, agenda: null, ...overrides,
 });
 
 beforeEach(() => {
@@ -319,5 +320,52 @@ describe('world chronicle review', () => {
 		expect(() => planWorldChronicleReview(row({ metadata: { sourceType: 'faction_tick' } }), { storyId: 'story_1', eventId: 'world_happening_1', action: 'dismiss' }, at))
 			.toThrow(/Only World Chronicle happenings/);
 		expect(() => planWorldChronicleReview(row({ status: 'scheduled' }), { storyId: 'story_1', eventId: 'world_happening_1', action: 'accept' }, at)).toThrow(/cannot be accepted/);
+	});
+});
+
+describe('world chronicle agendas and standing', () => {
+	it('offers named characters\' agendas as seeds and explains the agenda field', () => {
+		const built = buildWorldChroniclePrompt(context({
+			agendas: [{ id: 'char_mira', name: 'Mira Vell', goal: 'Buy back her father\'s barge.', plan: 'Sell the pearls in Ostmere.', opportunity: 'The spring market.', constraint: 'The guild watches her.' }],
+			factions: [{ id: 'faction_guild', name: 'Salt Guild', pressure: 4, standing: 'wary', goals: [], projects: [] }],
+		}));
+		expect(built.prompt).toContain("## Seeds: named characters' agendas (what each means to do on their own)");
+		expect(built.prompt).toContain('- Mira Vell (character char_mira)');
+		expect(built.prompt).toContain('  - plan: Sell the pearls in Ostmere.');
+		expect(built.prompt).toContain('stance toward the player: wary');
+		expect(built.prompt).toContain('seed type "agenda", ref the character id');
+		expect(built.prompt).toContain('"agenda":{"progress":"advanced|completed|setback"');
+	});
+
+	it('maps an agenda happening to its character and keeps the player out of it', () => {
+		const clock: WorldClockState = { storyId: 'story_1', branch: 'primary', minutes: 3 * 1440 + 540, precision: 'minute', calendar: { hoursPerDay: 24 },
+			anchor: { kind: 'day-number', day: 1 }, label: 'Day 4 | 09:00', revision: 3, persisted: true };
+		const plan = (happenings: WorldHappeningDraft[]) => planWorldHappeningRows({
+			storyId: 'story_1', jobId: 'job_1', payload: { span: 'week', eventfulness: 'normal', creativity: 'balanced', source: 'manual' }, model: 'world-model',
+			happenings, clock, startMinutes: clock.minutes, currentTurn: 42, serverVersion: 9, now: '2026-10-16T12:00:00.000Z',
+			locations: [], characters: [{ id: 'char_mira', names: ['Mira Vell'] }, { id: 'char_player', names: ['Aric Thornwood'] }], factions: [],
+			threadIds: [], goalFactions: new Map(), playerId: 'char_player', existingTitles: [],
+		});
+		const { rows } = plan([
+			happening({ title: 'Mira sells the pearls', seed: { type: 'agenda', ref: 'char_mira' }, actorNames: [], agenda: { progress: 'advanced', nextPlan: 'Find a buyer for the barge.' } }),
+			happening({ title: 'By name', seed: { type: 'agenda', ref: 'mira vell' }, agenda: { progress: 'setback', nextPlan: null } }),
+			happening({ title: 'Player agenda', seed: { type: 'agenda', ref: 'char_player' }, agenda: { progress: 'completed', nextPlan: null } }),
+			happening({ title: 'No agenda field', seed: { type: 'agenda', ref: 'char_mira' } }),
+		]);
+		expect(rows[0].actorEntityIds).toEqual(['char_mira']);
+		expect(rows[0].metadata).toMatchObject({ agenda: { entityId: 'char_mira', progress: 'advanced', nextPlan: 'Find a buyer for the barge.' } });
+		expect(rows[1].metadata).toMatchObject({ agenda: { entityId: 'char_mira', progress: 'setback', nextPlan: null } });
+		expect(rows[2].metadata).not.toHaveProperty('agenda');
+		expect(rows[2].actorEntityIds).toEqual([]);
+		expect(rows[3].metadata).not.toHaveProperty('agenda');
+	});
+
+	it('accepts the agenda field only in the documented shape', () => {
+		const parsed = parseWorldChronicleResponse({ happenings: [
+			{ ...happening(), seed: { type: 'agenda', ref: 'char_mira' }, agenda: { progress: 'ADVANCED', nextPlan: '' } },
+			{ ...happening({ title: 'Plain' }) },
+		] });
+		expect(parsed.happenings[0].agenda).toEqual({ progress: 'advanced', nextPlan: null });
+		expect(parsed.happenings[1].agenda).toBeNull();
 	});
 });

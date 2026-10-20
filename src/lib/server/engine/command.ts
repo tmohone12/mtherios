@@ -1,6 +1,8 @@
 import {migrateGame} from './gameMigration';
 import { getLocationMap, listLocationMapHistory, restoreLocationMap, saveLocationMap } from './locationMaps';
-import { addFactionDetail, readFactionProfile, saveFactionMembers } from '$lib/server/factions/authoring';
+import { addFactionDetail, readFactionProfile, saveFactionMembers, saveFactionStanding } from '$lib/server/factions/authoring';
+import { listStorySecrets, revealSecretNow, saveSecretLeak } from '$lib/server/turn/secretLeaks';
+import { engineFactionStandingSaveArgsSchema, engineSecretListArgsSchema, engineSecretRevealArgsSchema, engineSecretSaveArgsSchema } from '$lib/contracts/engine';
 import { contentCommand } from './content';
 import { selectContentCover } from './imageAssets';
 import { generateManualSceneImage } from './imageRequests';
@@ -2879,6 +2881,33 @@ export async function executeEngineCommand(
 							},
 						},
 					},
+					updatedAt: nowIso(),
+				} satisfies EngineCommandResponse;
+				publishEngineEvent({ storyId: request.storyId, type: 'state.changed', data: response.projectionChanges });
+				publishSucceededEvent(response);
+				return response;
+			}
+			case 'world.faction.standing.save': {
+				const args = engineFactionStandingSaveArgsSchema.parse(request.args ?? {});
+				const result = await saveFactionStanding(request.storyId, args);
+				const response = { ...base, status: 'succeeded', result, projectionChanges: { worldRecord: { type: 'factions', recordId: result.factionId, storyId: request.storyId, serverVersion: result.version } }, updatedAt: nowIso() } satisfies EngineCommandResponse;
+				publishEngineEvent({ storyId: request.storyId, type: 'state.changed', data: response.projectionChanges });
+				publishSucceededEvent(response);
+				return response;
+			}
+			case 'world.secret.list': {
+				const args = engineSecretListArgsSchema.parse(request.args ?? {});
+				// A read: no projection change and no stream event.
+				return { ...base, status: 'succeeded', result: await listStorySecrets(request.storyId, args), updatedAt: nowIso() } satisfies EngineCommandResponse;
+			}
+			case 'world.secret.save':
+			case 'world.secret.reveal': {
+				const result = request.command === 'world.secret.save'
+					? await saveSecretLeak(request.storyId, engineSecretSaveArgsSchema.parse(request.args ?? {}))
+					: await revealSecretNow(request.storyId, engineSecretRevealArgsSchema.parse(request.args ?? {}));
+				const response = {
+					...base, status: 'succeeded', result,
+					projectionChanges: { worldRecord: { type: 'facts', recordId: result.secret.id, storyId: request.storyId, serverVersion: result.serverVersion } },
 					updatedAt: nowIso(),
 				} satisfies EngineCommandResponse;
 				publishEngineEvent({ storyId: request.storyId, type: 'state.changed', data: response.projectionChanges });

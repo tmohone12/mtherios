@@ -2921,6 +2921,7 @@ describe('engine command envelope', () => {
 					recreate: true,
 					provider: 'ollama',
 					model: 'nomic-embed-text',
+					memoryNodes: false,
 				},
 			},
 			{

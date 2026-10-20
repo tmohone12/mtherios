@@ -6,6 +6,7 @@ import { campaignStateExtractionContext, readCampaignState } from '$lib/contract
 import { readPlayerCapabilities } from '$lib/contracts/playerCapabilities';
 import { isPlayerCharacterRecord, isUnplacedItem, readCampaignMeters, readCharacterConditions, readCharacterResource, readCharacterSheet, readItemHolding } from '$lib/contracts/gameplayEffects';
 import { NPC_AGENCY_FIELDS, NPC_AGENCY_EXTRACTION_INSTRUCTION, readNpcAgency } from '$lib/contracts/npcAgency';
+import { factionStandingLabel, readFactionStanding, renderFactionStandingLine } from '$lib/contracts/factionStanding';
 import { createHash } from 'node:crypto';
 import { CHARACTER_IDENTITY_FIELDS, readCharacterDevelopments } from '$lib/contracts/automaticCharacterUpdate';
 import type { TurnContext } from './context';
@@ -365,7 +366,21 @@ function renderPlayerCharacter(ctx: TurnContext, entity: TurnContext['entities']
 	}
 	if (assets.length > 0) current.push(`[Affiliations]: ${inlineList(assets)}`);
 	if (reputation.trim()) current.push(`[Fallible Public Reputation]: ${compact(reputation, PLAYER_REPUTATION_CHAR_LIMIT)} (what observers currently believe; rumor and perception, not objective truth)`);
+	const standings = renderPlayerFactionStandings(ctx);
+	if (standings.length) current.push(`[Standing with factions]: ${standings.join('; ')} (how each faction's people currently treat the player; policy and perception, not objective truth)`);
 	return { identity: identity.join('\n'), current: current.join('\n') };
+}
+
+const PLAYER_STANDING_LIMIT = 8;
+
+/** Factions with a recorded standing toward the player, strongest feeling first, then most recent. */
+function renderPlayerFactionStandings(ctx: TurnContext): string[] {
+	return ctx.factions
+		.map((faction) => ({ faction, standing: readFactionStanding(faction.metadata) }))
+		.filter((item): item is { faction: TurnContext['factions'][number]; standing: NonNullable<ReturnType<typeof readFactionStanding>> } => item.standing !== null)
+		.sort((a, b) => Math.abs(b.standing.tier) - Math.abs(a.standing.tier) || b.standing.updatedTurn - a.standing.updatedTurn)
+		.slice(0, PLAYER_STANDING_LIMIT)
+		.map(({ faction, standing }) => compact(renderFactionStandingLine(faction.name, standing), 160));
 }
 
 function stringStateValue(state: Record<string, unknown>, key: string, max = 120): string {
@@ -1576,10 +1591,12 @@ export function buildServerTurnPrompt(
 			.map(([name, value]) => `${name}=${String(value)}`)
 			.join(', ');
 		const resources = normalizedResources || compact(fallbackResources, 160);
+		const standing = readFactionStanding(faction.metadata);
 		const details = [
 			background ? `background: ${background}` : '',
 			territory ? `territory: ${compact(territory, 120)}` : '',
 			goals ? `goals: ${goals}` : '',
+			standing ? `stance toward the player: ${factionStandingLabel(standing.tier)}${standing.reason ? ` (${compact(standing.reason, 100)})` : ''}` : '',
 			activeProjects ? `projects: ${activeProjects}` : '',
 			members ? `members: ${members}` : '',
 			resources ? `resources: ${resources}` : '',
@@ -2022,7 +2039,8 @@ export function buildStateExtractionPrompt(
 		'Return a JSON object with keys "update" and "dueEventFeedback".',
 		'The value of "update" must contain only facts that clearly changed or became known in this turn.',
 		'Keep the update minimal: include the fewest valid records needed, usually 1-8 concrete facts.',
-		'Use these optional keys when applicable: characters, locations, items, effects, time_delta, mood, player_reputation, conversations, relationships, story_beats, timeline_events, agreements, lorebook_entries. items describes an item and where it lies; who holds it and how many change only through effects.',
+		'Use these optional keys when applicable: characters, locations, items, effects, time_delta, mood, player_reputation, faction_standing, conversations, relationships, story_beats, timeline_events, agreements, lorebook_entries. items describes an item and where it lies; who holds it and how many change only through effects.',
+		'faction_standing: only when this narration shows a named faction (its leaders, officers or members acting for it) treating the player character better or worse than before. Each entry is {"faction": exact faction name, "delta": 1 or -1, "reason": short cause, "quote": exact narration excerpt}. One step per faction; the backend keeps the running tier. Not for a single person\'s mood, a rumour, or a promise.',
 		GAMEPLAY_EFFECT_EXTRACTION_INSTRUCTION,
 		buildCharacterCreationInstructions(factions, narration),
 		campaignStateExtractionContext(campaignMetadata),

@@ -17,6 +17,7 @@
 	import { terminalSyncDisplay, terminalSyncToneClass } from './terminalSyncDisplay';
 	import PlotDirectorPanel from './PlotDirectorPanel.svelte';
 	import WorldChroniclePanel from './WorldChroniclePanel.svelte';
+	import SecretsPanel from './SecretsPanel.svelte';
 	import type { EngineCacheSegmentDiagnostics } from '$lib/contracts/engine';
 	import type { Arc, Character, Entry, FactionActionRecord, FactionEntryState, Saga, Story, SyncOutboxOp } from '$lib/types';
 	import { fly } from 'svelte/transition';
@@ -1130,6 +1131,7 @@
 
 			{#if drawerTab === 'story'}
 				<CampaignFacts />
+				<SecretsPanel {open} />
 				<PlotDirectorPanel />
 
 				<!-- Protagonist -->

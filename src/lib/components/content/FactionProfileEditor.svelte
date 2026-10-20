@@ -1,7 +1,9 @@
 <script lang="ts">
 	import { onMount } from 'svelte';
 
-	type Profile = { factionId: string; version: number; members: { id: string; name: string }[]; goals: string[]; resources: Record<string, number> };
+	import { FACTION_STANDING_LABELS, FACTION_STANDING_TIERS, type FactionStanding, type FactionStandingTier } from '$lib/contracts/factionStanding';
+
+	type Profile = { factionId: string; version: number; members: { id: string; name: string }[]; goals: string[]; resources: Record<string, number>; standing?: FactionStanding | null };
 	type Character = { id: string; name: string };
 	let { gameId, factionId, disabled = false, onDirtyChange, onBusyChange, onSaved } = $props<{
 		gameId: string; factionId: string; disabled?: boolean;
@@ -83,6 +85,22 @@
 		} catch (error) { message = String(error); }
 		finally { busy = false; }
 	}
+	let standingTier = $state<FactionStandingTier>(0);
+	let standingReason = $state('');
+	const standingChanged = $derived(Boolean(profile && (standingTier !== (profile.standing?.tier ?? 0) || standingReason.trim())));
+	$effect(() => { if (profile) standingTier = profile.standing?.tier ?? 0; });
+	async function saveStanding() {
+		if (!profile || busy || disabled || !standingReason.trim()) return;
+		busy = true;
+		message = '';
+		try {
+			profile = await command('world.faction.standing.save', { factionId, expectedVersion: profile.version, tier: standingTier, reason: standingReason.trim() });
+			standingReason = '';
+			await onSaved();
+			message = 'Standing saved.';
+		} catch (error) { message = String(error); }
+		finally { busy = false; }
+	}
 	onMount(() => { void load(); return () => { onDirtyChange(false); onBusyChange(false); }; });
 </script>
 
@@ -99,6 +117,10 @@
 			<h5>Goals</h5>
 			{#if profile.goals.length}<ul>{#each profile.goals.slice(0, 30) as currentGoal}<li>{currentGoal}</li>{/each}</ul>{:else}<p>No goals yet.</p>{/if}
 			<div class="row"><label class="grow">New goal<input bind:value={goal} maxlength="500" placeholder="What is this faction trying to achieve?" /></label><button type="button" onclick={() => add('goal')} disabled={!goal.trim()}>Add goal</button></div>
+			<h5>Standing toward the player</h5>
+			<p>{profile.standing ? `Currently ${FACTION_STANDING_LABELS[profile.standing.tier]}${profile.standing.reason ? ` — ${profile.standing.reason}` : ''}${profile.standing.updatedTurn ? ` (turn ${profile.standing.updatedTurn})` : ''}.` : 'No standing recorded yet; the classifier records one-step changes from play, or set one here.'}</p>
+			<div class="row"><label>Standing<select bind:value={standingTier}>{#each FACTION_STANDING_TIERS as tier}<option value={tier}>{FACTION_STANDING_LABELS[tier]}</option>{/each}</select></label><label class="grow">Reason<input bind:value={standingReason} maxlength="400" placeholder="Why the faction treats the player this way" /></label><button type="button" onclick={saveStanding} disabled={!standingChanged || !standingReason.trim()}>Save standing</button></div>
+			{#if profile.standing?.history.length}<ul>{#each profile.standing.history.slice(-5).reverse() as change}<li>{FACTION_STANDING_LABELS[change.tier]} — {change.reason} (turn {change.turn}, {change.by})</li>{/each}</ul>{/if}
 			<h5>Resource scores</h5>
 			<p>Use 0–100 for the faction's military, wealth, influence, information, or morale. Unset scores keep the simulation's defaults.</p>
 			<div class="row"><label>Resource<select bind:value={resource}>{#each kinds as kind}<option value={kind}>{kind} {profile.resources[kind] === undefined ? '— unset' : `— ${profile.resources[kind]}`}</option>{/each}</select></label><label>Score<input type="number" min="0" max="100" step="1" value={amount} oninput={event => amount = event.currentTarget.value} /></label><button type="button" onclick={() => add('resource')} disabled={amount.trim() === '' || !Number.isFinite(Number(amount)) || Number(amount) < 0 || Number(amount) > 100}>Save score</button></div>

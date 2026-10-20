@@ -4,19 +4,20 @@ import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { currentServerProviderHooks } from '$lib/server/turn/provider';
 import { embedMemoryText, type MemoryEmbeddingConfig } from '$lib/server/memory/embeddings';
+import { defaultEmbeddingDimensions, defaultEmbeddingModel, isInProcessEmbeddingProvider } from '../../../../scripts/wiki-core/lib/embeddings.mjs';
 
 /** Keep the CLI's saved wiki embedding configuration; only the dispatch owner changes. */
 export function wikiQueryEmbeddingConfig(args: string[], env: NodeJS.ProcessEnv): MemoryEmbeddingConfig {
   const flag = (name: string) => { const index = args.indexOf(name); return index < 0 ? undefined : args[index + 1]; };
   const provider = flag('--provider') ?? env.WIKI_EMBED_PROVIDER ?? 'openrouter';
-  const model = flag('--model') ?? env.WIKI_EMBED_MODEL ?? env.EMBED_MODEL ?? (provider === 'openrouter' ? 'openai/text-embedding-3-small' : 'nomic-embed-text');
+  const model = flag('--model') ?? env.WIKI_EMBED_MODEL ?? env.EMBED_MODEL ?? defaultEmbeddingModel(provider);
   const openAi = ['openai', 'openai-compatible', 'openrouter'].includes(provider);
   return {
-    provider: openAi || ['local', 'local-hash'].includes(provider) ? provider : 'ollama', model,
+    provider: openAi || isInProcessEmbeddingProvider(provider) ? provider : 'ollama', model,
     baseUrl: openAi ? env.WIKI_EMBED_BASE_URL ?? env.OPENAI_BASE_URL ?? (provider === 'openrouter' ? 'https://openrouter.ai/api/v1' : 'http://127.0.0.1:1234/v1') : env.OLLAMA_URL ?? 'http://127.0.0.1:11434',
     apiKey: env.WIKI_EMBED_API_KEY ?? (provider === 'openrouter' ? env.OPENROUTER_API_KEY : '') ?? env.OPENAI_API_KEY ?? '',
     customUrl: env.WIKI_EMBED_URL ?? '', batchSize: Number(env.WIKI_EMBED_BATCH ?? 8),
-    dimensions: Math.max(1, Number(env.WIKI_EMBED_DIMENSIONS ?? 768)), requestDimensions: false,
+    dimensions: Math.max(1, Number(env.WIKI_EMBED_DIMENSIONS ?? defaultEmbeddingDimensions(provider))), requestDimensions: false,
   };
 }
 

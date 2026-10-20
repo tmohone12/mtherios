@@ -391,7 +391,8 @@ export async function indexWiki(input: WikiIndexInput): Promise<{ ok: boolean; o
 	if (input.model) args.push('--model', input.model);
 
 	return runWithFreshStoryVault(target.storyId, config, async () => {
-		const output = await runScript('index.mjs', args, config, 10 * 60_000);
+		// A large vault (tens of thousands of chunks) embedded in-process on CPU can take most of an hour.
+		const output = await runScript('index.mjs', args, config, 90 * 60_000);
 		if (target.storyId && !input.dryRun) {
 			await markStoryVaultIndexed({
 				storyId: target.storyId,

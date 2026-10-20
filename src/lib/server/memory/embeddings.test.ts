@@ -77,3 +77,22 @@ describe('memory embedding text', () => {
 		expect(similarity(first, related)).toBeGreaterThan(similarity(first, unrelated));
 	});
 });
+
+describe('local transformers provider', () => {
+	it('embeds in-process without a network request, run budget or local-AI opt-in', async () => {
+		vi.stubEnv('MYTHENGINE_LOCAL_EMBEDDINGS', 'false');
+		const local = await import('../../../../scripts/wiki-core/lib/localTransformersEmbedding.mjs');
+		const embed = vi.spyOn(local, 'embedWithLocalTransformers').mockResolvedValue([[0.6, 0.8], [1, 0]]);
+		const fetcher = vi.fn();
+		vi.stubGlobal('fetch', fetcher);
+		const state: AgentRuntimeState = { messages: [], budget: createAgentRuntimeBudget() };
+		const transformersConfig: MemoryEmbeddingConfig = { ...config, provider: 'transformers', model: 'hotchpotch/bekko-embedding-v1-a25m', dimensions: 2 };
+		await withAgentRuntimeBudget({ state, limits: { maxRequests: 0 }, onSave: async () => {} }, async () => {
+			expect(await embedMemoryTexts(['Bridge promise', 'Second query'], transformersConfig)).toEqual([[0.6, 0.8], [1, 0]]);
+		});
+		expect(embed).toHaveBeenCalledWith(['Bridge promise', 'Second query'], expect.objectContaining({ model: 'hotchpotch/bekko-embedding-v1-a25m', dimensions: 2 }));
+		expect(fetcher).not.toHaveBeenCalled();
+		expect(state.budget.modelRequests).toBe(0);
+		embed.mockRestore();
+	});
+});

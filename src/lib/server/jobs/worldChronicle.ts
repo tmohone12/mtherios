@@ -16,6 +16,8 @@ import { z } from 'zod';
 import { getDb } from '$lib/server/db/client';
 import { arcs, backendJobs, chapters, entities, entityAliases, factionGoals, factionProjects, factions, npcEventLinks, sagas, stories, storyEvents, storyThreads, worldTimeChanges } from '$lib/server/db/schema';
 import { readCampaignState } from '$lib/contracts/campaignState';
+import { readNpcAgency } from '$lib/contracts/npcAgency';
+import { factionStandingLabel, readFactionStanding } from '$lib/contracts/factionStanding';
 import {
 	WORLD_CHRONICLE_SOURCE_TYPE,
 	WORLD_CHRONICLE_SPAN_DAYS,
@@ -26,6 +28,7 @@ import {
 	worldHappeningReachSchema,
 	worldHappeningSeedTypeSchema,
 	worldHappeningStakesSchema,
+	worldHappeningAgendaProgressSchema,
 	type WorldChronicleCreativity,
 	type WorldChronicleEvent,
 	type WorldChronicleEventfulness,
@@ -71,7 +74,9 @@ const COUNT_RANGES: Record<WorldChronicleSpan, Record<WorldChronicleEventfulness
 };
 /** Largest share of a batch that may be new rather than grown from a listed seed. */
 const NEW_SHARE: Record<WorldChronicleCreativity, number> = { grounded: 0, balanced: 0.25, wild: 0.5 };
-const SECTION_BUDGETS = Object.freeze({ premise: 600, facts: 1500, threads: 2500, factions: 3000, forecasts: 800, events: 2500, drafts: 900, places: 600 });
+const SECTION_BUDGETS = Object.freeze({ premise: 600, facts: 1500, threads: 2500, factions: 3000, agendas: 1800, forecasts: 800, events: 2500, drafts: 900, places: 600 });
+/** Named characters whose agendas are offered as seeds; the most recently updated first. */
+const AGENDA_SEED_LIMIT = 12;
 const OPEN_THREAD_STATUSES = ['open', 'active', 'imminent', 'stalled'];
 const CLOSED_GOAL_STATUSES = new Set(['completed', 'complete', 'achieved', 'abandoned', 'failed', 'cancelled', 'canceled', 'resolved', 'deleted']);
 const INACTIVE_ENTITY_STATUSES = new Set(['inactive', 'archived', 'deleted', 'merged']);
@@ -115,6 +120,11 @@ export const worldHappeningSchema = z.object({
 	visibility: z.preprocess(lower, worldHappeningReachSchema),
 	reach: z.string().trim().min(3).max(300),
 	dayOffset: z.coerce.number().int().min(0).max(400),
+	/** For seed type `agenda`: how the named character's own plan moved, and the plan they hold now. */
+	agenda: z.object({
+		progress: z.preprocess(lower, worldHappeningAgendaProgressSchema),
+		nextPlan: z.string().trim().max(600).nullish().transform(value => value || null),
+	}).nullish().transform(value => value ?? null),
 });
 export type WorldHappeningDraft = z.infer<typeof worldHappeningSchema>;
 export interface RejectedHappening { title: string | null; reason: string }
@@ -213,7 +223,9 @@ export interface WorldChronicleContext {
 	clock: { minutes: number; startLabel: string | null; endLabel: string | null; spanDays: number; precision: string };
 	history: CanonHistory;
 	threads: Array<{ id: string; status: string; significance: string; description: string; playerOwned: boolean }>;
-	factions: Array<{ id: string; name: string; pressure: number; goals: Array<{ id: string; goal: string; secret: boolean }>; projects: Array<{ id: string; project: string; status: string; progress: number }> }>;
+	factions: Array<{ id: string; name: string; pressure: number; standing: string | null; goals: Array<{ id: string; goal: string; secret: boolean }>; projects: Array<{ id: string; project: string; status: string; progress: number }> }>;
+	/** Named characters with a current goal or plan of their own (contracts/npcAgency); the player is never listed. */
+	agendas: Array<{ id: string; name: string; goal: string | null; plan: string | null; opportunity: string | null; constraint: string | null }>;
 	forecasts: Array<{ id: string; development: string; condition: string | null; uncertainty: string | null }>;
 	recentEvents: Array<{ id: string; type: string; title: string; body: string; worldTime: string | null }>;
 	pendingDrafts: Array<{ id: string; title: string }>;
@@ -296,12 +308,12 @@ export function buildWorldChroniclePrompt(context: WorldChronicleContext): { sys
 	const days = context.clock.spanDays;
 	const player = context.playerName?.trim() || null;
 	const seedCount = context.threads.length + context.factions.reduce((count, faction) => count + faction.goals.length + faction.projects.length, 0)
-		+ context.forecasts.length + context.recentEvents.length;
+		+ context.forecasts.length + context.recentEvents.length + context.agendas.length;
 	const newRule = seedCount === 0
 		? 'There are no listed seeds yet, so every happening may be new; each must still fit the setting and the canon.'
 		: targets.maxNew === 0
-			? 'Every happening must grow from a listed seed (seed type thread, faction_goal, forecast or event); none may be new.'
-			: `Most happenings must grow from a listed seed (seed type thread, faction_goal, forecast or event). At most ${targets.maxNew} may be new (seed type "new"): weather, harvests and prices, a death, a festival, a distant war, an omen, a newcomer.`;
+			? 'Every happening must grow from a listed seed (seed type thread, faction_goal, forecast, event or agenda); none may be new.'
+			: `Most happenings must grow from a listed seed (seed type thread, faction_goal, forecast, event or agenda). At most ${targets.maxNew} may be new (seed type "new"): weather, harvests and prices, a death, a festival, a distant war, an omen, a newcomer.`;
 	const chainRule = targets.chains === 0
 		? 'With so few happenings a causal link is optional.'
 		: `Build ${targets.chains === 1 ? 'one causal chain' : 'one or two causal chains'} rather than isolated items: a later happening follows from an earlier one in this batch (for example a bad harvest, then rising grain prices, then unrest in the market). Give the later happening seed type "event" with the earlier happening's title as ref, and a later dayOffset.`;
@@ -317,6 +329,7 @@ export function buildWorldChroniclePrompt(context: WorldChronicleContext): { sys
 		'## Rules',
 		`- Off-screen only. ${player ? `The player character is ${player}. Never name them, ` : 'Never name the player character, '}never narrate their actions, decisions, words, thoughts or whereabouts, and never have anyone act on them directly.`,
 		'- Threads marked [player] belong to the player character. A happening may add pressure to one, as news they could hear, but must never resolve, close or decide it.',
+		'- Agendas are what named characters mean to do on their own. A happening grown from one (seed type "agenda", ref the character id) shows that character acting on their plan off-screen: name them in actorNames and fill "agenda" with progress "advanced" (a step taken), "completed" (the goal reached) or "setback" (the plan failed or stalled), and nextPlan with what they now intend, or null when nothing changed. Their plan advances only if the world plausibly let it; a constraint can stop it.',
 		'- Stakes: "low" changes nothing important (prices, weather, gossip, a festival, a minor arrival); "medium" is a development a faction, place or named character would care about; "high" is grave or lasting (a named character dies, a war begins or ends, a ruler falls, a city is lost, a secret thread is revealed). Never kill a named character and never begin or end a war unless stakes is "high". Medium and high happenings wait for the author\'s review before they become canon.',
 		'- Continuity: the canon timeline is accepted history. Later entries override earlier ones, and its continuity notes name people, places and claims that are easy to confuse. Do not contradict canon, do not revive the dead, do not move a character the canon places elsewhere unless that movement is the happening, and do not repeat the recent happenings or pending drafts listed below.',
 		'- Ignorable: every happening must stand on its own. The story must still work if the player never hears of it, and nothing may require the player to react.',
@@ -329,7 +342,8 @@ export function buildWorldChroniclePrompt(context: WorldChronicleContext): { sys
 		'',
 		'## Output',
 		'Return JSON only, with the happenings in the order they happened:',
-		'{"happenings":[{"title":"...","account":"...","kind":"political|military|economic|natural|social|religious|supernatural|personal","stakes":"low|medium|high","whereName":"place name","factionNames":["..."],"actorNames":["named characters involved"],"seed":{"type":"thread|faction_goal|forecast|event|new","ref":"the seed id from the lists below, an earlier happening\'s title, or a short note when new"},"visibility":"public|regional|secret","reach":"...","dayOffset":0}]}',
+		'{"happenings":[{"title":"...","account":"...","kind":"political|military|economic|natural|social|religious|supernatural|personal","stakes":"low|medium|high","whereName":"place name","factionNames":["..."],"actorNames":["named characters involved"],"seed":{"type":"thread|faction_goal|forecast|event|agenda|new","ref":"the seed id from the lists below, an earlier happening\'s title, or a short note when new"},"visibility":"public|regional|secret","reach":"...","dayOffset":0,"agenda":{"progress":"advanced|completed|setback","nextPlan":"what the character now intends, or null"}}]}',
+		'Include "agenda" only for seed type "agenda"; omit it otherwise.',
 	].join('\n');
 
 	const premise = [
@@ -346,10 +360,17 @@ export function buildWorldChroniclePrompt(context: WorldChronicleContext): { sys
 		section('Seeds: open threads', context.threads.map(thread =>
 			`- ${thread.id} [${thread.status}/${thread.significance}]${thread.playerOwned ? ' [player]' : ''} ${compact(thread.description, 220)}`), SECTION_BUDGETS.threads, 'None.'),
 		section('Seeds: factions, their goals and projects', context.factions.map(faction => [
-			`- ${compact(faction.name, 80)} (faction ${faction.id}; pressure ${faction.pressure})`,
+			`- ${compact(faction.name, 80)} (faction ${faction.id}; pressure ${faction.pressure}${faction.standing ? `; stance toward the player: ${faction.standing}` : ''})`,
 			...faction.goals.slice(0, 3).map(goal => `  - goal ${goal.id}${goal.secret ? ' [secret]' : ''}: ${compact(goal.goal, 140)}`),
 			...faction.projects.slice(0, 2).map(project => `  - project ${project.id} (${project.status}, ${Math.round(project.progress * 100)}%): ${compact(project.project, 120)}`),
 		].join('\n')), SECTION_BUDGETS.factions, 'None.'),
+		section('Seeds: named characters\' agendas (what each means to do on their own)', context.agendas.map(agenda => [
+			`- ${compact(agenda.name, 80)} (character ${agenda.id})`,
+			agenda.goal ? `  - goal: ${compact(agenda.goal, 160)}` : '',
+			agenda.plan ? `  - plan: ${compact(agenda.plan, 200)}` : '',
+			agenda.opportunity ? `  - next opportunity: ${compact(agenda.opportunity, 140)}` : '',
+			agenda.constraint ? `  - constraint: ${compact(agenda.constraint, 140)}` : '',
+		].filter(Boolean).join('\n')), SECTION_BUDGETS.agendas, 'None.'),
 		section('Seeds: Director forecasts (these have not happened; each may come true, fail or fade)', context.forecasts.map(forecast =>
 			`- ${forecast.id}: ${compact(forecast.development, 180)}${forecast.condition ? ` (if ${compact(forecast.condition, 120)})` : ''}`), SECTION_BUDGETS.forecasts, 'None.'),
 		section('Seeds: recent happenings (already canon; build on them, never repeat them)', context.recentEvents.map(event =>
@@ -451,7 +472,16 @@ export async function loadWorldChronicleContext(storyId: string, payload: WorldC
 			history: { sagas: sagaRows, arcs: arcRows, chapters: chapterRows },
 			threads: threadRows.map(row => ({ id: row.id, status: row.status, significance: row.significance, description: row.description,
 				playerOwned: Boolean(player.id && asStringArray(row.relatedEntityIds).includes(player.id)) })),
+			agendas: characters
+				.filter(row => row.id !== player.id)
+				.map(row => ({ row, agency: readNpcAgency(asRecord(row.state), asRecord(row.metadata)) }))
+				.filter(({ agency }) => agency.currentGoal || agency.currentPlan)
+				.sort((a, b) => String(b.row.updatedAt).localeCompare(String(a.row.updatedAt)))
+				.slice(0, AGENDA_SEED_LIMIT)
+				.map(({ row, agency }) => ({ id: row.id, name: row.name, goal: agency.currentGoal ?? null, plan: agency.currentPlan ?? null,
+					opportunity: agency.nextOpportunity ?? null, constraint: agency.constraint ?? null })),
 			factions: factionRows.map(row => ({ id: row.id, name: row.name, pressure: row.pressure,
+				standing: (() => { const standing = readFactionStanding(row.metadata); return standing ? factionStandingLabel(standing.tier) : null; })(),
 				goals: [...(goalsByFaction.get(row.id) ?? []).map(goal => ({ id: goal.id, goal: goal.goal, secret: goal.secrecy === 'secret' })),
 					...(goalsByFaction.has(row.id) ? [] : asStringArray(row.goals).slice(0, 3).map((goal, index) => ({ id: `${row.id}:goal:${index + 1}`, goal, secret: false })))],
 				projects: (projectsByFaction.get(row.id) ?? []).map(project => ({ id: project.id, project: project.project, status: project.status, progress: project.progress })) })),
@@ -667,7 +697,15 @@ export function planWorldHappeningRows(input: PlanWorldHappeningsInput): { rows:
 		const dayOffset = Math.min(Math.max(0, happening.dayOffset), Math.max(0, spanDays - 1));
 		const where = happening.whereName ? resolveChronicleNames([happening.whereName], locationIndex) : { ids: [], unmatched: [] };
 		const actors = resolveChronicleNames(happening.actorNames, characterIndex);
-		const actorIds = actors.ids.filter(id => id !== input.playerId);
+		// An agenda seed names its character by id (or name); the happening then carries the agenda change for that character.
+		const agendaRef = happening.seed.type === 'agenda' && happening.seed.ref ? happening.seed.ref : null;
+		const agendaEntityId = agendaRef
+			? input.characters.find(character => character.id === agendaRef)?.id ?? resolveChronicleNames([agendaRef], characterIndex).ids[0] ?? null
+			: null;
+		const agenda = agendaEntityId && agendaEntityId !== input.playerId && happening.agenda
+			? { entityId: agendaEntityId, progress: happening.agenda.progress, nextPlan: happening.agenda.nextPlan }
+			: null;
+		const actorIds = [...new Set([...actors.ids, ...(agenda ? [agenda.entityId] : [])])].filter(id => id !== input.playerId);
 		const factionMatch = resolveChronicleNames(happening.factionNames, factionIndex);
 		const seedRef = happening.seed.ref;
 		// A goal seed names its faction: a goal row ID, or `<faction id>:goal:<n>` for goals kept only on the faction row.
@@ -715,6 +753,7 @@ export function planWorldHappeningRows(input: PlanWorldHappeningsInput): { rows:
 				unmatchedNames: { where: where.unmatched, factions: factionMatch.unmatched, actors: actors.unmatched },
 				dayOffset,
 				batchIndex: index,
+				...(agenda ? { agenda } : {}),
 				model: input.model,
 				...(committed ? { autoAccepted: true, acceptedAt: input.now } : {}),
 			},
@@ -724,6 +763,52 @@ export function planWorldHappeningRows(input: PlanWorldHappeningsInput): { rows:
 		});
 	});
 	return { rows, skippedDuplicates };
+}
+
+export interface ChronicleAgendaUpdate { eventId: string; entityId: string; progress: string; nextPlan: string | null }
+
+/**
+ * A canon happening grown from a character's agenda moves that character's NPC agency
+ * (contracts/npcAgency): the happening becomes their last independent action, a new plan replaces
+ * the old one, and a completed goal clears the goal, plan and opportunity. Drafts change nothing;
+ * only a committed happening reaches here. The event is linked as the character's source.
+ */
+export async function applyChronicleAgendaUpdates(tx: ChronicleTx, input: {
+	storyId: string;
+	rows: Array<Pick<StoryEventRow, 'id' | 'status' | 'title' | 'worldTime' | 'metadata'>>;
+	playerId: string | null;
+	serverVersion: number;
+	now: string;
+}): Promise<ChronicleAgendaUpdate[]> {
+	const updates: ChronicleAgendaUpdate[] = [];
+	for (const row of input.rows) {
+		if (row.status !== 'committed') continue;
+		const agenda = asRecord(asRecord(row.metadata).agenda);
+		const entityId = typeof agenda.entityId === 'string' ? agenda.entityId : null;
+		const progress = typeof agenda.progress === 'string' ? agenda.progress : null;
+		if (!entityId || !progress || entityId === input.playerId) continue;
+		const [entity] = await tx.select({ id: entities.id, state: entities.state, metadata: entities.metadata, sourceEventIds: entities.sourceEventIds })
+			.from(entities).where(and(eq(entities.storyId, input.storyId), eq(entities.id, entityId), eq(entities.type, 'character'))).limit(1);
+		if (!entity) continue;
+		const metadata = asRecord(entity.metadata);
+		if (asRecord(metadata.agendaChronicle).eventId === row.id) continue;
+		const nextPlan = typeof agenda.nextPlan === 'string' && agenda.nextPlan.trim() ? agenda.nextPlan.trim() : null;
+		const state = asRecord(entity.state);
+		const patch: Record<string, unknown> = {
+			lastIndependentAction: compact(`${row.title}${row.worldTime ? ` (${row.worldTime})` : ''}`, 600),
+		};
+		if (progress === 'completed') { patch.currentGoal = null; patch.currentPlan = nextPlan; patch.nextOpportunity = null; }
+		else if (nextPlan) patch.currentPlan = nextPlan;
+		await tx.update(entities).set({
+			state: { ...state, ...patch },
+			metadata: { ...metadata, agendaChronicle: { eventId: row.id, progress, at: input.now } },
+			sourceEventIds: [...new Set([...asStringArray(entity.sourceEventIds), row.id])],
+			serverVersion: input.serverVersion,
+			updatedAt: input.now,
+		}).where(and(eq(entities.storyId, input.storyId), eq(entities.id, entityId)));
+		updates.push({ eventId: row.id, entityId, progress, nextPlan });
+	}
+	return updates;
 }
 
 function npcLinksFor(row: Pick<StoryEventRow, 'id' | 'storyId' | 'actorEntityIds' | 'visibility' | 'serverVersion'>, now: string) {
@@ -795,6 +880,10 @@ async function persistWorldChronicle(input: {
 				.flatMap(row => npcLinksFor({ id: row.id!, storyId: row.storyId, actorEntityIds: row.actorEntityIds ?? [], visibility: row.visibility ?? 'player_known', serverVersion }, now));
 			if (links.length) await tx.insert(npcEventLinks).values(links).onConflictDoNothing();
 		}
+		const agendaUpdates = fresh.length
+			? await applyChronicleAgendaUpdates(tx, { storyId: input.storyId, rows: fresh.map(row => ({ id: row.id!, status: row.status ?? 'proposed', title: row.title, worldTime: row.worldTime ?? null, metadata: row.metadata ?? {} })),
+				playerId: input.playerId, serverVersion, now })
+			: [];
 		const advance = worldChronicleAdvanceMinutes(input.payload.span, clock.calendar);
 		const change = await applyWorldTimeChange(tx, {
 			storyId: input.storyId, opKey,
@@ -820,6 +909,7 @@ async function persistWorldChronicle(input: {
 			skippedDuplicates: planned.skippedDuplicates.length,
 			skippedTitles: planned.skippedDuplicates,
 			alreadyPersisted: planned.rows.length - fresh.length,
+			agendaUpdates,
 			clockAdvancedMinutes,
 			clockAdvancedDays: Math.round((clockAdvancedMinutes / minutesPerDay(clock.calendar)) * 100) / 100,
 			clockStatus: change.status,
@@ -934,6 +1024,8 @@ export async function reviewWorldChronicleEvent(input: WorldChronicleReviewInput
 			} else if (row!.status !== 'committed') {
 				const links = npcLinksFor(updated, now);
 				if (links.length) await tx.insert(npcEventLinks).values(links).onConflictDoNothing();
+				// The agenda change waits for acceptance; planning already left the player out of it.
+				await applyChronicleAgendaUpdates(tx, { storyId: input.storyId, rows: [updated], playerId: null, serverVersion, now });
 			}
 		} else if (row!.status === 'committed') {
 			await tx.delete(npcEventLinks).where(and(eq(npcEventLinks.storyId, input.storyId), eq(npcEventLinks.eventId, updated.id)));

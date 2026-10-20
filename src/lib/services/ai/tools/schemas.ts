@@ -247,6 +247,13 @@ export const worldStateUpdateSchema = z.object({
 	time_delta: z.string().nullable().optional(),
 	mood: z.string().nullable().optional(),
 	player_reputation: z.string().nullable().optional(),
+	/** One-step changes in how a named faction treats the player, each with narration evidence (contracts/factionStanding). */
+	faction_standing: z.array(z.object({
+		faction: z.string().trim().min(1).max(240),
+		delta: z.union([z.literal(-1), z.literal(1)]),
+		reason: z.string().trim().min(3).max(300),
+		quote: z.string().trim().min(12).max(600),
+	}).strict()).max(4).optional(),
 	player_ledger: z.string().nullable().optional(),
 	conversations: z.array(worldStateConversationSchema).optional().default([]),
 	relationships: z.array(worldStateRelationshipSchema).optional().default([]),

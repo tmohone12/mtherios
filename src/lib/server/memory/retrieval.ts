@@ -620,6 +620,8 @@ async function vectorCandidateNodes(
 		.where(and(
 			...baseFilters,
 			sql`${memoryNodes.embedding} is not null`,
+			// Vectors left by an earlier model/width are cleared by the next embedding job; never compare across widths.
+			sql`vector_dims(${memoryNodes.embedding}) = ${config.dimensions}`,
 		))
 		.orderBy(distance)
 		.limit(80);

@@ -2,9 +2,10 @@ import { randomUUID } from 'node:crypto';
 import { and, eq, inArray } from 'drizzle-orm';
 import { z } from 'zod';
 import { getDb } from '$lib/server/db/client';
-import { entities, factionGoals, factionMemberships, factionResources, factions } from '$lib/server/db/schema';
+import { entities, factionGoals, factionMemberships, factionResources, factions, stories } from '$lib/server/db/schema';
 import { MutationError } from '$lib/server/engine/mutationSafety';
 import { patchWorldRecord } from '$lib/server/engine/worldRecords';
+import { factionStandingTierSchema, readFactionStanding, shiftFactionStanding } from '$lib/contracts/factionStanding';
 
 const resourceKinds = ['military', 'wealth', 'influence', 'information', 'morale'] as const;
 const factionIdSchema = z.object({ factionId: z.string().min(1).max(200) }).strict();
@@ -17,6 +18,12 @@ const saveMembersSchema = z.object({
 	factionId: z.string().min(1).max(200),
 	expectedVersion: z.number().int().positive(),
 	characterIds: z.array(z.string().min(1).max(200)).max(2000),
+}).strict();
+const saveStandingSchema = z.object({
+	factionId: z.string().min(1).max(200),
+	expectedVersion: z.number().int().positive(),
+	tier: factionStandingTierSchema,
+	reason: z.string().trim().min(1).max(400),
 }).strict();
 
 type DbOrTx = ReturnType<typeof getDb> | Parameters<Parameters<ReturnType<typeof getDb>['transaction']>[0]>[0];
@@ -57,7 +64,28 @@ export async function readFactionProfile(storyId: string, input: unknown) {
 		factionId, version: Math.max(faction.serverVersion, ...memberships.map(row => row.serverVersion), ...goals.map(row => row.serverVersion), ...resources.map(row => row.serverVersion)),
 		members: uniqueMemberIds.map(id => ({ id, name: names.get(id) ?? id })),
 		goals: [...new Set(activeGoals)], resources: scores,
+		standing: readFactionStanding(faction.metadata),
 	};
+}
+
+/** `world.faction.standing.save`: the author sets the faction's standing toward the player outright (revision-checked). */
+export async function saveFactionStanding(storyId: string, input: unknown) {
+	const request = saveStandingSchema.parse(input);
+	await getDb().transaction(async tx => {
+		const { faction, memberships, goals, resources } = await rows(tx, storyId, request.factionId);
+		const version = Math.max(faction.serverVersion, ...memberships.map(row => row.serverVersion), ...goals.map(row => row.serverVersion), ...resources.map(row => row.serverVersion));
+		if (version !== request.expectedVersion) throw new MutationError('REVISION_CONFLICT', 'This faction changed. Reload it before saving its standing.');
+		const [story] = await tx.select({ currentTurn: stories.currentTurn }).from(stories).where(eq(stories.id, storyId)).limit(1);
+		const metadata = faction.metadata && typeof faction.metadata === 'object' && !Array.isArray(faction.metadata) ? faction.metadata as Record<string, unknown> : {};
+		const next = shiftFactionStanding(readFactionStanding(metadata), {
+			tier: request.tier, reason: request.reason, turn: story?.currentTurn ?? 0, at: new Date().toISOString(), by: 'author',
+		});
+		if (!next) return;
+		await patchWorldRecord(storyId, 'factions', faction.id, {
+			expectedVersion: faction.serverVersion, updates: { metadata: { ...metadata, playerStanding: next } }, jsonMode: 'replace', reason: 'Manual faction standing edit.',
+		}, undefined, tx);
+	});
+	return readFactionProfile(storyId, { factionId: request.factionId });
 }
 
 export async function addFactionDetail(storyId: string, input: unknown) {

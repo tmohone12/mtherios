@@ -11,6 +11,7 @@ import {
 	type TurnPreviewResponse,
 } from '$lib/contracts/memory';
 import { engineCommandResponseSchema } from '$lib/contracts/engine';
+import { secretListItemSchema, secretListResultSchema, type SecretLeak, type SecretListItem, type SecretListResult } from '$lib/contracts/secretLeaks';
 import {
 	worldChronicleListResultSchema,
 	type WorldChronicleCreativity,
@@ -179,6 +180,23 @@ export async function runBackendWorldChronicle(serverStoryId: string, options: {
 		alreadyComplete: raw.alreadyComplete === true,
 		error: failed ? (typeof raw.error === 'string' && raw.error ? raw.error : typeof job.error === 'string' && job.error ? job.error : 'The World Chronicle job failed.') : null,
 	};
+}
+
+/** `world.secret.list`: the story's secrets with their leak conditions, holders and reveal state. */
+export async function listBackendSecrets(serverStoryId: string, limit = 200): Promise<SecretListResult> {
+	return secretListResultSchema.parse(await postEngineCommand(serverStoryId, 'world.secret.list', { limit, includeRevealed: true }));
+}
+
+/** `world.secret.save`: sets (or clears with null) one secret's leak conditions; revision-checked. */
+export async function saveBackendSecretLeak(serverStoryId: string, input: { factId: string; expectedVersion: number; leak: SecretLeak | null }): Promise<SecretListItem> {
+	const raw = await postEngineCommand(serverStoryId, 'world.secret.save', input) as Record<string, unknown>;
+	return secretListItemSchema.parse(raw.secret);
+}
+
+/** `world.secret.reveal`: the author reveals a secret now. */
+export async function revealBackendSecret(serverStoryId: string, input: { factId: string; expectedVersion: number }): Promise<SecretListItem> {
+	const raw = await postEngineCommand(serverStoryId, 'world.secret.reveal', input) as Record<string, unknown>;
+	return secretListItemSchema.parse(raw.secret);
 }
 
 export async function listBackendWorldChronicle(serverStoryId: string, limit = 60): Promise<WorldChronicleListResult> {

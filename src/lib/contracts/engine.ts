@@ -1,6 +1,8 @@
 import { z } from 'zod';
 import { jsonObjectSchema, memoryVisibilitySchema, storyEventTypeSchema } from './memory';
 import { worldChronicleCreativitySchema, worldChronicleEventfulnessSchema, worldChronicleReviewActionSchema, worldChronicleSpanSchema } from './worldChronicle';
+import { secretLeakSchema } from './secretLeaks';
+import { factionStandingTierSchema } from './factionStanding';
 import { smallBrainModeSchema, smallBrainResultSchema } from '../services/ai/sdk/schemas/smallBrain';
 
 export const llmServiceSettingSchema = z.object({
@@ -95,6 +97,8 @@ export const reindexStoryRequestSchema = z.object({
 	recreate: z.boolean().default(false),
 	provider: z.string().nullable().default(null),
 	model: z.string().nullable().default(null),
+	/** Also queue a whole-story `embed_memory_nodes` pass (vectors from another model are cleared and rebuilt). */
+	memoryNodes: z.boolean().default(false),
 });
 
 export const smallBrainRunRequestSchema = z.object({
@@ -170,6 +174,29 @@ export const engineWorldChronicleReviewArgsSchema = z.object({
 
 export const engineWorldChronicleListArgsSchema = z.object({
 	limit: z.number().int().min(1).max(200).default(60),
+}).strict();
+
+/** `world.secret.list` / `world.secret.save` / `world.secret.reveal` (contracts/secretLeaks). */
+export const engineSecretListArgsSchema = z.object({
+	limit: z.number().int().min(1).max(500).default(200),
+	includeRevealed: z.boolean().default(true),
+}).strict();
+export const engineSecretSaveArgsSchema = z.object({
+	factId: z.string().trim().min(1).max(200),
+	expectedVersion: z.number().int().min(0),
+	leak: secretLeakSchema.nullable(),
+}).strict();
+export const engineSecretRevealArgsSchema = z.object({
+	factId: z.string().trim().min(1).max(200),
+	expectedVersion: z.number().int().min(0),
+}).strict();
+
+/** `world.faction.standing.save`: the author sets how a faction treats the player (contracts/factionStanding). */
+export const engineFactionStandingSaveArgsSchema = z.object({
+	factionId: z.string().min(1).max(200),
+	expectedVersion: z.number().int().positive(),
+	tier: factionStandingTierSchema,
+	reason: z.string().trim().min(1).max(400),
 }).strict();
 
 export const engineJobStatusArgsSchema = z.object({
@@ -585,6 +612,8 @@ export type EngineRunDueJobsArgs = z.infer<typeof engineRunDueJobsArgsSchema>;
 export type EngineRollupArcJobArgs = z.infer<typeof engineRollupArcJobArgsSchema>;
 export type EngineWorldChronicleAdvanceArgs = z.infer<typeof engineWorldChronicleAdvanceArgsSchema>;
 export type EngineWorldChronicleReviewArgs = z.infer<typeof engineWorldChronicleReviewArgsSchema>;
+export type EngineSecretSaveArgs = z.infer<typeof engineSecretSaveArgsSchema>;
+export type EngineFactionStandingSaveArgs = z.infer<typeof engineFactionStandingSaveArgsSchema>;
 export type EngineJobStatusArgs = z.infer<typeof engineJobStatusArgsSchema>;
 export type EngineRetryJobArgs = z.infer<typeof engineRetryJobArgsSchema>;
 export type EngineMemoryRecoveryArgs = z.infer<typeof engineMemoryRecoveryArgsSchema>;
