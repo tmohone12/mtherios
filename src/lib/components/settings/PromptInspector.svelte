@@ -98,8 +98,8 @@
 								<div class="flex flex-wrap gap-3 text-[10px] text-[var(--text-muted)]">
 									<span class="flex items-center gap-1"><Clock class="h-3 w-3" /> {formatTime(entry.timestamp)}</span>
 									<span class="flex items-center gap-1"><Cpu class="h-3 w-3" /> {entry.model}</span>
-									<span class="flex items-center gap-1"><Thermometer class="h-3 w-3" /> {entry.temperature.toFixed(1)}</span>
-									<span class="flex items-center gap-1"><Hash class="h-3 w-3" /> {entry.maxTokens} max</span>
+									<span class="flex items-center gap-1"><Thermometer class="h-3 w-3" /> {entry.temperature === null ? '—' : entry.temperature.toFixed(1)}</span>
+									<span class="flex items-center gap-1"><Hash class="h-3 w-3" /> {entry.maxTokens === null ? '—' : `${entry.maxTokens} max`}</span>
 									{#if entry.tokenEstimate}
 										<span>~{entry.tokenEstimate} tokens</span>
 									{/if}

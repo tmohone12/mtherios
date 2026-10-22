@@ -74,6 +74,28 @@ export function resolveApiKeyRef(apiKeyRef?: string | null): string {
 	return env[clean] || process.env[clean] || readConfigApiKey(clean);
 }
 
+/**
+ * Where resolveApiKeyRef finds a key, in the same order (environment, then config file).
+ * A key saved from the UI is ignored while the environment has the same name; that is
+ * reported as shadowedConfigValue. Never returns a key value.
+ */
+export function apiKeyRefSource(apiKeyRef?: string | null): { source: 'environment' | 'config_file' | null; shadowedConfigValue: boolean } {
+	const ref = apiKeyRef?.trim();
+	if (!ref) return { source: null, shadowedConfigValue: false };
+	const clean = cleanApiKeyRef(ref);
+	const inEnvironment = Boolean(env[clean] || process.env[clean]);
+	const inConfig = Boolean(readConfigApiKey(clean));
+	return { source: inEnvironment ? 'environment' : inConfig ? 'config_file' : null, shadowedConfigValue: inEnvironment && inConfig };
+}
+
+/** Names (never values) of the keys saved in the config file's llmApiKeys. */
+export function listConfiguredKeyRefNames(): string[] {
+	return Object.entries(asRecord(readConfig().llmApiKeys))
+		.filter(([name, value]) => name.trim() && typeof value === 'string' && value.trim())
+		.map(([name]) => name)
+		.sort();
+}
+
 function envFirst(...keys: string[]): string | null {
 	for (const key of keys) {
 		const value = env[key]?.trim() || process.env[key]?.trim();

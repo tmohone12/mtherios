@@ -99,31 +99,75 @@ describe('reader controls', () => {
 });
 
 describe('provider model request ownership', () => {
-	function provider() {
-		return handlers('settings/SettingsModal', ['fetchModelsForEditing', 'testConnection', 'fetchModelsForActiveProfile'], { editingProvider: 'first', modelRequest: 0, activeModelRequest: 0, apiKey: 'key', customUrl: '', model: '', fetchingEditorModels: false, fetchingModels: false, fetchedModelsForProfile: [], testStatus: 'idle', testMessage: '', modelFetchMessage: '', getProfileByProvider: () => undefined, PROVIDERS: { first: { baseUrl: 'https://first.example', fallbackModels: ['first-model'] }, second: { baseUrl: 'https://second.example', fallbackModels: [] } } });
+	type Connection = { providerType: string; baseUrl: string | null; apiKeyRef: string | null };
+	const connectionKey = (connection: Connection) => JSON.stringify([connection.providerType, connection.baseUrl ?? '', connection.apiKeyRef ?? '']);
+	const router: Connection = { providerType: 'openrouter', baseUrl: null, apiKeyRef: 'env:OPENROUTER_API_KEY' };
+	const nano: Connection = { providerType: 'nanogpt', baseUrl: null, apiKeyRef: 'env:NANOGPT_API_KEY' };
+	const listed = (models: string[], authVerified: boolean | null = null) => ({ ok: true, reachable: true, authVerified, models, message: `Reached (${models.length} models)`, latencyMs: 1, keySource: 'environment' });
+
+	// ModelPicker lists a connection's models through settings.models.probe with the server key.
+	function picker(probeConnection: (args: Connection) => Promise<unknown>) {
+		return handlers('settings/models/ModelPicker', ['loadConnectionModels'], { connection: router, modelRequest: 0, loadingModels: false, models: [], listOk: false, listMessage: '', listFetchedAt: null, modelListCache: new Map(), probeConnection: vi.fn(probeConnection), connectionKey });
 	}
-	// The handlers list models through fetchProviderModels; testConnection's generic branch calls the OpenAI-compatible list directly.
-	const stubModelList = (page: Record<string, any>, list: () => Promise<string[]>) => { page.fetchProviderModels = list; page.fetchOpenAICompatibleModels = list; };
-	it.each(['fetchModelsForEditing', 'testConnection'])('ignores stale %s results after switching provider', async handler => {
-		const page = provider(), pending = deferred<string[]>();
-		stubModelList(page, () => pending.promise);
-		const request = page[handler](); page.editingProvider = 'second'; page.modelRequest += 1;
-		page.testStatus = 'idle'; page.testMessage = 'Second provider'; page.fetchedModelsForProfile = ['second-model'];
-		pending.resolve(['first-model']); await request;
-		expect(page.fetchedModelsForProfile).toEqual(['second-model']); expect(page.testMessage).toBe('Second provider'); expect(page.testStatus).toBe('idle');
+	// ConnectionForm tests on the server; a typed key goes to that one probe only.
+	function form(probeConnection: (args: Record<string, unknown>) => Promise<unknown>) {
+		return handlers('settings/models/ConnectionForm', ['testConnection'], { requestId: 0, testing: false, testStatus: 'idle', testMessage: '', providerType: 'openrouter', baseUrl: '', apiKeyRef: 'env:OPENROUTER_API_KEY', keyValue: '', needsKey: true, probeConnection: vi.fn(probeConnection), rememberProbe: vi.fn(), connectionKey });
+	}
+
+	it('ignores a stale model list after switching connection', async () => {
+		const first = deferred<unknown>(), second = deferred<unknown>();
+		const page = picker(args => args.providerType === 'openrouter' ? first.promise : second.promise);
+		const firstLoad = page.loadConnectionModels(); page.connection = nano;
+		const secondLoad = page.loadConnectionModels();
+		second.resolve(listed(['nano-model'])); await secondLoad;
+		first.resolve(listed(['router-model'])); await firstLoad;
+		expect(page.models).toEqual(['nano-model']); expect(page.loadingModels).toBe(false);
+		expect(page.probeConnection).toHaveBeenCalledWith(router);
 	});
-	it('ignores changed credentials and releases the loading state for a retry', async () => {
-		const page = provider(), pending = deferred<string[]>(); stubModelList(page, () => pending.promise);
-		const request = page.fetchModelsForEditing(); page.apiKey = 'different-key'; pending.reject(new Error('Old credentials')); await request;
-		expect(page.fetchedModelsForProfile).toEqual([]); expect(page.testMessage).toBe(''); expect(page.testStatus).toBe('idle'); expect(page.fetchingEditorModels).toBe(false);
+	it('does not apply a model list after the selected connection changed', async () => {
+		const pending = deferred<unknown>(), page = picker(() => pending.promise);
+		const load = page.loadConnectionModels(); page.connection = { ...router, apiKeyRef: 'env:OTHER_KEY' };
+		pending.resolve(listed(['router-model'])); await load;
+		expect(page.models).toEqual([]); expect(page.listMessage).toBe(''); expect(page.loadingModels).toBe(false);
+		// The answer still belongs to the connection it was asked for.
+		expect(page.modelListCache.get(connectionKey(router)).models).toEqual(['router-model']);
 	});
-	it('does not persist the old active profile list after changing profiles', async () => {
-		const page = provider(), pending = deferred<string[]>(); stubModelList(page, () => pending.promise);
-		const first = { id: 'first', apiKey: 'key', fetchedModels: ['old'] };
-		page.settings = { activeProfile: first, activeProvider: { baseUrl: 'https://first.example' }, saveProfiles: vi.fn() };
-		const request = page.fetchModelsForActiveProfile(); page.settings.activeProfile = { id: 'second', apiKey: 'other' };
-		pending.resolve(['first-model']); await request;
-		expect(first.fetchedModels).toEqual(['old']); expect(page.settings.saveProfiles).not.toHaveBeenCalled(); expect(page.modelFetchMessage).toBe(''); expect(page.fetchingModels).toBe(false);
+	it('releases the loading flag after a failure on a changed endpoint and reuses a cached list until refreshed', async () => {
+		const pending = deferred<unknown>(), page = picker(() => pending.promise);
+		const load = page.loadConnectionModels(); page.connection = { ...router, baseUrl: 'https://proxy.example/v1' };
+		pending.reject(new Error('Old endpoint')); await load;
+		expect(page.listMessage).toBe(''); expect(page.loadingModels).toBe(false);
+		page.connection = router; page.probeConnection = vi.fn(async () => listed(['fresh']));
+		page.modelListCache.set(connectionKey(router), { models: ['cached'], message: 'cached', fetchedAt: 1 });
+		await page.loadConnectionModels();
+		expect(page.models).toEqual(['cached']); expect(page.probeConnection).not.toHaveBeenCalled();
+		await page.loadConnectionModels(true);
+		expect(page.models).toEqual(['fresh']); expect(page.listOk).toBe(true);
+	});
+	it('ignores a stale connection test after switching provider', async () => {
+		const pending = deferred<unknown>(), page = form(() => pending.promise);
+		const test = page.testConnection(); page.providerType = 'nanogpt';
+		page.testStatus = 'idle'; page.testMessage = 'Second provider';
+		pending.resolve(listed(['router-model'], true)); await test;
+		expect(page.testMessage).toBe('Second provider'); expect(page.testStatus).toBe('idle'); expect(page.testing).toBe(false);
+	});
+	it('ignores a changed key mid-test, releases the testing flag and never records a typed-key probe', async () => {
+		const pending = deferred<unknown>(), page = form(() => pending.promise); page.keyValue = 'typed-key';
+		const test = page.testConnection(); page.keyValue = 'different-key';
+		pending.reject(new Error('Old key')); await test;
+		expect(page.testMessage).toBe(''); expect(page.testStatus).toBe('idle'); expect(page.testing).toBe(false);
+		expect(page.probeConnection).toHaveBeenCalledWith({ providerType: 'openrouter', baseUrl: null, apiKeyRef: 'env:OPENROUTER_API_KEY', secret: 'typed-key', verify: false });
+		expect(page.rememberProbe).not.toHaveBeenCalled();
+	});
+	it('says the key was accepted only when the server verified it', async () => {
+		const page = form(async () => listed(['a', 'b']));
+		await page.testConnection();
+		expect(page.testStatus).toBe('unverified'); expect(page.testMessage).toContain('without checking the key'); expect(page.testMessage).not.toContain('accepted');
+		expect(page.rememberProbe).toHaveBeenCalledOnce();
+		page.probeConnection = vi.fn(async () => listed(['a'], true));
+		await page.testConnection(true);
+		expect(page.probeConnection).toHaveBeenCalledWith(expect.objectContaining({ verify: true }));
+		expect(page.testStatus).toBe('success'); expect(page.testMessage).toBe('Key accepted · 1 model');
 	});
 });
 

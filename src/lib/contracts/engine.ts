@@ -4,6 +4,7 @@ import { worldChronicleCreativitySchema, worldChronicleEventfulnessSchema, world
 import { secretLeakSchema } from './secretLeaks';
 import { factionStandingTierSchema } from './factionStanding';
 import { smallBrainModeSchema, smallBrainResultSchema } from '../services/ai/sdk/schemas/smallBrain';
+import { modelConnectionProbeResultSchema, type ModelSettingsView } from './modelTasks';
 
 export const llmServiceSettingSchema = z.object({
 	serviceId: z.string().min(1),
@@ -54,6 +55,29 @@ export const llmSettingsPatchSchema = z.object({
 	settings: z.array(llmServiceSettingPatchSchema).default([]),
 	secrets: z.array(llmSecretRefSchema).default([]),
 });
+
+/** settings.models.get / settings.models.save result. Argument schemas: modelTasks.ts. */
+export type ModelSettingsCommandResult = ModelSettingsView;
+
+/** settings.models.probe result; args are modelConnectionProbeArgsSchema. */
+export const modelSettingsProbeCommandResultSchema = z.object({
+	probe: modelConnectionProbeResultSchema,
+}).strict();
+
+/**
+ * ai.helper.generate result; args are helperGenerateArgsSchema. `system` is the system prompt
+ * actually sent (a saved override replaces the browser's). Parameters are the values the
+ * transport sent; a null temperature was not sent (the model rejects sampling).
+ */
+export const aiHelperGenerateCommandResultSchema = z.object({
+	text: z.string(),
+	model: z.string(),
+	providerType: z.string(),
+	system: z.string(),
+	temperature: z.number().nullable(),
+	maxTokens: z.number().int().nullable(),
+	durationMs: z.number().nonnegative(),
+}).strict();
 
 export const recordPatchRequestSchema = z.object({
 	updates: jsonObjectSchema,
@@ -579,6 +603,8 @@ export const engineCommandResponseSchema = z.object({
 
 export type LlmServiceSetting = z.infer<typeof llmServiceSettingSchema>;
 export type LlmServiceSettingPatch = z.infer<typeof llmServiceSettingPatchSchema>;
+export type ModelSettingsProbeCommandResult = z.infer<typeof modelSettingsProbeCommandResultSchema>;
+export type AiHelperGenerateCommandResult = z.infer<typeof aiHelperGenerateCommandResultSchema>;
 export type RecordPatchRequest = z.infer<typeof recordPatchRequestSchema>;
 export type SmallBrainRunRequest = z.infer<typeof smallBrainRunRequestSchema>;
 export type SmallBrainRunResponse = z.infer<typeof smallBrainRunResponseSchema>;

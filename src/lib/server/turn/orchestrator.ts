@@ -3815,7 +3815,7 @@ export async function decideTurnActorResponses(input: {
 	if (actorDecisionService.provenance?.enabled !== true) {
 		actorDecisions = actorCandidates.map((actor) => ({
 			actorId: actor.id, actorName: actor.name, status: 'disabled', immediateAction: null, objective: null, condition: null,
-			rationale: null, knowledgeSourceIds: [], reason: 'Decisions is disabled in Settings → Model roles.', model: null,
+			rationale: null, knowledgeSourceIds: [], reason: 'Decisions is disabled in Settings → Models.', model: null,
 		}));
 	} else if (!actorDecisionService.profile || !actorDecisionService.generation.model || !isJevModel(actorDecisionService.generation.model)) {
 		actorDecisions = actorCandidates.map((actor) => ({

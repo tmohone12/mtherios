@@ -1,9 +1,8 @@
 <script lang="ts">
-	import { Sword, Feather, ChevronLeft, ChevronRight, Globe, Zap, Play, Plus, X, Upload, Loader2, Sparkles, Check, Eye, EyeOff } from 'lucide-svelte';
+	import { Sword, Feather, ChevronLeft, ChevronRight, Play, Plus, X, Upload, Loader2, Sparkles, Check, CircleCheck, TriangleAlert } from 'lucide-svelte';
 	import { fly } from 'svelte/transition';
 	import { onMount } from 'svelte';
 	import { uuid } from '$lib/utils/uuid';
-	import { PROVIDERS } from '$lib/services/ai/sdk/providers/config';
 	import { getSetting, setSetting, createStory } from '$lib/services/database';
 	import { convertToEntries, type ImportedEntry } from '$lib/services/lorebookImporter';
 	import { importStoryFromJson } from '$lib/services/storySync';
@@ -11,10 +10,16 @@
 	import { createBackendStoryShell } from '$lib/services/serverStories';
 	import { ai } from '$lib/services/ai';
 	import { settings } from '$lib/stores/settings.svelte';
+	import { MODEL_ROLES, type ModelEnvironmentDefaultRole } from '$lib/contracts/modelTasks';
+	import { providerName } from '$lib/services/ai/sdk/providers/connections';
+	import { connectionKey, connectionOf, deriveConnections, modelReadiness, recommendedModels, rolePrimaryTask, type ModelConnection } from '$lib/services/modelRolePlanner';
+	import { getModelSettings, probeConnection, saveIntent, type ModelSettingsView } from '$lib/services/modelSettingsClient';
+	import ConnectionForm from '$lib/components/settings/models/ConnectionForm.svelte';
+	import ModelPicker, { connectionSummary, modelListCache, rememberProbe } from '$lib/components/settings/models/ModelPicker.svelte';
 	import { shouldRequireProviderSetup } from './onboardingFlow';
 	import { DEFAULT_ONBOARDING_GENRE_PROMPT_PACK_ID, buildGenrePromptPack, getOnboardingGenreOption, getOnboardingGenreOptions } from './storyPromptPacks';
 	import LorebookImport from '$lib/components/lorebook/LorebookImport.svelte';
-	import type { Story, Character, Entry, StoryMode, APIProfile, ProviderType } from '$lib/types';
+	import type { Story, Character, Entry, StoryMode } from '$lib/types';
 
 	interface Props {
 		shelfId?: string | null;
@@ -24,36 +29,116 @@
 
 	let { shelfId = null, onComplete, onSkip }: Props = $props();
 
+	/** The jobs a new server needs before turns can run; "Use these models" fills them. */
+	const CORE_ROLES: readonly ModelEnvironmentDefaultRole[] = ['gameMaster', 'classifier', 'summaries'];
+	/** The connection form's Popular group; "More providers…" opens the rest. */
+	const ONBOARDING_PROVIDERS = ['openrouter', 'nanogpt', 'anthropic', 'openai'];
+
 	// ── Wizard State ──
 	let currentStep = $state(0);
 	let direction = $state(1);
-	let hasExistingProfile = $state(false);
-	let providerSetupRequired = $state(true);
 
-	// Step 0: Provider
-	let provider = $state<string>('nanogpt');
-	let apiKey = $state('');
-	let showKey = $state(false);
+	// Step 0: Connect. Keys and models live on the server (settings.models.*); nothing is stored in this browser.
+	let modelView = $state<ModelSettingsView | null>(null);
+	let checkingServer = $state(true);
+	let serverError = $state('');
+	let connection = $state<ModelConnection | null>(null);
+	let suggestedModels = $state<Record<ModelEnvironmentDefaultRole, string | null>>({ gameMaster: null, classifier: null, summaries: null });
+	let listedModels = $state<string[] | null>(null);
+	let pickingFor = $state<ModelEnvironmentDefaultRole | null>(null);
+	let applyingModels = $state(false);
+	let applyMessage = $state('');
+	let applyError = $state('');
+	let listRequest = 0;
+	/** Onboarding finished before: Connect is optional, so returning to it never blocks Continue. */
+	let onboardedBefore = $state(false);
 
-	// On mount: check if provider already configured → skip Step 0
-	onMount(async () => {
-		const onboardingComplete = (await getSetting('onboardingComplete')) === 'true';
-		const profilesJson = await getSetting('apiProfiles');
-		let profiles: APIProfile[] = [];
-		if (profilesJson) {
-			try {
-				profiles = JSON.parse(profilesJson);
-				const configuredProfile = profiles.find((profile) => Boolean(profile.apiKey?.trim()));
-				if (configuredProfile) {
-					hasExistingProfile = true;
-					provider = configuredProfile.providerType;
-					apiKey = configuredProfile.apiKey;
-				}
-			} catch { /* start at step 0 */ }
-		}
-		providerSetupRequired = shouldRequireProviderSetup({ onboardingComplete, profiles });
-		if (!providerSetupRequired) currentStep = 1;
+	/** Every required model task resolves, so turns can run. */
+	const serverReady = $derived(modelView ? modelReadiness(modelView).ready : false);
+	const failingTasks = $derived(modelView && !serverReady ? modelReadiness(modelView).failing : []);
+	const serverModelLine = $derived.by(() => {
+		const provenance = modelView ? rolePrimaryTask(modelView, 'gameMaster')?.provenance : null;
+		return provenance?.model ? `${providerName(provenance.providerType ?? '')} · ${provenance.model}` : '';
 	});
+	/** Connections the server can already use (a key there, or none needed), offered before typing a key. */
+	const serverConnections = $derived(modelView ? deriveConnections(modelView).filter(item => item.keyState !== 'missing') : []);
+	const missingSuggestions = $derived(listedModels?.length
+		? CORE_ROLES.filter(role => suggestedModels[role] && !listedModels!.includes(suggestedModels[role]!)) : []);
+
+	async function loadServerModels(): Promise<void> {
+		checkingServer = true;
+		serverError = '';
+		try {
+			modelView = await getModelSettings();
+		} catch (error) {
+			serverError = error instanceof Error ? error.message : String(error);
+		} finally {
+			checkingServer = false;
+		}
+	}
+
+	// On mount: skip Step 0 when the server can already run turns (or onboarding finished before).
+	onMount(async () => {
+		const serverCheck = loadServerModels();
+		const onboardingComplete = (await getSetting('onboardingComplete')) === 'true';
+		onboardedBefore = onboardingComplete;
+		// A finished onboarding never needs setup, so it does not wait for the server check.
+		if (!shouldRequireProviderSetup({ onboardingComplete, serverReady: false })) currentStep = 1;
+		await serverCheck;
+		if (currentStep === 0 && !shouldRequireProviderSetup({ onboardingComplete, serverReady })) currentStep = 1;
+	});
+
+	/** Preview the catalog's suggestions for a connection; nothing is saved until "Use these models". */
+	function useConnection(next: ModelConnection) {
+		connection = next;
+		suggestedModels = recommendedModels(next.providerType);
+		pickingFor = null;
+		applyMessage = '';
+		applyError = '';
+		void loadListedModels(next);
+	}
+
+	function onConnectionSaved(saved: ModelConnection, next: ModelSettingsView | null) {
+		if (next) modelView = next;
+		useConnection(saved);
+	}
+
+	/** The server's model list for this connection, only to flag a suggestion the provider does not list. */
+	async function loadListedModels(target: ModelConnection) {
+		const request = ++listRequest;
+		const key = connectionKey(target);
+		listedModels = modelListCache.get(key)?.models ?? null;
+		if (listedModels) return;
+		try {
+			const result = await probeConnection({ providerType: target.providerType, baseUrl: target.baseUrl, apiKeyRef: target.apiKeyRef });
+			rememberProbe(key, result);
+			if (request === listRequest && result.ok) listedModels = result.models;
+		} catch {
+			// The note is optional; the picker shows the server's error when opened.
+		}
+	}
+
+	/** One revision-checked save of the previewed models for the jobs that are not ready yet. */
+	async function applySuggestedModels() {
+		const view = modelView;
+		const target = connection;
+		if (!view || !target || applyingModels) return;
+		const models = Object.fromEntries(CORE_ROLES.flatMap(role => suggestedModels[role] ? [[role, suggestedModels[role]!]] : []));
+		applyingModels = true;
+		applyMessage = '';
+		applyError = '';
+		try {
+			const outcome = await saveIntent(() => modelView ?? view, (next) => { modelView = next; },
+				{ kind: 'recommendedRoles', connection: target, models }, `GameMaster, Classifier and Summaries now run on ${providerName(target.providerType)}.`);
+			if (outcome.status === 'conflict') applyError = 'Settings changed on another device or tab. The values shown are current; press Use these models again.';
+			else if (outcome.status === 'unchanged') applyMessage = 'Those jobs already have models; nothing changed.';
+			else applyMessage = serverReady ? 'Saved. The server is ready to play.' : 'Saved, but the server is not ready yet:';
+		} catch (error) {
+			applyError = error instanceof Error ? error.message : String(error);
+		} finally {
+			applyingModels = false;
+		}
+	}
 
 	// Step 1: Story Mode
 	let storyMode = $state<StoryMode>('adventure');
@@ -176,7 +261,8 @@
 			storyAssistRationale = result.rationale || 'Drafted a stronger starting point for this story.';
 		} catch (err) {
 			console.error('Story setup assist failed:', err);
-			storyAssistError = err instanceof Error ? err.message : 'AI assist failed. Check your existing provider settings, then try again.';
+			// Server refusals ("Story setup assist is off in Settings → Models.") are shown verbatim.
+			storyAssistError = err instanceof Error && err.message.trim() ? err.message : 'Story setup assist failed. Check Settings → Models, then try again.';
 		} finally {
 			assistingStorySetup = false;
 		}
@@ -184,26 +270,6 @@
 
 	/** Save story + starting lore, preferring the backend daemon as canon. */
 	async function saveStoryToDb(): Promise<string> {
-		// Only save provider if we don't already have one
-		if (providerSetupRequired && !hasExistingProfile) {
-			const profileId = uuid();
-			const providerConfig = PROVIDERS[provider as keyof typeof PROVIDERS];
-			const profile: APIProfile = {
-				id: profileId,
-				name: providerConfig?.name ?? provider,
-				providerType: provider as ProviderType,
-				apiKey,
-				customModels: [],
-				fetchedModels: [],
-				reasoningModels: [],
-				hiddenModels: [],
-				favoriteModels: [],
-				createdAt: Date.now(),
-			};
-			await setSetting('apiProfiles', JSON.stringify([profile]));
-			await setSetting('activeProfileId', profileId);
-		}
-
 		const storyId = uuid();
 		const now = Date.now();
 		const selectedGenre = selectedGenreLabel();
@@ -367,7 +433,7 @@
 
 	let canProceed = $derived.by(() => {
 		switch (currentStep) {
-			case 0: return !!apiKey.trim() || hasExistingProfile;
+			case 0: return !shouldRequireProviderSetup({ onboardingComplete: onboardedBefore, serverReady });
 			case 1: return true;
 			case 2: return !!storyTitle.trim();
 			case 3: return true; // protagonist is optional
@@ -442,50 +508,78 @@
 			</header>
 
 		{#if currentStep === 0}
-		<!-- Step 0: Provider Setup -->
-		<div class="space-y-6" in:fly={{ x: direction * 200, duration: 250 }}>
-			<div class="grid grid-cols-2 gap-3">
-				{#each [
-					{ id: 'nanogpt', name: 'NanoGPT', desc: 'Affordable multi-model', icon: Zap },
-					{ id: 'openrouter', name: 'OpenRouter', desc: '100+ models', icon: Globe },
-				] as p}
-					<button class="wizard-provider flex flex-col items-center gap-3 rounded-xl border p-5 text-center transition-all
-						{provider === p.id ? 'border-[var(--color-gold-400)] bg-[rgba(212,168,83,0.1)]' : 'border-[var(--border-primary)] hover:border-[var(--color-gold-600)]'}"
-						aria-pressed={provider === p.id}
-						onclick={() => provider = p.id}>
-						<div class="flex h-12 w-12 items-center justify-center rounded-full bg-[var(--bg-tertiary)]">
-							<p.icon class="h-6 w-6 text-[var(--text-accent)]" />
-						</div>
-						<div>
-							<div class="font-display text-sm font-semibold text-[var(--text-primary)]">{p.name}</div>
-							<div class="text-xs text-[var(--text-muted)]">{p.desc}</div>
-						</div>
-					</button>
-				{/each}
-			</div>
-
-			<div class="space-y-2">
-				<label for="onboarding-api-key" class="font-display text-sm tracking-wide text-[var(--text-primary)]">API Key</label>
-				<div class="relative">
-					<input
-						id="onboarding-api-key"
-						type={showKey ? 'text' : 'password'}
-						bind:value={apiKey}
-						placeholder="sk-..."
-						class="w-full rounded-xl border border-[var(--border-primary)] bg-[var(--bg-tertiary)] px-4 py-4 pr-12 font-mono text-sm text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-[var(--color-gold-600)] focus:outline-none focus:ring-1 focus:ring-[var(--color-gold-600)]"
-					/>
-					<button class="wizard-key-toggle" aria-label={showKey ? 'Hide API key' : 'Show API key'} onclick={() => showKey = !showKey}>
-						{#if showKey}<EyeOff class="h-4 w-4" />{:else}<Eye class="h-4 w-4" />{/if}
-					</button>
-				</div>
-				<p class="text-xs text-[var(--text-muted)]">
-					{#if provider === 'nanogpt'}
-						Get your key at <a href="https://nano-gpt.com/api" target="_blank" class="text-[var(--text-accent)] hover:underline">nano-gpt.com/api</a>
-					{:else}
-						Get your key at <a href="https://openrouter.ai/keys" target="_blank" class="text-[var(--text-accent)] hover:underline">openrouter.ai/keys</a>
-					{/if}
+		<!-- Step 0: Connect a provider on the server -->
+		<div class="wizard-server space-y-6" in:fly={{ x: direction * 200, duration: 250 }}>
+			{#if checkingServer && !modelView}
+				<p class="wizard-server-line" role="status"><Loader2 class="h-4 w-4 shrink-0 animate-spin" /> Checking the server…</p>
+			{:else if serverReady}
+				<p class="wizard-server-line is-ready" role="status">
+					<CircleCheck class="mt-0.5 h-4 w-4 shrink-0 text-[var(--success)]" />
+					<span>Connected on the server{serverModelLine ? `: ${serverModelLine}` : ''}. Keys and models are managed in Settings → Models.</span>
 				</p>
-			</div>
+			{:else if !modelView}
+				<div class="wizard-server-line is-error" role="alert">
+					<TriangleAlert class="mt-0.5 h-4 w-4 shrink-0 text-amber-300" />
+					<div class="grid gap-2">
+						<span>The server's model settings could not load: {serverError}</span>
+						<button type="button" class="ui-btn self-start" disabled={checkingServer} onclick={loadServerModels}>Try again</button>
+					</div>
+				</div>
+			{:else}
+				<p class="text-sm leading-relaxed text-[var(--text-muted)]">Turns run on the server, so it needs a provider key. The key is stored on the server, never in this browser.</p>
+				{#if serverConnections.length && !connection}
+					<div class="space-y-2">
+						<span class="wizard-field-label">Already on the server</span>
+						<div class="flex flex-wrap gap-2">
+							{#each serverConnections as item (item.key)}
+								<button type="button" class="chip" onclick={() => useConnection(connectionOf(item))}>
+									{item.providerName}{item.host ? ` · ${item.host}` : ''}
+								</button>
+							{/each}
+						</div>
+					</div>
+				{/if}
+
+				<ConnectionForm view={modelView} mode="onboarding" providers={ONBOARDING_PROVIDERS} onSaved={onConnectionSaved} onDirtyChange={() => {}} />
+				<p class="text-xs text-[var(--text-muted)]">
+					Need a key? Get one at <a href="https://openrouter.ai/keys" target="_blank" rel="noreferrer" class="text-[var(--text-accent)] hover:underline">openrouter.ai/keys</a>
+					or <a href="https://nano-gpt.com/api" target="_blank" rel="noreferrer" class="text-[var(--text-accent)] hover:underline">nano-gpt.com/api</a>.
+				</p>
+
+				{#if connection}
+					<div class="wizard-models inline-panel">
+						<div>
+							<span class="wizard-field-label">Use these models</span>
+							<p class="mt-1 text-xs leading-relaxed text-[var(--text-muted)]">Suggested for {providerName(connection.providerType)}. Nothing changes until you choose Use these models; jobs that already work keep their model.</p>
+						</div>
+						{#each CORE_ROLES as role (role)}
+							<div class="wizard-model-slot">
+								<span class="wizard-model-role">{MODEL_ROLES[role].label}</span>
+								<span class="wizard-model-id font-mono" title={suggestedModels[role] ?? ''}>{suggestedModels[role] ?? 'No suggestion: choose one'}</span>
+								<button type="button" class="ui-link text-xs" aria-expanded={pickingFor === role} onclick={() => pickingFor = pickingFor === role ? null : role}>Change</button>
+							</div>
+							{#if pickingFor === role}
+								<ModelPicker view={modelView} mode="onboarding" {role} connections={[connectionSummary(modelView, connection)]} fixedConnection={connection}
+									selectedModel={suggestedModels[role]} onPick={(_picked, model) => { suggestedModels = { ...suggestedModels, [role]: model }; }}
+									onClose={() => pickingFor = null} />
+							{/if}
+						{/each}
+						{#if missingSuggestions.length}
+							<p class="wizard-note is-warn"><TriangleAlert class="inline h-3 w-3" /> {providerName(connection.providerType)} does not list {[...new Set(missingSuggestions.map(role => suggestedModels[role]))].join(', ')}. Choose another model with Change.</p>
+						{/if}
+						<button type="button" class="ui-btn ui-btn--primary self-start" disabled={applyingModels || !CORE_ROLES.some(role => suggestedModels[role])} onclick={applySuggestedModels}>
+							{#if applyingModels}<Loader2 class="h-3.5 w-3.5 animate-spin" />{/if} Use these models
+						</button>
+						{#if applyMessage}<p class="wizard-note" role="status">{applyMessage}</p>{/if}
+						{#if applyMessage && failingTasks.length}
+							<ul class="wizard-note is-warn">
+								{#each failingTasks as task (task.definition.id)}<li>{task.definition.label}: {task.provenance.reason ?? 'needs setup'}</li>{/each}
+							</ul>
+						{/if}
+						{#if applyError}<p class="wizard-note is-error" role="alert">{applyError}</p>{/if}
+					</div>
+				{/if}
+			{/if}
 			<!-- Import from another device -->
 			<div class="flex items-center gap-4">
 				<div class="h-px flex-1 bg-[var(--border-primary)]"></div>
@@ -601,7 +695,7 @@
 					<div>
 						<div class="font-display text-sm tracking-wide text-[var(--text-primary)]">AI Writing Assist</div>
 						<p class="mt-1 text-xs leading-relaxed text-[var(--text-muted)]">
-							Use your existing provider settings to draft or expand this story seed with the selected GM prompt pack. Provider choice stays in first-time onboarding only.
+							The server drafts or expands this story seed with the selected GM prompt pack, using the Story setup assist model in Settings → Models.
 						</p>
 					</div>
 				</div>
@@ -778,17 +872,24 @@
 	.wizard-form :global(textarea) { resize: vertical; }
 	.wizard-form :global(input:focus-visible), .wizard-form :global(textarea:focus-visible) { outline: 2px solid color-mix(in srgb, var(--text-accent) 40%, transparent); outline-offset: 3px; }
 	.wizard-form :global(label.font-display) { display: inline-block; padding-bottom: 3px; font: 12px/1.5 var(--font-ui); font-weight: 600; letter-spacing: .01em; }
-	.wizard-provider { position: relative; flex-direction: row; text-align: left; gap: 14px; padding: 22px 18px; background: var(--bg-primary); }
-	.wizard-provider[aria-pressed='true'] { background: color-mix(in srgb, var(--text-accent) 8%, var(--bg-primary)); }
-	.wizard-provider :global(.font-display) { font-family: var(--font-ui); }
-	.wizard-provider :global(.h-12) { height: 36px; width: 36px; background: transparent; flex-shrink: 0; }
+	/* Step 0 reuses the Models tab's connection form and picker; their inputs need touch-sized rows here. */
+	.wizard-server :global(input:not([type='file']):not([type='range'])), .wizard-server :global(select) { min-height: 44px; }
+	.wizard-server-line { display: flex; align-items: flex-start; gap: 10px; padding: 14px 16px; border: 1px solid var(--border-primary); border-radius: 10px; background: var(--bg-primary); color: var(--text-secondary); font-size: 13px; line-height: 1.6; }
+	.wizard-server-line.is-ready { border-color: color-mix(in srgb, var(--success) 35%, transparent); }
+	.wizard-server-line.is-error { border-color: color-mix(in srgb, var(--color-amber-400, #fbbf24) 30%, transparent); }
+	.wizard-field-label { color: var(--text-primary); font: 600 12px/1.5 var(--font-ui); }
+	.wizard-models { display: grid; gap: 12px; }
+	.wizard-model-slot { display: grid; grid-template-columns: 7.5rem minmax(0, 1fr) auto; align-items: center; gap: 10px; min-height: 40px; padding: 6px 0; border-top: 1px solid var(--border-secondary); font-size: 12px; }
+	.wizard-model-role { color: var(--text-secondary); }
+	.wizard-model-id { overflow: hidden; color: var(--text-primary); text-overflow: ellipsis; white-space: nowrap; }
+	.wizard-note { color: var(--text-muted); font-size: 12px; line-height: 1.6; overflow-wrap: anywhere; }
+	.wizard-note.is-warn { color: var(--color-amber-300, #fcd34d); }
+	.wizard-note.is-error { color: var(--color-rose-300, #fda4af); }
 	.wizard-mode > div { padding: 25px 22px; border-radius: 12px; background: var(--bg-primary); }
 	.wizard-mode[aria-pressed='true'] > div { background: color-mix(in srgb, var(--text-accent) 7%, var(--bg-primary)); }
 	.wizard-mode :global(.font-display) { font: 23px/1.3 var(--font-display); font-weight: 400; }
 	.wizard-mode p { font-size: 12px; line-height: 1.8; }
 	.wizard-mode :global(.h-12) { flex-shrink: 0; }
-	.wizard-key-toggle { position: absolute; right: 8px; top: 50%; transform: translateY(-50%); display: flex; align-items: center; justify-content: center; width: 36px; height: 36px; color: var(--text-muted); border-radius: 6px; }
-	.wizard-key-toggle:hover { color: var(--text-primary); background: var(--bg-tertiary); }
 	.wizard-footer { flex-shrink: 0; padding: 20px 44px max(env(safe-area-inset-bottom), 20px); border-top: 1px solid var(--border-primary); background: var(--bg-secondary); }
 	.wizard-footer-inner { display: flex; align-items: center; justify-content: space-between; gap: 16px; max-width: 632px; margin-inline: auto; }
 	.wizard-back { padding-left: 0; font-size: 12px; }
@@ -810,7 +911,6 @@
 		.wizard-introduction h1 { font-size: 38px; }
 		.wizard-form { padding: 34px 30px; }
 		.wizard-step-heading h2 { font-size: 32px; }
-		.wizard-provider { flex-direction: column; align-items: flex-start; padding: 17px; gap: 7px; }
 		.wizard-footer { padding-inline: 30px; }
 	}
 	@media (max-width: 800px) {
@@ -826,7 +926,6 @@
 		.wizard-form { max-width: 650px; padding: 32px 28px; }
 		.wizard-step-heading { margin-bottom: 27px; }
 		.wizard-step-heading h2 { max-width: 460px; font-size: 33px; }
-		.wizard-provider { flex-direction: row; align-items: center; gap: 12px; }
 		.wizard-footer { padding: 14px 28px max(env(safe-area-inset-bottom), 14px); }
 	}
 	@media (max-width: 480px) {
@@ -839,13 +938,14 @@
 		.wizard-form { padding: 28px 20px; }
 		.wizard-step-heading h2 { font-size: 31px; }
 		.wizard-step-heading p { font-size: 12px; }
-		.wizard-provider { flex-direction: column; align-items: flex-start; gap: 8px; padding: 17px; }
 		.wizard-mode > div { padding: 21px 17px; }
 		.wizard-mode :global(.h-12) { height: 36px; width: 36px; }
 		.wizard-mode :global(.font-display) { font-size: 21px; }
 		.wizard-form :global(input:not([type='file'])), .wizard-form :global(textarea) { font-size: 16px; }
 		.wizard-footer { padding-inline: 20px; }
 		.wizard-next { min-height: 46px; }
+		.wizard-model-slot { grid-template-columns: minmax(0, 1fr) auto; }
+		.wizard-model-id { grid-column: 1 / -1; grid-row: 2; }
 	}
 	@media (prefers-reduced-motion: reduce) {
 		.wizard-shell :global(*) { transition-duration: 0ms !important; animation-duration: 0ms !important; }

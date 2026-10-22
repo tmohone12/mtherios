@@ -57,6 +57,7 @@ import {
 	llmSettingsPatchSchema,
 	reindexStoryRequestSchema,
 	searchQuerySchema,
+	type AiHelperGenerateCommandResult,
 	type CampaignProjection,
 	type EngineCacheStatus,
 	type EngineCacheStatusArgs,
@@ -188,8 +189,17 @@ import {
 import { getAppStatus, type AppStatusInput } from './appStatus';
 import { getDatabaseHealth } from './databaseHealth';
 import { listApiCallLogs, recordApiCallLog } from './apiCallLogs';
-import { listLlmServiceSettings, saveLocalApiKeyRefs, upsertLlmServiceSettings } from './llmSettings';
-import { describeModelSettings, saveModelSettings } from './modelSettings';
+import { listLlmServiceSettings } from './llmSettings';
+import { describeModelSettings, saveLegacyServicePatches, saveModelSettings } from './modelSettings';
+import { probeModelConnection } from './modelProbe';
+import { runHelperGeneration } from './helperGeneration';
+import {
+	helperGenerateArgsSchema,
+	modelConnectionProbeArgsSchema,
+	type HelperGenerateArgs,
+	type ModelConnectionProbeArgs,
+	type ModelConnectionProbeResult,
+} from '$lib/contracts/modelTasks';
 import { buildPromptPacketDebug, type PromptPacketDebugInput } from './promptDiagnostics';
 import {
 	getWorldRecord,
@@ -270,6 +280,8 @@ export interface EngineCommandHandlers {
 	recordApiCallLog?: (input: Parameters<typeof recordApiCallLog>[0]) => Promise<JsonRecord | null>;
 	listLlmSettings?: () => Promise<LlmServiceSetting[]>;
 	saveLlmSettings?: (input: LlmSettingsSaveInput) => Promise<LlmServiceSetting[]>;
+	probeModelConnection?: (args: ModelConnectionProbeArgs) => Promise<ModelConnectionProbeResult>;
+	runHelperGeneration?: (args: HelperGenerateArgs) => Promise<AiHelperGenerateCommandResult>;
 	buildPromptPacketDebug?: (input: PromptPacketDebugInput) => Promise<JsonRecord>;
 	getWorldDatabaseSchema?: () => Promise<JsonRecord> | JsonRecord;
 	importWorldDatabaseBundle?: (input: WorldDatabaseImportRequest) => Promise<JsonRecord>;
@@ -429,10 +441,10 @@ export async function executeEngineCommand(
 	const listApiLogs = handlers.listApiCallLogs ?? listApiCallLogs;
 	const recordApiLog = handlers.recordApiCallLog ?? recordApiCallLog;
 	const listLlmSettings = handlers.listLlmSettings ?? listLlmServiceSettings;
-	const saveLlmSettings = handlers.saveLlmSettings ?? (async (input: LlmSettingsSaveInput) => {
-		saveLocalApiKeyRefs(input.secrets);
-		return await upsertLlmServiceSettings(input.settings);
-	});
+	// Secrets are written after the settings transaction commits, so a rejected patch stores no key.
+	const saveLlmSettings = handlers.saveLlmSettings ?? ((input: LlmSettingsSaveInput) => saveLegacyServicePatches(input.settings, input.secrets));
+	const probeConnection = handlers.probeModelConnection ?? probeModelConnection;
+	const generateHelper = handlers.runHelperGeneration ?? runHelperGeneration;
 	const loadPromptPacketDebug = handlers.buildPromptPacketDebug ?? buildPromptPacketDebug;
 	const loadWorldDatabaseSchema = handlers.getWorldDatabaseSchema ?? (() => TERMINAL_WORLD_DATABASE_SCHEMA);
 	const importWorldDatabase = handlers.importWorldDatabaseBundle ?? importWorldDatabaseBundle;
@@ -885,6 +897,34 @@ export async function executeEngineCommand(
 					updatedAt: nowIso(),
 				} satisfies EngineCommandResponse;
 				if (request.command === 'settings.models.save') publishEngineEvent({ storyId: request.storyId, type: 'state.changed', data: response.projectionChanges });
+				publishSucceededEvent(response);
+				return response;
+			}
+			case 'settings.models.probe': {
+				// Read-only: no settings change, so no state.changed. Args (and any typed secret) are never published.
+				const args = modelConnectionProbeArgsSchema.parse(request.args ?? {});
+				const probe = await probeConnection(args);
+				const response = {
+					...base,
+					status: 'succeeded',
+					result: { probe },
+					projectionChanges: { modelSettings: { probedProvider: args.providerType, ok: probe.ok } },
+					updatedAt: nowIso(),
+				} satisfies EngineCommandResponse;
+				publishSucceededEvent(response);
+				return response;
+			}
+			case 'ai.helper.generate': {
+				// The prompt and generated text stay in the response; the event names only the task.
+				const args = helperGenerateArgsSchema.parse(request.args ?? {});
+				const result = await generateHelper(args);
+				const response = {
+					...base,
+					status: 'succeeded',
+					result,
+					projectionChanges: { helpers: { taskId: args.taskId } },
+					updatedAt: nowIso(),
+				} satisfies EngineCommandResponse;
 				publishSucceededEvent(response);
 				return response;
 			}

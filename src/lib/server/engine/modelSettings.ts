@@ -6,17 +6,22 @@ import {
 	MODEL_ROLES,
 	activeModelTasks,
 	isRolePrimaryTask,
+	mergeModelParameters,
 	modelProfileSchema,
 	modelRoleIds,
 	modelRoleSettingSchema,
 	modelSettingsSaveSchema,
 	modelTaskDefinition,
 	modelTaskOverrideSchema,
+	type ModelEnvironmentDefault,
+	type ModelEnvironmentDefaultRole,
 	type ModelGenerationParameters,
+	type ModelKeyStatus,
 	type ModelProfile,
 	type ModelRoleId,
 	type ModelRoleSetting,
 	type ModelSettingsSave,
+	type ModelSettingsView,
 	type ModelTaskDefinition,
 	type ModelTaskOverride,
 	type ModelTaskProvenance,
@@ -24,9 +29,10 @@ import {
 import { llmServiceSettingSchema, type LlmServiceSetting, type LlmServiceSettingPatch } from '$lib/contracts/engine';
 import type { TurnRequest } from '$lib/contracts/memory';
 import { supportsDecisionModel } from '$lib/contracts/decisionModels';
+import { catalogApiKeyRef, normalizeApiKeyRef } from '$lib/contracts/providerKeyRefs';
 import { PROVIDERS } from '$lib/services/ai/sdk/providers/config';
 import type { ProviderType } from '$lib/types';
-import { environmentServiceSetting, resolveApiKeyRef, saveLocalApiKeyRefs } from './llmEnvironment';
+import { apiKeyRefSource, environmentServiceSetting, listConfiguredKeyRefNames, resolveApiKeyRef, saveLocalApiKeyRefs } from './llmEnvironment';
 
 /**
  * One owner for model configuration. Resolution is read-only: it never inserts,
@@ -75,11 +81,20 @@ function asRecord(value: unknown): Record<string, unknown> {
 	return value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {};
 }
 
+/** JSON with sorted keys and without undefined members, so equal rows always serialize alike. */
+function stableJson(value: unknown): string {
+	return JSON.stringify(value, (_key, item) => item && typeof item === 'object' && !Array.isArray(item)
+		? Object.fromEntries(Object.entries(item as Record<string, unknown>).filter(([, entry]) => entry !== undefined).sort(([a], [b]) => a.localeCompare(b)))
+		: item);
+}
+
 function settingsRevision(input: { profiles: ModelProfile[]; roles: ModelRoleSetting[]; overrides: ModelTaskOverride[] }): string {
+	// Whole rows, not just their revision counters: a row deleted and created again starts at
+	// revision 1, and a save planned before that must still fail the revision check.
 	const parts = [
-		...input.profiles.map(row => `p:${row.id}:${row.revision}`),
-		...input.roles.map(row => `r:${row.role}:${row.revision}:${row.profileId ?? ''}`),
-		...input.overrides.map(row => `t:${row.taskId}:${row.revision}`),
+		...input.profiles.map(row => `p:${row.id}:${stableJson(row)}`),
+		...input.roles.map(row => `r:${row.role}:${stableJson(row)}`),
+		...input.overrides.map(row => `t:${row.taskId}:${stableJson(row)}`),
 	].sort();
 	return createHash('sha256').update(parts.join('|')).digest('hex').slice(0, 16);
 }
@@ -101,36 +116,63 @@ export async function loadModelSettings(db: Pick<Db, 'select'> = getDb()): Promi
 	};
 }
 
-function environmentProfile(role: ModelRoleId): ModelProfile | null {
+function invalidValueDetail(error: unknown): string {
+	const issues = error && typeof error === 'object' ? (error as { issues?: unknown }).issues : undefined;
+	const detail = Array.isArray(issues) && issues.length
+		? issues.map(issue => {
+			const { path, message } = issue as { path?: unknown[]; message?: string };
+			return `${Array.isArray(path) && path.length ? path.join('.') : 'value'}: ${message ?? 'invalid'}`;
+		}).join('; ')
+		: error instanceof Error ? error.message : String(error);
+	return detail.length > 240 ? `${detail.slice(0, 239)}…` : detail;
+}
+
+/**
+ * The server default a core role falls back to, or why the environment's values cannot be
+ * used. Never throws: an out-of-range MTHERIOS_* or config-file value must not break the
+ * settings view or a role that runs its own profile.
+ */
+function environmentDefault(role: ModelRoleId): { profile: ModelProfile | null; problem: string | null } {
 	const definition = MODEL_ROLES[role];
-	if (definition.requiresExplicitProfile) return null;
-	const setting = environmentServiceSetting(definition.primaryTaskId);
-	if (!setting?.model) return null;
-	return modelProfileSchema.parse({
-		id: `environment:${role}`,
-		name: `${definition.label} (environment)`,
-		providerType: setting.providerType,
-		baseUrl: setting.baseUrl,
-		apiKeyRef: setting.apiKeyRef,
-		model: setting.model,
-		contextWindowTokens: setting.contextWindowTokens ?? null,
-		generation: {
-			temperature: setting.temperature, maxTokens: setting.maxTokens, topP: setting.topP,
-			frequencyPenalty: setting.frequencyPenalty, presencePenalty: setting.presencePenalty, reasoningEffort: setting.reasoningEffort,
-		},
-		metadata: { source: 'environment' },
+	if (definition.requiresExplicitProfile) return { profile: null, problem: null };
+	try {
+		const setting = environmentServiceSetting(definition.primaryTaskId);
+		if (!setting?.model) return { profile: null, problem: null };
+		return {
+			profile: modelProfileSchema.parse({
+				id: `environment:${role}`,
+				name: `${definition.label} (environment)`,
+				providerType: setting.providerType,
+				baseUrl: setting.baseUrl,
+				apiKeyRef: setting.apiKeyRef,
+				model: setting.model,
+				contextWindowTokens: setting.contextWindowTokens ?? null,
+				generation: {
+					temperature: setting.temperature, maxTokens: setting.maxTokens, topP: setting.topP,
+					frequencyPenalty: setting.frequencyPenalty, presencePenalty: setting.presencePenalty, reasoningEffort: setting.reasoningEffort,
+				},
+				metadata: { source: 'environment' },
+			}),
+			problem: null,
+		};
+	} catch (error) {
+		return { profile: null, problem: `The server default for ${definition.label} has an invalid environment or config-file value (${invalidValueDetail(error)}).` };
+	}
+}
+
+const ENVIRONMENT_DEFAULT_ROLES: readonly ModelEnvironmentDefaultRole[] = ['gameMaster', 'classifier', 'summaries'];
+
+/** Provider, endpoint and key name of each core role's server default, for the probe's key guard. */
+export function environmentDefaultConnections(): Array<{ providerType: string; baseUrl: string | null; apiKeyRef: string | null }> {
+	return ENVIRONMENT_DEFAULT_ROLES.flatMap(role => {
+		const profile = environmentDefault(role).profile;
+		return profile ? [{ providerType: profile.providerType, baseUrl: profile.baseUrl, apiKeyRef: profile.apiKeyRef }] : [];
 	});
 }
 
-function mergeParameters(...layers: Array<ModelGenerationParameters | Record<string, unknown> | undefined>): ModelGenerationParameters {
-	const merged: Record<string, unknown> = {};
-	for (const layer of layers) {
-		for (const [key, value] of Object.entries(layer ?? {})) {
-			// A present key, including null, is an explicit choice for that layer.
-			if (value !== undefined) merged[key] = value;
-		}
-	}
-	return merged as ModelGenerationParameters;
+/** What a profile runs, for messages: its stored name can be stale and is shown only as a nickname. */
+function contentsLabel(profile: ModelProfile): string {
+	return `${profile.model} on ${PROVIDERS[profile.providerType as ProviderType]?.name ?? profile.providerType}`;
 }
 
 function providerProfile(profile: ModelProfile, taskId: string, apiKey: string): ProviderProfile {
@@ -161,14 +203,15 @@ function generationFor(profile: ModelProfile, parameters: ModelGenerationParamet
 /** Why a profile cannot run a task, or null when it can. */
 export function profileUnavailableReason(profile: ModelProfile, task: ModelTaskDefinition): string | null {
 	const provider = PROVIDERS[profile.providerType as ProviderType];
-	if (!provider) return `Model configuration needed: profile "${profile.name}" uses unsupported provider "${profile.providerType}".`;
+	if (!provider) return `Model configuration needed: ${profile.model} uses unsupported provider "${profile.providerType}".`;
 	const role = MODEL_ROLES[task.role];
 	// Inheriting an arbitrary text model must never imply Decisions compatibility.
 	if (role.capability === 'decisions' && !supportsDecisionModel(profile.providerType, profile.model)) {
 		return `Model configuration needed: ${role.label} needs a supported decision model; "${profile.model}" on ${profile.providerType} is not one.`;
 	}
 	if (provider.requiresApiKey && !resolveApiKeyRef(profile.apiKeyRef).trim()) {
-		return `Model configuration needed: profile "${profile.name}" needs an API key. Set its key reference to an environment variable or local config key; raw keys are not stored in PostgreSQL.`;
+		const ref = normalizeApiKeyRef(profile.apiKeyRef);
+		return `Model configuration needed: ${contentsLabel(profile)} needs an API key${ref ? ` (${ref} is not set on the server)` : ''}. Save it under Settings → Models → Connections or set the environment variable; raw keys are not stored in PostgreSQL.`;
 	}
 	return null;
 }
@@ -186,8 +229,9 @@ function selectedProfile(task: ModelTaskDefinition, snapshot: ModelSettingsSnaps
 		if (profile) return { profile, source: 'role', reason: null };
 		return { profile: null, source: 'none', reason: `Model configuration needed: ${MODEL_ROLES[task.role].label} references a profile that no longer exists.` };
 	}
-	const fromEnvironment = environmentProfile(task.role);
-	if (fromEnvironment) return { profile: fromEnvironment, source: 'environment', reason: null };
+	const fromEnvironment = environmentDefault(task.role);
+	if (fromEnvironment.profile) return { profile: fromEnvironment.profile, source: 'environment', reason: null };
+	if (fromEnvironment.problem) return { profile: null, source: 'none', reason: `Model configuration needed: ${fromEnvironment.problem} Choose a model in Settings → Models or fix that value.` };
 	return { profile: null, source: 'none', reason: `Model configuration needed: ${MODEL_ROLES[task.role].label} has no model profile. Choose one in Settings → Models.` };
 }
 
@@ -222,7 +266,7 @@ export function resolveModelTaskFromSnapshot(taskId: string, snapshot: ModelSett
 	const enabled = task.status === 'active' && (override?.enabled ?? task.defaultEnabled);
 	const selection = selectedProfile(task, snapshot);
 	const profile = selection.profile;
-	const parameters = profile ? mergeParameters(profile.generation, task.parameterDefaults, override?.parameters) : {};
+	const parameters = profile ? mergeModelParameters(profile.generation, task.parameterDefaults, override?.parameters) : {};
 	const unavailable = task.status === 'retired' ? `${task.label} is retired.`
 		: selection.reason ?? (profile ? profileUnavailableReason(profile, task) : null);
 	const fallbackIds = override?.fallbackProfileIds.length ? override.fallbackProfileIds : snapshot.roles.get(task.role)?.fallbackProfileIds ?? [];
@@ -253,7 +297,7 @@ export function resolveModelTaskFromSnapshot(taskId: string, snapshot: ModelSett
 	const fallbacks = ready ? fallbackIds.flatMap(profileId => {
 		const fallback = snapshot.profiles.get(profileId);
 		if (!fallback || profileUnavailableReason(fallback, task)) return [];
-		const fallbackParameters = mergeParameters(fallback.generation, task.parameterDefaults, override?.parameters);
+		const fallbackParameters = mergeModelParameters(fallback.generation, task.parameterDefaults, override?.parameters);
 		return [{ profileId, profile: providerProfile(fallback, task.id, resolveApiKeyRef(fallback.apiKeyRef)), generation: generationFor(fallback, fallbackParameters) }];
 	}) : [];
 	return {
@@ -273,16 +317,59 @@ export async function resolveModelTask(taskId: string, snapshot?: ModelSettingsS
 	return resolveModelTaskFromSnapshot(taskId, snapshot ?? await loadModelSettings());
 }
 
-/** Every active task's effective configuration, for settings views and receipts. */
-export async function describeModelSettings(snapshot?: ModelSettingsSnapshot) {
+/** Where each key reference resolves: saved profiles' refs, every keyed provider's catalog ref and the config file's names. */
+function describeKeys(profiles: ModelProfile[]): ModelKeyStatus[] {
+	const providersByRef = new Map<string, Set<string>>();
+	const add = (ref: string | null | undefined, providerType?: string) => {
+		const normalized = normalizeApiKeyRef(ref);
+		if (!normalized) return;
+		const providers = providersByRef.get(normalized) ?? new Set<string>();
+		if (providerType) providers.add(providerType);
+		providersByRef.set(normalized, providers);
+	};
+	for (const profile of profiles) add(profile.apiKeyRef, profile.providerType);
+	for (const [providerType, provider] of Object.entries(PROVIDERS)) {
+		if (provider.requiresApiKey) add(catalogApiKeyRef(providerType, true), providerType);
+	}
+	for (const name of listConfiguredKeyRefNames()) add(name);
+	return [...providersByRef.entries()].sort(([a], [b]) => a.localeCompare(b)).map(([ref, providers]) => ({
+		ref,
+		providerTypes: [...providers].sort(),
+		configured: resolveApiKeyRef(ref).trim() !== '',
+		...apiKeyRefSource(ref),
+	}));
+}
+
+function environmentDefaults(): Pick<ModelSettingsView, 'environmentDefaults' | 'environmentDefaultProblems'> {
+	const defaults = {} as Record<ModelEnvironmentDefaultRole, ModelEnvironmentDefault | null>;
+	const problems: Partial<Record<ModelEnvironmentDefaultRole, string>> = {};
+	for (const role of ENVIRONMENT_DEFAULT_ROLES) {
+		const { profile, problem } = environmentDefault(role);
+		defaults[role] = profile ? { providerType: profile.providerType, baseUrl: profile.baseUrl, apiKeyRef: profile.apiKeyRef, model: profile.model } : null;
+		if (problem) problems[role] = problem;
+	}
+	return { environmentDefaults: defaults, environmentDefaultProblems: problems };
+}
+
+/** Every active task's effective configuration, for settings views and receipts. Never includes key values. */
+export async function describeModelSettings(snapshot?: ModelSettingsSnapshot): Promise<ModelSettingsView> {
 	const current = snapshot ?? await loadModelSettings();
+	const profiles = [...current.profiles.values()];
 	return {
 		revision: current.revision,
-		profiles: [...current.profiles.values()].map(profile => ({ ...profile, apiKeyConfigured: Boolean(resolveApiKeyRef(profile.apiKeyRef).trim()) })),
+		profiles: profiles.map(profile => ({ ...profile, apiKeyConfigured: Boolean(resolveApiKeyRef(profile.apiKeyRef).trim()) })),
 		roles: modelRoleIds.map(role => ({ ...MODEL_ROLES[role], setting: current.roles.get(role) ?? null })),
 		tasks: activeModelTasks().map(task => {
 			const resolved = resolveModelTaskFromSnapshot(task.id, current);
 			return { definition: task, override: current.overrides.get(task.id) ?? null, provenance: resolved.provenance };
+		}),
+		// Computed even while a role has a profile, so "Server default" can name its model.
+		...environmentDefaults(),
+		keys: describeKeys(profiles),
+		// Overrides on retired tasks still reference profiles (the delete guard counts them).
+		retiredOverrides: [...current.overrides.values()].flatMap(override => {
+			const definition = modelTaskDefinition(override.taskId);
+			return !definition || definition.status === 'retired' ? [{ ...override, label: definition?.label ?? override.taskId }] : [];
 		}),
 	};
 }
@@ -368,7 +455,6 @@ async function writeModelSettings(tx: Tx, input: ModelSettingsSave): Promise<voi
 /** Revision-checked save of profiles, role assignments and task overrides in one transaction. */
 export async function saveModelSettings(raw: unknown) {
 	const input = modelSettingsSaveSchema.parse(raw);
-	saveLocalApiKeyRefs(input.secrets);
 	await getDb().transaction(async (tx) => {
 		await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${MODEL_SETTINGS_LOCK}, 0))`);
 		const current = await loadModelSettings(tx);
@@ -379,6 +465,8 @@ export async function saveModelSettings(raw: unknown) {
 		validateSave(input, profiles);
 		await writeModelSettings(tx, input);
 	});
+	// Keys reach the config file only after the settings commit: a conflicting or invalid save stores none.
+	saveLocalApiKeyRefs(input.secrets);
 	return describeModelSettings();
 }
 
@@ -390,6 +478,18 @@ function connectionKey(value: { providerType: string; baseUrl: string | null; ap
 
 function profileIdForConnection(key: string): string {
 	return `profile_${createHash('md5').update(key).digest('hex').slice(0, 16)}`;
+}
+
+/**
+ * The id for a new legacy profile: the hash of its identity, unless a row already holds that
+ * id. Such a row was edited in place since it was created (the Models tab edits a profile only
+ * one job uses, renames and nicknames it), so it keeps its id and contents, and this one gets
+ * another: an upsert must never overwrite the configuration another job points at.
+ */
+function freeProfileId(profiles: Map<string, ModelProfile>, identity: string): string {
+	let id = profileIdForConnection(identity);
+	for (let attempt = 1; profiles.has(id); attempt++) id = profileIdForConnection(`${identity}#${attempt}`);
+	return id;
 }
 
 const GENERATION_KEYS = ['temperature', 'maxTokens', 'topP', 'frequencyPenalty', 'presencePenalty', 'reasoningEffort', 'contextBudget'] as const;
@@ -448,7 +548,7 @@ export function planLegacyServicePatches(patches: LlmServiceSettingPatch[], snap
 				const identity = JSON.stringify([connectionKey(connection), generation.topP ?? null, generation.frequencyPenalty ?? null, generation.presencePenalty ?? null, generation.reasoningEffort ?? null]);
 				const reuse = [...profiles.values()].find(profile => JSON.stringify([connectionKey(profile), profile.generation.topP ?? null, profile.generation.frequencyPenalty ?? null,
 					profile.generation.presencePenalty ?? null, profile.generation.reasoningEffort ?? null]) === identity);
-				const profile = reuse ?? modelProfileSchema.parse({ id: profileIdForConnection(identity), name: `${connection.model} · ${connection.providerType}`, ...connection,
+				const profile = reuse ?? modelProfileSchema.parse({ id: freeProfileId(profiles, identity), name: `${connection.model} · ${connection.providerType}`, ...connection,
 					generation, metadata: { source: 'legacy_service_patch', firstTaskId: task.id } });
 				if (!reuse) upsertProfile(profile);
 				if (isRolePrimaryTask(task.id)) {
@@ -462,7 +562,7 @@ export function planLegacyServicePatches(patches: LlmServiceSettingPatch[], snap
 			}
 		}
 		const baseProfile = taskProfileId ? profiles.get(taskProfileId) ?? null : (roles.get(task.role)?.profileId ? profiles.get(roles.get(task.role)!.profileId!) ?? null : null);
-		const inherited = mergeParameters(baseProfile?.generation, task.parameterDefaults);
+		const inherited = mergeModelParameters(baseProfile?.generation, task.parameterDefaults);
 		const parameters: Record<string, unknown> = { ...(existing?.parameters ?? {}) };
 		for (const name of GENERATION_KEYS) {
 			const value = (patch as Record<string, unknown>)[name];
@@ -490,7 +590,6 @@ export function planLegacyServicePatches(patches: LlmServiceSettingPatch[], snap
 }
 
 export async function saveLegacyServicePatches(patches: LlmServiceSettingPatch[], secrets: Array<{ ref: string; value: string }> = []) {
-	saveLocalApiKeyRefs(secrets);
 	await getDb().transaction(async (tx) => {
 		await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${MODEL_SETTINGS_LOCK}, 0))`);
 		const snapshot = await loadModelSettings(tx);
@@ -500,6 +599,8 @@ export async function saveLegacyServicePatches(patches: LlmServiceSettingPatch[]
 		validateSave(plan, profiles);
 		await writeModelSettings(tx, plan);
 	});
+	// As in saveModelSettings: a rejected patch never stores its key.
+	saveLocalApiKeyRefs(secrets);
 	return listEffectiveServiceSettings();
 }
 

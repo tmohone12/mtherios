@@ -3457,3 +3457,64 @@ describe('World Chronicle commands', () => {
 		expect(tooMany.status).toBe('failed');
 	});
 });
+
+describe('model connection probe and helper commands', () => {
+	const captureEvents = () => {
+		resetEngineEventsForTest();
+		const events: Array<{ type: string; data: unknown }> = [];
+		const unsubscribe = subscribeEngineEvents(null, (event) => events.push({ type: event.type, data: event.data }));
+		return { events, unsubscribe };
+	};
+
+	it('routes settings.models.probe through the injected handler without publishing the typed key', async () => {
+		const { events, unsubscribe } = captureEvents();
+		const probe = { ok: true, reachable: true, authVerified: true, models: ['z-ai/glm-5'], message: 'Connected to OpenRouter; key accepted (z-ai/glm-5).', latencyMs: 12, keySource: 'typed' as const };
+		const probeModelConnection = vi.fn(async () => probe);
+		const response = await executeEngineCommand({ command: 'settings.models.probe', storyId: '__app__', clientCommandId: 'cmd_probe',
+			args: { providerType: 'openrouter', apiKeyRef: 'env:OPENROUTER_API_KEY', secret: 'sk-typed-probe-key', verify: true } }, { probeModelConnection });
+		unsubscribe();
+		expect(response.status).toBe('succeeded');
+		expect(response.result).toEqual({ probe });
+		expect(response.projectionChanges).toEqual({ modelSettings: { probedProvider: 'openrouter', ok: true } });
+		expect(probeModelConnection).toHaveBeenCalledExactlyOnceWith({ providerType: 'openrouter', baseUrl: null, apiKeyRef: 'env:OPENROUTER_API_KEY', secret: 'sk-typed-probe-key', verify: true });
+		expect(events.map(event => event.type)).toEqual(['command.received', 'command.running', 'command.succeeded']);
+		expect(JSON.stringify(events)).not.toContain('sk-typed-probe-key');
+	});
+
+	it('rejects unknown probe arguments before probing and never echoes the key', async () => {
+		const { events, unsubscribe } = captureEvents();
+		const probeModelConnection = vi.fn();
+		const response = await executeEngineCommand({ command: 'settings.models.probe', storyId: '__app__',
+			args: { providerType: 'openrouter', secret: 'sk-typed-probe-key', apiKey: 'sk-typed-probe-key' } }, { probeModelConnection });
+		unsubscribe();
+		expect(response.status).toBe('failed');
+		expect(probeModelConnection).not.toHaveBeenCalled();
+		expect(JSON.stringify(response)).not.toContain('sk-typed-probe-key');
+		expect(JSON.stringify(events)).not.toContain('sk-typed-probe-key');
+	});
+
+	it('routes ai.helper.generate through the injected handler and publishes only the task', async () => {
+		const { events, unsubscribe } = captureEvents();
+		const generated = { text: 'Open the sealed door.', model: 'z-ai/glm-5.3-flash', providerType: 'openrouter', system: 'Suggest actions.', temperature: 0.8, maxTokens: 2048, durationMs: 40 };
+		const runHelperGeneration = vi.fn(async () => generated);
+		const response = await executeEngineCommand({ command: 'ai.helper.generate', storyId: '__app__', clientCommandId: 'cmd_helper',
+			args: { taskId: 'suggestions', system: 'Suggest actions.', prompt: 'Private player transcript text.' } }, { runHelperGeneration });
+		unsubscribe();
+		expect(response.status).toBe('succeeded');
+		expect(response.result).toEqual(generated);
+		expect(response.projectionChanges).toEqual({ helpers: { taskId: 'suggestions' } });
+		expect(runHelperGeneration).toHaveBeenCalledExactlyOnceWith({ taskId: 'suggestions', system: 'Suggest actions.', instructions: '', prompt: 'Private player transcript text.', messages: [] });
+		expect(events.map(event => event.type)).toEqual(['command.received', 'command.running', 'command.succeeded']);
+		const published = JSON.stringify(events);
+		for (const text of ['Private player transcript text.', 'Suggest actions.', 'Open the sealed door.']) expect(published).not.toContain(text);
+	});
+
+	it('refuses helper tasks outside the allowlist and browser-chosen models', async () => {
+		const runHelperGeneration = vi.fn();
+		for (const args of [{ taskId: 'narrative', system: '', prompt: 'x' }, { taskId: 'suggestions', system: '', prompt: 'x', model: 'gpt-5' }]) {
+			const response = await executeEngineCommand({ command: 'ai.helper.generate', storyId: '__app__', args }, { runHelperGeneration });
+			expect(response.status).toBe('failed');
+		}
+		expect(runHelperGeneration).not.toHaveBeenCalled();
+	});
+});

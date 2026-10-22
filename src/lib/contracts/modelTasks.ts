@@ -27,7 +27,7 @@ export const MODEL_ROLES: Record<ModelRoleId, ModelRoleDefinition> = {
 	gameMaster: { id: 'gameMaster', label: 'GameMaster', description: 'Narrates turns, runs NPCs and the world, and answers on-demand research.', primary: true, primaryTaskId: 'narrative', requiresExplicitProfile: false },
 	classifier: { id: 'classifier', label: 'Classifier', description: 'Extracts established changes from accepted narration and maintains continuity records.', primary: true, primaryTaskId: 'classifier', requiresExplicitProfile: false },
 	summaries: { id: 'summaries', label: 'Summaries', description: 'Writes chapter and arc histories from source transcript; never establishes new events.', primary: true, primaryTaskId: 'memory', requiresExplicitProfile: false },
-	decisions: { id: 'decisions', label: 'Decisions', description: 'Optional bounded NPC and faction choices through a supported decision model.', primary: true, primaryTaskId: 'actorDecision', requiresExplicitProfile: true, capability: 'decisions' },
+	decisions: { id: 'decisions', label: 'Decisions', description: 'Optional bounded NPC and faction choices and the per-turn scene floor, through a supported decision model.', primary: true, primaryTaskId: 'actorDecision', requiresExplicitProfile: true, capability: 'decisions' },
 	authoring: { id: 'authoring', label: 'Authoring', description: 'Optional authoring Assistant and bounded batch helpers.', primary: false, primaryTaskId: 'assistant', requiresExplicitProfile: true },
 	image: { id: 'image', label: 'Image generation', description: 'Optional scene, portrait and cover images outside the turn workflow.', primary: false, primaryTaskId: 'imageGeneration', requiresExplicitProfile: true, capability: 'image' },
 };
@@ -84,15 +84,15 @@ export const MODEL_TASKS: Record<string, ModelTaskDefinition> = Object.fromEntri
 		contract: { input: 'question + scoped evidence', output: 'cited synthesis' }, defaultEnabled: true, optional: true, parameterDefaults: { temperature: 0.3, maxTokens: 1200 }, budget: { maxRequests: 2 }, status: 'active' }),
 	task({ id: 'activeRecall', label: 'Adaptive GM research', description: 'Optional research pass when deterministic reads leave an open question (legacy ID).', role: 'gameMaster', owner: 'server/turn/orchestrator', trigger: 'turn_when_warranted',
 		contract: { input: 'open question + read observations', output: 'research plan' }, defaultEnabled: false, optional: true, parameterDefaults: { temperature: 0.1, maxTokens: 900 }, budget: { maxRequests: 1 }, status: 'active' }),
-	task({ id: 'strategicWorldBrain', label: 'World planning', description: 'Optional Director and faction planning with their own domain rules and cadence.', role: 'gameMaster', owner: 'server/factions/workflow, server/plotBrain/planner', trigger: 'background_job',
+	task({ id: 'strategicWorldBrain', label: 'World planning', description: 'Optional Director and faction planning and the World Chronicle off-screen job, each with its own domain rules and cadence.', role: 'gameMaster', owner: 'server/factions/workflow, server/plotBrain/planner, server/jobs/worldChronicle', trigger: 'background_job',
 		contract: { input: 'world snapshot', output: 'bounded plans/forecasts' }, defaultEnabled: true, optional: true, parameterDefaults: { temperature: 0.45, maxTokens: 8192 }, budget: { maxRequests: 2 }, status: 'active' }),
 	task({ id: 'dialogue', label: 'NPC dialogue pass', description: 'Optional second pass that revises quoted NPC speech; the GameMaster normally handles speech.', role: 'gameMaster', owner: 'server/turn/dialoguePass', trigger: 'turn_when_warranted',
 		contract: { input: 'GM draft + speaker cards', output: 'replacement lines' }, defaultEnabled: false, optional: true, parameterDefaults: { temperature: 0.7, maxTokens: 2048 }, budget: { maxRequests: 4 }, status: 'active' }),
 	task({ id: 'continuityReview', label: 'Continuity audit (retired)', description: 'Retired shadow review of saved narration; no turn read its warnings.', role: 'gameMaster', owner: 'retired', trigger: 'background_job',
 		contract: { input: 'none', output: 'none' }, defaultEnabled: false, optional: true, parameterDefaults: {}, budget: { maxRequests: 0 }, status: 'retired' }),
-	task({ id: 'storySetupAssist', label: 'Story setup assist', description: 'Explicit new-story drafting help.', role: 'gameMaster', owner: 'browser/components/wizard', trigger: 'explicit_tool',
+	task({ id: 'storySetupAssist', label: 'Story setup assist', description: 'Explicit new-story drafting help.', role: 'gameMaster', owner: 'server/engine/helperGeneration (browser-requested)', trigger: 'explicit_tool',
 		contract: { input: 'setup fields', output: 'draft fields' }, defaultEnabled: true, optional: true, parameterDefaults: { temperature: 0.8, maxTokens: 2048 }, budget: { maxRequests: 1 }, status: 'active' }),
-	task({ id: 'suggestions', label: 'Player suggestions', description: 'Optional player-visible action suggestions; never submits a turn.', role: 'gameMaster', owner: 'browser/services/ai/generation/SuggestionsService', trigger: 'explicit_tool',
+	task({ id: 'suggestions', label: 'Player suggestions', description: 'Optional player-visible action suggestions; never submits a turn.', role: 'gameMaster', owner: 'server/engine/helperGeneration (browser-requested)', trigger: 'explicit_tool',
 		contract: { input: 'recent visible transcript', output: 'suggestions' }, defaultEnabled: true, optional: true, parameterDefaults: { temperature: 0.8, maxTokens: 2048 }, budget: { maxRequests: 1 }, status: 'active' }),
 	task({ id: 'actorDecision', label: 'Decisions', description: 'Bounded NPC intentions and faction choices; never an applied outcome.', role: 'decisions', owner: 'server/turn/jev', trigger: 'turn_when_warranted',
 		contract: { input: 'actor-scoped evidence + options', output: 'abstention or proposed choice' }, defaultEnabled: false, optional: true, parameterDefaults: { maxTokens: 700 }, budget: { maxRequests: 4 }, status: 'active' }),
@@ -120,6 +120,14 @@ export function isRolePrimaryTask(taskId: string): boolean {
 	return Object.values(MODEL_ROLES).some(role => role.primaryTaskId === taskId);
 }
 
+/** Providers the image task can call; the server image paths and the Image picker share this list. */
+export const IMAGE_PROVIDER_TYPES = ['openai', 'nanogpt', 'openrouter'] as const;
+export type ImageProviderType = typeof IMAGE_PROVIDER_TYPES[number];
+
+export function isImageProviderType(providerType: string): providerType is ImageProviderType {
+	return (IMAGE_PROVIDER_TYPES as readonly string[]).includes(providerType);
+}
+
 // ── Persisted documents ──
 
 const generationSchema = z.object({
@@ -133,6 +141,22 @@ const generationSchema = z.object({
 }).strict();
 export type ModelGenerationParameters = z.infer<typeof generationSchema>;
 export const modelGenerationParametersSchema = generationSchema;
+
+/**
+ * Layer generation parameters as the resolver does: profile.generation, then the task's
+ * parameterDefaults, then the override's parameters. The browser uses the same merge to show
+ * effective values, so the two cannot disagree.
+ */
+export function mergeModelParameters(...layers: Array<ModelGenerationParameters | Record<string, unknown> | undefined>): ModelGenerationParameters {
+	const merged: Record<string, unknown> = {};
+	for (const layer of layers) {
+		for (const [key, value] of Object.entries(layer ?? {})) {
+			// A present key, including null, is an explicit choice for that layer.
+			if (value !== undefined) merged[key] = value;
+		}
+	}
+	return merged as ModelGenerationParameters;
+}
 
 export const modelProfileSchema = z.object({
 	id: z.string().min(1).max(120),
@@ -227,3 +251,97 @@ export const modelSettingsSaveSchema = z.object({
 	secrets: z.array(z.object({ ref: z.string().min(1), value: z.string().min(1) })).default([]),
 }).strict();
 export type ModelSettingsSave = z.infer<typeof modelSettingsSaveSchema>;
+
+// ── Settings view (settings.models.get / settings.models.save result) ──
+
+export type ModelKeySource = 'environment' | 'config_file';
+
+/** Whether a key reference resolves on the server, and from where. Never carries the value. */
+export interface ModelKeyStatus {
+	/** Always spelled 'env:NAME'. */
+	ref: string;
+	/** Providers whose saved profiles or catalog default use this reference. */
+	providerTypes: string[];
+	configured: boolean;
+	source: ModelKeySource | null;
+	/** An environment variable wins over a value saved in the config file under the same name. */
+	shadowedConfigValue: boolean;
+}
+
+/** Roles that fall back to the server environment when they have no profile. */
+export type ModelEnvironmentDefaultRole = 'gameMaster' | 'classifier' | 'summaries';
+
+/** What "Server default" resolves to for a core role, computed even while the role has a profile. */
+export interface ModelEnvironmentDefault {
+	providerType: string;
+	baseUrl: string | null;
+	apiKeyRef: string | null;
+	model: string;
+}
+
+export type ModelSettingsProfileView = ModelProfile & { apiKeyConfigured: boolean };
+export type ModelSettingsRoleView = ModelRoleDefinition & { setting: ModelRoleSetting | null };
+export interface ModelSettingsTaskView {
+	definition: ModelTaskDefinition;
+	override: ModelTaskOverride | null;
+	provenance: ModelTaskProvenance;
+}
+/** A saved override on a retired or unknown task: still counts as a profile user and can be cleared. */
+export type ModelRetiredOverrideView = ModelTaskOverride & { label: string };
+
+export interface ModelSettingsView {
+	revision: string;
+	profiles: ModelSettingsProfileView[];
+	roles: ModelSettingsRoleView[];
+	/** Active tasks only. */
+	tasks: ModelSettingsTaskView[];
+	environmentDefaults: Record<ModelEnvironmentDefaultRole, ModelEnvironmentDefault | null>;
+	/** Why a core role's server default cannot be used (an out-of-range environment or config-file value); absent when it can. */
+	environmentDefaultProblems?: Partial<Record<ModelEnvironmentDefaultRole, string>>;
+	keys: ModelKeyStatus[];
+	retiredOverrides: ModelRetiredOverrideView[];
+}
+
+// ── Connection probe (settings.models.probe) ──
+
+/** A read-only connection test or model list. A typed secret is used for this probe only and never stored. */
+export const modelConnectionProbeArgsSchema = z.object({
+	providerType: z.string().min(1),
+	baseUrl: z.string().nullable().default(null),
+	apiKeyRef: z.string().nullable().default(null),
+	secret: z.string().min(1).max(4096).optional(),
+	model: z.string().min(1).max(200).optional(),
+	/** Send one 1-token request when listing models cannot prove the key works. */
+	verify: z.boolean().default(false),
+}).strict();
+export type ModelConnectionProbeArgs = z.infer<typeof modelConnectionProbeArgsSchema>;
+
+export const modelConnectionProbeResultSchema = z.object({
+	ok: z.boolean(),
+	/** A provider answered at all, even with an error status. */
+	reachable: z.boolean(),
+	/** True only when the provider accepted the key; false when it rejected it; null when not checked. */
+	authVerified: z.boolean().nullable(),
+	models: z.array(z.string()),
+	message: z.string(),
+	latencyMs: z.number().int().nonnegative(),
+	keySource: z.enum(['typed', 'environment', 'config_file', 'none']),
+}).strict();
+export type ModelConnectionProbeResult = z.infer<typeof modelConnectionProbeResultSchema>;
+
+// ── Browser-requested helpers (ai.helper.generate) ──
+
+/** The only tasks the browser may ask the server to run as free-form text helpers. */
+export const HELPER_TASK_IDS = ['suggestions', 'storySetupAssist'] as const;
+export type HelperTaskId = typeof HELPER_TASK_IDS[number];
+
+/** No model, key or parameters: the server uses the task's resolved settings. */
+export const helperGenerateArgsSchema = z.object({
+	taskId: z.enum(HELPER_TASK_IDS),
+	system: z.string().max(40000),
+	instructions: z.string().max(4000).default(''),
+	prompt: z.string().min(1).max(120000),
+	messages: z.array(z.object({ role: z.enum(['user', 'assistant']), content: z.string().max(40000) }).strict()).max(40).default([]),
+	responseFormat: z.literal('json_object').optional(),
+}).strict();
+export type HelperGenerateArgs = z.infer<typeof helperGenerateArgsSchema>;

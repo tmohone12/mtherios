@@ -3,8 +3,25 @@ import { modelProfileSchema, modelRoleSettingSchema, modelTaskOverrideSchema, ty
 
 vi.mock('$lib/server/db/client', () => ({ getDb: () => { throw new Error('Database access is not expected in resolver unit tests.'); } }));
 vi.mock('$env/dynamic/private', () => ({ env: {} }));
+// Key lookups are faked so these tests never read the real config file or this shell's keys.
+const keys = vi.hoisted(() => ({ environment: {} as Record<string, string>, configFile: {} as Record<string, string> }));
+vi.mock('./llmEnvironment', async (importOriginal) => {
+	const actual = await importOriginal<typeof import('./llmEnvironment')>();
+	const name = (ref?: string | null) => (ref ?? '').trim().replace(/^env:/, '');
+	return {
+		...actual,
+		resolveApiKeyRef: (ref?: string | null) => keys.environment[name(ref)] ?? keys.configFile[name(ref)] ?? '',
+		apiKeyRefSource: (ref?: string | null) => {
+			const inEnvironment = Object.hasOwn(keys.environment, name(ref));
+			const inConfig = Object.hasOwn(keys.configFile, name(ref));
+			return { source: inEnvironment ? 'environment' : inConfig ? 'config_file' : null, shadowedConfigValue: inEnvironment && inConfig };
+		},
+		listConfiguredKeyRefNames: () => Object.keys(keys.configFile).sort(),
+	};
+});
 
-import { planLegacyServicePatches, resolveModelTaskFromSnapshot, type ModelSettingsSnapshot } from './modelSettings';
+import { modelProfiles, modelRoles } from '$lib/server/db/schema';
+import { describeModelSettings, loadModelSettings, planLegacyServicePatches, resolveModelTaskFromSnapshot, type ModelSettingsSnapshot } from './modelSettings';
 
 const profile = (id: string, model: string, extra: Record<string, unknown> = {}) => modelProfileSchema.parse({
 	id, name: id, providerType: 'openai-compatible', baseUrl: 'http://127.0.0.1:9/v1', apiKeyRef: null, model,
@@ -22,7 +39,11 @@ function snapshot(input: { profiles?: ReturnType<typeof profile>[]; roles?: Part
 	};
 }
 
-afterEach(() => { vi.unstubAllEnvs(); });
+afterEach(() => {
+	vi.unstubAllEnvs();
+	keys.environment = {};
+	keys.configFile = {};
+});
 
 describe('model task resolution', () => {
 	it('inherits the role profile and layers task defaults, recording provenance', () => {
@@ -73,6 +94,44 @@ describe('model task resolution', () => {
 		expect(resolveModelTaskFromSnapshot('assistant', { ...empty, overrides: new Map([['assistant', modelTaskOverrideSchema.parse({ taskId: 'assistant', enabled: true })]]) }).provenance)
 			.toMatchObject({ source: 'none', status: 'needs_configuration' });
 	});
+
+	it('reports an invalid environment default as needing configuration instead of throwing', () => {
+		vi.stubEnv('MTHERIOS_LLM_PROVIDER', 'openai-compatible');
+		vi.stubEnv('MTHERIOS_LLM_MODEL', 'env-model');
+		vi.stubEnv('MTHERIOS_LLM_BASE_URL', 'http://127.0.0.1:9/v1');
+		vi.stubEnv('MTHERIOS_LLM_MAX_TOKENS', '100000');
+		const provenance = resolveModelTaskFromSnapshot('classifier', snapshot({ profiles: [], roles: {} })).provenance;
+		expect(provenance).toMatchObject({ source: 'none', status: 'needs_configuration' });
+		expect(provenance.reason).toMatch(/server default for Classifier has an invalid environment or config-file value \(maxTokens: /);
+	});
+
+	it('names a profile that needs a key by what it runs, never by its stored name', () => {
+		const stale = profile('stale', 'z-ai/glm-5.3-flash', { name: 'google/gemini-3.8-flash · openrouter · reasoning high', providerType: 'openrouter',
+			baseUrl: 'https://openrouter.ai/api/v1', apiKeyRef: 'env:OPENROUTER_API_KEY' });
+		const reason = resolveModelTaskFromSnapshot('classifier', snapshot({ profiles: [profile('gm', 'gm-model'), stale], roles: { gameMaster: 'gm', classifier: 'stale' } })).provenance.reason;
+		expect(reason).toMatch(/^Model configuration needed: z-ai\/glm-5\.3-flash on OpenRouter needs an API key \(env:OPENROUTER_API_KEY is not set on the server\)\./);
+		expect(reason).not.toContain('gemini');
+	});
+});
+
+describe('settings revision', () => {
+	function fakeDb(rows: { profiles?: unknown[]; roles?: unknown[]; overrides?: unknown[] }) {
+		return {
+			select: () => ({
+				from: async (table: unknown) => table === modelProfiles ? rows.profiles ?? [] : table === modelRoles ? rows.roles ?? [] : rows.overrides ?? [],
+			}),
+		} as unknown as Parameters<typeof loadModelSettings>[0];
+	}
+
+	it('changes when a deleted row comes back at revision 1 with other contents', async () => {
+		const budget = (contextBudget: number, updatedAt: string) => ({ taskId: 'classifier', parameters: { contextBudget }, revision: 1, updatedAt });
+		const before = await loadModelSettings(fakeDb({ overrides: [budget(4000, '2026-10-21T10:00:00.000Z')] }));
+		const again = await loadModelSettings(fakeDb({ overrides: [budget(4000, '2026-10-21T10:00:00.000Z')] }));
+		const recreated = await loadModelSettings(fakeDb({ overrides: [budget(6000, '2026-10-21T10:05:00.000Z')] }));
+		expect(again.revision).toBe(before.revision);
+		expect(recreated.revision).not.toBe(before.revision);
+		expect(recreated.overrides.get('classifier')?.revision).toBe(1);
+	});
 });
 
 describe('legacy per-service saves', () => {
@@ -90,10 +149,83 @@ describe('legacy per-service saves', () => {
 		expect(plan.profiles.some(row => row.id === 'cls')).toBe(false);
 	});
 
+	it('never overwrites a legacy profile that was edited since it was created', () => {
+		// A legacy writer creates a content-addressed profile for the dialogue task.
+		const patch = { serviceId: 'dialogue', providerType: 'openrouter', baseUrl: 'https://openrouter.ai/api/v1', apiKeyRef: 'env:OPENROUTER_API_KEY', model: 'google/gemini-4-argon' };
+		const created = planLegacyServicePatches([patch], snapshot()).profiles[0];
+		expect(created.metadata).toMatchObject({ source: 'legacy_service_patch' });
+		// GameMaster then uses it alone, and the Models tab edits it in place to another model.
+		const edited = modelProfileSchema.parse({ ...created, model: 'z-ai/glm-5.3-pro', name: 'Narrator' });
+		const later = snapshot({ profiles: [edited, profile('cls', 'cls-model')], roles: { gameMaster: created.id, classifier: 'cls', summaries: 'cls' } });
+		// The same legacy patch again must create a new profile, not rewrite the one GameMaster points at.
+		const plan = planLegacyServicePatches([patch], later);
+		expect(plan.profiles).toHaveLength(1);
+		expect(plan.profiles[0]).toMatchObject({ model: 'google/gemini-4-argon' });
+		expect(plan.profiles[0].id).not.toBe(created.id);
+		expect(plan.tasks).toEqual([expect.objectContaining({ taskId: 'dialogue', profileId: plan.profiles[0].id })]);
+		expect(plan.roles).toEqual([]);
+	});
+
 	it('clears an override on an explicit inherit request', () => {
 		const plan = planLegacyServicePatches([{ serviceId: 'storySetupAssist', metadata: { inherit: true } }],
 			snapshot({ overrides: [{ taskId: 'storySetupAssist', parameters: { temperature: 0.1 } }] }));
 		expect(plan.clearTaskIds).toEqual(['storySetupAssist']);
 		expect(plan.tasks).toEqual([]);
+	});
+});
+
+describe('settings view', () => {
+	const viewSnapshot = () => snapshot({
+		profiles: [
+			profile('gm', 'z-ai/glm-5.3', { providerType: 'openrouter', baseUrl: 'https://openrouter.ai/api/v1', apiKeyRef: 'env:OPENROUTER_API_KEY' }),
+			profile('cls', 'cls-model'),
+		],
+		overrides: [{ taskId: 'continuityReview', profileId: 'gm', enabled: true }, { taskId: 'smallBrain', parameters: { temperature: 0.2 } }],
+	});
+
+	it('reports what Server default resolves to for core roles, even while they have a profile', async () => {
+		vi.stubEnv('MTHERIOS_LLM_PROVIDER', 'openai-compatible');
+		vi.stubEnv('MTHERIOS_LLM_MODEL', 'env-model');
+		vi.stubEnv('MTHERIOS_LLM_BASE_URL', 'http://127.0.0.1:9/v1');
+		const view = await describeModelSettings(viewSnapshot());
+		expect(Object.keys(view.environmentDefaults).sort()).toEqual(['classifier', 'gameMaster', 'summaries']);
+		expect(view.environmentDefaults.gameMaster).toEqual({ providerType: 'openai-compatible', baseUrl: 'http://127.0.0.1:9/v1', apiKeyRef: null, model: 'env-model' });
+		expect(view.environmentDefaults.summaries).toMatchObject({ model: 'env-model' });
+		// The role still runs its own profile.
+		expect(view.tasks.find(task => task.definition.id === 'narrative')?.provenance).toMatchObject({ source: 'role', profileId: 'gm' });
+	});
+
+	it('still describes the settings when a server default value is out of range', async () => {
+		vi.stubEnv('MTHERIOS_LLM_PROVIDER', 'openai-compatible');
+		vi.stubEnv('MTHERIOS_LLM_MODEL', 'env-model');
+		vi.stubEnv('MTHERIOS_LLM_BASE_URL', 'http://127.0.0.1:9/v1');
+		vi.stubEnv('MTHERIOS_LLM_MAX_TOKENS', '100000');
+		const view = await describeModelSettings(viewSnapshot());
+		expect(view.environmentDefaults).toEqual({ gameMaster: null, classifier: null, summaries: null });
+		expect(view.environmentDefaultProblems?.gameMaster).toMatch(/server default for GameMaster has an invalid environment or config-file value \(maxTokens: /);
+		// Roles with their own profile are unaffected.
+		expect(view.tasks.find(task => task.definition.id === 'narrative')?.provenance).toMatchObject({ source: 'role', profileId: 'gm' });
+	});
+
+	it('lists profile, catalog and config-file key references with their source, never their values', async () => {
+		keys.environment = { OPENROUTER_API_KEY: 'sk-or-env' };
+		keys.configFile = { OPENROUTER_API_KEY: 'sk-or-file', ANTHROPIC_API_KEY: 'sk-ant-file', CUSTOM_SAVED_KEY: 'sk-custom' };
+		const view = await describeModelSettings(viewSnapshot());
+		const byRef = new Map(view.keys.map(key => [key.ref, key]));
+		expect(byRef.get('env:OPENROUTER_API_KEY')).toEqual({ ref: 'env:OPENROUTER_API_KEY', providerTypes: ['openrouter'], configured: true, source: 'environment', shadowedConfigValue: true });
+		expect(byRef.get('env:ANTHROPIC_API_KEY')).toEqual({ ref: 'env:ANTHROPIC_API_KEY', providerTypes: ['anthropic'], configured: true, source: 'config_file', shadowedConfigValue: false });
+		expect(byRef.get('env:CUSTOM_SAVED_KEY')).toEqual({ ref: 'env:CUSTOM_SAVED_KEY', providerTypes: [], configured: true, source: 'config_file', shadowedConfigValue: false });
+		expect(byRef.get('env:GROQ_API_KEY')).toEqual({ ref: 'env:GROQ_API_KEY', providerTypes: ['groq'], configured: false, source: null, shadowedConfigValue: false });
+		expect([...byRef.keys()].every(ref => /^env:[A-Z0-9_]+$/.test(ref))).toBe(true);
+		expect(view.profiles.find(row => row.id === 'gm')?.apiKeyConfigured).toBe(true);
+		const serialized = JSON.stringify(view);
+		for (const value of ['sk-or-env', 'sk-or-file', 'sk-ant-file', 'sk-custom']) expect(serialized).not.toContain(value);
+	});
+
+	it('shows overrides left on retired tasks with their profile, apart from the active tasks', async () => {
+		const view = await describeModelSettings(viewSnapshot());
+		expect(view.retiredOverrides).toEqual([expect.objectContaining({ taskId: 'continuityReview', profileId: 'gm', enabled: true, label: 'Continuity audit (retired)' })]);
+		expect(view.tasks.some(task => task.definition.id === 'continuityReview')).toBe(false);
+		expect(view.tasks.find(task => task.definition.id === 'smallBrain')?.override).toMatchObject({ parameters: { temperature: 0.2 } });
 	});
 });

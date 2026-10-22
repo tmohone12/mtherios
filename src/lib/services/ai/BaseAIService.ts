@@ -1,81 +1,55 @@
 /**
  * BaseAIService — Mtherios
- * 
- * Base class for all AI services. Reads per-service model + prompt config
- * from the settings store. Provides structured generation via JSON mode.
+ *
+ * Base class for the browser's helper services. Generation runs on the server
+ * (ai.helper.generate), which picks the task's model, parameters and key and
+ * applies its saved prompt override. Provides structured generation via JSON mode.
  */
 
 import { generateNarrative, stripThinkTags } from './sdk/generate';
 import { createLogger } from './core/config';
 import { settings } from '$lib/stores/settings.svelte';
+import type { HelperTaskId } from '$lib/contracts/modelTasks';
 import type { z } from 'zod';
 
 const log = createLogger('BaseAI');
 
 export abstract class BaseAIService {
-	protected readonly serviceId: string;
+	protected readonly serviceId: HelperTaskId;
 
-	constructor(serviceId: string) {
+	constructor(serviceId: HelperTaskId) {
 		this.serviceId = serviceId;
 	}
 
-	/** Get per-service model override, or empty string for default. */
-	protected get serviceModel(): string {
-		return settings.getServiceConfig(this.serviceId).model;
-	}
-
-	/** Get per-service temperature. */
-	protected get serviceTemperature(): number {
-		return settings.getServiceConfig(this.serviceId).temperature;
-	}
-
-	/** Get per-service max tokens. */
-	protected get serviceMaxTokens(): number {
-		return settings.getServiceConfig(this.serviceId).maxTokens;
-	}
-
-	/** Get system prompt override (empty = use default). */
-	protected get promptOverride(): string {
-		return settings.getServiceConfig(this.serviceId).systemPromptOverride;
-	}
-
-	/** Check if service is enabled. */
+	/** Check if service is enabled (the browser mirror of the server task). */
 	protected get isEnabled(): boolean {
 		return settings.getServiceConfig(this.serviceId).enabled;
 	}
 
-	/** Get per-service API profile ID (empty = use active/default profile). */
-	protected get serviceProfileId(): string {
-		return settings.getServiceConfig(this.serviceId).profileId;
-	}
-
 	/**
 	 * Generate a structured response using JSON mode.
-	 * If the user has set a system prompt override, it replaces the default.
+	 * A saved system prompt override replaces the default on the server; the
+	 * JSON instruction is still appended after it.
 	 */
 	protected async generateStructured<T>(
 		schema: z.ZodType<T>,
 		defaultSystem: string,
 		prompt: string,
 	): Promise<T> {
-		const system = this.promptOverride || defaultSystem;
 		// Mention "json" explicitly — DeepSeek's JSON output mode requires the
 		// word to appear in the system or user prompt, otherwise the API errors.
-		const jsonInstruction = '\n\nRespond ONLY with valid json matching the requested schema. No markdown, no code fences, no explanation.';
+		const jsonInstruction = 'Respond ONLY with valid json matching the requested schema. No markdown, no code fences, no explanation.';
 
 		const raw = await generateNarrative({
-			system: system + jsonInstruction,
+			system: defaultSystem,
+			instructions: jsonInstruction,
 			prompt,
-			model: this.serviceModel || undefined,
-			temperature: this.serviceTemperature,
-			maxTokens: this.serviceMaxTokens,
-			profileId: this.serviceProfileId || undefined,
 			// Strict JSON mode — providers that don't support it ignore the
 			// field; for deepseek-reasoner this is what makes the difference
 			// between getting valid JSON and getting empty content mid-thinking.
 			responseFormat: 'json_object',
 			_service: this.serviceId,
-		} as any);
+		});
 
 		// Strip leaked `<think>` blocks (some proxies put reasoning content
 		// directly into `message.content`) and any wrapping markdown code fence.
@@ -195,17 +169,9 @@ export abstract class BaseAIService {
 	}
 
 	/**
-	 * Generate a plain text response.
+	 * Generate a plain text response. A saved prompt override replaces the default on the server.
 	 */
 	protected async generateText(defaultSystem: string, prompt: string): Promise<string> {
-		const system = this.promptOverride || defaultSystem;
-		return generateNarrative({
-			system, prompt,
-			model: this.serviceModel || undefined,
-			temperature: this.serviceTemperature,
-			maxTokens: this.serviceMaxTokens,
-			profileId: this.serviceProfileId || undefined,
-			_service: this.serviceId,
-		} as any);
+		return generateNarrative({ system: defaultSystem, prompt, _service: this.serviceId });
 	}
 }

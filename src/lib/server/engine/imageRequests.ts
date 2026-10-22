@@ -9,6 +9,7 @@ import { isImageProfile } from './imageProvider';
 import { sceneCharacterState } from './sceneImagePrompt';
 import { MutationError } from './mutationSafety';
 import { imageTaskSetting } from './modelSettings';
+import { isImageProviderType } from '$lib/contracts/modelTasks';
 
 type Db = ReturnType<typeof getDb>;
 type Tx = Parameters<Parameters<Db['transaction']>[0]>[0];
@@ -21,7 +22,7 @@ export type ExplicitImageRequest = {
 
 export async function configuredImageModel(tx: Tx): Promise<string> {
   const profile = await imageTaskSetting(tx);
-  if (!profile || profile.enabled === false || !['openai', 'nanogpt', 'openrouter'].includes(String(profile.provider_type)) ||
+  if (!profile || profile.enabled === false || !isImageProviderType(String(profile.provider_type)) ||
     typeof profile.model !== 'string' || !isImageProfile(String(profile.provider_type), profile.model) ||
     !resolveApiKeyRef(typeof profile.api_key_ref === 'string' ? profile.api_key_ref : null))
     throw new MutationError('IMAGE_UNAVAILABLE', 'Configure an enabled image generation service and key before requesting an image.');

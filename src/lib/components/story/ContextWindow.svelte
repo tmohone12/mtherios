@@ -2,34 +2,17 @@
 	import { story } from '$lib/stores/story.svelte';
 	import { settings } from '$lib/stores/settings.svelte';
 	import { normalizeBackendContextBudget, recordedDynamicContextBudget } from '$lib/services/backendTurnContext';
-	import {
-		CONTEXT_BUDGET_STEPS,
-		contextBudgetSliderIndexToValue,
-		contextBudgetValueToSliderIndex,
-		formatTokenBudgetCompact,
-	} from '$lib/services/memorySettings';
-	import { patchTerminalLlmSettings } from '$lib/services/terminalSettings';
+	import { formatTokenBudgetCompact } from '$lib/services/memorySettings';
 	import { gmTurnReceiptSchema } from '$lib/contracts/memory';
 	import { Gauge } from 'lucide-svelte';
 	import ContextSelection from './ContextSelection.svelte';
 
-	/** Next-turn setting; 0 is Auto, which the server derives from the GameMaster model's capacity. */
-	let selectedBudget = $state(0);
-
-	$effect(() => { selectedBudget = normalizeBackendContextBudget(settings.contextBudget); });
-
-	function onBudgetSliderInput(index: number) {
-		selectedBudget = contextBudgetSliderIndexToValue(index);
-	}
-
-	async function onBudgetChange() {
-		settings.contextBudget = normalizeBackendContextBudget(selectedBudget);
-		selectedBudget = settings.contextBudget;
-		await settings.saveContextBudget();
-		await patchTerminalLlmSettings(['narrative', 'classifier'].map(serviceId => ({ serviceId, contextBudget: settings.contextBudget || null }))).catch((error) => {
-			console.warn('[ContextWindow] Server context budget sync failed:', error);
-		});
-	}
+	/**
+	 * The last request the server recorded for this story. The next-turn budget is edited only
+	 * in Settings → Memory, just above this card; 0 is Auto, sized by the server from the
+	 * GameMaster model's capacity.
+	 */
+	const nextBudget = $derived(normalizeBackendContextBudget(settings.contextBudget));
 
 	function formatBudget(val: number): string {
 		return formatTokenBudgetCompact(val);
@@ -72,36 +55,16 @@
 	<div class="mb-4 flex items-center justify-between gap-3">
 		<div class="flex items-center gap-2">
 			<Gauge class="h-4 w-4 text-[var(--text-accent)]" />
-			<h3 class="font-display text-xl text-[var(--text-primary)]">Context window</h3>
+			<h3 class="font-display text-xl text-[var(--text-primary)]">Last turn (recorded)</h3>
 		</div>
-		<span class="rounded-lg border border-[var(--border-primary)] bg-[var(--bg-tertiary)] px-2.5 py-1 text-xs font-medium tabular-nums text-[var(--text-accent)]" title="Setting for the next turn">Next turn: {formatBudget(selectedBudget)}</span>
-	</div>
-
-	<!-- Budget slider -->
-	<div class="mb-4">
-		<label for="story-context-budget" class="mb-1 block text-xs text-[var(--text-muted)]">Scene and memory budget for the next turn{selectedBudget ? '' : ' · Auto fits the GameMaster model'}</label>
-		<input
-			id="story-context-budget"
-			type="range"
-			min="0"
-			max={CONTEXT_BUDGET_STEPS.length - 1}
-			step="1"
-			value={contextBudgetValueToSliderIndex(selectedBudget)}
-			oninput={(event) => onBudgetSliderInput(Number((event.target as HTMLInputElement).value))}
-			onchange={onBudgetChange}
-			class="h-6 w-full cursor-pointer accent-[var(--text-accent)]"
-			aria-valuetext={`${selectedBudget.toLocaleString()} tokens`}
-		/>
-		<div class="flex justify-between text-[10px] text-[var(--text-muted)] mt-0.5">
-			<span>Auto</span><span>{formatBudget(CONTEXT_BUDGET_STEPS[CONTEXT_BUDGET_STEPS.length - 1])}</span>
-		</div>
+		<span class="rounded-lg border border-[var(--border-primary)] bg-[var(--bg-primary)] px-2.5 py-1 text-xs font-medium tabular-nums text-[var(--text-accent)]" title="Scene and memory budget for the next turn, set above">Next turn: {formatBudget(nextBudget)}</span>
 	</div>
 
 	{#if stats}
 		{#if backendReceipt?.budgets.recentDialogueTurnsMax !== undefined}
-			<p class="mb-3 text-xs text-[var(--text-secondary)]">Recorded recent dialogue: ~{stats.history.toLocaleString()} tokens, up to {backendReceipt.budgets.recentDialogueTurnsMax} turns. Next turn: {settings.uiSettings.recentDialogueTurns} turns, adjustable in Settings → Memory.</p>
+			<p class="mb-3 text-xs text-[var(--text-secondary)]">Recorded recent dialogue: ~{stats.history.toLocaleString()} tokens, up to {backendReceipt.budgets.recentDialogueTurnsMax} turns. Next turn: {settings.uiSettings.recentDialogueTurns} turns, adjustable above.</p>
 		{:else if backendReceipt?.budgets.recentDialogueTokensMax !== undefined}
-			<p class="mb-3 text-xs text-[var(--text-secondary)]">Recorded recent dialogue: ~{stats.history.toLocaleString()} / {backendReceipt.budgets.recentDialogueTokensMax.toLocaleString()} tokens. Next turn: {settings.uiSettings.recentDialogueTurns} turns, adjustable in Settings → Memory.</p>
+			<p class="mb-3 text-xs text-[var(--text-secondary)]">Recorded recent dialogue: ~{stats.history.toLocaleString()} / {backendReceipt.budgets.recentDialogueTokensMax.toLocaleString()} tokens. Next turn: {settings.uiSettings.recentDialogueTurns} turns, adjustable above.</p>
 		{/if}
 		<p class="mb-3 text-[11px] text-[var(--text-muted)]">{backendReceipt?.selection ? 'Last recorded narration request · token counts estimated by the server' : 'Older receipt · the final request selection was not recorded'}</p>
 		<!-- Usage bar -->
@@ -181,7 +144,8 @@
 </div>
 
 <style>
-	.context-window { padding: 1.25rem; border: 1px solid var(--border-primary); border-radius: 1rem; background: var(--bg-secondary); }
+	/* A card beside the Memory tab's sections, matching their padding at each width. */
+	.context-window { padding: 24px; border: 1px solid var(--border-primary); border-radius: 12px; background: var(--bg-tertiary); }
 	.context-breakdown { font-variant-numeric: tabular-nums; }
-	@media (max-width: 639px) { .context-window { padding: 1rem; } }
+	@media (max-width: 700px) { .context-window { padding: 18px; } }
 </style>

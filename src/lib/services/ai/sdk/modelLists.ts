@@ -24,8 +24,11 @@ export function anthropicHeaders(apiKey: string): Record<string, string> {
 	return headers;
 }
 
-async function failure(res: Response): Promise<Error> {
-	const body = await res.text().catch(() => '');
+/** The provider's error, with the key it was sent removed before the cut (some providers echo it), so no part of it survives. */
+async function failure(res: Response, apiKey: string): Promise<Error> {
+	const raw = await res.text().catch(() => '');
+	const key = apiKey.trim();
+	const body = key ? raw.split(key).join('***') : raw;
 	return new Error(`HTTP ${res.status}${body ? `: ${body.slice(0, 150)}` : ''}`);
 }
 
@@ -42,7 +45,7 @@ export async function fetchAnthropicModels(baseUrl: string, apiKey: string, fetc
 		const query = new URLSearchParams({ limit: '1000' });
 		if (afterId) query.set('after_id', afterId);
 		const res = await fetchImpl(`${root}/v1/models?${query}`, { headers: anthropicHeaders(apiKey) });
-		if (!res.ok) throw await failure(res);
+		if (!res.ok) throw await failure(res, apiKey);
 		const data = await res.json() as { data?: Array<{ id?: unknown }>; has_more?: boolean; last_id?: string | null };
 		for (const model of Array.isArray(data.data) ? data.data : []) {
 			if (typeof model?.id === 'string' && model.id) ids.push(model.id);
@@ -62,7 +65,7 @@ export async function fetchOpenAICompatibleModels(baseUrl: string, apiKey: strin
 	const headers: Record<string, string> = { 'Content-Type': 'application/json' };
 	if (apiKey) headers['Authorization'] = `Bearer ${apiKey}`;
 	const res = await fetchImpl(`${baseUrl.replace(/\/+$/, '')}/models`, { headers });
-	if (!res.ok) throw await failure(res);
+	if (!res.ok) throw await failure(res, apiKey);
 	const data = await res.json();
 	const list: unknown[] = Array.isArray(data?.data)
 		? data.data

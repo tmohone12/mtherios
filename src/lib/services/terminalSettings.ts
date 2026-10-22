@@ -3,24 +3,7 @@ import { PROVIDERS } from '$lib/services/ai/sdk/providers/config';
 import type { APIProfile, ProviderType, ReasoningEffort } from '$lib/types';
 import { llmServiceSettingSchema } from '$lib/contracts/engine';
 import type { EngineCommandResponse, LlmServiceSettingPatch } from '$lib/contracts/engine';
-
-const DEFAULT_KEY_REFS: Partial<Record<ProviderType, string>> = {
-	openrouter: 'env:OPENROUTER_API_KEY',
-	nanogpt: 'env:NANOGPT_API_KEY',
-	chutes: 'env:CHUTES_API_KEY',
-	openai: 'env:OPENAI_API_KEY',
-	anthropic: 'env:ANTHROPIC_API_KEY',
-	'google-ai-studio': 'env:GEMINI_API_KEY',
-	google: 'env:GOOGLE_GENERATIVE_AI_API_KEY',
-	xai: 'env:XAI_API_KEY',
-	groq: 'env:GROQ_API_KEY',
-	'z-ai': 'env:Z_AI_API_KEY',
-	zhipu: 'env:ZHIPU_API_KEY',
-	deepseek: 'env:DEEPSEEK_API_KEY',
-	mistral: 'env:MISTRAL_API_KEY',
-	kimi: 'env:KIMI_API_KEY',
-	'anthropic-proxy': 'env:BRIDGE_TOKEN',
-};
+import { catalogApiKeyRef } from '$lib/contracts/providerKeyRefs';
 
 function serviceDefaultKey(serviceId: string): 'narrative' | 'classification' {
 	return serviceId === 'classifier' || serviceId === 'characterUpdate' || serviceId === 'worldSimulation' || serviceId === 'smallBrain' || serviceId === 'activeRecall' || serviceId === 'actorDecision' || serviceId === 'continuityReview'
@@ -29,9 +12,7 @@ function serviceDefaultKey(serviceId: string): 'narrative' | 'classification' {
 }
 
 export function defaultTerminalApiKeyRef(providerType: ProviderType): string {
-	const provider = PROVIDERS[providerType];
-	if (provider && !provider.requiresApiKey) return '';
-	return DEFAULT_KEY_REFS[providerType] ?? `env:${String(providerType).toUpperCase().replace(/[^A-Z0-9]+/g, '_')}_API_KEY`;
+	return catalogApiKeyRef(providerType, PROVIDERS[providerType]?.requiresApiKey ?? true);
 }
 
 export function terminalApiKeyRefForProfile(profile: APIProfile | null): string | null {

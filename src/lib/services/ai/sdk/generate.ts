@@ -1,18 +1,16 @@
 /**
  * AI Generation — Mtherios
- * 
- * Browser-side model calls for the remaining client assistants: player
- * suggestions and story setup assistance. Story turns, extraction and
- * summaries run on the server.
- * Uses the active provider profile from settings.
+ *
+ * The browser's two optional helpers, player suggestions and story setup
+ * assistance, ask the server to run them through `ai.helper.generate`. The
+ * server picks the task's model, parameters and key, applies its saved prompt
+ * override and records the call; this module only sends the text and keeps the
+ * Inspector's in-memory log. Story turns, extraction and summaries are server jobs.
  */
 
-import { getSetting } from '$lib/services/database';
 import { uuid } from '$lib/utils/uuid';
-import { PROVIDERS } from './providers/config';
-import { anthropicHeaders } from './modelLists';
-import { anthropicModelRules } from './claudeModelRules';
-import type { APIProfile, ProviderType } from '$lib/types';
+import { HELPER_TASK_IDS, type HelperTaskId } from '$lib/contracts/modelTasks';
+import { helperGenerate } from '$lib/services/modelSettingsClient';
 
 export interface ChatMessage {
 	role: 'user' | 'assistant';
@@ -20,24 +18,21 @@ export interface ChatMessage {
 }
 
 export interface GenerateOptions {
+	/** Default system prompt; the task's saved prompt override on the server replaces it. */
 	system: string;
+	/** Appended after the system prompt on the server, even when an override replaces it. */
+	instructions?: string;
 	prompt: string;
 	/** Optional conversation history — inserted between system and final user prompt */
 	messages?: ChatMessage[];
-	model?: string;
-	temperature?: number;
-	maxTokens?: number;
-	signal?: AbortSignal;
-	/** Optional API profile ID — routes this request to a specific provider/key */
-	profileId?: string;
 	/**
-	 * If set to `'json_object'`, requests a strict-JSON response from
-	 * OpenAI-compatible providers (sent as `response_format: { type: 'json_object' }`).
-	 * Anthropic ignores this — it uses tools for structured output instead.
-	 * Required by deepseek-reasoner to reliably emit JSON; recommended for any
-	 * service whose response is parsed as JSON.
+	 * If set to `'json_object'`, the server requests a strict-JSON response from
+	 * OpenAI-compatible providers. Required by deepseek-reasoner to reliably emit
+	 * JSON; recommended for any service whose response is parsed as JSON.
 	 */
 	responseFormat?: 'json_object';
+	/** The helper task the server runs; it picks the model and checks that the task is on. */
+	_service: HelperTaskId;
 }
 
 // ── API Log ──
@@ -51,8 +46,9 @@ export interface APILogEntry {
 	/** Conversation history messages (if used) */
 	conversationHistory?: ChatMessage[];
 	response: string;
-	temperature: number;
-	maxTokens: number;
+	/** What the server sent; null when the request failed or (temperature) the model takes none. */
+	temperature: number | null;
+	maxTokens: number | null;
 	durationMs: number;
 	error?: string;
 	tokenEstimate?: number;
@@ -72,14 +68,6 @@ function addLogEntry(entry: APILogEntry) {
 }
 
 /**
- * Check if a profile targets the Anthropic Messages API shape (native or
- * the cc-bridge proxy). Both speak `/v1/messages` and accept `x-api-key`.
- */
-function isAnthropicProvider(profile: APIProfile): boolean {
-	return profile.providerType === 'anthropic' || profile.providerType === 'anthropic-proxy';
-}
-
-/**
  * Strip `<think>...</think>` blocks (and stray opening tags) that some
  * OpenRouter / aggregator routes leak into `message.content` for reasoning
  * models. The native DeepSeek API keeps reasoning in `reasoning_content`
@@ -92,199 +80,57 @@ export function stripThinkTags(text: string): string {
 		.trim();
 }
 
-/**
- * Build auth headers for OpenAI-compatible APIs.
- */
-function buildAuthHeaders(profile: APIProfile): Record<string, string> {
-	const headers: Record<string, string> = {
-		'Content-Type': 'application/json',
-	};
-	if (profile.apiKey) {
-		headers['Authorization'] = `Bearer ${profile.apiKey}`;
-	}
-	return headers;
+function isHelperTask(value: unknown): value is HelperTaskId {
+	return (HELPER_TASK_IDS as readonly unknown[]).includes(value);
 }
 
 /**
- * Build auth headers for Anthropic Messages API.
- * OAuth tokens use Authorization: Bearer; API keys use x-api-key.
- */
-function buildAnthropicHeaders(profile: APIProfile): Record<string, string> {
-	return anthropicHeaders(profile.apiKey);
-}
-
-/**
- * Convert OpenAI-style messages to Anthropic Messages API format.
- * Extracts system prompt, ensures alternating user/assistant.
- */
-function toAnthropicBody(
-	systemPrompt: string,
-	messages: Array<{ role: string; content: string }>,
-	model: string,
-	temperature: number,
-	maxTokens: number,
-): Record<string, any> {
-	// Filter out system messages — Anthropic uses a separate system field
-	const nonSystemMessages = messages.filter(m => m.role !== 'system');
-
-	// Ensure first message is user (Anthropic requires it)
-	if (nonSystemMessages.length > 0 && nonSystemMessages[0].role !== 'user') {
-		nonSystemMessages.unshift({ role: 'user', content: '(continue)' });
-	}
-
-	// Merge consecutive same-role messages (Anthropic doesn't allow them)
-	const merged: Array<{ role: string; content: string }> = [];
-	for (const msg of nonSystemMessages) {
-		const last = merged[merged.length - 1];
-		if (last && last.role === msg.role) {
-			last.content += '\n\n' + msg.content;
-		} else {
-			merged.push({ ...msg });
-		}
-	}
-
-	return {
-		model,
-		system: systemPrompt,
-		messages: merged,
-		max_tokens: maxTokens,
-		// Claude 4.7 and later reject sampling parameters.
-		...(anthropicModelRules(model).sampling ? { temperature } : {}),
-		stream: false,
-	};
-}
-
-async function getActiveProfile(overrideProfileId?: string): Promise<{ profile: APIProfile; baseUrl: string }> {
-	const profilesJson = await getSetting('apiProfiles');
-	const activeProfileId = await getSetting('activeProfileId');
-
-	if (!profilesJson) throw new Error('No API profiles configured. Please set up a provider in Settings.');
-
-	const profiles: APIProfile[] = JSON.parse(profilesJson);
-
-	// If a specific profile is requested, use it; otherwise fall back to active profile
-	let profile: APIProfile | undefined;
-	if (overrideProfileId) {
-		profile = profiles.find(p => p.id === overrideProfileId);
-	}
-	if (!profile) {
-		profile = activeProfileId
-			? profiles.find(p => p.id === activeProfileId) ?? profiles[0]
-			: profiles[0];
-	}
-
-	if (!profile) throw new Error('No API profile found.');
-
-	const providerConfig = PROVIDERS[profile.providerType as ProviderType];
-	const baseUrl = profile.baseUrl || providerConfig?.baseUrl || 'https://api.openai.com/v1';
-
-	return { profile, baseUrl };
-}
-
-/**
- * Get the active model for narrative generation.
- */
-export async function getActiveModel(profileId?: string): Promise<string> {
-	if (!profileId) {
-		const modelOverride = await getSetting('narrativeModel');
-		if (modelOverride) return modelOverride;
-	}
-
-	const { profile } = await getActiveProfile(profileId);
-	const providerConfig = PROVIDERS[profile.providerType as ProviderType];
-	
-	// Use provider's narrative service default, or first fallback model
-	return providerConfig?.services?.narrative?.model
-		?? providerConfig?.fallbackModels?.[0]
-		?? 'gpt-4o-mini';
-}
-
-/**
- * Generate a complete (non-streaming) response.
- * If options.model is set, uses that model. Otherwise falls back to getActiveModel().
+ * Generate a complete (non-streaming) response on the server. Only the helper
+ * tasks may run here; the model, system prompt, temperature and output limit are
+ * the server's, and the Inspector log records what it reports it sent. A failed
+ * request reports nothing, so its log entry shows the browser's prompt and null
+ * parameters.
  */
 export async function generateNarrative(options: GenerateOptions): Promise<string> {
-	const { profile, baseUrl } = await getActiveProfile(options.profileId);
-	const model = options.model || await getActiveModel(options.profileId);
-	const temperature = options.temperature ?? 1.0;
-	const maxTokens = options.maxTokens ?? 4096;
+	const service: string = options._service;
+	if (!isHelperTask(service)) throw new Error(`"${service}" cannot run from the browser; only ${HELPER_TASK_IDS.join(' and ')} can.`);
 	const startTime = Date.now();
-	const useAnthropic = isAnthropicProvider(profile);
-
-	// Build messages array
-	const messages: Array<{ role: string; content: string }> = [];
-	if (!useAnthropic) {
-		messages.push({ role: 'system', content: options.system });
-	}
-	if (options.messages?.length) {
-		for (const msg of options.messages) {
-			messages.push({ role: msg.role, content: msg.content });
-		}
-	}
-	messages.push({ role: 'user', content: options.prompt });
-
-	const endpoint = useAnthropic
-		? `${baseUrl || '/api/anthropic'}/v1/messages`
-		: `${baseUrl}/chat/completions`;
-	const headers = useAnthropic ? buildAnthropicHeaders(profile) : buildAuthHeaders(profile);
-	let body: Record<string, any>;
-	if (useAnthropic) {
-		body = toAnthropicBody(options.system, messages, model, temperature, maxTokens);
-	} else {
-		body = { model, messages, temperature, max_tokens: maxTokens };
-		// JSON output mode — required to get reliable JSON out of deepseek-reasoner
-		// (which otherwise drifts into prose mid-thinking and emits empty content).
-		// Per DeepSeek docs the prompt must also contain the word "json"; callers
-		// using this flag (BaseAIService.generateStructured) already do.
-		if (options.responseFormat === 'json_object') {
-			body.response_format = { type: 'json_object' };
-		}
-	}
-
 	let responseText = '';
 	let error: string | undefined;
+	let result: Awaited<ReturnType<typeof helperGenerate>> | null = null;
 
 	try {
-		const response = await fetch(endpoint, {
-			method: 'POST',
-			headers,
-			body: JSON.stringify(body),
-			signal: options.signal,
+		result = await helperGenerate({
+			taskId: service,
+			system: options.system,
+			instructions: options.instructions ?? '',
+			prompt: options.prompt,
+			messages: options.messages ?? [],
+			...(options.responseFormat ? { responseFormat: options.responseFormat } : {}),
 		});
-
-		if (!response.ok) {
-			const errorText = await response.text().catch(() => 'Unknown error');
-			error = `HTTP ${response.status}: ${errorText}`;
-			throw new Error(`AI request failed (${response.status}): ${errorText}`);
-		}
-
-		const data = await response.json();
-		if (useAnthropic) {
-			// Anthropic: content is an array of blocks
-			responseText = data.content?.map((b: any) => b.text ?? '').join('') ?? '';
-		} else {
-			responseText = data.choices?.[0]?.message?.content ?? '';
-		}
+		responseText = result.text;
 		return responseText;
 	} catch (err) {
-		error = error || (err instanceof Error ? err.message : String(err));
+		error = err instanceof Error ? err.message : String(err);
 		throw err;
 	} finally {
 		const historyLength = options.messages?.reduce((sum, m) => sum + m.content.length, 0) ?? 0;
+		const instructions = options.instructions ? `\n\n${options.instructions}` : '';
 		addLogEntry({
 			id: uuid(),
 			timestamp: Date.now(),
-			service: (options as any)._service || 'narrative',
-			model,
-			system: options.system,
+			service,
+			model: result?.model ?? '(no reply)',
+			// A saved prompt override on the server replaces the browser's default.
+			system: result?.system ?? options.system + instructions,
 			prompt: options.prompt,
 			conversationHistory: options.messages,
 			response: responseText,
-			temperature,
-			maxTokens,
-			durationMs: Date.now() - startTime,
+			temperature: result?.temperature ?? null,
+			maxTokens: result?.maxTokens ?? null,
+			durationMs: result?.durationMs ?? Date.now() - startTime,
 			error,
-			tokenEstimate: Math.ceil((options.system.length + historyLength + options.prompt.length + responseText.length) / 4),
+			tokenEstimate: Math.ceil(((result?.system ?? options.system + instructions).length + historyLength + options.prompt.length + responseText.length) / 4),
 		});
 	}
 }

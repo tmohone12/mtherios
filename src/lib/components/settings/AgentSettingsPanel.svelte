@@ -126,7 +126,7 @@
 		{/each}
 		<div class="actions"><button class="primary" onclick={save} disabled={busy}>Save tool preferences</button><button onclick={loadScope} disabled={busy}>Reload saved preferences</button></div>
 		<p class="save-status" role="status">{busy ? 'Updating preferences…' : message}</p>
-		<div class="model-note"><strong>Models are configured separately</strong><p>Assistant: {view.profiles.find(profile => profile.service_id === 'assistant' && profile.enabled)?.model ?? 'Configuration required'}<br />Batch helpers: {view.profiles.find(profile => profile.service_id === 'batchAuthoring' && profile.enabled)?.model ?? 'Configuration required'}</p><small>Choose these models in AI Services. Tool availability also follows those service profiles.</small></div>
+		<div class="model-note"><strong>Models are configured separately</strong><p>Assistant: {view.profiles.find(profile => profile.service_id === 'assistant' && profile.enabled)?.model ?? 'Configuration required'}<br />Batch helpers: {view.profiles.find(profile => profile.service_id === 'batchAuthoring' && profile.enabled)?.model ?? 'Configuration required'}</p><small>Choose these models in Settings → Models (Authoring).</small></div>
 		<details class="image-style"><summary>Project image style</summary>
 			<label>Project image style instructions <small>Revision {view.imageStyle.revision}. Applies to automatic covers and image tools in this project. Chat image switches and automatic covers remain independent.</small>
 				<textarea aria-label="Project image style instructions" bind:value={stylePrompt} maxlength="800" rows="4" disabled={busy}></textarea>

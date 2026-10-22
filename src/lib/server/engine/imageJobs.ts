@@ -10,6 +10,7 @@ import { recordManualStoryImageCard, recordStoryImageCard } from './storyImageCa
 import { patchWorldRecord } from './worldRecords';
 import { generateSceneImagePrompt, sceneImageContextSchema } from './sceneImagePrompt';
 import { stableJobId } from '$lib/server/jobs/outbox';
+import { isImageProviderType } from '$lib/contracts/modelTasks';
 
 type Db = ReturnType<typeof getDb>;
 type Tx = Parameters<Parameters<Db['transaction']>[0]>[0];
@@ -111,7 +112,7 @@ export async function processImageJob(job: { id: string; projectId: string; stor
     await assertImageOriginActive(getDb(), { ...scope, origin: payload.origin });
     const resolved = await resolveServiceGeneration('imageGeneration');
     if (resolved.missingReason || !resolved.profile || !resolved.setting?.model) throw new MutationError('IMAGE_UNAVAILABLE', resolved.missingReason ?? 'Configure an image generation model first.');
-    if (!['openai', 'nanogpt', 'openrouter'].includes(resolved.profile.providerType)) throw new MutationError('IMAGE_UNAVAILABLE', 'The configured image service provider is unsupported.');
+    if (!isImageProviderType(resolved.profile.providerType)) throw new MutationError('IMAGE_UNAVAILABLE', 'The configured image service provider is unsupported.');
     if (payload.model && resolved.setting.model !== payload.model) throw new MutationError('IMAGE_UNAVAILABLE', 'The image model changed after this request. Create a new request with the current profile.');
     if (payload.sceneContext && !payload.scenePromptPrepared) {
       const prepared = await generateSceneImagePrompt(payload.sceneContext, payload.sceneStyle ?? '');
