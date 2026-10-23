@@ -68,6 +68,8 @@ import {
 	type EngineWorldChronicleAdvanceArgs,
 	type LlmServiceSetting,
 	type LlmServiceSettingPatch,
+	modelServiceTiersArgsSchema,
+	type ModelServiceTiersCommandResult,
 	type RecordPatchRequest,
 	worldRecordsQuerySchema,
 } from '$lib/contracts/engine';
@@ -192,6 +194,7 @@ import { listApiCallLogs, recordApiCallLog } from './apiCallLogs';
 import { listLlmServiceSettings } from './llmSettings';
 import { describeModelSettings, saveLegacyServicePatches, saveModelSettings } from './modelSettings';
 import { probeModelConnection } from './modelProbe';
+import { lookupModelServiceTiers } from './modelServiceTiers';
 import { runHelperGeneration } from './helperGeneration';
 import {
 	helperGenerateArgsSchema,
@@ -281,6 +284,7 @@ export interface EngineCommandHandlers {
 	listLlmSettings?: () => Promise<LlmServiceSetting[]>;
 	saveLlmSettings?: (input: LlmSettingsSaveInput) => Promise<LlmServiceSetting[]>;
 	probeModelConnection?: (args: ModelConnectionProbeArgs) => Promise<ModelConnectionProbeResult>;
+	lookupModelServiceTiers?: (model: string) => Promise<ModelServiceTiersCommandResult>;
 	runHelperGeneration?: (args: HelperGenerateArgs) => Promise<AiHelperGenerateCommandResult>;
 	buildPromptPacketDebug?: (input: PromptPacketDebugInput) => Promise<JsonRecord>;
 	getWorldDatabaseSchema?: () => Promise<JsonRecord> | JsonRecord;
@@ -444,6 +448,7 @@ export async function executeEngineCommand(
 	// Secrets are written after the settings transaction commits, so a rejected patch stores no key.
 	const saveLlmSettings = handlers.saveLlmSettings ?? ((input: LlmSettingsSaveInput) => saveLegacyServicePatches(input.settings, input.secrets));
 	const probeConnection = handlers.probeModelConnection ?? probeModelConnection;
+	const lookupServiceTiers = handlers.lookupModelServiceTiers ?? lookupModelServiceTiers;
 	const generateHelper = handlers.runHelperGeneration ?? runHelperGeneration;
 	const loadPromptPacketDebug = handlers.buildPromptPacketDebug ?? buildPromptPacketDebug;
 	const loadWorldDatabaseSchema = handlers.getWorldDatabaseSchema ?? (() => TERMINAL_WORLD_DATABASE_SCHEMA);
@@ -909,6 +914,20 @@ export async function executeEngineCommand(
 					status: 'succeeded',
 					result: { probe },
 					projectionChanges: { modelSettings: { probedProvider: args.providerType, ok: probe.ok } },
+					updatedAt: nowIso(),
+				} satisfies EngineCommandResponse;
+				publishSucceededEvent(response);
+				return response;
+			}
+			case 'settings.models.serviceTiers': {
+				// Read-only public price lookup: no settings change, so no state.changed. A failed lookup is an empty list.
+				const args = modelServiceTiersArgsSchema.parse(request.args ?? {});
+				const result = await lookupServiceTiers(args.model);
+				const response = {
+					...base,
+					status: 'succeeded',
+					result,
+					projectionChanges: { modelSettings: { serviceTiersModel: args.model, tierCount: result.tiers.length, serviceTiersStatus: result.status } },
 					updatedAt: nowIso(),
 				} satisfies EngineCommandResponse;
 				publishSucceededEvent(response);

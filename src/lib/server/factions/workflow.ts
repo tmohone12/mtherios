@@ -1,4 +1,5 @@
 import {reliefAdapter,projectInventory,settleProjectInventory,grainPool} from './reliefAdapter';
+import { serviceTierOption } from '$lib/contracts/modelTasks';
 import { and, desc, eq, inArray, sql } from 'drizzle-orm';
 import { z } from 'zod';
 import {countTokens} from '$lib/utils/tokens';
@@ -43,7 +44,7 @@ async function backgroundJson(storyId: string, role: string, system: string, inp
  try {
   generated = await generateServerTextWithMetrics({ profile, model: resolved.generation.model,
    system, prompt: JSON.stringify(input), temperature: 0.45, maxTokens: 1600, timeoutMs: 30_000,
-   maxRetries: 0, reasoningEffort: resolved.generation.reasoningEffort ?? 'off', responseFormat: 'json_object', signal,
+   maxRetries: 0, reasoningEffort: resolved.generation.reasoningEffort ?? 'off', ...serviceTierOption(resolved.generation), responseFormat: 'json_object', signal,
    onAttempt: attempt => recordGenerationApiCalls({ storyId, serviceId: 'strategicWorldBrain', operation: role,
     profile, result: generationAttemptResult(attempt), status: attempt.status, error: attempt.error ?? undefined,
     metadata: { role, fixture: false, parseOutcome: 'not_started' } }),

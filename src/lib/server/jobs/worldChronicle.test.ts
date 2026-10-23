@@ -270,6 +270,18 @@ describe('world chronicle generation', () => {
 		expect(mocks.generate).toHaveBeenCalledTimes(2);
 	});
 
+	it('keeps a standard backup of the same model behind a flex World planning model', async () => {
+		const profile = { id: 'profile_world', providerType: 'openrouter', baseUrl: 'https://openrouter.ai/api/v1', apiKey: 'test' };
+		const generation = { model: 'google/gemini-3.8-flash', reasoningEffort: 'low', temperature: null };
+		mocks.resolve.mockResolvedValueOnce({ profile, generation: { ...generation, serviceTier: 'flex' }, provenance: { limits: { maxRequests: 4 } }, missingReason: null,
+			fallbacks: [{ profileId: 'profile_world_standard', profile: { ...profile, id: 'profile_world_standard' }, generation }] });
+		mocks.generate.mockRejectedValueOnce(new Error('Server LLM request failed (500): flex endpoint error'))
+			.mockResolvedValueOnce({ model: 'google/gemini-3.8-flash', text: JSON.stringify({ happenings: [happening()] }), finishReason: 'stop' });
+		const batch = await generateWorldChronicle(input('TIER PROMPT'));
+		expect(batch.happenings).toHaveLength(1);
+		expect(mocks.generate.mock.calls.map(([call]) => call.serviceTier ?? 'standard')).toEqual(['flex', 'standard']);
+	});
+
 	it('fails on missing model configuration before any request', async () => {
 		mocks.resolve.mockResolvedValueOnce({ profile: null, generation: { model: '' }, missingReason: 'World planning has no model profile.', fallbacks: [] });
 		const error = await generateWorldChronicle(input()).catch((cause: Error) => cause);

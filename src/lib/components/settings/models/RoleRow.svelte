@@ -3,7 +3,7 @@
 	import { MODEL_ROLES, type ModelRoleId } from '$lib/contracts/modelTasks';
 	import { supportsDecisionModel } from '$lib/contracts/decisionModels';
 	import { providerName } from '$lib/services/ai/sdk/providers/connections';
-	import { rolePrimaryTask, type ModelConnectionSummary, type ModelSettingsIntent } from '$lib/services/modelRolePlanner';
+	import { effectiveTaskParameters, rolePrimaryTask, supportsServiceTier, type ModelConnectionSummary, type ModelSettingsIntent } from '$lib/services/modelRolePlanner';
 	import { recentCallsLine, type ModelSettingsView, type RecentCalls } from '$lib/services/modelSettingsClient';
 	import ModelPicker, { type CommitResult, type IntentRunner } from './ModelPicker.svelte';
 	import RoleDrawer from './RoleDrawer.svelte';
@@ -62,6 +62,12 @@
 	const switchHint = $derived(role === 'decisions' ? 'Choose a decision model first' : 'Pick a model first');
 	const recentLine = $derived(calls === undefined ? null : recentCallsLine(calls, provenance?.model ?? null));
 	const pickerMode = $derived(role === 'decisions' ? 'decisions' : role === 'image' ? 'image' : 'role');
+	/** The non-standard OpenRouter tier this job's own task runs at, if any. */
+	const tier = $derived.by(() => {
+		if (!primary || role === 'decisions' || role === 'image' || !supportsServiceTier(provenance?.providerType ?? '')) return null;
+		const value = effectiveTaskParameters(view, primary.definition.id).serviceTier;
+		return value === 'flex' ? 'Flex' : value === 'priority' ? 'Priority' : null;
+	});
 	/** The button's visible text, which its accessible name must contain. */
 	const pickerText = $derived(provenance?.model
 		? `${providerName(provenance.providerType ?? '')} · ${provenance.model}${provenance.source === 'environment' ? ' (server default)' : ''}`
@@ -98,6 +104,7 @@
 		<span class="model-row-title">
 			<span class="model-row-label" id="model-role-{role}-label">{label}</span>
 			<span class="model-row-state">{status.word}</span>
+			{#if tier}<span class="ui-pill ui-pill--info tier-pill" title="{tier} service tier on OpenRouter">{tier}</span>{/if}
 		</span>
 	</div>
 	<span class="model-row-desc">{DESCRIPTIONS[role]}</span>
@@ -151,5 +158,6 @@
 
 <style>
 	.switch-word { min-width: 1.6rem; }
+	.tier-pill { align-self: flex-start; margin-top: 2px; }
 	.model-row-note.is-error { color: var(--danger); }
 </style>

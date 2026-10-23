@@ -3481,6 +3481,31 @@ describe('model connection probe and helper commands', () => {
 		expect(JSON.stringify(events)).not.toContain('sk-typed-probe-key');
 	});
 
+	it('routes settings.models.serviceTiers through the injected lookup as a read-only command', async () => {
+		const { events, unsubscribe } = captureEvents();
+		const tiers = [{ tier: 'default' as const, inputPerMillion: 2, outputPerMillion: 10, endpoints: ['google-ai-studio'] },
+			{ tier: 'flex' as const, inputPerMillion: 1, outputPerMillion: 5, endpoints: ['google-ai-studio/flex'] }];
+		const lookupModelServiceTiers = vi.fn(async () => ({ tiers, status: 'listed' as const }));
+		const response = await executeEngineCommand({ command: 'settings.models.serviceTiers', storyId: '__app__', clientCommandId: 'cmd_tiers',
+			args: { model: 'google/gemini-4-argon' } }, { lookupModelServiceTiers });
+		unsubscribe();
+		expect(response.status).toBe('succeeded');
+		expect(response.result).toEqual({ tiers, status: 'listed' });
+		expect(response.projectionChanges).toEqual({ modelSettings: { serviceTiersModel: 'google/gemini-4-argon', tierCount: 2, serviceTiersStatus: 'listed' } });
+		expect(lookupModelServiceTiers).toHaveBeenCalledExactlyOnceWith('google/gemini-4-argon');
+		// Read-only: no state.changed for a price lookup.
+		expect(events.map(event => event.type)).toEqual(['command.received', 'command.running', 'command.succeeded']);
+	});
+
+	it('rejects a service tier lookup for anything but an OpenRouter model id', async () => {
+		const lookupModelServiceTiers = vi.fn();
+		for (const args of [{}, { model: '../../models' }, { model: 'google/gemini-4-argon', url: 'https://example.test' }]) {
+			const response = await executeEngineCommand({ command: 'settings.models.serviceTiers', storyId: '__app__', args }, { lookupModelServiceTiers });
+			expect(response.status).toBe('failed');
+		}
+		expect(lookupModelServiceTiers).not.toHaveBeenCalled();
+	});
+
 	it('rejects unknown probe arguments before probing and never echoes the key', async () => {
 		const { events, unsubscribe } = captureEvents();
 		const probeModelConnection = vi.fn();

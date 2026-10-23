@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { serviceTierOption } from '$lib/contracts/modelTasks';
 import { chapterCampaignFactActionSchema, type CampaignStateFact, type ChapterCampaignFactAction } from '$lib/contracts/campaignState';
 import { resolveServiceGeneration } from '$lib/server/engine/llmSettings';
 import { generationAttemptResult, recordGenerationApiCalls } from '$lib/server/engine/generationAccounting';
@@ -52,7 +53,9 @@ async function summaryServices(kind: 'chapter' | 'arc'): Promise<SummaryService[
 	const attempted = new Set<string>();
 	const services: SummaryService[] = [];
 	for (const candidate of candidates) {
-		const key = JSON.stringify([candidate.profile.providerType, candidate.profile.baseUrl, candidate.generation.model, candidate.generation.reasoningEffort, candidate.generation.temperature]);
+		// The tier is part of what runs: a standard backup of a flex model is a different request.
+		const key = JSON.stringify([candidate.profile.providerType, candidate.profile.baseUrl, candidate.generation.model, candidate.generation.reasoningEffort, candidate.generation.temperature,
+			candidate.generation.serviceTier ?? null]);
 		if (attempted.has(key)) continue;
 		attempted.add(key);
 		services.push({ serviceId, resolved: { ...resolved, profile: { ...candidate.profile }, generation: { ...candidate.generation } } });
@@ -220,7 +223,7 @@ async function checkpointedJsonRequest<T>(request: { storyId: string; sourceIds:
 		try {
 			result = await generateServerTextWithMetrics({ profile: resolved.profile!, model: resolved.generation.model,
 				temperature: resolved.generation.temperature ?? 0.3, maxTokens: options.maxTokens,
-				reasoningEffort: resolved.generation.reasoningEffort ?? 'off', timeoutMs: 240000, maxRetries: 0,
+				reasoningEffort: resolved.generation.reasoningEffort ?? 'off', ...serviceTierOption(resolved.generation), timeoutMs: 240000, maxRetries: 0,
 				system: options.system, prompt: options.prompt, responseFormat: 'json_object',
 				onAttempt: attempt => recordGenerationApiCalls({ storyId, serviceId, operation, profile: resolved.profile!,
 					result: generationAttemptResult(attempt), status: attempt.status, error: attempt.error ?? undefined,

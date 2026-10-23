@@ -128,6 +128,25 @@ export function isImageProviderType(providerType: string): providerType is Image
 	return (IMAGE_PROVIDER_TYPES as readonly string[]).includes(providerType);
 }
 
+/**
+ * OpenRouter request service tiers a job may opt into. Absent (or null) runs at the standard
+ * tier, as every request did before tiers existed; the transport sends a tier to OpenRouter only.
+ */
+export const MODEL_SERVICE_TIERS = ['flex', 'priority'] as const;
+export type ModelServiceTier = typeof MODEL_SERVICE_TIERS[number];
+
+export function isModelServiceTier(value: unknown): value is ModelServiceTier {
+	return (MODEL_SERVICE_TIERS as readonly unknown[]).includes(value);
+}
+
+/**
+ * The tier option of a resolved task generation, for callers that pick generation fields one by
+ * one. Empty at standard, so a request without a tier is built exactly as before.
+ */
+export function serviceTierOption(generation: { serviceTier?: ModelServiceTier | null }): { serviceTier?: ModelServiceTier } {
+	return generation.serviceTier ? { serviceTier: generation.serviceTier } : {};
+}
+
 // ── Persisted documents ──
 
 const generationSchema = z.object({
@@ -137,6 +156,7 @@ const generationSchema = z.object({
 	frequencyPenalty: z.number().min(-2).max(2).nullable().optional(),
 	presencePenalty: z.number().min(-2).max(2).nullable().optional(),
 	reasoningEffort: z.string().min(1).nullable().optional(),
+	serviceTier: z.enum(MODEL_SERVICE_TIERS).nullable().optional(),
 	contextBudget: z.number().int().positive().nullable().optional(),
 }).strict();
 export type ModelGenerationParameters = z.infer<typeof generationSchema>;

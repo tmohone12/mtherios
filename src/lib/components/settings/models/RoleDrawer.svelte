@@ -1,7 +1,7 @@
 <script lang="ts">
 	import { onDestroy } from 'svelte';
 	import { Check, ChevronDown, ChevronRight, ExternalLink, Loader2, X } from 'lucide-svelte';
-	import { MODEL_ROLES, type ModelRoleId } from '$lib/contracts/modelTasks';
+	import { MODEL_ROLES, isModelServiceTier, type ModelRoleId, type ModelServiceTier } from '$lib/contracts/modelTasks';
 	import { settings } from '$lib/stores/settings.svelte';
 	import { anthropicModelRules } from '$lib/services/ai/sdk/claudeModelRules';
 	import { getModelContextWindowInfo } from '$lib/services/ai/context/modelWindows';
@@ -15,14 +15,17 @@
 		labelFor,
 		otherUsers,
 		rolePrimaryTask,
+		serviceTierChoices,
+		supportsServiceTier,
 		type AgentBudgetDraft,
 		type AgentBudgetKey,
 		type ApplyTo,
 		type BatchBudgetDraft,
 		type GenerationKey,
 		type ModelSettingsIntent,
+		type ServiceTierChoiceId,
 	} from '$lib/services/modelRolePlanner';
-	import type { ModelSettingsView } from '$lib/services/modelSettingsClient';
+	import { lookupServiceTiers, type ModelServiceTiersCommandResult, type ModelSettingsView } from '$lib/services/modelSettingsClient';
 	import { panelKeys, type IntentRunner } from './ModelPicker.svelte';
 
 	interface Props {
@@ -44,7 +47,7 @@
 	const BASE_REASONING = ['off', 'low', 'medium', 'high'];
 	const FIELD_LABELS: Record<GenerationKey | 'contextWindowTokens', string> = {
 		temperature: 'Temperature', maxTokens: 'Max output tokens', topP: 'Top P', frequencyPenalty: 'Frequency penalty',
-		presencePenalty: 'Presence penalty', reasoningEffort: 'Reasoning', contextWindowTokens: 'Context window',
+		presencePenalty: 'Presence penalty', reasoningEffort: 'Reasoning', serviceTier: 'Service tier', contextWindowTokens: 'Context window',
 	};
 	/** The engine's limits when a run sets none (agentRuntime DEFAULT_AGENT_RUNTIME_LIMITS; that module is server-only). */
 	const AGENT_DEFAULT_PLACEHOLDERS: Record<AgentBudgetKey, string> = { maxRequests: '8', maxToolCalls: '16', maxTokens: '120,000', timeoutMs: '120', maxCostUsd: 'none' };
@@ -101,6 +104,9 @@
 	const decisionMetadata = $derived(asRecord(primaryOverride?.metadata));
 	const floorMode = $derived(decisionMetadata.floorMode === 'off' || decisionMetadata.floorMode === 'shadow' ? decisionMetadata.floorMode : 'on');
 	const typesafe = $derived(providerType === 'openrouter' && /typesafe\/jev-/.test(model));
+	/** Decisions go through OpenRouter's Decisions API and images through its image path; neither takes a tier. */
+	const tierSupported = $derived(Boolean(profile) && supportsServiceTier(providerType) && role !== 'image' && role !== 'decisions');
+	const savedTier = $derived<ModelServiceTier | null>(isModelServiceTier(generation.serviceTier) ? generation.serviceTier : null);
 
 	let applyTo = $state<ApplyTo>('owner');
 	/** The latest pending save's scope, for its spinner. Controls stay enabled: saves queue in the Models tab. */
@@ -122,6 +128,10 @@
 	let batchError = $state('');
 	let confirmClear = $state(false);
 	let savedTimer: ReturnType<typeof setTimeout> | undefined;
+	/** The model's tiers and prices; null while loading. With no tiers, its status says whether the model is unlisted or the lookup failed. */
+	let tierLookupResult = $state<ModelServiceTiersCommandResult | null>(null);
+	let tierLookup = 0;
+	const tiers = $derived(serviceTierChoices(tierLookupResult?.tiers ?? null, savedTier));
 
 	function compactTokens(value: number): string {
 		if (value >= 1_000_000) return `${Number((value / 1_000_000).toFixed(1))}M`;
@@ -134,6 +144,7 @@
 	}
 
 	function display(key: string, value: unknown): string {
+		if (key === 'serviceTier') return `${String(value).charAt(0).toUpperCase()}${String(value).slice(1)} tier`;
 		if (typeof value === 'number') return key === 'temperature' ? String(value) : value.toLocaleString();
 		return String(value);
 	}
@@ -162,6 +173,16 @@
 		if (!batchDirty) batchDraft = next;
 	});
 	$effect(() => { onDraftDirty?.(agentDirty || batchDirty); });
+	// Tier prices for this job's model, fetched by the server from OpenRouter's public list (cached an hour).
+	$effect(() => {
+		const requested = tierSupported ? model : '';
+		const lookup = ++tierLookup;
+		tierLookupResult = null;
+		if (!requested) return;
+		lookupServiceTiers(requested)
+			.then(result => { if (lookup === tierLookup) tierLookupResult = result; })
+			.catch(() => { if (lookup === tierLookup) tierLookupResult = { tiers: [], status: 'unavailable' }; });
+	});
 	onDestroy(() => {
 		clearTimeout(savedTimer);
 		onDraftDirty?.(false);
@@ -208,7 +229,7 @@
 		}
 		begin(key);
 		fieldErrors = { ...fieldErrors, [key]: '' };
-		const shown = value === null ? 'Auto' : display(key, value);
+		const shown = key === 'serviceTier' ? String(value ?? 'standard') : value === null ? 'Auto' : display(key, value);
 		const result = await onIntent({ kind: 'roleGeneration', role, patch: { [key]: value }, applyTo },
 			`${roleLabel}: ${FIELD_LABELS[key].toLowerCase()} set to ${shown}${applyTo === 'all' && others.length ? ` for ${[roleLabel, ...others].join(', ')}` : ''}.`);
 		end();
@@ -234,8 +255,10 @@
 
 	function divergence(key: GenerationKey): { text: string; follow: boolean } | null {
 		if (!primary || !profile || ownModelId) return null;
-		const runs = effective[key];
-		if (runs === undefined || runs === null || runs === generation[key]) return null;
+		// No tier is a value too: standard. A job's own null tier runs at standard under a Flex or Priority row.
+		const tier = key === 'serviceTier';
+		const runs = tier ? effective[key] ?? 'standard' : effective[key];
+		if (runs === undefined || runs === null || runs === (tier ? generation[key] ?? 'standard' : generation[key])) return null;
 		const own = asRecord(primaryOverride?.parameters);
 		const builtIn = primary.definition.parameterDefaults as Record<string, unknown>;
 		if (key in own) {
@@ -303,6 +326,11 @@
 		if (role === 'decisions') return 'Clear the Decisions model and turn Decisions off?';
 		if (role === 'authoring') return 'Clear the Authoring model and turn the Assistant off?';
 		return 'Clear the image model and turn Image generation off?';
+	}
+
+	function chooseTier(id: ServiceTierChoiceId) {
+		if (id === (savedTier ?? 'standard')) return;
+		void commitGeneration('serviceTier', id === 'standard' ? null : id);
 	}
 
 	function taskValues(task: (typeof roleTasks)[number]): string {
@@ -417,6 +445,27 @@
 					</div>
 					{#if !shownReasoning}<span class="drawer-help">Not set: the provider's default applies.</span>{/if}
 					{@render note('reasoningEffort')}
+				</div>
+			{/if}
+
+			{#if tierSupported}
+				<div class="drawer-field drawer-wide">
+					<span class="drawer-label">Service tier {@render savedMark('serviceTier')}</span>
+					<div class="ui-segmented">
+						{#each tiers.choices as choice (choice.id)}
+							<button type="button" class="tier-option" aria-pressed={choice.selected} disabled={choice.disabled} onclick={() => chooseTier(choice.id)}>
+								<span>{choice.label}</span>
+								{#if choice.price}<span class="tier-price">{choice.price}</span>{/if}
+							</button>
+						{/each}
+					</div>
+					{#if tiers.savedNotOffered}
+						<span class="drawer-warning">This model does not offer {savedTier}, so its requests run at standard.</span>
+					{/if}
+					<span class="drawer-help">Prices are per million input / output tokens. Flex is about half price on models that offer it, but requests can queue; if flex is busy, the request retries at standard. Priority costs more for faster processing.{#if role === 'authoring'} Batch helpers always run at standard.{/if}</span>
+					{#if tierLookupResult?.status === 'unavailable'}<span class="drawer-help">OpenRouter's price list is unavailable right now.</span>
+					{:else if tierLookupResult?.status === 'unlisted'}<span class="drawer-help">OpenRouter lists no tier prices for this exact model id, so the tiers are unpriced; a tier the model does not offer runs at standard.</span>{/if}
+					{@render note('serviceTier')}
 				</div>
 			{/if}
 
@@ -555,13 +604,15 @@
 	.drawer-help, .drawer-line, .drawer-empty { color: var(--text-muted); font-size: var(--fs-12); line-height: 1.6; overflow-wrap: anywhere; }
 	.drawer-line { color: var(--text-secondary); font-size: var(--fs-12); }
 	.drawer-empty { padding: 10px 12px; border: 1px dashed var(--border-primary); border-radius: var(--r-md); font-size: var(--fs-12); }
-	.drawer-impact { color: var(--warning); font-size: var(--fs-12); line-height: 1.6; }
+	.drawer-impact, .drawer-warning { color: var(--warning); font-size: var(--fs-12); line-height: 1.6; }
 	.drawer-note { color: var(--text-secondary); font-size: var(--fs-12); line-height: 1.6; overflow-wrap: anywhere; }
 	.drawer-error { color: var(--danger); font-size: var(--fs-12); line-height: 1.6; overflow-wrap: anywhere; }
 	.drawer-muted { color: var(--text-muted); }
 	.reasoning-row { display: flex; flex-wrap: wrap; align-items: stretch; gap: 8px; }
 	.reasoning-row > .ui-segmented { flex: 1 1 18rem; }
 	.reasoning-more { width: auto; min-width: 7rem; }
+	.tier-option { flex-direction: column; gap: 0; padding-block: 5px; }
+	.tier-price { color: inherit; font-size: var(--fs-12); font-weight: var(--weight-regular); font-variant-numeric: tabular-nums; white-space: nowrap; }
 	.temperature-row { display: grid; grid-template-columns: minmax(0, 1fr) 5.5rem; align-items: center; gap: 10px; }
 	.drawer-range { width: 100%; accent-color: var(--text-accent); }
 	.drawer-switch { align-items: flex-start; text-align: left; line-height: 1.5; }

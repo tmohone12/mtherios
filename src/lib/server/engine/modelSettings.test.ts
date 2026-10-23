@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { modelProfileSchema, modelRoleSettingSchema, modelTaskOverrideSchema, type ModelRoleId } from '$lib/contracts/modelTasks';
+import { mergeModelParameters, modelProfileSchema, modelRoleSettingSchema, modelSettingsSaveSchema, modelTaskOverrideSchema, type ModelRoleId } from '$lib/contracts/modelTasks';
+import { llmServiceSettingPatchSchema } from '$lib/contracts/engine';
 
 vi.mock('$lib/server/db/client', () => ({ getDb: () => { throw new Error('Database access is not expected in resolver unit tests.'); } }));
 vi.mock('$env/dynamic/private', () => ({ env: {} }));
@@ -227,5 +228,93 @@ describe('settings view', () => {
 		expect(view.retiredOverrides).toEqual([expect.objectContaining({ taskId: 'continuityReview', profileId: 'gm', enabled: true, label: 'Continuity audit (retired)' })]);
 		expect(view.tasks.some(task => task.definition.id === 'continuityReview')).toBe(false);
 		expect(view.tasks.find(task => task.definition.id === 'smallBrain')?.override).toMatchObject({ parameters: { temperature: 0.2 } });
+	});
+});
+
+describe('OpenRouter service tiers', () => {
+	const OPENROUTER = { providerType: 'openrouter', baseUrl: 'https://openrouter.ai/api/v1', apiKeyRef: 'env:OPENROUTER_API_KEY' };
+	const tiered = (tier: 'flex' | 'priority' | null) => snapshot({
+		profiles: [profile('gm', 'google/gemini-4-argon', { ...OPENROUTER, generation: { temperature: 0.8, maxTokens: 8192, reasoningEffort: 'low', serviceTier: tier } }),
+			profile('cls', 'cls-model', { generation: { temperature: 0.3, maxTokens: 4096, serviceTier: 'flex' } })],
+	});
+
+	it('parses a tier as a generation setting and refuses anything else', () => {
+		const base = { id: 'p', name: 'p', providerType: 'openrouter', model: 'google/gemini-4-argon' };
+		expect(modelProfileSchema.parse({ ...base, generation: { serviceTier: 'flex' } }).generation.serviceTier).toBe('flex');
+		expect(modelProfileSchema.parse({ ...base, generation: { serviceTier: 'priority' } }).generation.serviceTier).toBe('priority');
+		expect(modelProfileSchema.parse({ ...base, generation: { serviceTier: null } }).generation.serviceTier).toBeNull();
+		expect(modelProfileSchema.parse({ ...base, generation: {} }).generation).not.toHaveProperty('serviceTier');
+		for (const serviceTier of ['default', 'fast', 'ultrafast', 'FLEX']) expect(modelProfileSchema.safeParse({ ...base, generation: { serviceTier } }).success).toBe(false);
+		expect(modelTaskOverrideSchema.parse({ taskId: 'memory', parameters: { serviceTier: 'flex' } }).parameters).toEqual({ serviceTier: 'flex' });
+		expect(modelSettingsSaveSchema.safeParse({ tasks: [{ taskId: 'memory', parameters: { serviceTier: 'slow' } }] }).success).toBe(false);
+		expect(llmServiceSettingPatchSchema.parse({ serviceId: 'memory', serviceTier: 'priority' }).serviceTier).toBe('priority');
+		// A task's null returns it to standard even when its profile runs flex.
+		expect(mergeModelParameters({ serviceTier: 'flex' }, {}, { serviceTier: null }).serviceTier).toBeNull();
+	});
+
+	it('resolves a tier only for OpenRouter profiles, and only when one is set', () => {
+		keys.environment = { OPENROUTER_API_KEY: 'sk-or-test' };
+		const flex = resolveModelTaskFromSnapshot('narrative', tiered('flex'));
+		expect(flex.generation).toEqual({ model: 'google/gemini-4-argon', temperature: 0.8, maxTokens: 8192, reasoningEffort: 'low', serviceTier: 'flex' });
+		expect(flex.setting?.serviceTier).toBe('flex');
+		expect(resolveModelTaskFromSnapshot('smallBrain', tiered('priority')).generation.serviceTier).toBe('priority');
+		const standard = resolveModelTaskFromSnapshot('narrative', tiered(null));
+		expect(standard.generation).not.toHaveProperty('serviceTier');
+		expect(standard.setting).not.toHaveProperty('serviceTier');
+		// A tier saved on another provider's profile never reaches its requests.
+		expect(resolveModelTaskFromSnapshot('classifier', tiered('flex')).generation).not.toHaveProperty('serviceTier');
+	});
+
+	it('lets a task override its role tier, including back to standard', () => {
+		keys.environment = { OPENROUTER_API_KEY: 'sk-or-test' };
+		const settings = snapshot({ profiles: [...tiered('flex').profiles.values()],
+			overrides: [{ taskId: 'smallBrain', parameters: { serviceTier: null } }, { taskId: 'strategicWorldBrain', parameters: { serviceTier: 'priority' } }] });
+		expect(resolveModelTaskFromSnapshot('smallBrain', settings).generation).not.toHaveProperty('serviceTier');
+		expect(resolveModelTaskFromSnapshot('strategicWorldBrain', settings).generation.serviceTier).toBe('priority');
+		expect(resolveModelTaskFromSnapshot('narrative', settings).generation.serviceTier).toBe('flex');
+		expect(resolveModelTaskFromSnapshot('smallBrain', settings).provenance.overriddenParameters).toEqual(['serviceTier']);
+	});
+
+	it('maps a legacy patch tier onto the task override and keeps standard profile identities', () => {
+		const plan = planLegacyServicePatches([{ serviceId: 'smallBrain', serviceTier: 'flex' }], tiered(null));
+		expect(plan.tasks).toEqual([expect.objectContaining({ taskId: 'smallBrain', parameters: { serviceTier: 'flex' } })]);
+		// The same connection with and without a tier are different legacy profiles.
+		const patch = { serviceId: 'dialogue', providerType: 'openrouter', baseUrl: 'https://openrouter.ai/api/v1', apiKeyRef: 'env:OPENROUTER_API_KEY', model: 'z-ai/glm-5.3' };
+		const standardId = planLegacyServicePatches([patch], tiered(null)).profiles[0].id;
+		const flexPlan = planLegacyServicePatches([patch], tiered('flex'));
+		expect(flexPlan.profiles[0].generation.serviceTier).toBe('flex');
+		expect(flexPlan.profiles[0].id).not.toBe(standardId);
+	});
+
+	it('copies a role tier only onto another OpenRouter connection, and never reports one that cannot run', () => {
+		const anthropic = planLegacyServicePatches([{ serviceId: 'narrative', providerType: 'anthropic', model: 'claude-opus-5.5' }], tiered('flex'));
+		expect(anthropic.profiles).toEqual([expect.objectContaining({ providerType: 'anthropic', model: 'claude-opus-5.5' })]);
+		expect(anthropic.profiles[0].generation).not.toHaveProperty('serviceTier');
+		expect(anthropic.roles).toEqual([expect.objectContaining({ role: 'gameMaster', profileId: anthropic.profiles[0].id })]);
+		// The classifier's profile is not on OpenRouter: its saved tier never runs, so the legacy list does not report it.
+		expect(resolveModelTaskFromSnapshot('classifier', tiered('flex')).setting).not.toHaveProperty('serviceTier');
+	});
+
+	it('refuses a tier for a task that does not run on OpenRouter, and drops one when the task moves off it', () => {
+		expect(() => planLegacyServicePatches([{ serviceId: 'memory', serviceTier: 'flex' }], tiered(null))).toThrow(/OpenRouter models only/);
+		expect(planLegacyServicePatches([{ serviceId: 'memory', serviceTier: null }], tiered(null)).tasks).toEqual([expect.objectContaining({ taskId: 'memory', parameters: {} })]);
+		const own = snapshot({ profiles: [...tiered(null).profiles.values()], overrides: [{ taskId: 'smallBrain', parameters: { serviceTier: 'flex', temperature: 0.2 } }] });
+		const moved = planLegacyServicePatches([{ serviceId: 'smallBrain', providerType: 'anthropic', model: 'claude-opus-5.5' }], own);
+		expect(moved.tasks).toEqual([expect.objectContaining({ taskId: 'smallBrain', profileId: moved.profiles[0].id, parameters: { temperature: 0.2 } })]);
+	});
+
+	it('never turns one task\'s own tier into the role profile\'s tier', () => {
+		keys.environment = { OPENROUTER_API_KEY: 'sk-or-test' };
+		const settings = snapshot({ profiles: [...tiered(null).profiles.values()], overrides: [{ taskId: 'narrative', parameters: { serviceTier: 'flex' } }] });
+		const plan = planLegacyServicePatches([{ serviceId: 'narrative', ...OPENROUTER, model: 'z-ai/glm-5.3' }], settings);
+		expect(plan.profiles).toEqual([expect.objectContaining({ model: 'z-ai/glm-5.3' })]);
+		expect(plan.profiles[0].generation).not.toHaveProperty('serviceTier');
+		expect(plan.roles).toEqual([expect.objectContaining({ role: 'gameMaster', profileId: plan.profiles[0].id })]);
+		// The tier stays where it was chosen: on Narration's own override.
+		expect(plan.tasks).toEqual([expect.objectContaining({ taskId: 'narrative', parameters: { serviceTier: 'flex' } })]);
+		const after = snapshot({ profiles: [...settings.profiles.values(), ...plan.profiles.map(row => modelProfileSchema.parse(row))],
+			roles: { gameMaster: plan.profiles[0].id, classifier: 'cls', summaries: 'cls' }, overrides: plan.tasks });
+		expect(resolveModelTaskFromSnapshot('narrative', after).generation.serviceTier).toBe('flex');
+		expect(resolveModelTaskFromSnapshot('smallBrain', after).generation).not.toHaveProperty('serviceTier');
 	});
 });

@@ -1,6 +1,7 @@
 import {
 	MODEL_ROLES,
 	isImageProviderType,
+	isModelServiceTier,
 	mergeModelParameters,
 	modelRoleIds,
 	modelTaskDefinition,
@@ -10,6 +11,7 @@ import {
 	type ModelProfile,
 	type ModelRoleId,
 	type ModelRoleSetting,
+	type ModelServiceTier,
 	type ModelSettingsProfileView,
 	type ModelSettingsSave,
 	type ModelSettingsTaskView,
@@ -49,8 +51,11 @@ export type SecretRef = ModelSettingsSave['secrets'][number];
 /** The body of a settings.models.save without expectedRevision; empty lists are left out. */
 export type ModelSettingsPlan = Partial<Omit<ModelSettingsSave, 'expectedRevision'>>;
 
-export const GENERATION_KEYS = ['temperature', 'maxTokens', 'topP', 'frequencyPenalty', 'presencePenalty', 'reasoningEffort'] as const;
+export const GENERATION_KEYS = ['temperature', 'maxTokens', 'topP', 'frequencyPenalty', 'presencePenalty', 'reasoningEffort', 'serviceTier'] as const;
 export type GenerationKey = typeof GENERATION_KEYS[number];
+/** A saved generation value; null removes it (for a service tier, back to standard). */
+export type GenerationValue<K extends GenerationKey | 'contextBudget'> = K extends 'reasoningEffort' ? string | null
+	: K extends 'serviceTier' ? ModelServiceTier | null : number | null;
 
 /** What makes two configurations the same: everything but id, name, capabilities and metadata. */
 export type ProfileContents = Pick<ProfileRow, 'providerType' | 'baseUrl' | 'apiKeyRef' | 'model' | 'contextWindowTokens' | 'generation'>;
@@ -78,14 +83,14 @@ export type DecisionMode = 'psychology_then_action' | 'action';
 export type FloorMode = 'on' | 'shadow' | 'off';
 
 export type RoleGenerationPatch = {
-	[K in GenerationKey]?: K extends 'reasoningEffort' ? string | null : number | null;
+	[K in GenerationKey]?: GenerationValue<K>;
 } & { contextWindowTokens?: number | null };
 
 export interface TaskOverridePatch {
 	/** Null returns the task to its default. A value equal to the default is stored as null. */
 	enabled?: boolean | null;
 	/** Null removes the key. A value equal to the inherited one is removed (stored as inheritance). */
-	parameters?: { [K in GenerationKey | 'contextBudget']?: K extends 'reasoningEffort' ? string | null : number | null };
+	parameters?: { [K in GenerationKey | 'contextBudget']?: GenerationValue<K> };
 	/** Requests per run; null or the built-in value removes it. */
 	maxRequests?: number | null;
 	/** Merged into the existing metadata; null removes a key. */
@@ -196,6 +201,7 @@ export function generationProblem(key: GenerationKey | 'contextBudget' | 'contex
 		case 'frequencyPenalty':
 		case 'presencePenalty': return isFiniteNumber(value) && value >= -2 && value <= 2 ? null : 'Penalties must be between -2 and 2.';
 		case 'reasoningEffort': return typeof value === 'string' && value.trim() ? null : 'Choose a reasoning level.';
+		case 'serviceTier': return isModelServiceTier(value) ? null : 'Choose Standard, Flex or Priority.';
 		case 'contextBudget': return Number.isInteger(value) && (value as number) > 0 ? null : 'Scene budget must be a positive whole number.';
 		case 'contextWindowTokens': return Number.isInteger(value) && (value as number) >= 1024 && (value as number) <= 10_000_000 ? null : 'Context window must be a whole number from 1,024 to 10,000,000.';
 	}
@@ -263,11 +269,13 @@ export function contentKey(contents: ProfileContents): string {
 /** A name built from what the configuration runs, so it cannot drift from its contents. */
 export function nameFor(contents: Pick<ProfileContents, 'providerType' | 'baseUrl' | 'model' | 'generation'>): string {
 	const reasoning = contents.generation?.reasoningEffort;
+	const tier = contents.generation?.serviceTier;
 	const parts = [
 		contents.model,
 		providerName(contents.providerType),
 		customEndpointLabel(contents.providerType, contents.baseUrl),
 		reasoning && reasoning !== 'off' ? `reasoning ${reasoning}` : null,
+		tier ? `${tier} tier` : null,
 	].filter((part): part is string => Boolean(part));
 	const name = parts.join(' · ');
 	return name.length > NAME_LIMIT ? `${name.slice(0, NAME_LIMIT - 1)}…` : name;
@@ -549,18 +557,37 @@ function storedBaseUrl(draft: Draft, connection: ModelConnection): string | null
 	return connection.baseUrl?.trim() || providerConfig(connection.providerType)?.baseUrl || null;
 }
 
+/** Service tiers are an OpenRouter request field; a configuration on another provider never carries one. */
+export function supportsServiceTier(providerType: string): boolean {
+	return providerType === 'openrouter';
+}
+
+/**
+ * A configuration's generation as a source for another one. A tier comes along only from an
+ * OpenRouter configuration, where it runs; one left on another provider's configuration (by the
+ * legacy settings commands) never runs and is not copied anywhere.
+ */
+function sourceGeneration(profile: Pick<ProfileContents, 'providerType' | 'generation'> | null | undefined): ModelGenerationParameters | undefined {
+	if (!profile) return undefined;
+	if (!profile.generation.serviceTier || supportsServiceTier(profile.providerType)) return profile.generation;
+	const { serviceTier: _tier, ...rest } = profile.generation;
+	return rest;
+}
+
 function contentsFor(draft: Draft, connection: ModelConnection, model: string, generation: ModelGenerationParameters, contextWindowTokens: number | null): ProfileContents {
 	const trimmed = model.trim();
 	if (!trimmed) throw new ModelPlanError('Choose a model.');
 	const problem = connectionProblem(connection.providerType, connection.baseUrl ?? null);
 	if (problem) throw new ModelPlanError(problem);
+	const { serviceTier, ...rest } = generation;
 	return {
 		providerType: connection.providerType,
 		baseUrl: storedBaseUrl(draft, connection),
 		apiKeyRef: connection.apiKeyRef?.trim() || null,
 		model: trimmed,
 		contextWindowTokens,
-		generation,
+		// A tier copied from the previous model follows only onto another OpenRouter model.
+		generation: serviceTier && supportsServiceTier(connection.providerType) ? { ...rest, serviceTier } : rest,
 	};
 }
 
@@ -747,6 +774,63 @@ export function taskModelOptions(view: ModelSettingsView, taskId: string): TaskM
 		const label = labels.get(profile.id) ?? profile.id;
 		return [{ id: profile.id, label: note ? `${label} (${note})` : label, disabled: Boolean(note) && profile.id !== current, note }];
 	});
+}
+
+export type ServiceTierChoiceId = 'standard' | ModelServiceTier;
+
+/** One option of a job's Service tier control. */
+export interface ServiceTierChoice {
+	id: ServiceTierChoiceId;
+	label: string;
+	/** "$1 / $5" per million input / output tokens, "not offered", "…" while loading, or '' when unknown. */
+	price: string;
+	/** False when OpenRouter's list for the model has no endpoint at this tier; null when that is unknown. */
+	offered: boolean | null;
+	selected: boolean;
+	disabled: boolean;
+}
+
+/** One tier of a model as OpenRouter lists it ('default' is standard); the shape of settings.models.serviceTiers. */
+export interface ServiceTierPrice {
+	tier: string;
+	inputPerMillion: number | null;
+	outputPerMillion: number | null;
+}
+
+const SERVICE_TIER_OPTIONS: ReadonlyArray<{ id: ServiceTierChoiceId; label: string; listed: string }> = [
+	{ id: 'standard', label: 'Standard', listed: 'default' },
+	{ id: 'flex', label: 'Flex', listed: 'flex' },
+	{ id: 'priority', label: 'Priority', listed: 'priority' },
+];
+
+/**
+ * A price per million tokens: whole dollars as is, cents from a dollar up, and three significant
+ * figures below a dollar, so $0.075 is not shown as $0.07 and a small price never as $0.00.
+ */
+export function usdPerMillion(value: number): string {
+	if (Number.isInteger(value)) return `$${value}`;
+	const decimals = value >= 1 ? 2 : Math.min(8, Math.max(2, 2 - Math.floor(Math.log10(value))));
+	// At least cents; trailing zeros past them are dropped ($0.0750 → $0.075, $0.300 → $0.30).
+	return `$${value.toFixed(decimals).replace(/(\.\d{2}\d*?)0+$/, '$1')}`;
+}
+
+/**
+ * The Service tier options for a job from its model's OpenRouter tiers: null while the lookup runs,
+ * empty when it failed (every tier stays selectable, unpriced). A tier the model does not offer is
+ * disabled unless it is the saved one, which `savedNotOffered` reports: such requests run at standard.
+ */
+export function serviceTierChoices(offers: ServiceTierPrice[] | null, saved: ModelServiceTier | null | undefined): { choices: ServiceTierChoice[]; savedNotOffered: boolean } {
+	const known = Boolean(offers?.length);
+	const selected: ServiceTierChoiceId = saved ?? 'standard';
+	const choices = SERVICE_TIER_OPTIONS.map(option => {
+		const offer = offers?.find(item => item.tier === option.listed) ?? null;
+		const offered = !known ? null : option.id === 'standard' || Boolean(offer);
+		const price = offered === false ? 'not offered'
+			: offer && offer.inputPerMillion !== null && offer.outputPerMillion !== null ? `${usdPerMillion(offer.inputPerMillion)} / ${usdPerMillion(offer.outputPerMillion)}`
+			: offers === null ? '…' : '';
+		return { id: option.id, label: option.label, price, offered, selected: option.id === selected, disabled: offered === false && option.id !== selected };
+	});
+	return { choices, savedNotOffered: Boolean(saved) && choices.some(choice => choice.id === saved && choice.offered === false) };
 }
 
 export interface ModelReadiness {
@@ -993,7 +1077,7 @@ export function planRoleModel(view: ModelSettingsView, change: { role: ModelRole
 	const sameModel = Boolean(current && current.providerType === connection.providerType && current.model === model);
 	const contextWindowTokens = role === 'decisions' ? decisionModel(connection.providerType, model)?.contextWindowTokens ?? 32000
 		: sameModel ? current?.contextWindowTokens ?? null : null;
-	const contents = contentsFor(draft, connection, model, requiredGeneration(current?.generation, role), contextWindowTokens);
+	const contents = contentsFor(draft, connection, model, requiredGeneration(sourceGeneration(current), role), contextWindowTokens);
 	const resolved = resolveInDraft(draft, { kind: 'role', id: role }, contents, 'owner');
 	pointRole(draft, role, resolved.id);
 	releasePrimaryOverride(draft, role);
@@ -1016,12 +1100,13 @@ export function planRoleGeneration(view: ModelSettingsView, change: { role: Mode
 	const currentId = roleOf(draft, role).profileId;
 	const current = liveProfile(draft, currentId);
 	if (!current) throw new ModelPlanError(`Pick a model for ${MODEL_ROLES[role].label} to customize it.`);
-	const generation: Record<string, unknown> = { ...current.generation };
+	const generation: Record<string, unknown> = { ...sourceGeneration(current) };
 	let contextWindowTokens = current.contextWindowTokens;
 	for (const [key, value] of Object.entries(change.patch)) {
 		if (value === undefined) continue;
 		const problem = generationProblem(key as GenerationKey | 'contextWindowTokens', value);
 		if (problem) throw new ModelPlanError(problem);
+		if (key === 'serviceTier' && value !== null && !supportsServiceTier(current.providerType)) throw new ModelPlanError('Service tiers are available on OpenRouter models only.');
 		if (key === 'contextWindowTokens') contextWindowTokens = value as number | null;
 		else if ((GENERATION_KEYS as readonly string[]).includes(key)) {
 			if (value === null) delete generation[key];
@@ -1134,6 +1219,7 @@ export function planTaskOverride(view: ModelSettingsView, change: { taskId: stri
 			if (value === undefined) continue;
 			const problem = generationProblem(key as GenerationKey | 'contextBudget', value);
 			if (problem) throw new ModelPlanError(problem);
+			if (key === 'serviceTier' && value !== null && base && !supportsServiceTier(base.providerType)) throw new ModelPlanError('Service tiers are available on OpenRouter models only.');
 			if (value === null || value === inherited[key]) delete parameters[key];
 			else parameters[key] = value;
 		}
@@ -1177,7 +1263,7 @@ export function planTaskModel(view: ModelSettingsView, change: { taskId: string;
 	const roleProfile = liveProfile(draft, roleOf(draft, definition.role).profileId);
 	const model = change.model.trim();
 	const contextWindowTokens = definition.role === 'decisions' ? decisionModel(change.connection.providerType, model)?.contextWindowTokens ?? 32000 : null;
-	const contents = contentsFor(draft, change.connection, model, requiredGeneration(roleProfile?.generation, definition.role), contextWindowTokens);
+	const contents = contentsFor(draft, change.connection, model, requiredGeneration(sourceGeneration(roleProfile), definition.role), contextWindowTokens);
 	const resolved = resolveInDraft(draft, { kind: 'task', id: definition.id }, contents, 'owner');
 	const row = overrideOf(draft, definition.id);
 	if (row.profileId !== resolved.id) setOverride(draft, { ...row, profileId: resolved.id });
@@ -1278,7 +1364,7 @@ export function planAddFallback(view: ModelSettingsView, change: { target: Fallb
 	const roleProfile = liveProfile(draft, roleOf(draft, role).profileId);
 	const model = change.model.trim();
 	const contextWindowTokens = role === 'decisions' ? decisionModel(change.connection.providerType, model)?.contextWindowTokens ?? 32000 : null;
-	const contents = contentsFor(draft, change.connection, model, requiredGeneration(roleProfile?.generation, role), contextWindowTokens);
+	const contents = contentsFor(draft, change.connection, model, requiredGeneration(sourceGeneration(roleProfile), role), contextWindowTokens);
 	const id = findOrCreate(draft, owner, contents);
 	const own = ownFallbacks(draft, change.target);
 	const current = change.target.kind === 'task' && own.length === 0

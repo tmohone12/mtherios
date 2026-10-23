@@ -1,6 +1,6 @@
 import type { AiHelperGenerateCommandResult } from '$lib/contracts/engine';
 import type { TurnRequest } from '$lib/contracts/memory';
-import { helperGenerateArgsSchema, modelTaskDefinition } from '$lib/contracts/modelTasks';
+import { helperGenerateArgsSchema, modelTaskDefinition, serviceTierOption } from '$lib/contracts/modelTasks';
 import { anthropicModelRules } from '$lib/services/ai/sdk/claudeModelRules';
 import { generateServerTextWithMetrics } from '$lib/server/turn/provider';
 import { generationAttemptResult, recordGenerationApiCalls } from './generationAccounting';
@@ -63,9 +63,10 @@ export async function runHelperGeneration(raw: unknown, deps: HelperGenerationDe
 	const system = (resolved.systemPromptOverride?.trim() || args.system) + (args.instructions ? `\n\n${args.instructions}` : '');
 	const { model, temperature, maxTokens, reasoningEffort } = resolved.generation;
 	try {
-		// One request: the task budget is 1, so no retries and no fallbacks.
+		// One request: the task budget is 1, so no retries and no fallbacks. (A flex request the
+		// flex pool refuses is resent once at standard by the transport; the refusal bills nothing.)
 		const generated = await deps.generate({
-			profile, model, temperature, maxTokens, reasoningEffort,
+			profile, model, temperature, maxTokens, reasoningEffort, ...serviceTierOption(resolved.generation),
 			system, messages: args.messages, prompt: args.prompt, responseFormat: args.responseFormat,
 			maxRetries: 0, timeoutMs: HELPER_TIMEOUT_MS,
 			onAttempt: attempt => {

@@ -4,6 +4,7 @@ import {
 	getModelSettings,
 	helperGenerate,
 	loadRecentCalls,
+	lookupServiceTiers,
 	probeConnection,
 	recentCallsLine,
 	saveIntent,
@@ -146,6 +147,19 @@ describe('model settings client', () => {
 		expect(await probeConnection({ providerType: 'openrouter', apiKeyRef: 'env:OPENROUTER_API_KEY' })).toEqual(probe);
 		expect(await helperGenerate({ taskId: 'suggestions', system: 'S', prompt: 'P' })).toEqual(helper);
 		expect(requests.map(request => request.command)).toEqual(['settings.models.probe', 'ai.helper.generate']);
+	});
+
+	it('looks up the OpenRouter service tiers of a model on the server', async () => {
+		const tiers = [{ tier: 'default', inputPerMillion: 0.75, outputPerMillion: 3.75, endpoints: ['google-ai-studio'] },
+			{ tier: 'flex', inputPerMillion: 0.38, outputPerMillion: 1.88, endpoints: ['google-ai-studio/flex'] }];
+		const requests = stubCommands([{ status: 'succeeded', result: { tiers, status: 'listed' } }, { status: 'succeeded', result: { tiers: [], status: 'unlisted' } },
+			{ status: 'succeeded', result: { tiers: [{ tier: 'turbo' }], status: 'listed' } }, { status: 'succeeded', result: { tiers: [] } }]);
+		expect(await lookupServiceTiers('google/gemini-3.8-flash')).toEqual({ tiers, status: 'listed' });
+		expect(requests[0]).toMatchObject({ storyId: '__app__', command: 'settings.models.serviceTiers', args: { model: 'google/gemini-3.8-flash' } });
+		// No tiers says why: a model id with no price list, as opposed to a failed lookup.
+		expect(await lookupServiceTiers('deepseek/deepseek-r1:free')).toEqual({ tiers: [], status: 'unlisted' });
+		await expect(lookupServiceTiers('google/gemini-3.8-flash')).rejects.toThrow();
+		await expect(lookupServiceTiers('google/gemini-3.8-flash')).rejects.toThrow();
 	});
 
 	it('summarizes recent calls per task and tolerates a failed list', async () => {

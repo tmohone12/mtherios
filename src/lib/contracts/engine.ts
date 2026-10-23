@@ -4,7 +4,7 @@ import { worldChronicleCreativitySchema, worldChronicleEventfulnessSchema, world
 import { secretLeakSchema } from './secretLeaks';
 import { factionStandingTierSchema } from './factionStanding';
 import { smallBrainModeSchema, smallBrainResultSchema } from '../services/ai/sdk/schemas/smallBrain';
-import { modelConnectionProbeResultSchema, type ModelSettingsView } from './modelTasks';
+import { MODEL_SERVICE_TIERS, modelConnectionProbeResultSchema, type ModelSettingsView } from './modelTasks';
 
 export const llmServiceSettingSchema = z.object({
 	serviceId: z.string().min(1),
@@ -17,6 +17,8 @@ export const llmServiceSettingSchema = z.object({
 	frequencyPenalty: z.number().min(-2).max(2).nullable().default(null),
 	presencePenalty: z.number().min(-2).max(2).nullable().default(null),
 	reasoningEffort: z.string().nullable().default(null),
+	/** OpenRouter service tier; absent or null runs at standard. */
+	serviceTier: z.enum(MODEL_SERVICE_TIERS).nullable().optional(),
 	contextBudget: z.number().int().positive().nullable().default(null),
 	contextWindowTokens: z.number().int().min(1024).max(10_000_000).nullable().optional(),
 	enabled: z.boolean().default(true),
@@ -38,6 +40,7 @@ export const llmServiceSettingPatchSchema = z.object({
 	frequencyPenalty: z.number().min(-2).max(2).nullable().optional(),
 	presencePenalty: z.number().min(-2).max(2).nullable().optional(),
 	reasoningEffort: z.string().nullable().optional(),
+	serviceTier: z.enum(MODEL_SERVICE_TIERS).nullable().optional(),
 	contextBudget: z.number().int().positive().nullable().optional(),
 	contextWindowTokens: z.number().int().min(1024).max(10_000_000).nullable().optional(),
 	enabled: z.boolean().optional(),
@@ -63,6 +66,42 @@ export type ModelSettingsCommandResult = ModelSettingsView;
 export const modelSettingsProbeCommandResultSchema = z.object({
 	probe: modelConnectionProbeResultSchema,
 }).strict();
+
+/**
+ * settings.models.serviceTiers: the OpenRouter service tiers one model offers, read on the server
+ * from OpenRouter's public endpoints list (no key). Read-only; a model OpenRouter does not list and
+ * a failed lookup are an empty list with their own status, never an error.
+ */
+export const modelServiceTiersArgsSchema = z.object({
+	/** An OpenRouter model id, author/slug, optionally ~-prefixed or with a :variant suffix. */
+	model: z.string().trim().min(3).max(200).regex(/^~?[A-Za-z0-9][\w.-]*\/[A-Za-z0-9][\w.:-]*$/, 'Expected an OpenRouter model id such as google/gemini-3.8-flash.'),
+}).strict();
+export type ModelServiceTiersArgs = z.infer<typeof modelServiceTiersArgsSchema>;
+
+/** 'default' is the standard tier. */
+export const openRouterServiceTierSchema = z.enum(['default', 'flex', 'priority', 'ultrafast']);
+export type OpenRouterServiceTier = z.infer<typeof openRouterServiceTierSchema>;
+
+export const modelServiceTierOfferSchema = z.object({
+	tier: openRouterServiceTierSchema,
+	/** USD per million tokens at this tier's cheapest endpoint; null when the endpoint lists no usable price. */
+	inputPerMillion: z.number().nonnegative().nullable(),
+	outputPerMillion: z.number().nonnegative().nullable(),
+	/** Endpoint tags serving this tier, e.g. "google-ai-studio/flex". */
+	endpoints: z.array(z.string()),
+}).strict();
+export type ModelServiceTierOffer = z.infer<typeof modelServiceTierOfferSchema>;
+
+export const modelServiceTiersCommandResultSchema = z.object({
+	tiers: z.array(modelServiceTierOfferSchema),
+	/**
+	 * listed: OpenRouter's list for this exact id was read. unlisted: there is no price list for this
+	 * exact id (a :variant or ~alias id, or one OpenRouter does not list). unavailable: the lookup
+	 * failed and may work later.
+	 */
+	status: z.enum(['listed', 'unlisted', 'unavailable']),
+}).strict();
+export type ModelServiceTiersCommandResult = z.infer<typeof modelServiceTiersCommandResultSchema>;
 
 /**
  * ai.helper.generate result; args are helperGenerateArgsSchema. `system` is the system prompt

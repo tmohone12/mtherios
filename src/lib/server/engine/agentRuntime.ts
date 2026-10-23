@@ -4,10 +4,10 @@ import { createAssistantMessageEventStream, validateToolArguments, type Assistan
 import { countTokens } from '$lib/utils/tokens';
 import { memoryRecallEvidence } from './memoryRecallEvidence';
 import {
-  generateServerTextWithMetrics, getProviderCapabilities,
+  generateServerTextWithMetrics, getProviderCapabilities, renderedTools,
   withServerProviderHooks,
   type NativeToolCall, type NativeToolDefinition, type ServerGenerationMessage,
-  type ServerGenerationOptions, type ServerGenerationRequest, type ServerGenerationResult,
+  type ServerGenerationOptions, type ServerGenerationRequest, type ServerGenerationResult, type ServerProviderRequestCompletion,
 } from '$lib/server/turn/provider';
 
 export const AGENT_RUNTIME_VERSION = 'pi-v1';
@@ -64,6 +64,7 @@ export function configuredAgentRuntimeLimits(metadata: unknown): AgentRuntimeLim
 export interface AgentRuntimeToolResult { content: string; isError?: boolean; pause?: boolean; stopReason?: string; details?: unknown }
 export interface AgentRuntimeOptions extends Partial<AgentRuntimeState> {
   system: string;
+  /** With generation.toolChoice 'none' these are sent for a shared cache prefix and none is callable. */
   tools: NativeToolDefinition[];
   generation: Omit<ServerGenerationOptions, 'system' | 'messages' | 'prompt' | 'tools'>;
   limits?: Partial<AgentRuntimeLimits>;
@@ -207,27 +208,36 @@ export function withAgentRuntimeBudget<T>(input: AgentRuntimeBudgetScopeOptions,
     await input.onSave(structuredClone(input.state), 'stopped');
     throw new Error(input.state.budget.stopReason);
   };
-  return withServerProviderHooks({ signal: input.signal, beforeRequest: async (options, request) => {
+  // Each dispatch's reservation, by the completion it returned, so a flex resend can take over its refused dispatch.
+  const reservations = new WeakMap<ServerProviderRequestCompletion, { tokens: number; cost: number; index: number }>();
+  return withServerProviderHooks({ signal: input.signal, deadlineAt: () => input.state.budget.deadlineAt, beforeRequest: async (options, request, replaces) => {
+    // The standard resend of a flex request the busy pool refused is the same logical request: it takes over
+    // the refused dispatch's reservation and request number (that dispatch consumed nothing), never a new slot.
+    const replaced = request.flexResend && replaces ? reservations.get(replaces) : undefined;
+    if (replaces) reservations.delete(replaces);
     const reservation = await update(async () => {
     await refresh();
     const state = input.state, budget = state.budget;
+    if (replaced) { budget.reservedTokens -= replaced.tokens; budget.reservedCostUsd -= replaced.cost; }
     if (input.signal?.aborted) return reject('cancelled');
     if (budget.stopReason) return reject(budget.stopReason);
     if (Date.now() >= budget.deadlineAt) return reject('deadline_exceeded');
-    if (budget.modelRequests >= limits.maxRequests) return reject('request_budget_exhausted');
+    if (!replaced && budget.modelRequests >= limits.maxRequests) return reject('request_budget_exhausted');
     const tokens = request.inputTokens + request.reservedOutputTokens;
     const cost = request.reservedCostUsd ?? limits.reservedCostPerRequestUsd ?? 0;
     if (tokens + 512 > (limits.contextTokens ?? request.contextWindowTokens)) return reject('context_budget_exhausted');
     if (budget.consumedTokens + budget.reservedTokens + tokens > limits.maxTokens) return reject('token_budget_exhausted');
     const knownCost = request.reservedCostUsd != null || limits.reservedCostPerRequestUsd != null;
     if (limits.maxCostUsd != null && (!knownCost || budget.consumedCostUsd + budget.reservedCostUsd + cost > limits.maxCostUsd)) return reject(knownCost ? 'cost_budget_exhausted' : 'cost_reservation_unknown');
-    budget.modelRequests++; budget.reservedTokens += tokens; budget.reservedCostUsd += cost;
+    if (!replaced) budget.modelRequests++;
+    budget.reservedTokens += tokens; budget.reservedCostUsd += cost;
+    const index = replaced?.index ?? budget.modelRequests;
     await input.onSave(structuredClone(state), 'request');
-    await input.onRequest?.(options, budget.modelRequests, request);
+    await input.onRequest?.(options, index, request);
     if (input.signal?.aborted) throw new Error('cancelled');
-    return { tokens, cost, index: budget.modelRequests };
+    return { tokens, cost, index };
     });
-    return async result => {
+    const complete: ServerProviderRequestCompletion = async result => {
       await update(async () => {
       await refresh();
       const state = input.state, budget = state.budget;
@@ -243,6 +253,8 @@ export function withAgentRuntimeBudget<T>(input: AgentRuntimeBudgetScopeOptions,
       if (limits.maxCostUsd != null && budget.consumedCostUsd + budget.reservedCostUsd > limits.maxCostUsd) await reject('cost_budget_exhausted');
       });
     };
+    reservations.set(complete, reservation);
+    return complete;
   } }, work);
 }
 
@@ -268,6 +280,11 @@ export async function runAgentRuntime(input: AgentRuntimeOptions): Promise<Agent
   const generations: ServerGenerationResult[] = [];
   const lifecycle = new AbortController();
   const fail = (code: string) => { reason ??= budget.stopReason ?? code; budget.stopReason = reason; };
+  // A returned call to a rendered-but-forbidden tool fails the run like any unknown tool.
+  const callable = input.generation.toolChoice === 'none' ? [] : input.tools;
+  // Context framing counts only the definitions the provider sends; a provider that may ignore
+  // tool_choice 'none' receives none.
+  const sentTools = renderedTools({ ...input.generation, tools: input.tools });
   const guard = () => {
     reason ??= budget.stopReason ?? null;
     if (input.signal?.aborted || lifecycle.signal.aborted) throw new Error(reason ?? 'cancelled');
@@ -284,7 +301,7 @@ export async function runAgentRuntime(input: AgentRuntimeOptions): Promise<Agent
     maxTokens: input.generation.maxTokens ?? 4096 };
   const execute = async (call: NativeToolCall): Promise<AgentRuntimeToolResult> => {
     guard();
-    if (!input.tools.some(tool => tool.name === call.name)) { fail('unknown_tool'); throw new Error(reason!); }
+    if (!callable.some(tool => tool.name === call.name)) { fail('unknown_tool'); throw new Error(reason!); }
     const reservations = budget.toolReservations ?? {};
     const signature = callSignature(call);
     if (Object.hasOwn(reservations, call.id)) {
@@ -309,7 +326,7 @@ export async function runAgentRuntime(input: AgentRuntimeOptions): Promise<Agent
     state.messages.push(message);
     await save('tool');
   };
-  const tools: AgentTool[] = input.tools.map(tool => ({ ...tool, label: tool.name, parameters: tool.parameters as AgentTool['parameters'],
+  const tools: AgentTool[] = callable.map(tool => ({ ...tool, label: tool.name, parameters: tool.parameters as AgentTool['parameters'],
     executionMode: 'sequential', execute: async (id, args) => {
       const result = await execute({ id, name: tool.name, arguments: args as Record<string, unknown> });
       return { content: [{ type: 'text', text: result.content }], details: result.details, isError: result.isError, terminate: result.pause };
@@ -329,12 +346,21 @@ export async function runAgentRuntime(input: AgentRuntimeOptions): Promise<Agent
         const messages = context.messages.flatMap(message => { const native = nativeMessage(message); return native ? [native] : []; });
         const generation: ServerGenerationOptions = { ...input.generation, system, systemDynamic, systemCacheBoundaries, messages, prompt: '', appendPrompt: false,
           tools: input.tools, parallelToolCalls: false, maxRetries: 0, providerOutputLimit: false, agentBudgetManaged: true,
-          signal: lifecycle.signal, timeoutMs: Math.max(1, Math.min(input.generation.timeoutMs ?? limits.timeoutMs, budget.deadlineAt - Date.now())), onTextDelta: input.tools.length ? undefined : input.generation.onTextDelta,
+          signal: lifecycle.signal, timeoutMs: Math.max(1, Math.min(input.generation.timeoutMs ?? limits.timeoutMs, budget.deadlineAt - Date.now())),
+          // A flex request's longer timeout still ends with the run's time budget.
+          deadlineAt: budget.deadlineAt, onTextDelta: callable.length ? undefined : input.generation.onTextDelta,
           onBeforeRequest: async request => {
             guard();
+            // A second dispatch in one transport call (it runs with maxRetries 0) is the standard resend of a flex
+            // request the busy pool refused. It is the same logical request: it takes over the refused dispatch's
+            // reservation and request number, since that dispatch consumed nothing, so the run's last allowed
+            // request can still fall back to standard.
+            const resend = reservedTokens > 0;
+            budget.reservedTokens -= reservedTokens; budget.reservedCostUsd -= reservedCost;
+            reservedTokens = 0; reservedCost = 0;
             const tokens = request.inputTokens + request.reservedOutputTokens;
             if (tokens + 512 > (limits.contextTokens ?? request.contextWindowTokens)) { fail('context_budget_exhausted'); throw new Error(reason!); }
-            const completion = input.completionReserve?.();
+            const completion = resend ? undefined : input.completionReserve?.();
             if (completion && state.messages.at(-1)?.role === 'tool' && budget.modelRequests > 0
               && budget.consumedTokens + budget.reservedTokens + completion.tokens <= limits.maxTokens
               && budget.modelRequests + completion.requests <= limits.maxRequests
@@ -343,17 +369,17 @@ export async function runAgentRuntime(input: AgentRuntimeOptions): Promise<Agent
               handedOff = true;
               throw new Error('completion_budget_reserved');
             }
-            if (budget.modelRequests >= limits.maxRequests) { fail('request_budget_exhausted'); throw new Error(reason!); }
+            if (!resend && budget.modelRequests >= limits.maxRequests) { fail('request_budget_exhausted'); throw new Error(reason!); }
             const cost = limits.reservedCostPerRequestUsd ?? 0;
             if (budget.consumedTokens + budget.reservedTokens + tokens > limits.maxTokens) { fail('token_budget_exhausted'); throw new Error(reason!); }
             if (limits.maxCostUsd != null && (!cost || budget.consumedCostUsd + budget.reservedCostUsd + cost > limits.maxCostUsd)) {
               fail(cost ? 'cost_budget_exhausted' : 'cost_reservation_unknown'); throw new Error(reason!);
             }
             reservedTokens = tokens; reservedCost = cost;
-            budget.modelRequests++;
+            if (!resend) budget.modelRequests++;
             budget.reservedTokens += tokens; budget.reservedCostUsd += cost;
             await save('request');
-            await input.onRequest?.(generation, budget.modelRequests, request);
+            await input.onRequest?.(generation, budget.modelRequests, resend ? { ...request, flexResend: true } : request);
             await input.generation.onBeforeRequest?.(request);
             guard();
           },
@@ -381,7 +407,10 @@ export async function runAgentRuntime(input: AgentRuntimeOptions): Promise<Agent
         }
         const newCallIds = new Set((native.toolCalls ?? []).filter(call => !Object.hasOwn(budget.toolReservations ?? {}, call.id)).map(call => call.id));
         if (budget.toolCalls + newCallIds.size > limits.maxToolCalls) fail('tool_budget_exhausted');
-        if (native.toolCalls?.some(call => !input.tools.some(tool => tool.name === call.name))) fail('unknown_tool');
+        if (native.toolCalls?.some(call => !callable.some(tool => tool.name === call.name))) fail('unknown_tool');
+        // A provider that ignores tool_choice 'none' can stream some text and then finish on a tool call the
+        // stream parser never surfaces; that text is a truncated narration, never an accepted one.
+        if (input.generation.toolChoice === 'none' && ['tool_calls', 'tool_use', 'function_call'].includes(result.finishReason ?? '')) fail('tool_call_with_tool_choice_none');
         const completedPlanError=result.finishReason==='error'&&typeof native.providerContinuation?.chatgptError==='string'?native.providerContinuation.chatgptError:null;
         if(completedPlanError)fail(completedPlanError);
         if (!callCount && !native.content.trim()) fail('empty_assistant_response');
@@ -426,7 +455,7 @@ export async function runAgentRuntime(input: AgentRuntimeOptions): Promise<Agent
     transformContext: async messages => {
       const native = preparedMessages ?? messages.flatMap(message => { const converted = nativeMessage(message); return converted ? [converted] : []; });
       const contextBudget = limits.contextTokens ?? model.contextWindow;
-      const framing = countTokens(JSON.stringify({ system, systemDynamic, tools: input.tools })) + model.maxTokens + 1024;
+      const framing = countTokens(JSON.stringify({ system, systemDynamic, tools: sentTools })) + model.maxTokens + 1024;
       const projection = compactAgentRuntimeMessages(native, Math.max(0, contextBudget - framing));
       await input.onContext?.(projection);
       if (!projection.fits) fail('context_budget_exhausted');

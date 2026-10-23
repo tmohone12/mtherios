@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { generateServerTextWithMetrics, getProviderCapabilities } from './provider';
+import { generateServerTextWithMetrics, getProviderCapabilities, renderedTools } from './provider';
 
 const requests: Array<{ url: string; body: Record<string, any>; headers: Record<string, string> }> = [];
 
@@ -267,8 +267,8 @@ describe('server generation provider cache hints', () => {
 			{ type: 'text', text: 'Stable rules.\n\n', cache_control: { type: 'ephemeral' } },
 			{ type: 'text', text: 'Chapter A.', cache_control: { type: 'ephemeral' } },
 		]);
-		expect(requests[0].body.messages.at(-1).content).toMatch(/Current scene: gate closed\.[\s\S]*Player action: I wait\./);
-		expect(requests[1].body.messages.at(-1).content).toMatch(/Current scene: gate open\.[\s\S]*Player action: I enter\./);
+		expect(textMessages(requests[0].body.messages).at(-1).content).toMatch(/Current scene: gate closed\.[\s\S]*Player action: I wait\./);
+		expect(textMessages(requests[1].body.messages).at(-1).content).toMatch(/Current scene: gate open\.[\s\S]*Player action: I enter\./);
 
 		await generateServerTextWithMetrics({ ...common, system: 'Stable rules.\n\nChapter B.',
 			systemDynamic: 'Current scene: new chapter.', messages: [], prompt: 'Player action: I listen.' });
@@ -845,5 +845,135 @@ describe('server generation provider cache hints', () => {
 		expect(result.usage).toMatchObject({ requestTokens: 1512, inputTokens: 1512,
 			cachedInputTokens: 1200, cacheWriteTokens: 300, responseTokens: 5, totalTokens: 1517 });
 		expect(result.finishReason).toBe('end_turn');
+	});
+});
+
+describe('narrator prompt-cache prefix', () => {
+	const tool = { name: 'read', description: 'Read a bounded source.',
+		parameters: { type: 'object', properties: { id: { type: 'string' } }, required: ['id'], additionalProperties: false } };
+	const markers = (body: unknown) => JSON.stringify(body).match(/"cache_control":\{[^}]*\}/g) ?? [];
+	const narratorTurn = { system: 'Instructions. Reference. History. Wiki.', systemCacheBoundaries: [13, 23],
+		systemDynamic: 'Scene.', contextAfterDialogue: true, cache: { key: 'story' }, prompt: 'Player action: I act.',
+		messages: [{ role: 'user' as const, content: 'Earlier action.' }, { role: 'assistant' as const, content: 'Earlier narration.' }] };
+
+	beforeEach(() => { requests.length = 0; });
+	afterEach(() => { vi.unstubAllGlobals(); });
+
+	it('sends Anthropic tools with tool_choice none and still streams the narration', async () => {
+		stubStreamingFetch([
+			'event: content_block_delta\ndata: {"type":"content_block_delta","delta":{"type":"text_delta","text":"The keeper nods."}}\n\n',
+			'event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":4}}\n\n',
+		]);
+		const deltas: string[] = [];
+		const result = await generateServerTextWithMetrics({ profile: { providerType: 'anthropic', apiKey: 'test-key' } as any,
+			model: 'claude-opus-5-5', system: 'Rules.', prompt: 'Narrate.', tools: [tool], toolChoice: 'none',
+			onTextDelta: chunk => { deltas.push(chunk); } });
+		expect(requests[0].body).toMatchObject({ stream: true, tool_choice: { type: 'none' },
+			tools: [{ name: 'read', description: 'Read a bounded source.', input_schema: tool.parameters }] });
+		expect(deltas).toEqual(['The keeper nods.']);
+		expect(result.text).toBe('The keeper nods.');
+	});
+
+	it('leaves tool_choice unset when tools may be called', async () => {
+		stubFetch({ content: [{ type: 'text', text: 'Done.' }] });
+		await generateServerTextWithMetrics({ profile: { providerType: 'anthropic', apiKey: 'test-key' } as any,
+			model: 'claude-opus-5-5', system: 'Rules.', prompt: 'Investigate.', tools: [tool] });
+		expect(requests[0].body.tools).toHaveLength(1);
+		expect(requests[0].body).not.toHaveProperty('tool_choice');
+	});
+
+	it.each([
+		['openrouter', 'anthropic/claude-opus-5.5', true],
+		// Gemini's implicit cache does not share a prefix across tool settings (measured live 2026-10-23).
+		['openrouter', 'google/gemini-4-argon', false],
+		['openai', 'gpt-5', false],
+		['openrouter', 'z-ai/glm-5.3', false],
+		['nanogpt', 'z-ai/glm-5.3', false],
+		['openai-compatible', 'local-model', false],
+	])('sends %s %s tools with tool_choice none only where it is honoured: %s', async (providerType, model, honoured) => {
+		stubFetch({ choices: [{ message: { content: 'Narration.' }, finish_reason: 'stop' }] });
+		await generateServerTextWithMetrics({ profile: { providerType, apiKey: 'test-key', baseUrl: 'https://provider.example/v1' } as any,
+			model, system: 'Rules.', prompt: 'Narrate.', tools: [tool], toolChoice: 'none' });
+		if (honoured) {
+			expect(requests[0].body).toMatchObject({ tool_choice: 'none', tools: [{ type: 'function', function: { name: 'read', parameters: tool.parameters } }] });
+		} else {
+			// Today's tool-free narration: no definitions the provider might let the model call.
+			expect(requests[0].body).not.toHaveProperty('tools');
+			expect(requests[0].body).not.toHaveProperty('tool_choice');
+		}
+	});
+
+	it.each([
+		['anthropic', 'claude-opus-5-5', 1],
+		['openrouter', 'anthropic/claude-opus-5.5', 1],
+		['openrouter', 'google/gemini-4-argon', 0],
+		['openai', 'gpt-5', 0],
+		['openrouter', 'z-ai/glm-5.3', 0],
+		['nanogpt', 'z-ai/glm-5.3', 0],
+		['openai-compatible', 'local-model', 0],
+	])('reports the tools a %s %s tool_choice none request actually sends for context accounting', async (providerType, model, sent) => {
+		stubFetch({ choices: [{ message: { content: 'Narration.' }, finish_reason: 'stop' }], content: [{ type: 'text', text: 'Narration.' }] });
+		const profile = { providerType, apiKey: 'test-key', baseUrl: 'https://provider.example/v1' } as any;
+		expect(renderedTools({ profile, model, tools: [tool], toolChoice: 'none' })).toHaveLength(sent);
+		// Callable tools are always sent; an empty list stays empty.
+		expect(renderedTools({ profile, model, tools: [tool] })).toEqual([tool]);
+		expect(renderedTools({ profile, model, tools: [], toolChoice: 'none' })).toEqual([]);
+		await generateServerTextWithMetrics({ profile, model, system: 'Rules.', prompt: 'Narrate.', tools: [tool], toolChoice: 'none' });
+		expect(requests[0].body.tools ?? []).toHaveLength(sent);
+	});
+
+	it.each([
+		['anthropic', 'claude-opus-5-5', { type: 'ephemeral', ttl: '1h' }],
+		['openrouter', 'anthropic/claude-opus-5.5', { type: 'ephemeral', ttl: '1h' }],
+		['openrouter', '~anthropic/claude-opus-latest', { type: 'ephemeral', ttl: '1h' }],
+		['openrouter', 'google/gemini-4-argon', { type: 'ephemeral' }],
+	])('gives every %s %s narrator breakpoint one TTL within the four-marker limit', async (providerType, model, marker) => {
+		stubFetch({ choices: [{ message: { content: 'Done.' } }], content: [{ type: 'text', text: 'Done.' }] });
+		await generateServerTextWithMetrics({ ...narratorTurn, profile: { providerType, apiKey: 'test-key' } as any, model, cacheTtl: '1h' });
+		expect(markers(requests[0].body)).toEqual(Array(4).fill(`"cache_control":${JSON.stringify(marker)}`));
+	});
+
+	it('keeps five-minute markers for callers that do not ask for the hour', async () => {
+		stubFetch({ content: [{ type: 'text', text: 'Done.' }] });
+		await generateServerTextWithMetrics({ ...narratorTurn, profile: { providerType: 'anthropic', apiKey: 'test-key' } as any, model: 'claude-opus-5-5' });
+		expect(markers(requests[0].body)).toEqual(Array(4).fill('"cache_control":{"type":"ephemeral"}'));
+	});
+
+	it.each([
+		['anthropic', 'claude-opus-5-5'],
+		['openrouter', 'anthropic/claude-opus-5.5'],
+	])('renders a %s %s transcript message with the same bytes after its cache marker moves on', async (providerType, model) => {
+		stubFetch({ choices: [{ message: { content: 'Done.' } }], content: [{ type: 'text', text: 'Done.' }] });
+		const common = { ...narratorTurn, profile: { providerType, apiKey: 'test-key' } as any, model, cacheTtl: '1h' as const };
+		await generateServerTextWithMetrics({ ...common, systemDynamic: 'Scene 1.' });
+		await generateServerTextWithMetrics({ ...common, systemDynamic: 'Scene 2.', prompt: 'Player action: I enter.',
+			messages: [...narratorTurn.messages, { role: 'user', content: 'I act.' }, { role: 'assistant', content: 'The gate opens.' }] });
+		const conversation = (body: Record<string, any>) => providerType === 'anthropic' ? body.messages : body.messages.slice(1);
+		const [first, second] = requests.map(request => conversation(request.body));
+		const unmarked = (message: unknown) => JSON.stringify(message).replace(/,"cache_control":\{[^}]*\}/g, '');
+		expect(markers(first[1])).toHaveLength(1);
+		expect(markers(second[1])).toHaveLength(0);
+		// Turn N's marked transcript is turn N+1's unmarked transcript, byte for byte.
+		expect(second.slice(0, 2).map((message: unknown) => JSON.stringify(message))).toEqual(first.slice(0, 2).map(unmarked));
+		expect(markers(second[3])).toHaveLength(1);
+		for (const message of [...first, ...second]) expect(Array.isArray(message.content)).toBe(true);
+	});
+
+	it('keeps OpenRouter Gemini dialogue as strings with only the marked message in blocks', async () => {
+		// Uniform blocks stopped gemini-4-argon reading its implicit cache through OpenRouter (live, 2026-10-23).
+		stubFetch({ choices: [{ message: { content: 'Done.' } }] });
+		await generateServerTextWithMetrics({ ...narratorTurn, profile: { providerType: 'openrouter', apiKey: 'test-key' } as any, model: 'google/gemini-4-argon', cacheTtl: '1h' });
+		const dialogue = requests[0].body.messages.slice(1);
+		const arrays = dialogue.filter((message: { content: unknown }) => Array.isArray(message.content));
+		expect(arrays).toHaveLength(1);
+		expect(markers(arrays[0])).toHaveLength(1);
+	});
+
+	it.each(['nanogpt', 'openai-compatible'])('keeps plain string messages on %s, which has no prefix cache', async providerType => {
+		stubFetch({ choices: [{ message: { content: 'Done.' } }] });
+		await generateServerTextWithMetrics({ ...narratorTurn, profile: { providerType, apiKey: 'test-key', baseUrl: 'http://127.0.0.1:8008/v1' } as any,
+			model: 'z-ai/glm-5.3', cacheTtl: '1h' });
+		expect(requests[0].body.messages.every((message: { content: unknown }) => typeof message.content === 'string')).toBe(true);
+		expect(markers(requests[0].body)).toEqual([]);
 	});
 });

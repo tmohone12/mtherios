@@ -11,6 +11,7 @@
  * derived from the job, so a replay writes nothing twice.
  */
 import { createHash } from 'node:crypto';
+import { serviceTierOption } from '$lib/contracts/modelTasks';
 import { and, asc, desc, eq, inArray, sql } from 'drizzle-orm';
 import { z } from 'zod';
 import { getDb } from '$lib/server/db/client';
@@ -514,7 +515,9 @@ async function chronicleServices(): Promise<ChronicleService[]> {
 	const seen = new Set<string>();
 	const services: ChronicleService[] = [];
 	for (const candidate of candidates) {
-		const key = JSON.stringify([candidate.profile.providerType, candidate.profile.baseUrl, candidate.generation.model, candidate.generation.reasoningEffort, candidate.generation.temperature]);
+		// The tier is part of what runs: a standard backup of a flex model is a different request.
+		const key = JSON.stringify([candidate.profile.providerType, candidate.profile.baseUrl, candidate.generation.model, candidate.generation.reasoningEffort, candidate.generation.temperature,
+			candidate.generation.serviceTier ?? null]);
 		if (seen.has(key)) continue;
 		seen.add(key);
 		services.push({ serviceId, resolved: { ...resolved, profile: { ...candidate.profile }, generation: { ...candidate.generation } } });
@@ -601,7 +604,7 @@ async function chronicleRequest(input: GenerateWorldChronicleInput, service: Chr
 		try {
 			result = await generateServerTextWithMetrics({ profile, model: resolved.generation.model,
 				temperature: resolved.generation.temperature ?? CREATIVITY_TEMPERATURE[input.payload.creativity], maxTokens: WORLD_CHRONICLE_POLICY.maxTokens,
-				reasoningEffort: resolved.generation.reasoningEffort ?? 'off', timeoutMs: WORLD_CHRONICLE_POLICY.timeoutMs, maxRetries: 0,
+				reasoningEffort: resolved.generation.reasoningEffort ?? 'off', ...serviceTierOption(resolved.generation), timeoutMs: WORLD_CHRONICLE_POLICY.timeoutMs, maxRetries: 0,
 				system: input.system, prompt, responseFormat: 'json_object',
 				onAttempt: attempt => recordGenerationApiCalls({ storyId, serviceId, operation, profile,
 					result: generationAttemptResult(attempt), status: attempt.status, error: attempt.error ?? undefined, metadata }) });

@@ -20,6 +20,7 @@ import {
 	type ModelProfile,
 	type ModelRoleId,
 	type ModelRoleSetting,
+	type ModelServiceTier,
 	type ModelSettingsSave,
 	type ModelSettingsView,
 	type ModelTaskDefinition,
@@ -57,6 +58,8 @@ export interface ResolvedTaskGeneration {
 	temperature?: number;
 	maxTokens?: number;
 	reasoningEffort?: string | null;
+	/** Present only when an OpenRouter profile opts into a non-standard tier. */
+	serviceTier?: ModelServiceTier;
 }
 
 export interface ResolvedModelTask {
@@ -197,6 +200,8 @@ function generationFor(profile: ModelProfile, parameters: ModelGenerationParamet
 		temperature: parameters.temperature ?? undefined,
 		maxTokens: parameters.maxTokens ?? undefined,
 		reasoningEffort: parameters.reasoningEffort ?? null,
+		// Service tiers are an OpenRouter request field; a tier left on another provider's profile never runs.
+		...(profile.providerType === 'openrouter' && parameters.serviceTier ? { serviceTier: parameters.serviceTier } : {}),
 	};
 }
 
@@ -248,6 +253,8 @@ function legacySetting(task: ModelTaskDefinition, profile: ModelProfile, paramet
 		frequencyPenalty: parameters.frequencyPenalty ?? null,
 		presencePenalty: parameters.presencePenalty ?? null,
 		reasoningEffort: parameters.reasoningEffort ?? null,
+		// As in generationFor: only an OpenRouter profile runs a tier, so only one reports it.
+		...(profile.providerType === 'openrouter' && parameters.serviceTier ? { serviceTier: parameters.serviceTier } : {}),
 		contextBudget: parameters.contextBudget ?? null,
 		contextWindowTokens: profile.contextWindowTokens ?? null,
 		enabled,
@@ -492,7 +499,13 @@ function freeProfileId(profiles: Map<string, ModelProfile>, identity: string): s
 	return id;
 }
 
-const GENERATION_KEYS = ['temperature', 'maxTokens', 'topP', 'frequencyPenalty', 'presencePenalty', 'reasoningEffort', 'contextBudget'] as const;
+const GENERATION_KEYS = ['temperature', 'maxTokens', 'topP', 'frequencyPenalty', 'presencePenalty', 'reasoningEffort', 'serviceTier', 'contextBudget'] as const;
+
+/** What makes a legacy profile reusable besides its connection. A tier joins only when set, so standard ids stay as they were. */
+function legacyGenerationIdentity(generation: Record<string, unknown>): unknown[] {
+	return [generation.topP ?? null, generation.frequencyPenalty ?? null, generation.presencePenalty ?? null, generation.reasoningEffort ?? null,
+		...(generation.serviceTier ? [generation.serviceTier] : [])];
+}
 
 /**
  * Map a legacy per-service patch onto profiles and overrides. Values equal to what the task
@@ -543,11 +556,14 @@ export function planLegacyServicePatches(patches: LlmServiceSettingPatch[], snap
 			} else {
 				// Never edit a profile in place from a per-task patch: roles may share it.
 				// Select (or create) the profile for this connection and sampling defaults.
-				const generation = Object.fromEntries(GENERATION_KEYS.filter(name => name !== 'contextBudget').map(name =>
+				const generation: Record<string, unknown> = Object.fromEntries(GENERATION_KEYS.filter(name => name !== 'contextBudget' && name !== 'serviceTier').map(name =>
 					[name, roleProfile?.generation[name] ?? (effective as Record<string, unknown> | null)?.[name] ?? undefined]));
-				const identity = JSON.stringify([connectionKey(connection), generation.topP ?? null, generation.frequencyPenalty ?? null, generation.presencePenalty ?? null, generation.reasoningEffort ?? null]);
-				const reuse = [...profiles.values()].find(profile => JSON.stringify([connectionKey(profile), profile.generation.topP ?? null, profile.generation.frequencyPenalty ?? null,
-					profile.generation.presencePenalty ?? null, profile.generation.reasoningEffort ?? null]) === identity);
+				// A tier comes only from the role's own OpenRouter profile, onto another OpenRouter connection: never from
+				// this task's own setting (that stays on its override) and never onto a provider that cannot send it.
+				const roleTier = roleProfile?.providerType === 'openrouter' && connection.providerType === 'openrouter' ? roleProfile.generation.serviceTier : undefined;
+				if (roleTier) generation.serviceTier = roleTier;
+				const identity = JSON.stringify([connectionKey(connection), ...legacyGenerationIdentity(generation)]);
+				const reuse = [...profiles.values()].find(profile => JSON.stringify([connectionKey(profile), ...legacyGenerationIdentity(profile.generation)]) === identity);
 				const profile = reuse ?? modelProfileSchema.parse({ id: freeProfileId(profiles, identity), name: `${connection.model} · ${connection.providerType}`, ...connection,
 					generation, metadata: { source: 'legacy_service_patch', firstTaskId: task.id } });
 				if (!reuse) upsertProfile(profile);
@@ -564,9 +580,16 @@ export function planLegacyServicePatches(patches: LlmServiceSettingPatch[], snap
 		const baseProfile = taskProfileId ? profiles.get(taskProfileId) ?? null : (roles.get(task.role)?.profileId ? profiles.get(roles.get(task.role)!.profileId!) ?? null : null);
 		const inherited = mergeModelParameters(baseProfile?.generation, task.parameterDefaults);
 		const parameters: Record<string, unknown> = { ...(existing?.parameters ?? {}) };
+		// A tier is an OpenRouter request field: for a task that now runs elsewhere it is refused (null is ignored), and
+		// a tier the task kept from an OpenRouter model is dropped when it moves to another provider.
+		const tierRuns = (baseProfile?.providerType ?? (connectionPatched ? patch.providerType ?? effective?.providerType : effective?.providerType)) === 'openrouter';
+		if (!tierRuns) {
+			if (patch.serviceTier) throw new Error(`${task.label}: service tiers are available on OpenRouter models only.`);
+			delete parameters.serviceTier;
+		}
 		for (const name of GENERATION_KEYS) {
 			const value = (patch as Record<string, unknown>)[name];
-			if (value === undefined) continue;
+			if (value === undefined || (name === 'serviceTier' && !tierRuns)) continue;
 			if (value === (inherited as Record<string, unknown>)[name] || (value === null && (inherited as Record<string, unknown>)[name] === undefined)) delete parameters[name];
 			else parameters[name] = value;
 		}

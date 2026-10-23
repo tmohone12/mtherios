@@ -1,8 +1,10 @@
 import type { z } from 'zod';
 import {
 	aiHelperGenerateCommandResultSchema,
+	modelServiceTiersCommandResultSchema,
 	modelSettingsProbeCommandResultSchema,
 	type AiHelperGenerateCommandResult,
+	type ModelServiceTiersCommandResult,
 } from '$lib/contracts/engine';
 import type {
 	ModelConnectionProbeResult,
@@ -20,7 +22,7 @@ import {
 } from './modelRolePlanner';
 
 /**
- * Browser access to the server's model settings: settings.models.get/save/probe,
+ * Browser access to the server's model settings: settings.models.get/save/probe/serviceTiers,
  * ai.helper.generate and the recent-call health lines. Every request is one engine command
  * for storyId '__app__'. A save is never retried by transport, so a key is sent at most once;
  * a revision conflict re-plans the same intent from fresh settings, never resends a plan.
@@ -125,6 +127,18 @@ export async function saveIntent(getView: () => ModelSettingsView, setView: (vie
 /** Server-side connection test or model list. A typed `secret` is used for this probe only. */
 export async function probeConnection(args: ModelConnectionProbeInput): Promise<ModelConnectionProbeResult> {
 	return modelSettingsProbeCommandResultSchema.parse(await runAppCommand('settings.models.probe', args)).probe;
+}
+
+export type { ModelServiceTierOffer, ModelServiceTiersCommandResult } from '$lib/contracts/engine';
+
+/**
+ * The OpenRouter service tiers a model offers, each at its cheapest endpoint's price per million
+ * tokens. Read on the server from OpenRouter's public list and cached there for an hour. With no
+ * tiers, `status` tells why: OpenRouter lists no prices for this exact model id ('unlisted'), or
+ * the lookup failed ('unavailable').
+ */
+export async function lookupServiceTiers(model: string): Promise<ModelServiceTiersCommandResult> {
+	return modelServiceTiersCommandResultSchema.parse(await runAppCommand('settings.models.serviceTiers', { model }));
 }
 
 /** Player suggestions and story setup assist, run by the server with its own model and key. */

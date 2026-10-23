@@ -33,8 +33,10 @@ import {
 	recommendedModels,
 	renameCandidates,
 	resolveProfileForContents,
+	serviceTierChoices,
 	taskModelOptions,
 	unusedProfiles,
+	usdPerMillion,
 	usersOf,
 	type ModelSettingsIntent,
 	type ModelSettingsPlan,
@@ -702,5 +704,127 @@ describe('model role planner: names, labels and derived views', () => {
 		expect(keyRefForProvider(live, 'nanogpt')).toBe('env:NANOGPT_API_KEY');
 		expect(keyRefForProvider(live, 'xai')).toBe('env:XAI_API_KEY');
 		expect(keyRefForProvider(live, 'ollama')).toBe('');
+	});
+});
+
+describe('model role planner: service tiers', () => {
+	const FLEX_GM = 'profile_flexgm0000000001';
+
+	it('copies a shared configuration for a flex tier on "Only this job" and names the tier', () => {
+		const result = plan(live, { kind: 'roleGeneration', role: 'gameMaster', patch: { serviceTier: 'flex' } });
+		expect(result.profiles).toEqual([expect.objectContaining({ id: 'profile_new1', name: 'z-ai/glm-5.3 · OpenRouter · reasoning low · flex tier',
+			generation: { temperature: 0.8, maxTokens: 8192, reasoningEffort: 'low', serviceTier: 'flex' } })]);
+		expect(result.roles?.map(row => [row.role, row.profileId])).toEqual([['gameMaster', 'profile_new1']]);
+	});
+
+	it('edits the shared configuration in place for "Everything using it"', () => {
+		const result = plan(live, { kind: 'roleGeneration', role: 'gameMaster', patch: { serviceTier: 'priority' }, applyTo: 'all' });
+		expect(result.roles).toBeUndefined();
+		expect(result.profiles).toEqual([expect.objectContaining({ id: GM, generation: { temperature: 0.8, maxTokens: 8192, reasoningEffort: 'low', serviceTier: 'priority' } })]);
+	});
+
+	it('treats different tiers as different configurations and reuses one that matches', () => {
+		const base = { ...OPENROUTER, model: 'z-ai/glm-5.3', contextWindowTokens: null };
+		const standard = contentKey({ ...base, generation: { temperature: 0.8, maxTokens: 8192, reasoningEffort: 'low' } });
+		expect(contentKey({ ...base, generation: { temperature: 0.8, maxTokens: 8192, reasoningEffort: 'low', serviceTier: 'flex' } })).not.toBe(standard);
+		expect(contentKey({ ...base, generation: { temperature: 0.8, maxTokens: 8192, reasoningEffort: 'low', serviceTier: null } })).toBe(standard);
+		const profiles = [...liveProfiles(), profile(FLEX_GM, { name: 'z-ai/glm-5.3 · OpenRouter · reasoning low · flex tier', model: 'z-ai/glm-5.3',
+			generation: { temperature: 0.8, maxTokens: 8192, reasoningEffort: 'low', serviceTier: 'flex' }, metadata: { source: 'settings_ui', createdFor: 'role:authoring' } })];
+		const roles = { ...liveRoles(), authoring: { profileId: FLEX_GM } };
+		const view = buildView({ profiles, roles });
+		// GameMaster is now GM's only user, so a tier change would edit it in place, unless an identical flex configuration exists.
+		const result = plan(view, { kind: 'roleGeneration', role: 'gameMaster', patch: { serviceTier: 'flex' } });
+		expect(result.profiles ?? []).toEqual([]);
+		expect(roleRow(result, 'gameMaster')?.profileId).toBe(FLEX_GM);
+		expect(labelFor(view, FLEX_GM)).toContain('flex tier');
+	});
+
+	it('returns to standard by removing the tier', () => {
+		const profiles = liveProfiles().map(row => row.id === GM ? { ...row, generation: { ...row.generation, serviceTier: 'flex' as const } } : row);
+		const view = buildView({ profiles });
+		const result = plan(view, { kind: 'roleGeneration', role: 'gameMaster', patch: { serviceTier: null }, applyTo: 'all' });
+		expect(result.profiles?.[0].generation).toEqual({ temperature: 0.8, maxTokens: 8192, reasoningEffort: 'low' });
+		expect(nameFor(result.profiles![0])).toBe('z-ai/glm-5.3 · OpenRouter · reasoning low');
+		expect(planIntent(buildView(), { kind: 'roleGeneration', role: 'gameMaster', patch: { serviceTier: null } })).toBeNull();
+	});
+
+	it('refuses a tier off OpenRouter and an unknown tier', () => {
+		const roles = { ...liveRoles(), summaries: { profileId: NANO } };
+		expect(() => planIntent(buildView({ roles }), { kind: 'roleGeneration', role: 'summaries', patch: { serviceTier: 'flex' } })).toThrow(/OpenRouter models only/);
+		expect(() => planIntent(live, { kind: 'roleGeneration', role: 'gameMaster', patch: { serviceTier: 'fast' as never } })).toThrow('Choose Standard, Flex or Priority.');
+		expect(() => planIntent(buildView({ roles }), { kind: 'taskOverride', taskId: 'memory', patch: { parameters: { serviceTier: 'priority' } } })).toThrow(/OpenRouter models only/);
+	});
+
+	it('keeps the tier onto another OpenRouter model and drops it on another provider', () => {
+		const profiles = liveProfiles().map(row => row.id === GM ? { ...row, generation: { ...row.generation, serviceTier: 'flex' as const } } : row);
+		const roles = { ...liveRoles(), authoring: { profileId: FLASH } };
+		const view = buildView({ profiles, roles });
+		const openRouter = plan(view, { kind: 'roleModel', role: 'gameMaster', connection: OPENROUTER, model: 'google/gemini-4-argon' });
+		expect(openRouter.profiles?.[0]).toMatchObject({ model: 'google/gemini-4-argon', generation: { serviceTier: 'flex' } });
+		const nano = plan(view, { kind: 'roleModel', role: 'gameMaster', connection: { providerType: 'nanogpt', baseUrl: null, apiKeyRef: 'env:NANOGPT_API_KEY' }, model: 'deepseek/deepseek-v4' });
+		expect(nano.profiles?.[0].generation).not.toHaveProperty('serviceTier');
+	});
+
+	it('prices each tier choice and disables a tier the model does not offer', () => {
+		const argon = [{ tier: 'default', inputPerMillion: 2, outputPerMillion: 10 }, { tier: 'flex', inputPerMillion: 1, outputPerMillion: 5 },
+			{ tier: 'priority', inputPerMillion: 3.6, outputPerMillion: 18 }];
+		const standard = serviceTierChoices(argon, null);
+		expect(standard.choices.map(choice => [choice.id, choice.price, choice.selected, choice.disabled])).toEqual([
+			['standard', '$2 / $10', true, false], ['flex', '$1 / $5', false, false], ['priority', '$3.60 / $18', false, false]]);
+		expect(standard.savedNotOffered).toBe(false);
+		// z-ai/glm-5.3 lists priority endpoints but no flex.
+		const glm = serviceTierChoices([{ tier: 'default', inputPerMillion: 0.6, outputPerMillion: 2.2 }, { tier: 'priority', inputPerMillion: 1.08, outputPerMillion: 3.96 }], null);
+		expect(glm.choices.find(choice => choice.id === 'flex')).toMatchObject({ price: 'not offered', offered: false, disabled: true });
+		expect(glm.choices.find(choice => choice.id === 'standard')?.price).toBe('$0.60 / $2.20');
+		// A saved tier the model does not offer stays selected and enabled, with a warning that it runs at standard.
+		const saved = serviceTierChoices([{ tier: 'default', inputPerMillion: 0.6, outputPerMillion: 2.2 }], 'flex');
+		expect(saved.choices.find(choice => choice.id === 'flex')).toMatchObject({ price: 'not offered', selected: true, disabled: false });
+		expect(saved.choices.find(choice => choice.id === 'priority')).toMatchObject({ disabled: true });
+		expect(saved.savedNotOffered).toBe(true);
+	});
+
+	it('never carries a tier left on another provider\'s configuration onto an OpenRouter model', () => {
+		// A legacy command once left flex on the Anthropic configuration Classifier runs; it never ran there.
+		const profiles = liveProfiles().map(row => row.id === LEGACY ? { ...row, generation: { ...row.generation, serviceTier: 'flex' as const } } : row);
+		const view = buildView({ profiles, roles: { ...liveRoles(), classifier: { profileId: LEGACY } } });
+		const role = plan(view, { kind: 'roleModel', role: 'classifier', connection: OPENROUTER, model: 'z-ai/glm-5.3' });
+		expect(role.profiles?.[0]).toMatchObject({ model: 'z-ai/glm-5.3', generation: { temperature: 1, maxTokens: 4096 } });
+		expect(role.profiles?.[0].generation).not.toHaveProperty('serviceTier');
+		const task = plan(view, { kind: 'taskModel', taskId: 'sceneHeader', connection: OPENROUTER, model: 'z-ai/glm-5.2' });
+		expect(task.profiles?.[0].generation).not.toHaveProperty('serviceTier');
+		const backup = plan(view, { kind: 'addFallback', target: { kind: 'role', id: 'classifier' }, connection: OPENROUTER, model: 'z-ai/glm-5.2' });
+		expect(backup.profiles?.[0].generation).not.toHaveProperty('serviceTier');
+		// Any edit of that row drops the inert tier, and "Standard" alone clears it.
+		const edited = plan(view, { kind: 'roleGeneration', role: 'classifier', patch: { temperature: 0.7 }, applyTo: 'all' });
+		expect(edited.profiles?.[0].generation).toEqual({ temperature: 0.7, maxTokens: 4096 });
+		const cleared = plan(view, { kind: 'roleGeneration', role: 'classifier', patch: { serviceTier: null }, applyTo: 'all' });
+		expect(cleared.profiles?.[0].generation).toEqual({ temperature: 1, maxTokens: 4096 });
+	});
+
+	it('prices cheap models with significant digits instead of rounding them to cents', () => {
+		const cheap = serviceTierChoices([{ tier: 'default', inputPerMillion: 0.075, outputPerMillion: 0.3 }, { tier: 'flex', inputPerMillion: 0.0375, outputPerMillion: 0.004 }], null);
+		expect(cheap.choices.map(choice => choice.price)).toEqual(['$0.075 / $0.30', '$0.0375 / $0.004', 'not offered']);
+		expect(usdPerMillion(0.38)).toBe('$0.38');
+		expect(usdPerMillion(1.875)).toBe('$1.88');
+		expect(usdPerMillion(0.123456)).toBe('$0.123');
+		expect(usdPerMillion(0)).toBe('$0');
+		expect(usdPerMillion(12)).toBe('$12');
+	});
+
+	it('keeps every tier selectable while prices load or when the list is unavailable', () => {
+		const loading = serviceTierChoices(null, 'priority');
+		expect(loading.choices.map(choice => [choice.price, choice.offered, choice.disabled])).toEqual([['…', null, false], ['…', null, false], ['…', null, false]]);
+		expect(loading.choices.find(choice => choice.selected)?.id).toBe('priority');
+		const unavailable = serviceTierChoices([], 'flex');
+		expect(unavailable.choices.map(choice => [choice.price, choice.disabled])).toEqual([['', false], ['', false], ['', false]]);
+		expect(unavailable.savedNotOffered).toBe(false);
+	});
+
+	it('stores a task\'s own tier as a parameter and shows it as effective', () => {
+		const result = plan(live, { kind: 'taskOverride', taskId: 'smallBrain', patch: { parameters: { serviceTier: 'flex' } } });
+		expect(taskRow(result, 'smallBrain')?.parameters).toEqual({ serviceTier: 'flex' });
+		const view = buildView({ overrides: { ...liveOverrides(), smallBrain: override('smallBrain', { parameters: { serviceTier: 'flex' } }) } });
+		expect(effectiveTaskParameters(view, 'smallBrain').serviceTier).toBe('flex');
+		expect(effectiveTaskParameters(view, 'narrative').serviceTier).toBeUndefined();
 	});
 });

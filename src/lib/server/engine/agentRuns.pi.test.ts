@@ -16,11 +16,14 @@ vi.mock('./llmSettings', () => ({ resolveServiceGeneration: mocks.resolveService
 
 import { cancelAgentRun, getAgentRun, respondAgentRun, retryFailedAgentRun, startAgentRun } from './agentRuns';
 import { createAgentRuntimeBudget } from './agentRuntime';
+import { narrationGenerationOptions } from '$lib/server/turn/orchestrator';
 import { agentRunHash } from './agentRunHash';
 import { recordGenerationApiCalls } from './generationAccounting';
 import { embedMemoryText } from '$lib/server/memory/embeddings';
+import { countTokens } from '$lib/utils/tokens';
 
 type Row = Record<string, any>;
+const GM_INSTRUCTION_START = 'You are the GameMaster handling this player action.';
 const dialect = new PgDialect();
 const turn = { storyId: 'game', clientTurnId: 'turn', playerText: 'Find the bridge promise and the current city rule.', localVersion: 0 };
 const profile = { providerType: 'openai' as const, apiKey: 'fixture', contextWindowTokens: 128000, customModels: [], fetchedModels: [], reasoningModels: [], hiddenModels: [], favoriteModels: [] };
@@ -133,10 +136,12 @@ describe('durable production GM Pi owner with scripted transport', () => {
     const completed = await startAgentRun({ turn }, 'game');
     expect(completed.status, String(completed.error)).toBe('completed');
     const request = mocks.provider.mock.calls[0][0] as ServerGenerationOptions;
-    expect(request).toMatchObject({ contextAfterDialogue: true, appendPrompt: false,
+    expect(request).toMatchObject({ contextAfterDialogue: true, appendPrompt: false, cacheTtl: '1h',
       systemDynamic: 'Current scene snapshot.', systemCacheBoundaries: [25, 43] });
+    // Gemini keeps the original shape: the GM instruction ends the system prompt (its implicit cache matched that).
+    expect(request.system.startsWith(`${prepared.narrativeSystem}\n${GM_INSTRUCTION_START}`)).toBe(true);
     expect(request.messages!.slice(0, 2)).toEqual(prepared.prompt.messages);
-    expect(request.messages!.at(-1)).toEqual({ role: 'user', content: turn.playerText });
+    expect(request.messages!.at(-1)).toMatchObject({ role: 'user', content: turn.playerText });
     expect(mocks.prepare.mock.calls.length).toBeGreaterThan(1);
   });
 
@@ -147,7 +152,7 @@ describe('durable production GM Pi owner with scripted transport', () => {
     mocks.prepare.mockResolvedValue(prepared);
     const admitted: string[] = [];
     mocks.provider.mockImplementation(async (options: ServerGenerationOptions) => {
-      const investigating = Boolean(options.tools?.length);
+      const investigating = options.toolChoice !== 'none';
       await options.onBeforeRequest?.({body: {}, serializedBody: '{}', inputTokens: investigating ? 43267 : 38000,
         reservedOutputTokens: 8192, contextWindowTokens: 1048576});
       admitted.push(investigating ? 'investigation' : 'narration');
@@ -165,6 +170,36 @@ describe('durable production GM Pi owner with scripted transport', () => {
     expect(run!.continuation.receipts.map((r: Row) => r.stage)).toEqual(['investigation', 'narration']);
     expect(events.some(event => event.event_type === 'runtime.handoff')).toBe(true);
     expect(tools.filter(t => t.tool === 'gmRollDice')).toHaveLength(1);
+    expect(canonicalCommits).toBe(1);
+  });
+  it('narrates at standard when the flex pool refuses the handed-off narration on the last allowed request', async () => {
+    mocks.resolveService.mockImplementation(async (serviceId: string) => serviceId === 'narrative'
+      ? { profile: null, setting: { metadata: { agentBudget: { maxRequests: 2 } } }, generation: {} } : { profile: null, setting: {}, generation: {} });
+    const admitted: string[] = [];
+    mocks.provider.mockImplementation(async (options: ServerGenerationOptions) => {
+      const request = { body: {}, serializedBody: '{}', inputTokens: 100, reservedOutputTokens: 1024, contextWindowTokens: 128000 };
+      if (options.toolChoice !== 'none') {
+        await options.onBeforeRequest?.(request);
+        admitted.push('investigation');
+        return response('', [call('roll-once', 'gmRollDice', { reason: 'Resolve the crossing.', diceExpression: '1d1+2' })]);
+      }
+      // The transport's flex dispatch is refused (429) and resent once at standard, inside this one call.
+      await options.onBeforeRequest?.({ ...request, body: { service_tier: 'flex' }, serializedBody: '{"service_tier":"flex"}' });
+      admitted.push('narration:flex');
+      await options.onBeforeRequest?.({ ...request, flexResend: true });
+      admitted.push('narration:standard');
+      return response('The dice settle and the crossing holds.');
+    });
+    const completed = await startAgentRun({ turn }, 'game');
+    expect(completed.status, String(completed.error)).toBe('completed');
+    expect(admitted).toEqual(['investigation', 'narration:flex', 'narration:standard']);
+    expect(events.some(event => event.event_type === 'runtime.handoff')).toBe(true);
+    expect(run!.continuation.limits.maxRequests).toBe(2);
+    expect(run!.continuation.state.budget).toMatchObject({ modelRequests: 2, reservedTokens: 0 });
+    expect(run!.continuation.state.budget.stopReason).toBeUndefined();
+    // The refused dispatch's receipt is marked refused, not left in flight; only the resend completes.
+    expect(run!.continuation.receipts.map((r: Row) => [r.stage, r.index, r.status])).toEqual([
+      ['investigation', 1, 'completed'], ['narration', 2, 'refused'], ['narration', 2, 'completed']]);
     expect(canonicalCommits).toBe(1);
   });
   it('survives the failed recall shape, refreshes preparation, and rereads exact evidence within the original request budget', async () => {
@@ -215,12 +250,15 @@ describe('durable production GM Pi owner with scripted transport', () => {
     expect(completed.status, String(completed.error)).toBe('completed');
     const request = mocks.provider.mock.calls[0][0] as ServerGenerationOptions;
     expect(request.tools?.some(tool => tool.name === 'askJev')).toBe(configuration === 'configured');
-    expect(request.system).toContain("When a named NPC's consequential choice is uncertain, use askJev with that actor's ID and two to five concrete plausible actions.");
-    expect(request.system).toContain("Set purpose to immediate_response when the options answer this player's immediate action");
-    expect(request.system).toContain('A previous offer accepted by the player is settled evidence');
-    expect(request.system).toContain("Jev's actor-scoped answer is advice, not canon or a reason to override established behavior.");
-    expect(request.system).toContain('Do not ask JEV for routine or already-settled reactions.');
-    expect(request.system).toContain('Do not reveal private evidence as player/NPC knowledge.');
+    // The scripted fixture is not a Claude model, so the GM instruction keeps its place at the end of the system prompt.
+    expect(request.system.startsWith(`GM fixture\n${GM_INSTRUCTION_START}`)).toBe(true);
+    const action = request.system;
+    expect(action).toContain("When a named NPC's consequential choice is uncertain, use askJev with that actor's ID and two to five concrete plausible actions.");
+    expect(action).toContain("Set purpose to immediate_response when the options answer this player's immediate action");
+    expect(action).toContain('A previous offer accepted by the player is settled evidence');
+    expect(action).toContain("Jev's actor-scoped answer is advice, not canon or a reason to override established behavior.");
+    expect(action).toContain('Do not ask JEV for routine or already-settled reactions.');
+    expect(action).toContain('Do not reveal private evidence as player/NPC knowledge.');
   });
   it('starts a Pi run even when saved settings still select the retired legacy runtime', async () => {
     piEnabled = false;
@@ -272,12 +310,45 @@ describe('durable production GM Pi owner with scripted transport', () => {
     const lastResearch = mocks.provider.mock.calls[4][0] as ServerGenerationOptions;
     expect(lastResearch.messages?.filter(message => message.role === 'tool')).toHaveLength(4);
     expect(lastResearch.messages?.find(message => message.role === 'tool' && message.toolCallId === 'promise')?.content).toContain('content:rule');
-    expect(mocks.provider.mock.calls[5][0].tools ?? []).toEqual([]);
+    // Narration sends the investigation's tool list, uncallable, so both passes share one prefix.
+    expect(mocks.provider.mock.calls[5][0]).toMatchObject({ toolChoice: 'none', tools: mocks.provider.mock.calls[4][0].tools });
+    expect(mocks.provider.mock.calls[5][0].tools.length).toBeGreaterThan(0);
     expect(run?.continuation.receipts).toHaveLength(6);
     expect(run?.continuation.state.budget.modelRequests).toBe(6);
     expect(completed.result).toMatchObject({ turn: { narration: 'The bridge keeper honors the promise.' } });
     expect((await startAgentRun({ turn }, 'game')).id).toBe(completed.id);
     expect(canonicalCommits).toBe(1);
+  });
+  it.each([
+    ['anthropic', 'claude-opus-5-5', true],
+    ['openai', 'scripted-gm', false],
+    ['nanogpt', 'z-ai/glm-5.3', false],
+  ])('budgets the final narration for the tool definitions %s %s actually receives', async (providerType, model, sent) => {
+    const prepared = await mocks.prepare();
+    prepared.narrativeProfile = { ...profile, providerType };
+    prepared.narrativeGeneration.model = model;
+    mocks.prepare.mockResolvedValue(prepared);
+    scripted(response('', [call('promise', 'read', { kind: 'source', sourceRef: 'content:promise' })]), response('Ready.'), response('The bridge keeper honors the promise.'));
+    const completed = await startAgentRun({ turn }, 'game');
+    expect(completed.status, String(completed.error)).toBe('completed');
+    const investigationTools = mocks.provider.mock.calls[0][0].tools;
+    expect(investigationTools.length).toBeGreaterThan(0);
+    // processServerTurn trims the final scene by these tokens; a provider that drops the tools reserves none.
+    expect(mocks.process.mock.calls[0][1].narrationToolTokens).toBe(sent ? countTokens(JSON.stringify(investigationTools)) : 0);
+    expect(mocks.provider.mock.calls.at(-1)![0]).toMatchObject({ toolChoice: 'none', tools: investigationTools });
+  });
+  it('narrates again without tools when a provider ignores tool_choice none', async () => {
+    // The shared-prefix narration finishes on a tool call it never delivered; the retry is the pre-cache tool-free pass.
+    const ignored = { ...response('The bridge keeper reaches for'), finishReason: 'tool_calls' } as ServerGenerationResult;
+    scripted(response('', [call('promise', 'read', { kind: 'source', sourceRef: 'content:promise' })]), response('Ready.'), ignored, response('The bridge keeper honors the promise.'));
+    const completed = await startAgentRun({ turn }, 'game');
+    expect(completed.status, String(completed.error)).toBe('completed');
+    expect(completed.result).toMatchObject({ turn: { narration: 'The bridge keeper honors the promise.' } });
+    const narrationCalls = mocks.provider.mock.calls.slice(-2).map(([options]) => options as ServerGenerationOptions);
+    expect(narrationCalls[0]).toMatchObject({ toolChoice: 'none' });
+    expect(narrationCalls[0].tools?.length).toBeGreaterThan(0);
+    expect(narrationCalls[1].toolChoice).toBeUndefined();
+    expect(narrationCalls[1].tools ?? []).toEqual([]);
   });
   it('pauses a mixed batch before later calls and resumes with the accepted native answer', async () => {
     scripted(response('', [call('ask', 'askUserQuestion', { prompt: 'Cross the bridge?', options: [{ id: 'yes', label: 'Cross' }] }), call('later', 'read', { kind: 'source', sourceRef: 'content:rule' })]));
@@ -359,6 +430,8 @@ describe('durable production GM Pi owner with scripted transport', () => {
     expect(mocks.sources).toHaveBeenCalledTimes(status === 'completed' ? 0 : 1);
     expect(tools).toHaveLength(1);
     expect(mocks.provider.mock.calls[0][0].messages.find((value: Row) => value.toolCallId === 'read')).toBeTruthy();
+    // A run checkpointed before the instruction moved to the action message keeps it in its system prompt.
+    expect(mocks.provider.mock.calls[0][0].system.startsWith(`GM fixture\n${GM_INSTRUCTION_START}`)).toBe(true);
     expect(canonicalCommits).toBe(1);
     expect(run!.continuation.state.budget).toMatchObject({ modelRequests: 3, toolCalls: 1 });
   });
@@ -399,5 +472,83 @@ describe('durable production GM Pi owner with scripted transport', () => {
     run = null; piEnabled = false;
     const pending = await startAgentRun({ turn: { ...turn, clientTurnId: 'rollback' }, wait: false }, 'game');
     expect(pending.continuation).toMatchObject({ runtime: 'pi-v1' });
+  });
+});
+
+describe('narrator prompt cache across the investigation and narration passes', () => {
+  it.each([
+    ['anthropic', 'claude-opus-5-5', '1h', true],
+    ['openrouter', 'anthropic/claude-opus-5.5', '1h', true],
+    // Gemini keeps the tool-free narration: its implicit cache does not share across tool settings.
+    ['openrouter', 'google/gemini-4-argon', undefined, false],
+  ])('renders %s %s requests identically through the last transcript message', async (providerType, model, ttl, sharedTools) => {
+    const actual = await vi.importActual<typeof import('$lib/server/turn/provider')>('$lib/server/turn/provider');
+    mocks.provider.mockImplementation(actual.generateServerTextWithMetrics);
+    const anthropic = providerType === 'anthropic';
+    const replies: Array<{ text?: string; tool?: NativeToolCall }> = [
+      { tool: call('read-promise', 'read', { kind: 'source', sourceRef: 'content:promise' }) },
+      { text: 'Evidence ready.' }, { text: 'The bridge keeper honors the promise.' }];
+    const bodies: Row[] = [];
+    vi.stubGlobal('fetch', vi.fn(async (_url: string, init: RequestInit) => {
+      bodies.push(JSON.parse(String(init.body)));
+      const reply = replies[bodies.length - 1];
+      if (!reply) throw new Error('Unexpected extra provider request.');
+      return Response.json(anthropic
+        ? { content: reply.tool ? [{ type: 'tool_use', id: reply.tool.id, name: reply.tool.name, input: reply.tool.arguments }] : [{ type: 'text', text: reply.text }],
+          stop_reason: reply.tool ? 'tool_use' : 'end_turn', usage: { input_tokens: 100, output_tokens: 20 } }
+        : { choices: [{ finish_reason: reply.tool ? 'tool_calls' : 'stop', message: { content: reply.text ?? '',
+          ...(reply.tool ? { tool_calls: [{ id: reply.tool.id, type: 'function', function: { name: reply.tool.name, arguments: JSON.stringify(reply.tool.arguments) } }] } : {}) } }],
+          usage: { prompt_tokens: 100, completion_tokens: 20, total_tokens: 120 } });
+    }));
+    const prepared = await mocks.prepare();
+    Object.assign(prepared, {
+      narrativeProfile: { ...profile, providerType }, narrativeGeneration: { model, maxTokens: 4096, reasoningEffort: 'medium' },
+      narrativeSystem: 'Narrator rules. Project reference. Accepted history. Chapter.', narrativeSystemCacheBoundaries: [15, 34],
+      narrativeSystemDynamic: 'Current scene snapshot.', narrativePromptCacheKey: 'mtherios:v3:story',
+    });
+    prepared.prompt.messages = [{ role: 'user', content: 'Earlier action.' }, { role: 'assistant', content: 'Earlier narration.' }];
+    mocks.prepare.mockResolvedValue(prepared);
+    // The orchestrator's narration request, as processServerTurn builds it, through the run's narration pass.
+    mocks.process.mockImplementation(async (_request: unknown, options: Row) => {
+      const generated = await options.generateNarration(narrationGenerationOptions(prepared, { systemDynamic: prepared.narrativeSystemDynamic,
+        prompt: `${prepared.narrativePrompt}\n\n<agent_tool_observations>\n${options.agentRunObservations}\n</agent_tool_observations>` }));
+      if (run?.status !== 'committing' || options.agentRunId !== run.id) throw new Error('Canonical admission rejected stopped run.');
+      canonicalCommits++;
+      return { narration: generated.text, serverVersion: 1 };
+    });
+    try {
+      const completed = await startAgentRun({ turn }, 'game');
+      expect(completed.status, String(completed.error)).toBe('completed');
+    } finally { vi.unstubAllGlobals(); }
+    expect(run!.continuation.receipts.map((receipt: Row) => receipt.stage)).toEqual(['investigation', 'investigation', 'narration']);
+    const [investigation, followUp, narration] = bodies;
+    // Provider cache order: tools, then system, then messages through the transcript's cache marker.
+    const prefix = (body: Row) => {
+      const conversation: Row[] = anthropic ? body.messages : body.messages.slice(1);
+      const marker = conversation.findIndex(message => JSON.stringify(message.content).includes('cache_control'));
+      expect(marker).toBe(prepared.prompt.messages.length - 1);
+      return JSON.stringify({ tools: sharedTools ? body.tools : undefined, system: anthropic ? body.system : body.messages[0], transcript: conversation.slice(0, marker + 1) });
+    };
+    if (sharedTools) {
+      expect(prefix(narration)).toBe(prefix(investigation));
+      expect(prefix(narration)).toBe(prefix(followUp));
+      expect(narration.tools.length).toBeGreaterThan(0);
+      // Only the tail differs: the investigation carries the GM instruction, the narration its observations.
+      expect(narration.tool_choice).toEqual(anthropic ? { type: 'none' } : 'none');
+      expect(JSON.stringify(investigation.messages.at(-1))).toContain(GM_INSTRUCTION_START);
+    } else {
+      // The original shape: a tool-free narration, and the GM instruction ending the investigation's system prompt.
+      expect(narration).not.toHaveProperty('tools');
+      expect(narration).not.toHaveProperty('tool_choice');
+      expect(JSON.stringify(investigation.messages[0])).toContain(GM_INSTRUCTION_START);
+      expect(JSON.stringify(investigation.messages.at(-1))).not.toContain(GM_INSTRUCTION_START);
+    }
+    expect(investigation).not.toHaveProperty('tool_choice');
+    expect(JSON.stringify(narration)).not.toContain(GM_INSTRUCTION_START);
+    expect(JSON.stringify(narration.messages.at(-1))).toContain('agent_tool_observations');
+    for (const key of ['thinking', 'output_config', 'reasoning', 'session_id']) expect(narration[key]).toEqual(investigation[key]);
+    const markers = JSON.stringify(narration).match(/"cache_control":\{[^}]*\}/g) ?? [];
+    expect(markers).toEqual(Array(4).fill(`"cache_control":${JSON.stringify({ type: 'ephemeral', ...(ttl ? { ttl } : {}) })}`));
+    expect(canonicalCommits).toBe(1);
   });
 });

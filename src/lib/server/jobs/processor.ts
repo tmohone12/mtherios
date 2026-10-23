@@ -1,4 +1,5 @@
 import { advanceNegotiation, reviewFactionIntentions, reviewGardener } from '$lib/server/factions/workflow';
+import { serviceTierOption } from '$lib/contracts/modelTasks';
 import { validateProjectAgentSettings } from '$lib/server/engine/agentSettings';
 import { processImageJob } from '$lib/server/engine/imageJobs';
 import { processAssistantBatchJob } from '$lib/server/engine/assistantBatchWorker';
@@ -3819,6 +3820,7 @@ export async function extractTurnState(job: BackendJobRow, recorder?: TimingReco
 			temperature: classifierGeneration.temperature,
 			maxTokens: initialGeneration.maxTokens,
 			reasoningEffort: initialGeneration.reasoningEffort,
+			...serviceTierOption(classifierGeneration),
 			system: extractionSystem,
 			prompt: extractionPrompt,
 			responseSchema: stateExtractionResponseSchema,
@@ -3908,6 +3910,7 @@ export async function extractTurnState(job: BackendJobRow, recorder?: TimingReco
 					maxTokens: repairGeneration.maxTokens,
 					maxRetries: 0,
 					reasoningEffort: repairGeneration.reasoningEffort,
+					...serviceTierOption(classifierGeneration),
 					system: extractionSystem,
 					prompt: extractionPrompt,
 					responseSchema: stateExtractionResponseSchema,

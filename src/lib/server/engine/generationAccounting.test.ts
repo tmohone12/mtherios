@@ -48,4 +48,19 @@ describe('generation accounting', () => {
 		logs.record.mockResolvedValue(null);
 		await expect(recordGenerationApiCalls({ ...options, result: result(attempt('charged')), status: 'success' })).rejects.toThrow('receipt could not be saved');
 	});
+	it('records the requested and served OpenRouter service tier on each attempt row', async () => {
+		const router = { ...profile, providerType: 'openrouter' as const };
+		const busy: ServerGenerationAttempt = { ...attempt('flex-busy', null), status: 'error', statusCode: 429, error: 'flex capacity busy',
+			requestedServiceTier: 'flex', usage: emptyServerGenerationUsage() };
+		const standard: ServerGenerationAttempt = { ...attempt('standard-resend'), attempt: 1, servedServiceTier: 'default' };
+		await recordGenerationApiCalls({ ...options, profile: router, result: { ...result(standard), attempts: [busy, standard] }, status: 'success' });
+		expect(logs.record).toHaveBeenCalledTimes(2);
+		expect(logs.record.mock.calls[0][0]).toMatchObject({ status: 'error', metadata: { attemptId: 'flex-busy', requestedServiceTier: 'flex', servedServiceTier: null } });
+		expect(logs.record.mock.calls[1][0]).toMatchObject({ status: 'success', metadata: { attemptId: 'standard-resend', requestedServiceTier: null, servedServiceTier: 'default' } });
+		// A call that neither asked for nor reported a tier keeps its rows as before.
+		logs.record.mockClear();
+		await recordGenerationApiCalls({ ...options, result: result(attempt('plain')), status: 'success' });
+		expect(logs.record.mock.calls[0][0].metadata).not.toHaveProperty('servedServiceTier');
+		expect(logs.record.mock.calls[0][0].metadata).not.toHaveProperty('requestedServiceTier');
+	});
 });

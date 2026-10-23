@@ -1,6 +1,7 @@
 import { resolveServiceGeneration, requireResolvedServiceProfile } from '$lib/server/engine/llmSettings';
+import { serviceTierOption } from '$lib/contracts/modelTasks';
 import { z } from 'zod';
-import { recordApiCallLog } from '$lib/server/engine/apiCallLogs';
+import { recordGenerationApiCalls } from '$lib/server/engine/generationAccounting';
 import {
 	generateServerTextWithMetrics,
 	parseJsonFromGeneratedText,
@@ -216,26 +217,14 @@ async function logCall(
 	error?: unknown,
 	phase = 'generation',
 ): Promise<void> {
-	const usage = result.usage;
-	await recordApiCallLog({
-		storyId: input.story.id,
-		serviceId: 'strategicWorldBrain',
-		operation: 'plotBrain.plan',
-		providerType: profile.providerType,
-		providerName: profile.name ?? null,
-		profileId: profile.id ?? null,
-		model: result.model,
-		endpoint: result.endpoint,
-		status,
-		durationMs: result.durationMs,
-		requestTokens: usage?.requestTokens ?? null,
-		responseTokens: usage?.responseTokens ?? null,
-		totalTokens: usage?.totalTokens ?? null,
-		promptChars: result.promptChars,
-		responseChars: result.responseChars ?? null,
-		error: error instanceof Error ? error.message : error ? String(error) : null,
-		metadata: { trigger: input.trigger, phase, finishReason: result.finishReason ?? null, reasoningTokens: usage?.reasoningTokens ?? null },
-	});
+	// One row per dispatched attempt, as the other callers log: a flex request the busy pool refused keeps its own
+	// row, and each row records its requested and served service tier. A failed log write never fails the plan.
+	try {
+		await recordGenerationApiCalls({ storyId: input.story.id, serviceId: 'strategicWorldBrain', operation: 'plotBrain.plan',
+			profile, result, status, error, metadata: { trigger: input.trigger, phase } });
+	} catch (logError) {
+		console.warn('[plot-brain] provider call log could not be saved:', logError);
+	}
 }
 
 export async function planStrategicWorldFrameWithTerminal(input: StrategicWorldBrainInput): Promise<StrategicWorldFrame> {
@@ -259,6 +248,7 @@ export async function planStrategicWorldFrameWithTerminal(input: StrategicWorldB
 			temperature: resolved.generation.temperature ?? 0.45,
 			maxTokens,
 			reasoningEffort: resolved.generation.reasoningEffort ?? 'off',
+			...serviceTierOption(resolved.generation),
 			timeoutMs: 240_000,
 			system: `${resolved.systemPromptOverride?.trim() || fastPlotDirectorSystemPrompt}\n\n${fastDraftInstructions(Math.min(maxTokens, FAST_DRAFT_TOKENS))}\n\nRespond ONLY with valid JSON matching this JSON Schema. No markdown, code fences, or explanation.\n\n${JSON.stringify(strategicWorldJsonSchema)}`,
 			prompt: buildStrategicWorldBrainUserPrompt(promptInput, { fastDraft: true }),
