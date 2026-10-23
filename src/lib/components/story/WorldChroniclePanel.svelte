@@ -1,10 +1,11 @@
 <script lang="ts">
 	import { untrack } from 'svelte';
-	import { Hourglass, ChevronDown, ChevronRight, Loader2, Check, Pencil, X, Eye, EyeOff } from 'lucide-svelte';
+	import { Check, Eye, EyeOff, Hourglass, Pencil, X } from 'lucide-svelte';
 	import { story } from '$lib/stores/story.svelte';
 	import { listBackendWorldChronicle, reviewBackendWorldChronicle, runBackendWorldChronicle } from '$lib/services/backendMemory';
 	import type { WorldChronicleCreativity, WorldChronicleEvent, WorldChronicleEventfulness, WorldChronicleReviewAction, WorldChronicleSpan } from '$lib/contracts/worldChronicle';
 	import { describeChronicleOutcome, dismissedChronicleCount, groupChronicleEvents } from './worldChronicleView';
+	import { Button, EmptyState, Notice, Pill, Section } from '$lib/components/ui';
 
 	interface Props {
 		open: boolean;
@@ -13,7 +14,7 @@
 	let { open }: Props = $props();
 
 	const serverStoryId = $derived(story.currentStory?.serverStoryId?.trim() || null);
-	let collapsed = $state(false);
+	let sectionOpen = $state(true);
 	let span = $state<WorldChronicleSpan>('week');
 	let eventfulness = $state<WorldChronicleEventfulness>('normal');
 	let creativity = $state<WorldChronicleCreativity>('balanced');
@@ -102,159 +103,134 @@
 		}
 	}
 
-	function stakesClass(stakes: string | null): string {
-		return stakes === 'high' ? 'bg-rose-500/15 text-rose-300' : stakes === 'medium' ? 'bg-amber-500/15 text-amber-300' : 'bg-emerald-500/10 text-emerald-300';
+	function stakesTone(stakes: string | null): 'success' | 'warning' | 'danger' {
+		return stakes === 'high' ? 'danger' : stakes === 'medium' ? 'warning' : 'success';
 	}
-
-	const selectClass = 'rounded-lg border border-[var(--border-primary)] bg-[var(--bg-tertiary)] px-2 py-1.5 text-xs text-[var(--text-primary)] focus:border-sky-400 focus:outline-none disabled:opacity-40';
 </script>
 
-<section aria-label="World Chronicle">
-	<button class="mb-2 flex w-full items-center justify-between gap-2" onclick={() => collapsed = !collapsed} aria-expanded={!collapsed}>
-		<div class="flex items-center gap-2">
-			<Hourglass class="h-4 w-4 text-sky-400" />
-			<span class="world-section-title font-display text-xs tracking-wider uppercase text-sky-400">World Chronicle</span>
-			{#if pendingCount > 0}
-				<span class="text-[10px] text-amber-300">{pendingCount} to review</span>
-			{/if}
-		</div>
-		{#if collapsed}<ChevronRight class="h-3.5 w-3.5 text-[var(--text-muted)]" />
-		{:else}<ChevronDown class="h-3.5 w-3.5 text-[var(--text-muted)]" />{/if}
-	</button>
-
-	{#if !collapsed}
-		<p class="mb-2 text-[10px] leading-relaxed text-[var(--text-muted)]">
-			Let time pass off-screen. Happenings that matter wait here for your review; low-stakes ones are accepted automatically. Accepted happenings reach the GM as recent world events.
-		</p>
+<Section title="World Chronicle" level={3} icon={Hourglass} collapsible bind:open={sectionOpen}>
+	{#snippet actions()}
+		{#if pendingCount > 0}<Pill tone="warning">{pendingCount} to review</Pill>{/if}
+	{/snippet}
+	<div class="chronicle">
+		<p class="ui-hint">Let time pass off-screen. Happenings that matter wait here for your review; low-stakes ones are accepted automatically. Accepted happenings reach the GM as recent world events.</p>
 		{#if !serverStoryId}
-			<p class="mb-2 text-[10px] text-[var(--text-muted)]">Available for stories saved on the server.</p>
+			<p class="ui-hint">Available for stories saved on the server.</p>
 		{/if}
-		<div class="mb-2 grid grid-cols-3 gap-2">
-			<select aria-label="Time to pass" bind:value={span} disabled={!serverStoryId || advancing} class={selectClass}>
-				<option value="day">Day</option>
-				<option value="week">Week</option>
-				<option value="season">Season</option>
-			</select>
-			<select aria-label="Eventfulness" bind:value={eventfulness} disabled={!serverStoryId || advancing} class={selectClass}>
-				<option value="quiet">Quiet</option>
-				<option value="normal">Normal</option>
-				<option value="turbulent">Turbulent</option>
-			</select>
-			<select aria-label="Creativity" bind:value={creativity} disabled={!serverStoryId || advancing} class={selectClass}>
-				<option value="grounded">Grounded</option>
-				<option value="balanced">Balanced</option>
-				<option value="wild">Wild</option>
-			</select>
+		<div class="dials">
+			<label class="dial"><span class="ui-label">Time to pass</span>
+				<select class="ui-select" aria-label="Time to pass" bind:value={span} disabled={!serverStoryId || advancing}>
+					<option value="day">Day</option>
+					<option value="week">Week</option>
+					<option value="season">Season</option>
+				</select>
+			</label>
+			<label class="dial"><span class="ui-label">Eventfulness</span>
+				<select class="ui-select" aria-label="Eventfulness" bind:value={eventfulness} disabled={!serverStoryId || advancing}>
+					<option value="quiet">Quiet</option>
+					<option value="normal">Normal</option>
+					<option value="turbulent">Turbulent</option>
+				</select>
+			</label>
+			<label class="dial"><span class="ui-label">Creativity</span>
+				<select class="ui-select" aria-label="Creativity" bind:value={creativity} disabled={!serverStoryId || advancing}>
+					<option value="grounded">Grounded</option>
+					<option value="balanced">Balanced</option>
+					<option value="wild">Wild</option>
+				</select>
+			</label>
 		</div>
-		<button
-			onclick={advance}
-			disabled={!serverStoryId || advancing}
-			class="mb-2 flex w-full items-center justify-center gap-2 rounded-lg border border-sky-500/30 bg-sky-500/5 px-3 py-2 text-xs text-sky-300 transition-colors hover:bg-sky-500/10 disabled:opacity-40"
-		>
-			{#if advancing}
-				<Loader2 class="h-3.5 w-3.5 animate-spin" />
-				<span>The world moves on…</span>
-			{:else}
-				<Hourglass class="h-3.5 w-3.5" />
-				<span>Advance the world</span>
-			{/if}
-		</button>
+		<div>
+			<Button variant="secondary" icon={Hourglass} loading={advancing} onclick={advance} disabled={!serverStoryId || advancing}>{advancing ? 'The world moves on…' : 'Advance the world'}</Button>
+		</div>
 		{#if notice}
-			<p class="mb-2 text-[11px] leading-relaxed {notice.tone === 'error' ? 'text-rose-400' : 'text-[var(--text-secondary)]'}" role={notice.tone === 'error' ? 'alert' : 'status'}>{notice.text}</p>
+			<Notice tone={notice.tone === 'error' ? 'danger' : 'info'}>{notice.text}</Notice>
 		{/if}
 		{#if loadError}
-			<p class="mb-2 text-[11px] text-rose-400" role="alert">Could not load the chronicle: {loadError}</p>
+			<Notice tone="danger">Could not load the chronicle: {loadError}</Notice>
 		{/if}
 		{#if reviewError}
-			<p class="mb-2 text-[11px] text-rose-400" role="alert">{reviewError}</p>
+			<Notice tone="danger">{reviewError}</Notice>
 		{/if}
 
 		{#if loading && events.length === 0}
-			<p class="text-[10px] text-[var(--text-muted)]">Loading the chronicle…</p>
+			<p class="ui-hint" role="status">Loading the chronicle…</p>
 		{:else if serverStoryId && groups.length === 0}
-			<p class="text-[10px] text-[var(--text-muted)]">No happenings yet. Choose a span and advance the world.</p>
+			<EmptyState compact title="No happenings yet. Choose a span and advance the world." />
 		{/if}
 
-		<div class="space-y-3">
-			{#each groups as group (group.key)}
-				<div>
-					<div class="mb-1 text-[9px] tracking-wider uppercase text-sky-400/80">{group.label}</div>
-					<div class="space-y-1">
-						{#each group.entries as entry (entry.event.id)}
-							{@const event = entry.event}
-							<div class="rounded-lg bg-[var(--bg-tertiary)] px-2.5 py-1.5 {event.status === 'cancelled' ? 'opacity-60' : ''}">
-								<div class="flex flex-wrap items-baseline gap-1.5 text-[10px]">
-									{#if entry.stakes}
-										<span class="rounded px-1 uppercase tracking-wider {stakesClass(entry.stakes)}" title={entry.stakesRaised ? 'Raised for review: it involves a death or a war.' : undefined}>{entry.stakes}</span>
-									{/if}
-									{#if entry.kind}<span class="rounded bg-[var(--bg-primary)] px-1 italic text-[var(--text-muted)]">{entry.kind}</span>{/if}
-									<span class="ml-auto text-[var(--text-muted)]">{entry.visibility}</span>
-								</div>
-								{#if editing?.id === event.id}
-									<input
-										aria-label="Happening title"
-										bind:value={editing.title}
-										class="mt-1 w-full rounded-md border border-[var(--border-primary)] bg-[var(--bg-primary)] px-2 py-1 text-xs text-[var(--text-primary)] outline-none focus:border-sky-400"
-									/>
-									<textarea
-										aria-label="Happening account"
-										bind:value={editing.body}
-										class="mt-1 min-h-20 w-full resize-y rounded-md border border-[var(--border-primary)] bg-[var(--bg-primary)] px-2 py-1.5 text-xs leading-relaxed text-[var(--text-primary)] outline-none focus:border-sky-400"
-									></textarea>
-								{:else}
-									<p class="mt-0.5 text-xs text-[var(--text-primary)]">{event.title}</p>
-									<p class="mt-0.5 text-[10px] leading-relaxed text-[var(--text-muted)]">{event.body}</p>
-								{/if}
-								{#if entry.where || entry.factions.length}
-									<p class="mt-1 text-[9px] text-[var(--text-muted)]">
-										{#if entry.where}<span>{entry.where}</span>{/if}{#if entry.where && entry.factions.length}<span> · </span>{/if}{#if entry.factions.length}<span>{entry.factions.join(', ')}</span>{/if}
-									</p>
-								{/if}
-								{#if entry.reach}<p class="mt-0.5 text-[9px] italic text-[var(--text-muted)]">How word travels: {entry.reach}</p>{/if}
-								{#if entry.seed}<p class="mt-0.5 text-[9px] text-[var(--text-muted)]/80">Grew from {entry.seed}</p>{/if}
-
-								<div class="mt-1.5 flex flex-wrap items-center gap-2 text-[10px]">
-									{#if event.status === 'proposed'}
-										{#if editing?.id === event.id}
-											<button type="button" class="flex items-center gap-1 text-sky-300 hover:underline disabled:opacity-40"
-												disabled={reviewing !== null || !editing.title.trim() || !editing.body.trim()}
-												onclick={() => editing && review(event, 'edit', { title: editing.title, body: editing.body })}>
-												<Check class="h-3 w-3" />Save
-											</button>
-											<button type="button" class="flex items-center gap-1 text-[var(--text-muted)] hover:underline" onclick={() => editing = null}>
-												<X class="h-3 w-3" />Cancel
-											</button>
-										{:else}
-											<button type="button" class="flex items-center gap-1 text-emerald-300 hover:underline disabled:opacity-40" disabled={reviewing !== null} onclick={() => review(event, 'accept')}>
-												{#if reviewing === event.id}<Loader2 class="h-3 w-3 animate-spin" />{:else}<Check class="h-3 w-3" />{/if}Accept
-											</button>
-											<button type="button" class="flex items-center gap-1 text-sky-300 hover:underline disabled:opacity-40" disabled={reviewing !== null}
-												onclick={() => editing = { id: event.id, title: event.title, body: event.body }}>
-												<Pencil class="h-3 w-3" />Edit
-											</button>
-											<button type="button" class="flex items-center gap-1 text-rose-300 hover:underline disabled:opacity-40" disabled={reviewing !== null} onclick={() => review(event, 'dismiss')}>
-												<X class="h-3 w-3" />Dismiss
-											</button>
-										{/if}
-									{:else if event.status === 'committed'}
-										<span class="text-emerald-300/80">In play{event.metadata.autoAccepted === true ? ' · auto-accepted' : ''}</span>
-									{:else if event.status === 'cancelled'}
-										<span class="text-[var(--text-muted)]">Dismissed</span>
-									{:else}
-										<span class="text-[var(--text-muted)]">{event.status}</span>
-									{/if}
-								</div>
+		{#each groups as group (group.key)}
+			<div class="day">
+				<p class="day-label">{group.label}</p>
+				<ul class="happenings">
+					{#each group.entries as entry (entry.event.id)}
+						{@const event = entry.event}
+						<li class="happening" class:is-dismissed={event.status === 'cancelled'}>
+							<div class="happening-tags">
+								{#if entry.stakes}<Pill tone={stakesTone(entry.stakes)} title={entry.stakesRaised ? 'Raised for review: it involves a death or a war.' : undefined}>{entry.stakes}</Pill>{/if}
+								{#if entry.kind}<Pill>{entry.kind}</Pill>{/if}
+								<span class="ui-meta happening-visibility"><span>{entry.visibility}</span></span>
 							</div>
-						{/each}
-					</div>
-				</div>
-			{/each}
-		</div>
+							{#if editing?.id === event.id}
+								<input class="ui-input" aria-label="Happening title" bind:value={editing.title} />
+								<textarea class="ui-textarea" aria-label="Happening account" rows="4" bind:value={editing.body}></textarea>
+							{:else}
+								<p class="happening-title">{event.title}</p>
+								<p class="happening-body">{event.body}</p>
+							{/if}
+							{#if entry.where || entry.factions.length}
+								<p class="ui-meta">{#if entry.where}<span>{entry.where}</span>{/if}{#if entry.factions.length}<span>{entry.factions.join(', ')}</span>{/if}</p>
+							{/if}
+							{#if entry.reach}<p class="ui-hint">How word travels: {entry.reach}</p>{/if}
+							{#if entry.seed}<p class="ui-hint">Grew from {entry.seed}</p>{/if}
+
+							<div class="happening-actions">
+								{#if event.status === 'proposed'}
+									{#if editing?.id === event.id}
+										<Button variant="primary" size="sm" icon={Check} loading={reviewing === event.id} disabled={reviewing !== null || !editing.title.trim() || !editing.body.trim()}
+											onclick={() => editing && review(event, 'edit', { title: editing.title, body: editing.body })}>Save</Button>
+										<Button variant="ghost" size="sm" icon={X} onclick={() => editing = null}>Cancel</Button>
+									{:else}
+										<Button variant="secondary" size="sm" icon={Check} loading={reviewing === event.id} disabled={reviewing !== null} onclick={() => review(event, 'accept')}>Accept</Button>
+										<Button variant="ghost" size="sm" icon={Pencil} disabled={reviewing !== null}
+											onclick={() => editing = { id: event.id, title: event.title, body: event.body }}>Edit</Button>
+										<Button variant="ghost" size="sm" icon={X} class="is-danger" disabled={reviewing !== null} onclick={() => review(event, 'dismiss')}>Dismiss</Button>
+									{/if}
+								{:else if event.status === 'committed'}
+									<Pill tone="success">In play{event.metadata.autoAccepted === true ? ' · auto-accepted' : ''}</Pill>
+								{:else if event.status === 'cancelled'}
+									<Pill>Dismissed</Pill>
+								{:else}
+									<Pill>{event.status}</Pill>
+								{/if}
+							</div>
+						</li>
+					{/each}
+				</ul>
+			</div>
+		{/each}
 
 		{#if dismissedCount > 0}
-			<button type="button" class="mt-2 flex items-center gap-1 text-[10px] text-[var(--text-muted)] hover:underline" onclick={() => showDismissed = !showDismissed}>
-				{#if showDismissed}<EyeOff class="h-3 w-3" />Hide dismissed{:else}<Eye class="h-3 w-3" />Show dismissed ({dismissedCount}){/if}
-			</button>
+			<div>
+				<Button variant="ghost" size="sm" icon={showDismissed ? EyeOff : Eye} onclick={() => showDismissed = !showDismissed}>{showDismissed ? 'Hide dismissed' : `Show dismissed (${dismissedCount})`}</Button>
+			</div>
 		{/if}
-	{/if}
-</section>
+	</div>
+</Section>
+
+<style>
+	.chronicle { display: grid; gap: var(--space-3); min-width: 0; }
+	.dials { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: var(--space-3); }
+	.dial { display: grid; gap: 6px; min-width: 0; }
+	.day { display: grid; gap: var(--space-2); margin-top: var(--space-2); }
+	.day-label { color: var(--text-muted); font: var(--weight-medium) var(--fs-12) / var(--lh-ui) var(--font-ui); }
+	.happenings { display: grid; gap: var(--space-4); }
+	.happening { display: grid; gap: var(--space-1); min-width: 0; }
+	.happening.is-dismissed { opacity: 0.6; }
+	.happening-tags { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+	.happening-visibility { margin-left: auto; }
+	.happening-title { color: var(--text-primary); font: var(--weight-medium) var(--fs-14) / var(--lh-tight) var(--font-ui); }
+	.happening-body { color: var(--text-secondary); font-size: var(--fs-13); line-height: var(--lh-ui); overflow-wrap: anywhere; }
+	.happening-actions { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-1); margin-top: var(--space-1); }
+	@media (max-width: 639px) { .dials { grid-template-columns: minmax(0, 1fr); } }
+</style>

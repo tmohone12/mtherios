@@ -1,6 +1,7 @@
 <script lang="ts">
 	import { Trash2, ChevronDown, ChevronUp, AlertCircle, Clock, Cpu, Thermometer, Hash } from 'lucide-svelte';
 	import { getApiLog, clearApiLog, onApiLogChange, type APILogEntry } from '$lib/services/ai/sdk/generate';
+	import { Button } from '$lib/components/ui';
 
 	let entries = $state<APILogEntry[]>([...getApiLog()]);
 	let expandedId = $state<string | null>(null);
@@ -33,22 +34,18 @@
 	}
 </script>
 
-<div class="space-y-4">
-	<!-- Info -->
-	<div class="rounded-xl border border-[var(--border-primary)] bg-[var(--bg-tertiary)] px-4 py-3">
-		<div class="text-sm font-semibold text-[var(--text-primary)]">API Log</div>
-		<p class="text-[10px] text-[var(--text-muted)]">Model calls made from this browser (suggestions and story setup help). Story turns run on the server and are recorded on each turn. Clears on page reload.</p>
+<div class="inspector">
+	<div class="inspector-intro">
+		<span class="inspector-title">API log</span>
+		<p class="ui-hint">Model calls made from this browser (suggestions and story setup help). Story turns run on the server and are recorded on each turn. Clears on page reload.</p>
 	</div>
 
 	{#if entries.length === 0}
-		<div class="py-8 text-center text-sm text-[var(--text-muted)]">
-			No API calls yet. Generate some content to see logs here.
-		</div>
+		<p class="inspector-empty">No API calls yet. Generate some content to see logs here.</p>
 	{:else}
 		<!-- Filter bar + clear -->
 		<div class="flex items-center gap-2">
-			<select class="flex-1 rounded-lg border border-[var(--border-secondary)] bg-[var(--bg-primary)] px-2.5 py-1.5 text-xs text-[var(--text-primary)] focus:border-[var(--color-gold-600)] focus:outline-none"
-				bind:value={filter}>
+			<select class="ui-select flex-1" aria-label="Filter API calls" bind:value={filter}>
 				<option value="all">All services ({entries.length})</option>
 				<option value="errors">Errors only ({entries.filter(e => e.error).length})</option>
 				{#each uniqueServices as svc}
@@ -56,70 +53,64 @@
 				{/each}
 			</select>
 			{#if entries.length > 0}
-				<button class="flex items-center gap-1 rounded-lg border border-[var(--border-primary)] px-2.5 py-1.5 text-xs text-[var(--text-muted)] hover:text-red-400"
-					onclick={() => { clearApiLog(); expandedId = null; }}>
-					<Trash2 class="h-3 w-3" /> Clear
-				</button>
+				<Button variant="ghost" class="is-danger" icon={Trash2} onclick={() => { clearApiLog(); expandedId = null; }}>Clear</Button>
 			{/if}
 		</div>
 
 		<!-- Log entries (newest first) -->
 		{#if filteredEntries.length === 0}
-			<div class="py-6 text-center text-sm text-[var(--text-muted)]">
+			<p class="inspector-empty">
 				{#if filter !== 'all'}No matching entries.{:else}No API calls captured yet. Generate some content to see logs here.{/if}
-			</div>
+			</p>
 		{:else}
-			<div class="space-y-1.5 max-h-[50vh] overflow-y-auto pr-1">
+			<div class="inspector-list">
 				{#each [...filteredEntries].reverse() as entry (entry.id)}
 					{@const isExpanded = expandedId === entry.id}
-					<div class="rounded-lg border overflow-hidden
-						{entry.error
-							? 'border-red-500/30 bg-red-500/5'
-							: 'border-[var(--border-primary)] bg-[var(--bg-tertiary)]'}">
+					<div class="log-entry" class:is-error={Boolean(entry.error)}>
 
 						<!-- Entry header -->
-						<button class="flex w-full items-center gap-2 px-3 py-2 text-left hover:bg-[rgba(212,168,83,0.02)]"
+						<button type="button" class="log-head" aria-expanded={isExpanded}
 							onclick={() => expandedId = isExpanded ? null : entry.id}>
 							{#if entry.error}
-								<AlertCircle class="h-3 w-3 shrink-0 text-red-400" />
+								<AlertCircle class="h-3.5 w-3.5 shrink-0 text-danger" aria-label="Failed" />
 							{:else}
-								<div class="h-2 w-2 shrink-0 rounded-full bg-emerald-400"></div>
+								<span class="status-dot is-ready log-dot" aria-hidden="true"></span>
 							{/if}
-							<span class="rounded bg-[var(--bg-primary)] px-1.5 py-0.5 font-mono text-[9px] text-[var(--text-accent)]">{entry.service}</span>
-							<span class="flex-1 truncate text-[10px] text-[var(--text-muted)]">{truncate(entry.prompt, 60)}</span>
-							<span class="shrink-0 font-mono text-[9px] text-[var(--text-muted)]">{entry.durationMs}ms</span>
-							{#if isExpanded}<ChevronUp class="h-3 w-3 shrink-0 text-[var(--text-muted)]" />{:else}<ChevronDown class="h-3 w-3 shrink-0 text-[var(--text-muted)]" />{/if}
+							<span class="log-service">{entry.service}</span>
+							<span class="log-prompt">{truncate(entry.prompt, 60)}</span>
+							<span class="log-duration">{entry.durationMs}ms</span>
+							{#if isExpanded}<ChevronUp class="h-3.5 w-3.5 shrink-0 text-fg-muted" />{:else}<ChevronDown class="h-3.5 w-3.5 shrink-0 text-fg-muted" />{/if}
 						</button>
 
 						<!-- Expanded details -->
 						{#if isExpanded}
-							<div class="border-t border-[var(--border-primary)] space-y-3 px-3 py-3">
+							<div class="log-body">
 								<!-- Meta row -->
-								<div class="flex flex-wrap gap-3 text-[10px] text-[var(--text-muted)]">
-									<span class="flex items-center gap-1"><Clock class="h-3 w-3" /> {formatTime(entry.timestamp)}</span>
-									<span class="flex items-center gap-1"><Cpu class="h-3 w-3" /> {entry.model}</span>
-									<span class="flex items-center gap-1"><Thermometer class="h-3 w-3" /> {entry.temperature === null ? '—' : entry.temperature.toFixed(1)}</span>
-									<span class="flex items-center gap-1"><Hash class="h-3 w-3" /> {entry.maxTokens === null ? '—' : `${entry.maxTokens} max`}</span>
+								<div class="log-meta">
+									<span class="flex items-center gap-1"><Clock class="h-3.5 w-3.5" /> {formatTime(entry.timestamp)}</span>
+									<span class="flex items-center gap-1"><Cpu class="h-3.5 w-3.5" /> {entry.model}</span>
+									<span class="flex items-center gap-1"><Thermometer class="h-3.5 w-3.5" /> {entry.temperature === null ? '—' : entry.temperature.toFixed(1)}</span>
+									<span class="flex items-center gap-1"><Hash class="h-3.5 w-3.5" /> {entry.maxTokens === null ? '—' : `${entry.maxTokens} max`}</span>
 									{#if entry.tokenEstimate}
 										<span>~{entry.tokenEstimate} tokens</span>
 									{/if}
 								</div>
 
 								<!-- System prompt -->
-								<div class="space-y-1">
-									<div class="font-mono text-[9px] uppercase tracking-widest text-[var(--text-muted)]">System Prompt</div>
-									<pre class="max-h-32 overflow-auto whitespace-pre-wrap rounded-md bg-[var(--bg-primary)] p-2 font-mono text-[10px] text-[var(--text-primary)] leading-relaxed">{entry.system}</pre>
+								<div class="log-part">
+									<span class="ui-label">System prompt</span>
+									<pre class="ui-code log-pre max-h-32">{entry.system}</pre>
 								</div>
 
 								<!-- Conversation history -->
 								{#if entry.conversationHistory?.length}
-									<div class="space-y-1">
-										<div class="font-mono text-[9px] uppercase tracking-widest text-[var(--text-muted)]">Conversation History ({entry.conversationHistory.length} messages)</div>
-										<div class="max-h-48 overflow-auto rounded-md bg-[var(--bg-primary)] p-2 space-y-2">
-											{#each entry.conversationHistory as msg, i}
+									<div class="log-part">
+										<span class="ui-label">Conversation history ({entry.conversationHistory.length} messages)</span>
+										<div class="ui-code log-pre max-h-48 space-y-2">
+											{#each entry.conversationHistory as msg}
 												<div>
-													<span class="font-mono text-[9px] uppercase tracking-widest {msg.role === 'user' ? 'text-cyan-400' : 'text-emerald-400'}">{msg.role}</span>
-													<pre class="whitespace-pre-wrap font-mono text-[10px] text-[var(--text-primary)] leading-relaxed mt-0.5">{truncate(msg.content, 500)}</pre>
+													<span class="log-role" class:is-user={msg.role === 'user'}>{msg.role}</span>
+													<pre class="log-message">{truncate(msg.content, 500)}</pre>
 												</div>
 											{/each}
 										</div>
@@ -127,21 +118,21 @@
 								{/if}
 
 								<!-- User prompt -->
-								<div class="space-y-1">
-									<div class="font-mono text-[9px] uppercase tracking-widest text-[var(--text-muted)]">User Prompt</div>
-									<pre class="max-h-40 overflow-auto whitespace-pre-wrap rounded-md bg-[var(--bg-primary)] p-2 font-mono text-[10px] text-[var(--text-primary)] leading-relaxed">{entry.prompt}</pre>
+								<div class="log-part">
+									<span class="ui-label">User prompt</span>
+									<pre class="ui-code log-pre max-h-40">{entry.prompt}</pre>
 								</div>
 
 								<!-- Response -->
-								<div class="space-y-1">
-									<div class="font-mono text-[9px] uppercase tracking-widest text-[var(--text-muted)]">Response</div>
+								<div class="log-part">
+									<span class="ui-label">Response</span>
 									{#if entry.error}
-										<div class="rounded-md bg-red-500/10 p-2 font-mono text-[10px] text-red-400">{entry.error}</div>
+										<p class="ui-error log-error">{entry.error}</p>
 									{/if}
 									{#if entry.response}
-										<pre class="max-h-48 overflow-auto whitespace-pre-wrap rounded-md bg-[var(--bg-primary)] p-2 font-mono text-[10px] text-[var(--text-primary)] leading-relaxed">{entry.response}</pre>
+										<pre class="ui-code log-pre max-h-48">{entry.response}</pre>
 									{:else if !entry.error}
-										<div class="text-[10px] text-[var(--text-muted)] italic">Empty response</div>
+										<p class="ui-hint italic">Empty response</p>
 									{/if}
 								</div>
 							</div>
@@ -152,3 +143,27 @@
 		{/if}
 	{/if}
 </div>
+
+<style>
+	.inspector { display: grid; gap: 16px; }
+	.inspector-intro { display: grid; gap: 4px; padding: 14px 16px; border-radius: var(--r-lg); background: var(--bg-tertiary); }
+	.inspector-title { color: var(--text-primary); font: var(--weight-strong) var(--fs-14) / var(--lh-tight) var(--font-ui); }
+	.inspector-empty { padding: 32px 0; color: var(--text-muted); font-size: var(--fs-14); text-align: center; }
+	.inspector-list { display: grid; gap: 6px; max-height: 50vh; overflow-y: auto; padding-right: 4px; }
+	.log-entry { overflow: hidden; border-radius: var(--r-md); background: var(--bg-tertiary); }
+	.log-entry.is-error { background: var(--danger-soft); }
+	.log-head { display: flex; align-items: center; gap: 8px; width: 100%; min-height: 36px; padding: 6px 12px; text-align: left; transition: background-color var(--dur-1) var(--ease-out); }
+	.log-head:hover { background: var(--tint-1); }
+	.log-dot { width: 8px; height: 8px; }
+	.log-service { flex-shrink: 0; padding: 1px 6px; border-radius: var(--r-sm); background: var(--bg-primary); color: var(--text-accent); font: var(--weight-regular) var(--fs-12) / 1.5 var(--font-mono); }
+	.log-prompt { flex: 1 1 auto; min-width: 0; overflow: hidden; color: var(--text-muted); font-size: var(--fs-12); text-overflow: ellipsis; white-space: nowrap; }
+	.log-duration { flex-shrink: 0; color: var(--text-muted); font: var(--weight-regular) var(--fs-12) / 1.5 var(--font-mono); font-variant-numeric: tabular-nums; }
+	.log-body { display: grid; gap: 12px; padding: 12px; box-shadow: inset 0 1px 0 var(--border-secondary); }
+	.log-meta { display: flex; flex-wrap: wrap; gap: 12px; color: var(--text-muted); font-size: var(--fs-12); }
+	.log-part { display: grid; gap: 4px; min-width: 0; }
+	.log-pre { overflow: auto; background: var(--bg-primary); color: var(--text-primary); }
+	.log-role { color: var(--success); font: var(--weight-medium) var(--fs-12) / 1.5 var(--font-mono); }
+	.log-role.is-user { color: var(--info); }
+	.log-message { margin-top: 2px; white-space: pre-wrap; overflow-wrap: anywhere; font: inherit; }
+	.log-error { padding: 8px 10px; border-radius: var(--r-md); background: var(--danger-soft); font-family: var(--font-mono); }
+</style>

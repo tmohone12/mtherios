@@ -1,0 +1,99 @@
+import { describe, expect, it } from 'vitest';
+import { readFileSync } from 'node:fs';
+
+// Source-text checks for the Settings and PWA surface (Quiet Ink stage 3F). Rendering is checked in the browser.
+const read = (path: string) => readFileSync(`src/lib/components/${path}`, 'utf8');
+
+const OWNED = [
+	'settings/SettingsModal.svelte',
+	'settings/AgentSettingsPanel.svelte',
+	'settings/NarrativePresetsEditor.svelte',
+	'settings/PromptInspector.svelte',
+	'settings/PromptsPanel.svelte',
+	'settings/SourceMountSettings.svelte',
+	'settings/models/AdvancedModels.svelte',
+	'settings/models/ConnectionForm.svelte',
+	'settings/models/ConnectionsStrip.svelte',
+	'settings/models/ModelPicker.svelte',
+	'settings/models/ModelsPanel.svelte',
+	'settings/models/RoleDrawer.svelte',
+	'settings/models/RoleRow.svelte',
+	'story/ContextWindow.svelte',
+	'pwa/PwaLifecycle.svelte',
+];
+
+describe('settings modal', () => {
+	const modal = read('settings/SettingsModal.svelte');
+
+	it('keeps the shell contracts other surfaces rely on', () => {
+		for (const name of ['requestClose', 'navigate', 'focusDialog', 'mayLeaveModels', 'selectTab']) {
+			expect(modal).toMatch(new RegExp(`\\bfunction ${name}\\(`));
+		}
+		expect(modal).toContain('let focusRole = $state<ModelRoleId | undefined>()');
+		expect(modal).toContain('let modelsDirty = $state(false)');
+		expect(modal).toContain('data-settings-close');
+		expect(modal).toContain('<ModelsPanel onNavigate={navigate}');
+	});
+
+	it('shows the Theme picker only behind THEME_CHOICES_READY', () => {
+		expect(modal).toMatch(/const THEME_CHOICES_READY = (true|false);/);
+		const gate = modal.indexOf('{#if THEME_CHOICES_READY}');
+		expect(gate).toBeGreaterThan(-1);
+		const gated = modal.slice(gate, modal.indexOf('{/if}', gate));
+		expect(gated).toContain('label="Theme"');
+		expect(gated).toContain('settings.setTheme(');
+		expect(modal.split('label="Theme"')).toHaveLength(2);
+	});
+
+	it('saves the reader text size and uses Switches for the Interface toggles', () => {
+		expect(modal).toContain('label="Reader text size"');
+		expect(modal).toContain('settings.setFontSize(');
+		expect(modal).toContain('<Switch class="setting-switch" label="Auto-scroll to new content"');
+		expect(modal).toContain('label="Hide suggestions on this device"');
+		expect(modal).not.toContain('type="checkbox"');
+	});
+
+	it('keeps MemoryProcessingStatus in the Memory tab and drops the filler copy', () => {
+		expect(modal).toContain('<MemoryProcessingStatus storyId={story.currentStory.serverStoryId} />');
+		for (const filler of ['Your workspace', 'Make it your own', 'settings-eyebrow', 'settings-sidebar-note']) expect(modal).not.toContain(filler);
+	});
+});
+
+describe('context window', () => {
+	const contextWindow = read('story/ContextWindow.svelte');
+
+	it('links to the latest turn details instead of rendering ContextSelection', () => {
+		expect(contextWindow).not.toContain('ContextSelection');
+		expect(contextWindow).toContain('storyUi.requestTurnDetails()');
+		expect(contextWindow).toContain('Open latest turn details');
+	});
+
+	it('keeps the budget meter on the shared Meter', () => {
+		expect(contextWindow).toContain('<Meter ');
+		expect(contextWindow).toContain('recordedDynamicContextBudget(backendReceipt)');
+	});
+});
+
+describe('pwa lifecycle', () => {
+	const pwa = read('pwa/PwaLifecycle.svelte');
+
+	it('renders its prompts with Notice and Button and keeps the update path', () => {
+		expect(pwa).toContain("import { Button, Notice } from '$lib/components/ui'");
+		expect(pwa).toContain('onclick={reloadUpdate}>Reload</Button>');
+		expect(pwa).toContain("waitingWorker.postMessage({ type: 'SKIP_WAITING' })");
+		expect(pwa).toContain("localStorage.setItem('nightChronicleInstallCoachDismissed', 'true')");
+	});
+});
+
+describe('settings and PWA tokens', () => {
+	it.each(OWNED)('%s uses tokens only', path => {
+		const source = read(path);
+		expect(source).not.toMatch(/#[0-9a-fA-F]{3,8}\b(?![\w-])/); // raw hex colours
+		expect(source).not.toMatch(/\b(?:rgba?|hsla?)\(/);
+		expect(source).not.toMatch(/\b(?:amber|orange|yellow|lime|green|emerald|teal|cyan|sky|blue|indigo|violet|purple|fuchsia|pink|rose|red)-\d{2,3}\b/);
+		expect(source).not.toMatch(/\b(?:bg|border|text)-(?:white|black)\//);
+		expect(source).not.toMatch(/text-\[(?:8|9|10|11)px\]|font-size:\s*(?:8|9|10|11)(?:\.\d+)?px|font:\s*(?:\d+\s+)?(?:8|9|10|11)px/);
+		expect(source).not.toMatch(/--color-(?:gold|crimson|surface)-|--border-color\b|--sage\b/);
+		expect(source).not.toContain('role="group"');
+	});
+});

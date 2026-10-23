@@ -547,17 +547,17 @@
 <style>
 	.role-drawer { display: grid; gap: 16px; }
 	.drawer-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; }
-	.drawer-description { padding-top: 6px; color: var(--text-secondary); font-size: 12px; line-height: 1.6; }
+	.drawer-description { padding-top: 6px; color: var(--text-secondary); font-size: var(--fs-12); line-height: 1.6; }
 	.drawer-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(13rem, 1fr)); gap: 14px 16px; }
 	.drawer-wide { grid-column: 1 / -1; }
 	.drawer-field { display: grid; align-content: start; gap: 6px; min-width: 0; }
-	.drawer-label { display: inline-flex; align-items: center; gap: 6px; color: var(--text-secondary); font-size: 11px; font-weight: 600; letter-spacing: .02em; }
-	.drawer-help, .drawer-line, .drawer-empty { color: var(--text-muted); font-size: 11px; line-height: 1.6; overflow-wrap: anywhere; }
-	.drawer-line { color: var(--text-secondary); font-size: 12px; }
-	.drawer-empty { padding: 10px 12px; border: 1px dashed var(--border-primary); border-radius: 9px; font-size: 12px; }
-	.drawer-impact { color: var(--color-amber-300, #fcd34d); font-size: 12px; line-height: 1.6; }
-	.drawer-note { color: var(--text-secondary); font-size: 11px; line-height: 1.6; overflow-wrap: anywhere; }
-	.drawer-error { color: var(--color-rose-300, #fda4af); font-size: 11px; line-height: 1.6; overflow-wrap: anywhere; }
+	.drawer-label { display: inline-flex; align-items: center; gap: 6px; color: var(--text-secondary); font-size: var(--fs-12); font-weight: var(--weight-strong); }
+	.drawer-help, .drawer-line, .drawer-empty { color: var(--text-muted); font-size: var(--fs-12); line-height: 1.6; overflow-wrap: anywhere; }
+	.drawer-line { color: var(--text-secondary); font-size: var(--fs-12); }
+	.drawer-empty { padding: 10px 12px; border: 1px dashed var(--border-primary); border-radius: var(--r-md); font-size: var(--fs-12); }
+	.drawer-impact { color: var(--warning); font-size: var(--fs-12); line-height: 1.6; }
+	.drawer-note { color: var(--text-secondary); font-size: var(--fs-12); line-height: 1.6; overflow-wrap: anywhere; }
+	.drawer-error { color: var(--danger); font-size: var(--fs-12); line-height: 1.6; overflow-wrap: anywhere; }
 	.drawer-muted { color: var(--text-muted); }
 	.reasoning-row { display: flex; flex-wrap: wrap; align-items: stretch; gap: 8px; }
 	.reasoning-row > .ui-segmented { flex: 1 1 18rem; }
@@ -567,12 +567,12 @@
 	.drawer-switch { align-items: flex-start; text-align: left; line-height: 1.5; }
 	.drawer-block { display: grid; gap: 12px; padding-top: 14px; border-top: 1px solid var(--border-secondary); }
 	.drawer-block-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
-	.drawer-block-title { display: inline-flex; align-items: center; gap: 6px; color: var(--text-primary); font-size: 13px; font-weight: 500; }
-	.drawer-disclosure { display: inline-flex; align-items: center; gap: 6px; justify-self: start; min-height: 32px; color: var(--text-primary); font-size: 13px; font-weight: 500; }
-	.drawer-footer { display: grid; gap: 6px; padding-top: 12px; border-top: 1px solid var(--border-secondary); color: var(--text-muted); font-size: 11px; line-height: 1.6; }
+	.drawer-block-title { display: inline-flex; align-items: center; gap: 6px; color: var(--text-primary); font-size: var(--fs-13); font-weight: var(--weight-medium); }
+	.drawer-disclosure { display: inline-flex; align-items: center; gap: 6px; justify-self: start; min-height: 32px; color: var(--text-primary); font-size: var(--fs-13); font-weight: var(--weight-medium); }
+	.drawer-footer { display: grid; gap: 6px; padding-top: 12px; border-top: 1px solid var(--border-secondary); color: var(--text-muted); font-size: var(--fs-12); line-height: 1.6; }
 	.drawer-task-list { display: grid; gap: 2px; margin: 0; padding-left: 16px; list-style: disc; overflow-wrap: anywhere; }
-	.drawer-clear { justify-self: start; font-size: 11px; }
-	.drawer-confirm { display: grid; gap: 10px; padding: 12px; border: 1px solid color-mix(in srgb, var(--text-accent) 30%, transparent); border-radius: 9px; background: var(--bg-primary); color: var(--text-secondary); font-size: 12px; }
+	.drawer-clear { justify-self: start; font-size: var(--fs-12); }
+	.drawer-confirm { display: grid; gap: 10px; padding: 12px; border: 1px solid color-mix(in srgb, var(--text-accent) 30%, transparent); border-radius: var(--r-md); background: var(--bg-primary); color: var(--text-secondary); font-size: var(--fs-12); }
 	@media (max-width: 700px) {
 		.temperature-row { grid-template-columns: 1fr; }
 		.drawer-range { display: none; }

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { buildActionContent, decodeActionDraft, encodeActionDraft, failedDraftRestoreTarget, startServerTurn, turnActionTypeForInput } from './actionInput';
+import { agentActivityLabel, buildActionContent, decodeActionDraft, encodeActionDraft, failedDraftRestoreTarget, stackComposerNotices, startServerTurn, turnActionTypeForInput, turnStatusKind } from './actionInput';
 
 describe('action input helpers', () => {
 	it('round-trips private draft mode and reads legacy text drafts', () => {
@@ -111,5 +111,59 @@ describe('server turn start', () => {
 		const error = new Error('Terminal request failed: 503');
 		const { input } = harness({ start: async () => { throw error; }, current: async () => { throw new Error('offline'); } });
 		await expect(startServerTurn(input)).resolves.toEqual({ kind: 'failed', error, storyChanged: false });
+	});
+});
+
+describe('composer status line', () => {
+	it('shows only while a turn is in progress', () => {
+		expect(turnStatusKind({ restoring: true, starting: false, runStatus: null })).toBe('restoring');
+		expect(turnStatusKind({ restoring: false, starting: true, runStatus: null })).toBe('starting');
+		for (const status of ['running', 'awaiting_input', 'committing'] as const) {
+			expect(turnStatusKind({ restoring: false, starting: false, runStatus: status })).toBe(status);
+		}
+	});
+
+	it('hides for completed runs and leaves failed and stopped runs to notices', () => {
+		for (const status of ['completed', 'failed', 'cancelled', null, undefined]) {
+			expect(turnStatusKind({ restoring: false, starting: false, runStatus: status })).toBeNull();
+		}
+	});
+
+	it('prefers an active run over a pending start, and restoring over both', () => {
+		expect(turnStatusKind({ restoring: false, starting: true, runStatus: 'running' })).toBe('running');
+		expect(turnStatusKind({ restoring: false, starting: true, runStatus: 'completed' })).toBe('starting');
+		expect(turnStatusKind({ restoring: true, starting: true, runStatus: 'running' })).toBe('restoring');
+	});
+
+	it('labels persisted run activity', () => {
+		expect(agentActivityLabel({ event_type: 'tool.reserved', data: { tool: 'searchLore' } })).toBe('Running searchLore');
+		expect(agentActivityLabel({ event_type: 'tool.completed', data: {} })).toBe('Finished tool');
+		expect(agentActivityLabel({ event_type: 'provider.requested', data: { index: 2, model: 'glm' } })).toBe('Model request 2 · glm');
+		expect(agentActivityLabel({ event_type: 'context.compacted', data: { omitted: [1, 2] } })).toBe('Context compacted · 2 older results omitted');
+		expect(agentActivityLabel({ event_type: 'runtime.handoff', data: {} })).toBe('Investigation finished · reserved budget for narration');
+		expect(agentActivityLabel({ event_type: 'run.custom.event', data: {} })).toBe('run custom event');
+	});
+});
+
+describe('composer notice stack', () => {
+	const notices = [
+		{ key: 'hydrating', tone: 'info' as const },
+		{ key: 'offline', tone: 'warning' as const },
+		{ key: 'turn', tone: 'danger' as const },
+		{ key: 'local', tone: 'warning' as const },
+	];
+
+	it('orders danger, then warning, then info, keeping order within a tone', () => {
+		expect(stackComposerNotices(notices, 10).visible.map(notice => notice.key)).toEqual(['turn', 'offline', 'local', 'hydrating']);
+	});
+
+	it('shows at most two until expanded', () => {
+		const collapsed = stackComposerNotices(notices);
+		expect(collapsed.visible.map(notice => notice.key)).toEqual(['turn', 'offline']);
+		expect(collapsed.hidden).toBe(2);
+		const expanded = stackComposerNotices(notices, 2, true);
+		expect(expanded.visible).toHaveLength(4);
+		expect(expanded.hidden).toBe(0);
+		expect(stackComposerNotices([])).toEqual({ visible: [], hidden: 0 });
 	});
 });

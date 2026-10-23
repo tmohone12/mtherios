@@ -122,7 +122,7 @@
 
 	{#if legacyProfiles.length}
 		<div class="legacy-notice">
-			<TriangleAlert class="mt-0.5 h-4 w-4 shrink-0 text-amber-300" />
+			<TriangleAlert class="mt-0.5 h-4 w-4 shrink-0 text-warning" />
 			<div class="grid min-w-0 gap-2.5">
 				<span>This browser still holds keys for {legacyProviders.join(', ')} from an older version. They are no longer used: suggestions and story setup now run on the server.</span>
 				{#if legacyConfirmForget}
@@ -180,9 +180,9 @@
 	.chip-text { display: grid; min-width: 0; line-height: 1.3; }
 	.chip-name { overflow: hidden; color: var(--text-primary); text-overflow: ellipsis; white-space: nowrap; }
 	.chip-host { color: var(--text-muted); }
-	.chip-sub { overflow: hidden; color: var(--text-muted); font-size: 10px; text-overflow: ellipsis; white-space: nowrap; }
+	.chip-sub { overflow: hidden; color: var(--text-muted); font-size: var(--fs-12); text-overflow: ellipsis; white-space: nowrap; }
 	.chip-add { border-style: dashed; color: var(--text-muted); }
-	.legacy-notice { display: flex; gap: 10px; padding: 12px 14px; border: 1px solid color-mix(in srgb, var(--color-amber-400, #fbbf24) 30%, transparent); border-radius: 10px; background: color-mix(in srgb, var(--color-amber-400, #fbbf24) 6%, var(--bg-primary)); color: var(--text-secondary); font-size: 12px; line-height: 1.6; }
-	.strip-note { color: var(--text-muted); font-size: 11px; line-height: 1.6; }
-	.strip-note.is-error { color: var(--color-rose-300, #fda4af); }
+	.legacy-notice { display: flex; gap: 10px; padding: 12px 14px; border: 1px solid color-mix(in srgb, var(--warning) 30%, transparent); border-radius: var(--r-md); background: color-mix(in srgb, var(--warning) 6%, var(--bg-primary)); color: var(--text-secondary); font-size: var(--fs-12); line-height: 1.6; }
+	.strip-note { color: var(--text-muted); font-size: var(--fs-12); line-height: 1.6; }
+	.strip-note.is-error { color: var(--danger); }
 </style>

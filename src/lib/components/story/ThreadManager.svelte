@@ -1,7 +1,10 @@
 <script lang="ts">
+	import { Pencil, Save } from 'lucide-svelte';
 	import { story } from '$lib/stores/story.svelte';
 	import { saveBackendPlotEdit } from '$lib/services/backendMemory';
 	import { isDeletedThread, type PlotEdit } from '$lib/contracts/plotEditing';
+	import { Button, EmptyState, Field, Notice, Pill, Section, Switch } from '$lib/components/ui';
+
 	let editing = $state<string | null>(null);
 	let description = $state('');
 	let status = $state<'open' | 'imminent' | 'stalled' | 'closed' | 'deleted'>('open');
@@ -29,30 +32,69 @@
 		} catch (e) { error = e instanceof Error ? e.message : String(e); }
 		finally { busy = false; }
 	}
+	function significanceTone(value: unknown): 'neutral' | 'warning' | 'danger' {
+		return value === 'critical' ? 'danger' : value === 'major' ? 'warning' : 'neutral';
+	}
 </script>
 
-<section class="space-y-3" aria-label="Manage story threads">
-	<h3 class="text-sm font-semibold">Story threads</h3>
-	<p class="text-xs text-[var(--text-muted)]">Edit the continuity the GM uses. Closing or deleting removes linked Director pressure and cancels future linked beats. Past events remain history. Reopening does not replay cancelled beats.</p>
-	<label class="flex min-h-11 items-center gap-2 text-xs"><input type="checkbox" bind:checked={showHistory} /> Show closed and deleted threads</label>
-	{#if error}<p role="alert" class="text-sm text-red-400">{error}</p>{/if}
-	{#each visible as row (row.id)}
-		<article class="space-y-2 rounded-xl bg-[var(--bg-tertiary)] p-3">
-			{#if editing === row.id}
-				<label class="block text-xs">Thread description<textarea class="mt-1 w-full rounded border border-[var(--border-primary)] bg-[var(--bg-primary)] p-2 text-sm" rows="5" bind:value={description} disabled={busy}></textarea></label>
-				<label class="block text-xs">Thread status<select class="ml-2 rounded bg-[var(--bg-primary)] p-2" bind:value={status} disabled={busy}><option value="open">Open</option><option value="imminent">Imminent</option><option value="stalled">Stalled</option><option value="closed">Closed</option><option value="deleted">Deleted (recoverable)</option></select></label>
-				<label class="block text-xs">Significance<select class="ml-2 rounded bg-[var(--bg-primary)] p-2" bind:value={significance} disabled={busy}><option>minor</option><option>moderate</option><option>major</option><option>critical</option></select></label>
-				<div class="flex gap-3"><button class="min-h-11 text-sm text-[var(--text-accent)]" disabled={busy || !description.trim()} onclick={save}>{busy ? 'Saving…' : 'Save thread'}</button><button class="min-h-11 text-sm" disabled={busy} onclick={() => editing = null}>Cancel</button></div>
-			{:else}
-				<p class="whitespace-pre-wrap text-sm">{row.description}</p>
-				<p class="text-xs text-[var(--text-muted)]">{isDeletedThread(row.closureReason) ? 'deleted' : row.status} · {row.significance}</p>
-				<div class="flex flex-wrap gap-4 text-xs">
-					<button class="min-h-11 text-[var(--text-accent)]" disabled={busy} onclick={() => begin(row)}>Edit / reopen</button>
-					{#if !['closed', 'abandoned', 'resolved'].includes(String(row.status))}<button class="min-h-11" disabled={busy} onclick={() => { begin(row); status = 'closed'; }}>Mark closed</button>{/if}
-					{#if !isDeletedThread(row.closureReason)}<button class="min-h-11 text-red-400" disabled={busy} onclick={() => confirming = String(row.id)}>Delete thread</button>{/if}
-				</div>
-				{#if confirming === row.id}<p class="text-xs">Delete this thread? It will be hidden and its future beats cancelled. You can restore it from history.</p><button class="min-h-11 text-xs text-red-400" disabled={busy} onclick={() => { begin(row); status = 'deleted'; void save(); }}>Confirm deletion</button><button class="ml-4 min-h-11 text-xs" onclick={() => confirming = null}>Cancel deletion</button>{/if}
-			{/if}
-		</article>
-	{:else}<p class="text-sm text-[var(--text-muted)]">No {showHistory ? '' : 'active '}story threads.</p>{/each}
-</section>
+<Section title="Story threads" level={3} count={visible.length} description="Edit the continuity the GM uses. Closing or deleting removes linked Director pressure and cancels future linked beats. Past events remain history. Reopening does not replay cancelled beats.">
+	<div class="threads">
+		<Switch label="Show closed and deleted threads" bind:checked={showHistory} />
+		{#if error}<Notice tone="danger">{error}</Notice>{/if}
+		{#each visible as row (row.id)}
+			<article class="thread">
+				{#if editing === row.id}
+					<div class="thread-form">
+						<Field label="Thread description">
+							{#snippet children({ id })}<textarea {id} class="ui-textarea" rows="5" bind:value={description} disabled={busy}></textarea>{/snippet}
+						</Field>
+						<div class="thread-form-grid">
+							<Field label="Thread status">
+								{#snippet children({ id })}<select {id} class="ui-select" bind:value={status} disabled={busy}><option value="open">Open</option><option value="imminent">Imminent</option><option value="stalled">Stalled</option><option value="closed">Closed</option><option value="deleted">Deleted (recoverable)</option></select>{/snippet}
+							</Field>
+							<Field label="Significance">
+								{#snippet children({ id })}<select {id} class="ui-select" bind:value={significance} disabled={busy}><option>minor</option><option>moderate</option><option>major</option><option>critical</option></select>{/snippet}
+							</Field>
+						</div>
+						<div class="thread-actions">
+							<Button variant="primary" size="sm" icon={Save} loading={busy} disabled={!description.trim()} onclick={save}>Save thread</Button>
+							<Button variant="ghost" size="sm" disabled={busy} onclick={() => editing = null}>Cancel</Button>
+						</div>
+					</div>
+				{:else}
+					<p class="thread-text">{row.description}</p>
+					<p class="ui-meta">
+						<span>{isDeletedThread(row.closureReason) ? 'deleted' : row.status}</span>
+						<span><Pill tone={significanceTone(row.significance)}>{row.significance}</Pill></span>
+					</p>
+					<div class="thread-actions">
+						<Button variant="ghost" size="sm" icon={Pencil} disabled={busy} onclick={() => begin(row)}>Edit / reopen</Button>
+						{#if !['closed', 'abandoned', 'resolved'].includes(String(row.status))}<Button variant="ghost" size="sm" disabled={busy} onclick={() => { begin(row); status = 'closed'; }}>Mark closed</Button>{/if}
+						{#if !isDeletedThread(row.closureReason)}<Button variant="ghost" size="sm" class="is-danger" disabled={busy} onclick={() => confirming = String(row.id)}>Delete thread</Button>{/if}
+					</div>
+					{#if confirming === row.id}
+						<Notice tone="warning">
+							Delete this thread? It will be hidden and its future beats cancelled. You can restore it from history.
+							{#snippet actions()}
+								<Button variant="danger" size="sm" loading={busy} onclick={() => { begin(row); status = 'deleted'; void save(); }}>Confirm deletion</Button>
+								<Button variant="ghost" size="sm" disabled={busy} onclick={() => confirming = null}>Cancel deletion</Button>
+							{/snippet}
+						</Notice>
+					{/if}
+				{/if}
+			</article>
+		{:else}
+			<EmptyState compact title="No {showHistory ? '' : 'active '}story threads." />
+		{/each}
+	</div>
+</Section>
+
+<style>
+	.threads { display: grid; gap: var(--space-4); min-width: 0; }
+	.thread { display: grid; gap: var(--space-2); min-width: 0; }
+	.thread-text { color: var(--text-primary); font-size: var(--fs-14); line-height: var(--lh-ui); white-space: pre-wrap; overflow-wrap: anywhere; }
+	.thread-form { display: grid; gap: var(--space-3); padding: var(--space-3); border-radius: var(--r-lg); background: var(--tint-1); }
+	.thread-form-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--space-3); }
+	.thread-actions { display: flex; flex-wrap: wrap; gap: var(--space-1); }
+	@media (max-width: 639px) { .thread-form-grid { grid-template-columns: minmax(0, 1fr); } }
+</style>

@@ -1,9 +1,12 @@
 <script lang="ts">
+	import { Braces, Pencil, Save, Trash2 } from 'lucide-svelte';
 	import { story } from '$lib/stores/story.svelte';
 	import { saveBackendPlotEdit, retireBackendPlot } from '$lib/services/backendMemory';
 	import { strategicWorldFrameSchema } from '$lib/services/ai/sdk/schemas/strategicWorldBrain';
 	import type { StrategicWorldFrame } from '$lib/types';
 	import { normalizeStrategicFrameActivations } from '$lib/services/ai/context/strategicFramePromptCard';
+	import { Button, Field, Notice } from '$lib/components/ui';
+
 	let { applied, pending, pendingFresh }: { applied: StrategicWorldFrame | null; pending: StrategicWorldFrame | null; pendingFresh: boolean } = $props();
 	let draft = $state<StrategicWorldFrame | null>(null);
 	let target = $state<'applied' | 'pending'>('applied');
@@ -36,33 +39,57 @@
 	}
 </script>
 
-<section class="space-y-3 rounded-xl border border-[var(--border-primary)] p-3" aria-label="Edit Plot Director">
-	<div class="flex flex-wrap gap-4 text-xs">
-		{#if applied}<button class="min-h-11 text-[var(--text-accent)]" disabled={busy} onclick={() => begin('applied')}>Edit applied guidance</button>{/if}
-		{#if pending}<button class="min-h-11 text-[var(--text-accent)]" disabled={busy || !pendingFresh} onclick={() => begin('pending')}>Edit pending draft</button>{/if}
-		{#if applied || pending}<button class="min-h-11 text-red-400" disabled={busy} onclick={() => confirmRetire = true}>Retire Director pressure</button>{/if}
+<section class="director-editor" aria-label="Edit Plot Director">
+	<div class="director-actions">
+		{#if applied}<Button variant="ghost" size="sm" icon={Pencil} disabled={busy} onclick={() => begin('applied')}>Edit applied guidance</Button>{/if}
+		{#if pending}<Button variant="ghost" size="sm" icon={Pencil} disabled={busy || !pendingFresh} title={pendingFresh ? undefined : 'The pending draft is out of date; it can be edited only while fresh.'} onclick={() => begin('pending')}>Edit pending draft</Button>{/if}
+		{#if applied || pending}<Button variant="ghost" size="sm" icon={Trash2} class="is-danger" disabled={busy} onclick={() => confirmRetire = true}>Retire Director pressure</Button>{/if}
 	</div>
-	{#if confirmRetire}<p class="text-xs">Retire current pressure, discard the pending draft, close its active threads, and cancel future Director events? Past events remain unchanged.</p><button class="min-h-11 text-xs text-red-400" disabled={busy} onclick={() => save(true)}>Confirm retirement</button><button class="ml-4 min-h-11 text-xs" disabled={busy} onclick={() => confirmRetire = false}>Cancel retirement</button>{/if}
-	{#if error}<p role="alert" class="text-xs text-red-400">{error}</p>{/if}
-	{#if success}<p role="status" class="text-xs text-[var(--text-accent)]">{success}</p>{/if}
+	{#if !applied && !pending}<p class="ui-hint">No Director guidance to edit yet.</p>{/if}
+	{#if confirmRetire}
+		<Notice tone="warning">
+			Retire current pressure, discard the pending draft, close its active threads, and cancel future Director events? Past events remain unchanged.
+			{#snippet actions()}
+				<Button variant="danger" size="sm" loading={busy} onclick={() => save(true)}>Confirm retirement</Button>
+				<Button variant="ghost" size="sm" disabled={busy} onclick={() => confirmRetire = false}>Cancel retirement</Button>
+			{/snippet}
+		</Notice>
+	{/if}
+	{#if error}<Notice tone="danger">{error}</Notice>{/if}
+	{#if success}<Notice tone="success">{success}</Notice>{/if}
 	{#if draft}
-		<p class="text-xs text-[var(--text-muted)]">Editing {target} guidance. {target === 'applied' ? 'Saving cancels old scheduled Director beats; it does not replay a write plan, revive retired pressure, or reset freshness.' : 'Saving does not activate the draft.'}</p>
-		{#if advanced === null}
-			<label class="block text-xs">Public summary<textarea class="mt-1 w-full rounded bg-[var(--bg-primary)] p-2 text-sm" rows="3" bind:value={draft.publicSummary}></textarea></label>
-			<label class="block text-xs">Hidden strategy<textarea class="mt-1 w-full rounded bg-[var(--bg-primary)] p-2 text-sm" rows="3" bind:value={draft.hiddenStrategicSummary}></textarea></label>
-			{#each draft.plotCards as card (card.id)}
-				<div class="space-y-2 rounded-lg bg-[var(--bg-primary)] p-3">
-					<label class="flex min-h-11 items-center gap-2 text-xs"><input type="checkbox" checked={draft.activationPlan.activateNow.includes(card.id)} onchange={(event) => { if (draft) draft.activationPlan.activateNow = event.currentTarget.checked ? [...draft.activationPlan.activateNow, card.id] : draft.activationPlan.activateNow.filter(id => id !== card.id); }} /> Active spotlight</label>
-					<label class="block text-xs">Plot title<input class="mt-1 w-full rounded bg-[var(--bg-secondary)] p-2 text-sm" bind:value={card.title} /></label>
-					<label class="block text-xs">Plot guidance<textarea class="mt-1 w-full rounded bg-[var(--bg-secondary)] p-2 text-sm" rows="4" bind:value={card.logline}></textarea></label>
-					<label class="block text-xs">Plot lifecycle<select class="ml-2 rounded bg-[var(--bg-secondary)] p-2" bind:value={card.lifecycleStage}><option value="seed">Seed</option><option value="simmer">Simmer</option><option value="reveal">Reveal</option><option value="escalate">Escalate</option><option value="crisis">Crisis</option><option value="fallout">Fallout</option><option value="resolved">Closed / resolved</option><option value="dormant">Dormant</option></select></label>
-					<button class="min-h-11 text-xs text-red-400" onclick={() => { if (draft) { draft.activationPlan.activateNow = draft.activationPlan.activateNow.filter(id => id !== card.id && id !== card.title); draft.plotCards = draft.plotCards.filter(row => row.id !== card.id); } }}>Remove plot from draft</button>
-				</div>
-			{/each}
-			<button class="min-h-11 text-xs text-[var(--text-accent)]" onclick={() => advanced = JSON.stringify($state.snapshot(draft), null, 2)}>Advanced: edit full Director JSON</button>
-		{:else}
-			<label class="block text-xs">Full Director frame (validated on save)<textarea class="mt-1 w-full rounded bg-[var(--bg-primary)] p-2 font-mono text-xs" rows="22" bind:value={advanced}></textarea></label>
-		{/if}
-		<div class="flex gap-4"><button class="min-h-11 text-sm text-[var(--text-accent)]" disabled={busy} onclick={() => save()}>{busy ? 'Saving…' : 'Save Director edits'}</button><button class="min-h-11 text-sm" disabled={busy} onclick={() => draft = null}>Cancel edits</button></div>
+		{@const frameDraft = draft}
+		<div class="director-form">
+			<p class="ui-hint">Editing {target} guidance. {target === 'applied' ? 'Saving cancels old scheduled Director beats; it does not replay a write plan, revive retired pressure, or reset freshness.' : 'Saving does not activate the draft.'}</p>
+			{#if advanced === null}
+				<Field label="Public summary">{#snippet children({ id })}<textarea {id} class="ui-textarea" rows="3" bind:value={frameDraft.publicSummary}></textarea>{/snippet}</Field>
+				<Field label="Hidden strategy">{#snippet children({ id })}<textarea {id} class="ui-textarea" rows="3" bind:value={frameDraft.hiddenStrategicSummary}></textarea>{/snippet}</Field>
+				{#each frameDraft.plotCards as card (card.id)}
+					<div class="plot-card">
+						<label class="check-row"><input type="checkbox" checked={frameDraft.activationPlan.activateNow.includes(card.id)} onchange={(event) => { frameDraft.activationPlan.activateNow = event.currentTarget.checked ? [...frameDraft.activationPlan.activateNow, card.id] : frameDraft.activationPlan.activateNow.filter(id => id !== card.id); }} /> Active spotlight</label>
+						<Field label="Plot title">{#snippet children({ id })}<input {id} class="ui-input" bind:value={card.title} />{/snippet}</Field>
+						<Field label="Plot guidance">{#snippet children({ id })}<textarea {id} class="ui-textarea" rows="4" bind:value={card.logline}></textarea>{/snippet}</Field>
+						<Field label="Plot lifecycle">{#snippet children({ id })}<select {id} class="ui-select" bind:value={card.lifecycleStage}><option value="seed">Seed</option><option value="simmer">Simmer</option><option value="reveal">Reveal</option><option value="escalate">Escalate</option><option value="crisis">Crisis</option><option value="fallout">Fallout</option><option value="resolved">Closed / resolved</option><option value="dormant">Dormant</option></select>{/snippet}</Field>
+						<div><Button variant="ghost" size="sm" icon={Trash2} class="is-danger" onclick={() => { frameDraft.activationPlan.activateNow = frameDraft.activationPlan.activateNow.filter(id => id !== card.id && id !== card.title); frameDraft.plotCards = frameDraft.plotCards.filter(row => row.id !== card.id); }}>Remove plot from draft</Button></div>
+					</div>
+				{/each}
+				<div><Button variant="ghost" size="sm" icon={Braces} onclick={() => advanced = JSON.stringify($state.snapshot(draft), null, 2)}>Advanced: edit full Director JSON</Button></div>
+			{:else}
+				<Field label="Full Director frame (validated on save)">{#snippet children({ id })}<textarea {id} class="ui-code" rows="22" bind:value={advanced}></textarea>{/snippet}</Field>
+			{/if}
+			<div class="director-actions">
+				<Button variant="primary" size="sm" icon={Save} loading={busy} onclick={() => save()}>Save Director edits</Button>
+				<Button variant="ghost" size="sm" disabled={busy} onclick={() => draft = null}>Cancel edits</Button>
+			</div>
+		</div>
 	{/if}
 </section>
+
+<style>
+	.director-editor { display: grid; gap: var(--space-3); min-width: 0; }
+	.director-actions { display: flex; flex-wrap: wrap; gap: var(--space-1); }
+	.director-form { display: grid; gap: var(--space-3); min-width: 0; padding: var(--space-3); border-radius: var(--r-lg); background: var(--tint-1); }
+	.plot-card { display: grid; gap: var(--space-3); padding-left: var(--space-3); box-shadow: inset 2px 0 0 var(--border-primary); }
+	.check-row { display: inline-flex; align-items: center; gap: var(--space-2); min-height: 32px; color: var(--text-secondary); font-size: var(--fs-13); }
+	@media (max-width: 639px) { .check-row { min-height: 44px; } }
+</style>

@@ -151,5 +151,5 @@
 
 <style>
 	.switch-word { min-width: 1.6rem; }
-	.model-row-note.is-error { color: var(--color-rose-300, #fda4af); }
+	.model-row-note.is-error { color: var(--danger); }
 </style>

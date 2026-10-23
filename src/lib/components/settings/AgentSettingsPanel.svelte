@@ -3,6 +3,7 @@
 	import { agentSettingLabels, type AgentSettingKey, type AgentSettingsDocument } from '$lib/contracts/agentTools';
 	import type { ProjectImageStyle } from '$lib/contracts/imageStyle';
 	import SourceMountSettings from './SourceMountSettings.svelte';
+	import { Button, Disclosure } from '$lib/components/ui';
 
 	type ScopeRow = { id: string; name?: string; title?: string; shelfId?: string };
 	type SettingsView = { project: AgentSettingsDocument; game: AgentSettingsDocument | null; imageStyle: ProjectImageStyle; effective: Record<AgentSettingKey, boolean>; sources: Record<AgentSettingKey, string>; profiles: Array<{ service_id: string; model: string | null; enabled: boolean }> };
@@ -106,79 +107,71 @@
 
 <section class="agent-preferences" aria-label="Agent tool preferences" aria-busy={busy}>
 	<div class="scope">
-		<label>Project<select bind:value={projectId} onchange={selectProject} disabled={busy}>{#each projects as project}<option value={project.id}>{project.name ?? project.title ?? project.id}</option>{/each}</select></label>
-		<label>Game override<select bind:value={gameId} onchange={loadScope} disabled={busy || !projectId}><option value="">Project defaults</option>{#each games as game}<option value={game.id}>{game.title}</option>{/each}</select></label>
+		<label class="scope-field"><span class="ui-label">Project</span><select class="ui-select" bind:value={projectId} onchange={selectProject} disabled={busy}>{#each projects as project}<option value={project.id}>{project.name ?? project.title ?? project.id}</option>{/each}</select></label>
+		<label class="scope-field"><span class="ui-label">Game override</span><select class="ui-select" bind:value={gameId} onchange={loadScope} disabled={busy || !projectId}><option value="">Project defaults</option>{#each games as game}<option value={game.id}>{game.title}</option>{/each}</select></label>
 	</div>
-	<p class="scope-note">{gameId ? 'Editing this game only. Inherited choices follow your project preferences.' : 'Editing defaults for this project. Individual games can override these choices.'}</p>
+	<p class="ui-hint scope-note">{gameId ? 'Editing this game only. Inherited choices follow your project preferences.' : 'Editing defaults for this project. Individual games can override these choices.'}</p>
 	{#if view}
 		{#each groups as group}
 			<fieldset class="preference-group">
 				<legend>{group.title}</legend>
-				<p class="group-description">{group.description}</p>
+				<p class="ui-hint group-description">{group.description}</p>
 				{#each group.keys as setting}
 					<label class="setting"><span class="setting-copy"><strong>{agentSettingLabels[setting]}</strong><small id={`agent-setting-hint-${setting}`}>{descriptions[setting]}</small><span class="effective" class:enabled={view.effective[setting]}>Saved: {view.effective[setting] ? 'On' : 'Off'} <span>· {view.sources[setting] === 'default' ? 'shipped default' : view.sources[setting]}</span></span></span>
-						<select aria-label={agentSettingLabels[setting]} aria-describedby={`agent-setting-hint-${setting}`} bind:value={choices[setting]} disabled={busy || (!!gameId && setting === 'automaticCovers')}>
+						<select class="ui-select" aria-label={agentSettingLabels[setting]} aria-describedby={`agent-setting-hint-${setting}`} bind:value={choices[setting]} disabled={busy || (!!gameId && setting === 'automaticCovers')}>
 							<option value="inherit">{gameId ? 'Use project default' : 'Use shipped default'}</option><option value="true">On</option><option value="false">Off</option>
 						</select>
 					</label>
 				{/each}
 			</fieldset>
 		{/each}
-		<div class="actions"><button class="primary" onclick={save} disabled={busy}>Save tool preferences</button><button onclick={loadScope} disabled={busy}>Reload saved preferences</button></div>
-		<p class="save-status" role="status">{busy ? 'Updating preferences…' : message}</p>
+		<div class="actions"><Button variant="primary" onclick={save} disabled={busy}>Save tool preferences</Button><Button variant="ghost" onclick={loadScope} disabled={busy}>Reload saved preferences</Button></div>
+		<p class="ui-hint save-status" role="status">{busy ? 'Updating preferences…' : message}</p>
 		<div class="model-note"><strong>Models are configured separately</strong><p>Assistant: {view.profiles.find(profile => profile.service_id === 'assistant' && profile.enabled)?.model ?? 'Configuration required'}<br />Batch helpers: {view.profiles.find(profile => profile.service_id === 'batchAuthoring' && profile.enabled)?.model ?? 'Configuration required'}</p><small>Choose these models in Settings → Models (Authoring).</small></div>
-		<details class="image-style"><summary>Project image style</summary>
-			<label>Project image style instructions <small>Revision {view.imageStyle.revision}. Applies to automatic covers and image tools in this project. Chat image switches and automatic covers remain independent.</small>
-				<textarea aria-label="Project image style instructions" bind:value={stylePrompt} maxlength="800" rows="4" disabled={busy}></textarea>
-			</label>
-			<button onclick={saveStyle} disabled={busy || stylePrompt === view.imageStyle.prompt}>Save project image style</button>
-		</details>
+		<Disclosure summary="Project image style" class="image-style">
+			<div class="image-style-body">
+				<label class="scope-field">
+					<span class="ui-label">Project image style instructions</span>
+					<small>Revision {view.imageStyle.revision}. Applies to automatic covers and image tools in this project. Chat image switches and automatic covers remain independent.</small>
+					<textarea class="ui-textarea" aria-label="Project image style instructions" bind:value={stylePrompt} maxlength="800" rows="4" disabled={busy}></textarea>
+				</label>
+				<div><Button onclick={saveStyle} disabled={busy || stylePrompt === view.imageStyle.prompt}>Save project image style</Button></div>
+			</div>
+		</Disclosure>
 		<SourceMountSettings {projectId} />
 	{:else if !busy && !projectId && !message}
 		<p class="empty-state">Create a project in the Library to set GM and Assistant preferences.</p>
 	{/if}
-	{#if !view}<p class="save-status" role="status">{busy ? 'Loading preferences…' : message}</p>{/if}
+	{#if !view}<p class="ui-hint save-status" role="status">{busy ? 'Loading preferences…' : message}</p>{/if}
 </section>
 
 <style>
-	.agent-preferences { display: grid; gap: 1.2rem; padding: 0; }
-	p, small { color: var(--text-secondary); line-height: 1.65; }
-	.scope { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 1rem; padding: 1rem; border: 1px solid var(--border-primary); border-radius: .75rem; background: var(--bg-primary); }
-	.scope-note { margin-top: -.5rem; font-size: .78rem; }
-	label { display: grid; gap: .5rem; min-width: 0; font-size: .82rem; }
-	.preference-group { min-width: 0; padding: 1rem 1.1rem .2rem; border: 1px solid var(--border-primary); border-radius: .75rem; }
-	legend { padding: 0 .45rem; font: 1.2rem/1.3 var(--font-display); color: var(--text-primary); }
-	.group-description { margin-bottom: .5rem; font-size: .78rem; }
-	.setting { display: flex; justify-content: space-between; align-items: center; gap: 1.25rem; padding: 1rem 0; border-bottom: 1px solid var(--border-primary); }
-	.setting:last-child { border: 0; }
-	.setting-copy { min-width: 0; }
-	.setting strong { font-size: .82rem; font-weight: 550; }
-	.setting small { margin-top: .25rem; }
-	small { display: block; font-size: .75rem; }
-	.effective { display: inline-block; margin-top: .5rem; padding: .15rem .45rem; border-radius: .3rem; background: var(--bg-tertiary); color: var(--text-secondary); font-size: .68rem; }
-	.effective.enabled { color: var(--text-accent); }
+	.agent-preferences { display: grid; gap: var(--space-5); padding: 0; }
+	.scope { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--space-4); padding: var(--space-4); border-radius: var(--r-lg); background: var(--bg-tertiary); }
+	.scope-field { display: grid; gap: 6px; min-width: 0; }
+	.scope-note { margin-top: calc(var(--space-3) * -1); }
+	.preference-group { min-width: 0; margin: 0; padding: var(--space-5) var(--space-5) var(--space-1); border: 0; border-radius: var(--r-lg); background: var(--bg-tertiary); }
+	legend { float: left; width: 100%; padding: 0; color: var(--text-primary); font: var(--weight-medium) var(--fs-18) / 1.3 var(--font-display); letter-spacing: -0.01em; }
+	.group-description { clear: both; padding-top: 4px; }
+	.setting { display: flex; justify-content: space-between; align-items: center; gap: var(--space-5); padding: var(--space-4) 0; box-shadow: inset 0 -1px 0 var(--border-secondary); }
+	.setting:last-child { box-shadow: none; }
+	.setting-copy { display: grid; gap: 4px; min-width: 0; }
+	.setting strong { color: var(--text-primary); font-size: var(--fs-14); font-weight: var(--weight-medium); }
+	small { display: block; color: var(--text-muted); font-size: var(--fs-12); line-height: var(--lh-ui); }
+	.effective { justify-self: start; padding: 1px 8px; border-radius: var(--r-sm); background: var(--tint-2); color: var(--text-secondary); font-size: var(--fs-12); line-height: 1.5; }
+	.effective.enabled { background: var(--accent-soft); color: var(--text-accent); }
 	.effective span { color: var(--text-muted); }
-	select, textarea, button { min-height: 42px; padding: .6rem .7rem; border: 1px solid var(--border-primary); border-radius: .5rem; background: var(--bg-primary); color: inherit; font-size: .78rem; }
-	select { max-width: 100%; }
-	.setting select { flex-shrink: 0; width: 175px; }
-	textarea { width: 100%; resize: vertical; margin-bottom: .75rem; }
-	button { cursor: pointer; }
-	button:hover:not(:disabled) { border-color: var(--text-accent); }
-	.primary { background: var(--text-accent); color: var(--bg-primary); font-weight: 600; }
-	.actions { display: flex; flex-wrap: wrap; gap: .65rem; }
-	.model-note { padding: 1rem; border-left: 2px solid var(--text-accent); background: var(--bg-primary); font-size: .8rem; overflow-wrap: anywhere; }
-	.model-note p { margin: .45rem 0; }
-	.image-style { padding: 1rem; border: 1px solid var(--border-primary); border-radius: .75rem; }
-	summary { cursor: pointer; font-size: .86rem; }
-	.image-style[open] summary { margin-bottom: 1rem; }
-	.save-status { min-height: 1.4rem; font-size: .8rem; }
-	.empty-state { padding: 2rem 1rem; text-align: center; }
-	:where(button, select, textarea, summary):focus-visible { outline: 2px solid var(--text-accent); outline-offset: 3px; }
-	button:disabled, select:disabled, textarea:disabled { opacity: .5; }
+	.setting .ui-select { flex-shrink: 0; width: 11rem; }
+	.actions { display: flex; flex-wrap: wrap; gap: var(--space-2); }
+	.save-status { min-height: 1.5em; margin-top: calc(var(--space-3) * -1); }
+	.model-note { display: grid; gap: 6px; padding: var(--space-4); border-radius: var(--r-lg); background: var(--bg-tertiary); color: var(--text-secondary); font-size: var(--fs-13); overflow-wrap: anywhere; }
+	.model-note strong { color: var(--text-primary); font-weight: var(--weight-medium); }
+	.agent-preferences :global(.image-style) { background: var(--bg-tertiary); }
+	.image-style-body { display: grid; gap: var(--space-3); padding-top: var(--space-2); }
+	.empty-state { padding: var(--space-8) var(--space-4); color: var(--text-secondary); text-align: center; }
 	@media (max-width: 700px) {
 		.scope { grid-template-columns: 1fr; }
-		.setting { align-items: flex-start; flex-direction: column; gap: .65rem; }
-		.setting select { width: 100%; }
-		select, textarea { font-size: 16px; }
+		.setting { align-items: flex-start; flex-direction: column; gap: var(--space-2); }
+		.setting .ui-select { width: 100%; }
 	}
 </style>

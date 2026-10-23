@@ -7,8 +7,21 @@ import { setSetting, getAllSettings } from '$lib/services/database';
 import { PROVIDERS, type ProviderConfig } from '$lib/services/ai/sdk/providers/config';
 import { DEFAULT_BACKEND_MEMORY_TOKEN_BUDGET, DEFAULT_RECENT_DIALOGUE_TOKENS, DEFAULT_RECENT_DIALOGUE_TURNS, normalizeRecentDialogueTokens, normalizeRecentDialogueTurns } from '$lib/services/memorySettings';
 import { FIXED_CHAPTER_SETTINGS } from '$lib/services/chapterCadence';
-import type { UISettings, APIProfile, ProviderType, ReasoningEffort } from '$lib/types';
+import type { UISettings, APIProfile, ProviderType, ReasoningEffort, ThemeId } from '$lib/types';
 import { modelTaskDefinition } from '$lib/contracts/modelTasks';
+
+const THEME_IDS: readonly ThemeId[] = ['mtherios', 'light', 'system'];
+const FONT_SIZES: readonly UISettings['fontSize'][] = ['small', 'medium', 'large'];
+
+/** A saved theme preference; anything unknown reads as the dark default. */
+export function normalizeThemeId(value: unknown): ThemeId {
+	return THEME_IDS.includes(value as ThemeId) ? value as ThemeId : 'mtherios';
+}
+
+/** A saved reader text size; anything unknown reads as medium. */
+export function normalizeFontSize(value: unknown): UISettings['fontSize'] {
+	return FONT_SIZES.includes(value as UISettings['fontSize']) ? value as UISettings['fontSize'] : 'medium';
+}
 
 // ── Per-Service Configuration ──
 export interface ServiceConfig {
@@ -146,6 +159,8 @@ class SettingsStore {
 		disableActionPrefixes: false,
 		showReasoning: false,
 		sidebarWidth: 380,
+		readerFocus: false,
+		railCollapsed: false,
 		autoScroll: true,
 		showScrollToTop: true,
 		showScrollToBottom: true,
@@ -316,6 +331,10 @@ class SettingsStore {
 	}
 
 	private normalizeUiSettings() {
+		this.uiSettings.theme = normalizeThemeId(this.uiSettings.theme);
+		this.uiSettings.fontSize = normalizeFontSize(this.uiSettings.fontSize);
+		this.uiSettings.readerFocus = this.uiSettings.readerFocus === true;
+		this.uiSettings.railCollapsed = this.uiSettings.railCollapsed === true;
 		this.uiSettings.recentDialogueTokens = normalizeRecentDialogueTokens(this.uiSettings.recentDialogueTokens);
 		this.uiSettings.recentDialogueTurns = normalizeRecentDialogueTurns(this.uiSettings.recentDialogueTurns);
 		this.uiSettings.maxMessages = this.clampNumber(this.uiSettings.maxMessages, 1, 1000, 250);
@@ -432,8 +451,14 @@ class SettingsStore {
 	}
 
 	// Convenience
-	setTheme(theme: string) { this.uiSettings.theme = theme as any; }
-	setFontSize(size: 'small' | 'medium' | 'large') { this.uiSettings.fontSize = size; }
+	async setTheme(theme: ThemeId | string) {
+		this.uiSettings.theme = normalizeThemeId(theme);
+		await this.saveUISettings();
+	}
+	async setFontSize(size: UISettings['fontSize']) {
+		this.uiSettings.fontSize = normalizeFontSize(size);
+		await this.saveUISettings();
+	}
 	setSidebarWidth(width: number) { this.uiSettings.sidebarWidth = width; }
 
 	getServicePresetId(_serviceId: string): string | undefined { return undefined; }

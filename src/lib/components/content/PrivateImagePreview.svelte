@@ -1,5 +1,7 @@
 <script lang="ts">
   import { onDestroy } from 'svelte';
+  import { EyeOff, Image as ImageIcon } from 'lucide-svelte';
+  import { Button } from '$lib/components/ui';
 
   let { assetId, projectId, gameId = null, alt = 'Private artwork' }: {
     assetId: string; projectId: string; gameId?: string | null; alt?: string;
@@ -35,7 +37,7 @@
         method: 'POST', headers: { 'content-type': 'application/json' },
         body: JSON.stringify({ projectId, ...(gameId ? { gameId } : {}) }),
       });
-      if (!response.ok) throw new Error(response.status === 404 ? 'Image is no longer available in this project.' : 'Could not preview this image.');
+      if (!response.ok) throw new Error(response.status === 404 ? 'Image is no longer available on this shelf.' : 'Could not preview this image.');
       const objectUrl = URL.createObjectURL(await response.blob());
       if (scope !== activeScope) URL.revokeObjectURL(objectUrl);
       else previewUrl = objectUrl;
@@ -47,10 +49,15 @@
   }
 </script>
 
-<div class="mt-2 space-y-2">
-  <button type="button" class="rounded-lg border border-[var(--border-primary)] px-3 py-1.5 text-xs text-[var(--text-primary)] disabled:opacity-50" onclick={showPreview} disabled={busy}>
+<div class="private-image">
+  <Button variant="ghost" size="sm" icon={previewUrl ? EyeOff : ImageIcon} loading={busy} disabled={busy} onclick={showPreview}>
     {busy ? 'Loading image…' : previewUrl ? 'Hide private image' : 'Preview private image'}
-  </button>
-  {#if previewUrl}<img src={previewUrl} {alt} class="max-h-80 max-w-full object-contain" />{/if}
-  {#if error}<p role="alert" class="text-xs text-rose-300">{error}</p>{/if}
+  </Button>
+  {#if previewUrl}<img src={previewUrl} {alt} class="private-image-img" />{/if}
+  {#if error}<p role="alert" class="ui-error">{error}</p>{/if}
 </div>
+
+<style>
+  .private-image { display: grid; justify-items: start; gap: var(--space-2); margin-top: var(--space-2); min-width: 0; }
+  .private-image-img { max-width: 100%; max-height: 20rem; border-radius: var(--r-lg); object-fit: contain; }
+</style>

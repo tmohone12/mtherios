@@ -246,10 +246,10 @@
 			{#if !view}
 				<span class="models-status-title">{#if loading}<Loader2 class="h-4 w-4 animate-spin text-[var(--text-muted)]" /> Loading model settings…{:else}Model settings are not loaded{/if}</span>
 			{:else if readiness?.ready}
-				<span class="models-status-title"><CircleCheck class="h-5 w-5 shrink-0 text-emerald-400" /> Ready to play</span>
+				<span class="models-status-title"><CircleCheck class="h-5 w-5 shrink-0 text-success" /> Ready to play</span>
 				{#if readySummary}<span class="models-status-line">{readySummary}</span>{/if}
 			{:else}
-				<span class="models-status-title"><TriangleAlert class="h-5 w-5 shrink-0 text-amber-300" /> Turns can't run yet</span>
+				<span class="models-status-title"><TriangleAlert class="h-5 w-5 shrink-0 text-warning" /> Turns can't run yet</span>
 				{#each readiness?.failing ?? [] as task (task.definition.id)}
 					<span class="models-status-line models-failing">
 						<span class="min-w-0 flex-1"><strong>{task.definition.label}:</strong> {task.provenance.reason ?? 'Needs setup.'}</span>
@@ -263,7 +263,7 @@
 			{#if loadError}<span class="models-status-line is-error" role="alert">Could not load model settings: {loadError}</span>{/if}
 		</div>
 		<div class="models-status-side">
-			<button type="button" class="workspace-refresh" aria-label="Reload model settings" disabled={loading} onclick={refresh}>
+			<button type="button" class="ui-icon-btn" aria-label="Reload model settings" title="Reload model settings" disabled={loading} onclick={refresh}>
 				<RefreshCw class="h-4 w-4 {loading ? 'animate-spin' : ''}" />
 			</button>
 			{#if loadedAt}<span class="models-status-time">Loaded {clock(loadedAt)}</span>{/if}
@@ -307,21 +307,35 @@
 
 <style>
 	.models-panel { display: grid; gap: 18px; min-width: 0; }
-	.models-status { display: flex; flex-wrap: wrap; align-items: flex-start; justify-content: space-between; gap: 14px; padding: 18px 20px; border: 1px solid var(--border-primary); border-radius: 12px; background: var(--bg-tertiary); }
+	.models-status { display: flex; flex-wrap: wrap; align-items: flex-start; justify-content: space-between; gap: 14px; padding: 18px 20px; border-radius: var(--r-lg); background: var(--bg-tertiary); }
 	.models-status-main { display: grid; flex: 1 1 18rem; gap: 6px; min-width: 0; }
-	.models-status-title { display: flex; align-items: center; gap: 9px; color: var(--text-primary); font: 500 15px/1.4 var(--font-ui); }
+	.models-status-title { display: flex; align-items: center; gap: 9px; color: var(--text-primary); font: var(--weight-medium) 15px/1.4 var(--font-ui); }
 	.models-status-line { color: var(--text-secondary); font-size: 12px; line-height: 1.6; overflow-wrap: anywhere; }
-	.models-status-line.is-warn { color: var(--color-amber-300, #fcd34d); }
-	.models-status-line.is-error { color: var(--color-rose-300, #fda4af); }
+	.models-status-line.is-warn { color: var(--warning); }
+	.models-status-line.is-error { color: var(--danger); }
 	.models-failing { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; padding: 8px 0; border-top: 1px solid var(--border-secondary); }
 	.models-failing strong { color: var(--text-primary); font-weight: 500; }
 	.models-status-side { display: flex; align-items: center; gap: 10px; }
-	.models-status-time { color: var(--text-muted); font-size: 11px; white-space: nowrap; }
-	.models-conflict { display: grid; gap: 10px; padding: 14px 16px; border: 1px solid color-mix(in srgb, var(--color-amber-400, #fbbf24) 35%, transparent); border-radius: 10px; background: color-mix(in srgb, var(--color-amber-400, #fbbf24) 6%, var(--bg-primary)); color: var(--text-primary); font-size: 12px; line-height: 1.6; }
-	.models-saved { padding: 9px 12px; border: 1px solid color-mix(in srgb, var(--success) 30%, transparent); border-radius: 9px; background: var(--bg-primary); color: var(--text-secondary); font-size: 12px; line-height: 1.6; overflow-wrap: anywhere; }
+	.models-status-time { color: var(--text-muted); font-size: var(--fs-12); white-space: nowrap; }
+	.models-conflict { display: grid; gap: 10px; padding: 14px 16px; border: 1px solid color-mix(in srgb, var(--warning) 35%, transparent); border-radius: var(--r-md); background: color-mix(in srgb, var(--warning) 6%, var(--bg-primary)); color: var(--text-primary); font-size: var(--fs-12); line-height: 1.6; }
+	.models-saved { padding: 9px 12px; border: 1px solid color-mix(in srgb, var(--success) 30%, transparent); border-radius: var(--r-md); background: var(--bg-primary); color: var(--text-secondary); font-size: var(--fs-12); line-height: 1.6; overflow-wrap: anywhere; }
 	.models-rows { display: grid; min-width: 0; }
 	@media (max-width: 639px) {
 		.models-status { padding: 16px; }
-		.models-status-side :global(.workspace-refresh) { min-width: 44px; min-height: 44px; }
+	}
+	/* Models fields keep their reference look (42px, 12px text). These used to be Settings-wide overrides;
+	   they now live with the panel they style. The onboarding wizard styles its own reused fields. */
+	.models-panel :global(input:not([type='checkbox']):not([type='range'])),
+	.models-panel :global(select),
+	.models-panel :global(textarea) { min-width: 0; min-height: 42px; border-radius: var(--r-md); font-size: var(--fs-12); line-height: 1.65; transition: border-color var(--dur-1) var(--ease-out), box-shadow var(--dur-1) var(--ease-out); }
+	.models-panel :global(textarea) { resize: vertical; }
+	.models-panel :global(input:focus-visible),
+	.models-panel :global(select:focus-visible),
+	.models-panel :global(textarea:focus-visible) { outline: 2px solid color-mix(in srgb, var(--text-accent) 45%, transparent); outline-offset: 2px; }
+	.models-panel :global(label) { line-height: 1.65; }
+	@media (max-width: 700px) {
+		.models-panel :global(input:not([type='checkbox']):not([type='range'])),
+		.models-panel :global(select),
+		.models-panel :global(textarea) { font-size: 16px; }
 	}
 </style>

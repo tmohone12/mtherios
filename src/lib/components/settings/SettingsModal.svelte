@@ -20,14 +20,25 @@
 	} from '$lib/services/memorySettings';
 	import { refreshTerminalLlmSettings, patchTerminalLlmSettings } from '$lib/services/terminalSettings';
 	import type { UISettings } from '$lib/types';
+	import { Pill, Segmented, Switch } from '$lib/components/ui';
 	import { fade } from 'svelte/transition';
+	import { untrack } from 'svelte';
+
+	/** The Theme picker stays hidden until the light theme passes the Stage 4 design guard. */
+	const THEME_CHOICES_READY = false;
 
 	interface Props {
 		open: boolean;
 		onClose: () => void;
+		/** Tab to show when the modal opens (app.openSettings(tab, role)). */
+		initialTab?: string;
+		/** Models role to scroll to when initialTab is 'models'. */
+		initialRole?: string;
+		/** Where focus goes on close when the element focused at open has left the page (a closed menu's item). */
+		returnFocus?: HTMLElement | null;
 	}
 
-	let { open, onClose }: Props = $props();
+	let { open, onClose, initialTab, initialRole, returnFocus = null }: Props = $props();
 	let terminalSettingsError = $state('');
 	$effect(() => {
 		if (open) void refreshTerminalLlmSettings().then(() => terminalSettingsError = '').catch(error => terminalSettingsError = String(error));
@@ -142,6 +153,14 @@
 		if (target) selectTab(target.id, role);
 	}
 
+	// Opened through app.openSettings(tab, role): show that tab (and Models row) each time it opens.
+	$effect(() => {
+		if (!open || !initialTab) return;
+		const tab = initialTab;
+		const role = initialRole as ModelRoleId | undefined;
+		untrack(() => navigate(tab, role));
+	});
+
 	function clampDial(value: number, min: number, max: number): number {
 		if (!Number.isFinite(value)) return min;
 		return Math.min(max, Math.max(min, Math.round(value)));
@@ -207,15 +226,51 @@
 		return saveContextBudgetValue(contextBudgetSliderIndexToValue(index));
 	}
 
+	// Images tab: a saved 'agentic' value behaves like 'inline'.
+	const IMAGE_MODES = [
+		{ value: 'none', label: 'Off', hint: 'Only on request' },
+		{ value: 'inline', label: 'After each turn', hint: 'Automatic scene image' },
+	];
+	const imageModeValue = $derived(settings.uiSettings.imageGenerationMode === 'agentic' ? 'inline' : settings.uiSettings.imageGenerationMode);
+
+	function chooseImageMode(mode: string) {
+		settings.uiSettings.imageGenerationMode = mode as UISettings['imageGenerationMode'];
+		void settings.saveUISettings();
+	}
+
+	// Interface tab: theme (hidden until THEME_CHOICES_READY) and reader text size save at once;
+	// AppearanceSync in +layout applies both to <html>.
+	const THEME_OPTIONS = [
+		{ value: 'mtherios', label: 'Dark' },
+		{ value: 'light', label: 'Light' },
+		{ value: 'system', label: 'Match device' },
+	];
+	const READER_SIZES = [
+		{ value: 'small', label: 'Small' },
+		{ value: 'medium', label: 'Medium' },
+		{ value: 'large', label: 'Large' },
+	];
+	let interfaceError = $state('');
+
+	async function saveInterface(change: () => Promise<void>) {
+		interfaceError = '';
+		try {
+			await change();
+		} catch (error) {
+			interfaceError = `Not saved: ${error instanceof Error ? error.message : String(error)}`;
+		}
+	}
+
 	const tabs: Array<{ id: Tab; group: string; label: string; shortLabel: string; description: string; icon: typeof Cpu }> = [
 		{ id: 'models', group: 'AI & tools', label: 'Models', shortLabel: 'Models', description: 'Which model does each job, and is it working? Provider keys stay on the server.', icon: Cpu },
-		{ id: 'agents', group: 'AI & tools', label: 'Agent Tools', shortLabel: 'Tools', description: 'Choose how the GM and Assistant work, with separate project defaults and game overrides.', icon: Wrench },
+		{ id: 'agents', group: 'AI & tools', label: 'Agent tools', shortLabel: 'Tools', description: 'Choose how the GM and Assistant work, with separate project defaults and game overrides.', icon: Wrench },
 		{ id: 'prompts', group: 'Story experience', label: 'Prompts', shortLabel: 'Prompts', description: 'Shape the instructions behind your narrator and creative tools.', icon: FileText },
 		{ id: 'memory', group: 'Story experience', label: 'Memory', shortLabel: 'Memory', description: 'Give each scene the right balance of recent events and lasting history.', icon: Brain },
-		{ id: 'images', group: 'Story experience', label: 'Image Generation', shortLabel: 'Images', description: 'Choose when scenes are illustrated. The image model is in Models; art direction is in Agent Tools.', icon: ImageIcon },
-		{ id: 'interface', group: 'Story experience', label: 'Interface', shortLabel: 'Interface', description: 'Make room for the way you like to read and write.', icon: Palette },
+		{ id: 'images', group: 'Story experience', label: 'Image generation', shortLabel: 'Images', description: 'Choose when scenes are illustrated. The image model is in Models; art direction is in Agent tools.', icon: ImageIcon },
+		{ id: 'interface', group: 'Story experience', label: 'Interface', shortLabel: 'Interface', description: 'How story text reads on this device.', icon: Palette },
 		{ id: 'inspector', group: 'Advanced', label: 'Inspector', shortLabel: 'Inspector', description: 'Suggestion and story-setup requests from this browser. They run on the server with the server\'s model; turn requests are on each turn\'s receipt.', icon: ScrollText },
 	];
+	const activeTabInfo = $derived(tabs.find(tab => tab.id === activeTab));
 
 	function focusDialog(node: HTMLElement) {
 		const previousFocus = document.activeElement;
@@ -238,7 +293,8 @@
 		return { destroy() {
 			cancelAnimationFrame(frame);
 			node.removeEventListener('keydown', handleKeydown);
-			if (previousFocus instanceof HTMLElement) previousFocus.focus();
+			const target = previousFocus instanceof HTMLElement && previousFocus.isConnected ? previousFocus : returnFocus;
+			if (target?.isConnected) target.focus();
 		} };
 	}
 
@@ -246,27 +302,30 @@
 	// message/history scans, local chapter/lore/NPC-memory limits, summarizer context) are gone;
 	// their stored values are left in saved settings and ignored.
 	const liveContextDials: MemoryDial[] = [
-		{ key: 'recentDialogueTurns', label: 'Recent Dialogue', description: 'Keep up to this many complete player-and-GM turns from the current chapter. A scene checkpoint may shorten this to 10 turns; a 24,000-token safety cap prevents oversized requests.', min: 1, max: 40, step: 1, suffix: 'turns' },
+		{ key: 'recentDialogueTurns', label: 'Recent dialogue', description: 'Keep up to this many complete player-and-GM turns from the current chapter. A scene checkpoint may shorten this to 10 turns; a 24,000-token safety cap prevents oversized requests.', min: 1, max: 40, step: 1, suffix: 'turns' },
 	];
 
 	const retrievalDials: MemoryDial[] = [
-		{ key: 'backendMemoryTokenBudget', label: 'Memory Packet', description: 'Target size for the source-linked memory the server retrieves for each turn.', min: 160, max: 2400, step: 20, suffix: 'tokens' },
+		{ key: 'backendMemoryTokenBudget', label: 'Memory packet', description: 'Target size for the source-linked memory the server retrieves for each turn.', min: 160, max: 2400, step: 20, suffix: 'tokens' },
 	];
 </script>
+
+{#snippet dialHead(label: string, value: string, scope: string)}
+	<div class="dial-head">
+		<span class="dial-label">{label}{#if scope}<span class="dial-scope"> · {scope}</span>{/if}</span>
+		<span class="dial-value">{value}</span>
+	</div>
+{/snippet}
 
 {#if open}
 <div class="settings-overlay" transition:fade={{ duration: 150 }}>
 	<button class="settings-backdrop" onclick={requestClose} aria-label="Close settings" tabindex="-1"></button>
 
-	<!-- Modal: wider, taller -->
 	<div class="settings-modal-shell" class:settings-wide={activeTab === 'prompts'} role="dialog" aria-modal="true" aria-label="Settings" tabindex="-1" use:focusDialog>
 
-		<!-- Sidebar -->
+		<!-- Sidebar: section list; a 4 + 3 icon grid on phones -->
 		<aside class="settings-sidebar">
-			<div class="settings-brand">
-				<span class="settings-eyebrow">Your workspace</span>
-				<h2>Settings</h2>
-			</div>
+			<h2 class="settings-title">Settings</h2>
 			<nav class="settings-navigation" aria-label="Settings sections">
 				{#each tabs as tab, index}
 					{#if index === 0 || tabs[index - 1].group !== tab.group}<span class="settings-nav-group">{tab.group}</span>{/if}
@@ -278,30 +337,25 @@
 						title={tab.label}
 						onclick={() => selectTab(tab.id)}
 					>
-						<tab.icon class="h-4 w-4 shrink-0" />
+						<tab.icon class="settings-nav-icon h-4 w-4 shrink-0" />
 						<span class="settings-nav-label">{tab.label}</span>
 						<span class="settings-nav-short">{tab.shortLabel}</span>
 					</button>
 				{/each}
 			</nav>
-			<div class="settings-sidebar-note"><span></span> Make it your own.</div>
 		</aside>
 
-		<!-- Content area -->
 		<div class="settings-main">
-			<!-- Header -->
 			<header class="settings-header">
-				<div>
-					<span class="settings-eyebrow">Settings / {tabs.find(t => t.id === activeTab)?.group}</span>
-					<h3 id="settings-section-title">{tabs.find(t => t.id === activeTab)?.label ?? 'Settings'}</h3>
-					<p>{tabs.find(t => t.id === activeTab)?.description}</p>
+				<div class="settings-heading">
+					<h3 id="settings-section-title">{activeTabInfo?.label ?? 'Settings'}</h3>
+					{#if activeTabInfo?.description}<p>{activeTabInfo.description}</p>{/if}
 				</div>
-				<button class="settings-close" data-settings-close onclick={requestClose} aria-label="Close settings">
+				<button class="ui-icon-btn ui-icon-btn--ghost settings-close" data-settings-close onclick={requestClose} aria-label="Close settings" title="Close settings">
 					<X class="h-5 w-5" />
 				</button>
 			</header>
 
-			<!-- Scrollable content -->
 			<div class="settings-body" bind:this={settingsBody} aria-labelledby="settings-section-title">
 				{#if terminalSettingsError}<p role="alert" class="settings-error">Server settings could not refresh: {terminalSettingsError}</p>{/if}
 
@@ -319,69 +373,112 @@
 
 				<!-- ═══ TAB: MEMORY ═══ -->
 				{:else if activeTab === 'memory'}
-				<div class="space-y-4">
+				<div class="settings-stack">
 					{#if story.currentStory?.serverStoryId}
 						<MemoryProcessingStatus storyId={story.currentStory.serverStoryId} />
 					{/if}
-					<section class="rounded-xl border border-[var(--border-primary)] bg-[var(--bg-tertiary)] p-4">
-						<div class="mb-4 flex items-start justify-between gap-3">
-							<div>
-								<h4 class="font-display text-xs uppercase tracking-wider text-[var(--text-accent)]">Live Context</h4>
-								<p class="mt-1 text-[11px] leading-relaxed text-[var(--text-muted)]">Separate allowances for scene memory and recent dialogue. The server checks the whole request and reserves room for the reply.</p>
+					<section class="models-section" aria-labelledby="memory-live-title">
+						<div class="section-top">
+							<div class="models-section-head">
+								<h4 id="memory-live-title">Live context</h4>
+								<p>Separate allowances for scene memory and recent dialogue. The server checks the whole request and reserves room for the reply.</p>
 							</div>
-							<span class="rounded-full border border-[var(--border-primary)] px-2 py-0.5 font-mono text-[10px] text-[var(--text-muted)]">
-								{settings.contextBudget === 0 ? 'Auto' : `${settings.contextBudget.toLocaleString()} tokens`}
-							</span>
+							<Pill>{settings.contextBudget === 0 ? 'Auto' : `${settings.contextBudget.toLocaleString()} tokens`}</Pill>
 						</div>
 
-						<div class="space-y-5">
-							<div class="space-y-2">
-								<div class="flex items-center justify-between gap-3">
-									<span class="text-xs font-medium text-[var(--text-primary)]">Scene and Memory Budget</span>
-									<span class="font-mono text-[11px] text-[var(--text-muted)]">{pendingBudget !== null ? `→ ${formatTokenBudgetCompact(pendingBudget)}` : settings.contextBudget === 0 ? 'Auto' : settings.contextBudget.toLocaleString()}</span>
-								</div>
-								<div class="grid grid-cols-[minmax(0,1fr)_6rem] items-center gap-3">
-									<!-- Dragging only moves the slider; the release saves once. -->
+						<div class="dial">
+							{@render dialHead('Scene and memory budget', pendingBudget !== null ? `→ ${formatTokenBudgetCompact(pendingBudget)}` : settings.contextBudget === 0 ? 'Auto' : settings.contextBudget.toLocaleString(), '')}
+							<div class="dial-controls">
+								<!-- Dragging only moves the slider; the release saves once. -->
+								<input
+									type="range"
+									bind:value={contextBudgetSliderIndex}
+									aria-label="Scene and memory budget slider"
+									aria-valuetext={formatTokenBudgetCompact(contextBudgetSliderIndexToValue(contextBudgetSliderIndex))}
+									use:syncRangeValue={contextBudgetSliderIndex}
+									min="0"
+									max={CONTEXT_BUDGET_STEPS.length - 1}
+									step="1"
+									onchange={(e) => saveContextBudgetFromSlider(Number((e.target as HTMLInputElement).value))}
+									class="w-full"
+								/>
+								<input
+									type="number"
+									value={settings.contextBudget}
+									aria-label="Scene and memory budget in tokens"
+									min="0"
+									max="200000"
+									step="1000"
+									onchange={(e) => saveContextBudgetValue(Number((e.target as HTMLInputElement).value))}
+									class="ui-input dial-number"
+								/>
+							</div>
+							<div class="dial-ticks" aria-hidden="true">
+								<span>{formatTokenBudgetCompact(CONTEXT_BUDGET_STEPS[0])}</span>
+								<span class="text-center">{formatTokenBudgetCompact(CONTEXT_BUDGET_STEPS[5])}</span>
+								<span class="text-center">{formatTokenBudgetCompact(CONTEXT_BUDGET_STEPS[8])}</span>
+								<span class="text-right">{formatTokenBudgetCompact(CONTEXT_BUDGET_STEPS[CONTEXT_BUDGET_STEPS.length - 1])}</span>
+							</div>
+							<p class="ui-hint">All arc memories are always included, separately from this scene budget. 0 uses the available model capacity. Recent dialogue has its own allowance below; the whole request must fit the model's context window.</p>
+							{#if budgetError}<p role="alert" class="ui-error">{budgetError}</p>{/if}
+						</div>
+
+						{#each liveContextDials as dial (dial.key)}
+							<div class="dial">
+								{@render dialHead(dial.label, formatDialValue(dial), 'this device')}
+								<div class="dial-controls">
 									<input
 										type="range"
-										bind:value={contextBudgetSliderIndex}
-										aria-label="Scene and memory budget slider"
-										aria-valuetext={formatTokenBudgetCompact(contextBudgetSliderIndexToValue(contextBudgetSliderIndex))}
-										use:syncRangeValue={contextBudgetSliderIndex}
-										min="0"
-										max={CONTEXT_BUDGET_STEPS.length - 1}
-										step="1"
-										onchange={(e) => saveContextBudgetFromSlider(Number((e.target as HTMLInputElement).value))}
-										class="w-full accent-[var(--color-gold-400)]"
+										aria-label={`${dial.label} slider`} value={String(settingValue(dial.key))}
+										use:syncRangeValue={settingValue(dial.key)}
+										min={dial.min}
+										max={dial.max}
+										step={dial.step}
+										oninput={(e) => saveUiNumber(dial.key, Number((e.target as HTMLInputElement).value), dial.min, dial.max)}
+										class="w-full"
 									/>
 									<input
 										type="number"
-										value={settings.contextBudget}
-										aria-label="Scene and memory budget in tokens"
-										min="0"
-										max="200000"
-										step="1000"
-										onchange={(e) => saveContextBudgetValue(Number((e.target as HTMLInputElement).value))}
-										class="w-full rounded-lg border border-[var(--border-primary)] bg-[var(--bg-primary)] px-2 py-1.5 text-right font-mono text-xs text-[var(--text-primary)] focus:border-[var(--color-gold-600)] focus:outline-none"
+										aria-label={dial.label} bind:value={settings.uiSettings[dial.key]}
+										min={dial.min}
+										max={dial.max}
+										step={dial.step}
+										onchange={(e) => saveUiNumber(dial.key, Number((e.target as HTMLInputElement).value), dial.min, dial.max)}
+										class="ui-input dial-number"
 									/>
 								</div>
-								<div class="grid grid-cols-4 text-[9px] text-[var(--text-muted)]">
-									<span>{formatTokenBudgetCompact(CONTEXT_BUDGET_STEPS[0])}</span>
-									<span class="text-center">{formatTokenBudgetCompact(CONTEXT_BUDGET_STEPS[5])}</span>
-									<span class="text-center">{formatTokenBudgetCompact(CONTEXT_BUDGET_STEPS[8])}</span>
-									<span class="text-right">{formatTokenBudgetCompact(CONTEXT_BUDGET_STEPS[CONTEXT_BUDGET_STEPS.length - 1])}</span>
-								</div>
-								<p class="text-[10px] leading-relaxed text-[var(--text-muted)]">All arc memories are always included, separately from this scene budget. 0 uses the available model capacity. Recent dialogue has its own allowance below; the whole request must fit the model's context window.</p>
-								{#if budgetError}<p role="alert" class="text-[11px] leading-relaxed text-[var(--color-rose-300,#fda4af)]">{budgetError}</p>{/if}
+								<p class="ui-hint">{dial.description} Sent with turns you submit from this device.</p>
 							</div>
+						{/each}
+					</section>
 
-							{#each liveContextDials as dial (dial.key)}
-								<div class="space-y-2">
-									<div class="flex items-center justify-between gap-3">
-										<span class="text-xs font-medium text-[var(--text-primary)]">{dial.label}<span class="font-normal text-[var(--text-muted)]"> · this device</span></span>
-										<span class="font-mono text-[11px] text-[var(--text-muted)]">{formatDialValue(dial)}</span>
-									</div>
-									<div class="grid grid-cols-[minmax(0,1fr)_6rem] items-center gap-3">
+					<!-- The last recorded request; its card styling matches these sections. -->
+					{#if story.currentStory}
+						<ContextWindow />
+					{/if}
+
+					<section class="models-section" aria-labelledby="memory-retrieval-title">
+						<div class="models-section-head">
+							<h4 id="memory-retrieval-title">Retrieval</h4>
+							<p>How much searchable memory is pulled for the current action.</p>
+						</div>
+
+						{#each retrievalDials as dial (dial.key)}
+							<div class="dial">
+								{@render dialHead(dial.label, formatDialValue(dial), 'this device')}
+								<div class="dial-controls">
+									{#if dial.key === 'backendMemoryTokenBudget'}
+										<input
+											type="range"
+											aria-label={`${dial.label} slider`} value={String(backendMemorySliderPosition())}
+											use:syncRangeValue={backendMemorySliderPosition()}
+											min="0"
+											max="100"
+											step="1"
+											oninput={(e) => saveUiNumber(dial.key, backendMemoryTokensFromSlider(Number((e.target as HTMLInputElement).value)), dial.min, dial.max)}
+											class="w-full"
+										/>
+									{:else}
 										<input
 											type="range"
 											aria-label={`${dial.label} slider`} value={String(settingValue(dial.key))}
@@ -390,178 +487,101 @@
 											max={dial.max}
 											step={dial.step}
 											oninput={(e) => saveUiNumber(dial.key, Number((e.target as HTMLInputElement).value), dial.min, dial.max)}
-											class="w-full accent-[var(--color-gold-400)]"
+											class="w-full"
 										/>
-										<input
-											type="number"
-											aria-label={dial.label} bind:value={settings.uiSettings[dial.key]}
-											min={dial.min}
-											max={dial.max}
-											step={dial.step}
-											onchange={(e) => saveUiNumber(dial.key, Number((e.target as HTMLInputElement).value), dial.min, dial.max)}
-											class="w-full rounded-lg border border-[var(--border-primary)] bg-[var(--bg-primary)] px-2 py-1.5 text-right font-mono text-xs text-[var(--text-primary)] focus:border-[var(--color-gold-600)] focus:outline-none"
-										/>
-									</div>
-									<p class="text-[10px] leading-relaxed text-[var(--text-muted)]">{dial.description} Sent with turns you submit from this device.</p>
+									{/if}
+									<input
+										type="number"
+										aria-label={dial.label} value={settingValue(dial.key)}
+										min={dial.min}
+										max={dial.max}
+										step={dial.step}
+										onchange={(e) => saveUiNumber(dial.key, Number((e.target as HTMLInputElement).value), dial.min, dial.max)}
+										class="ui-input dial-number"
+									/>
 								</div>
-							{/each}
-						</div>
-					</section>
-
-					<!-- The last recorded request; its card styling matches these sections. -->
-					{#if story.currentStory}
-						<ContextWindow />
-					{/if}
-
-					<section class="rounded-xl border border-[var(--border-primary)] bg-[var(--bg-tertiary)] p-4">
-						<div class="mb-4 flex items-start justify-between gap-3">
-							<div>
-								<h4 class="font-display text-xs uppercase tracking-wider text-[var(--text-accent)]">Retrieval</h4>
-								<p class="mt-1 text-[11px] leading-relaxed text-[var(--text-muted)]">How much searchable memory is pulled for the current action.</p>
+								<p class="ui-hint">{dial.description} Sent with turns you submit from this device.</p>
 							</div>
-						</div>
-
-						<div class="space-y-5">
-							{#each retrievalDials as dial (dial.key)}
-								<div class="space-y-2">
-									<div class="flex items-center justify-between gap-3">
-										<span class="text-xs font-medium text-[var(--text-primary)]">{dial.label}<span class="font-normal text-[var(--text-muted)]"> · this device</span></span>
-										<span class="font-mono text-[11px] text-[var(--text-muted)]">{formatDialValue(dial)}</span>
-									</div>
-									<div class="grid grid-cols-[minmax(0,1fr)_6rem] items-center gap-3">
-										{#if dial.key === 'backendMemoryTokenBudget'}
-											<input
-												type="range"
-												aria-label={`${dial.label} slider`} value={String(backendMemorySliderPosition())}
-												use:syncRangeValue={backendMemorySliderPosition()}
-												min="0"
-												max="100"
-												step="1"
-												oninput={(e) => saveUiNumber(dial.key, backendMemoryTokensFromSlider(Number((e.target as HTMLInputElement).value)), dial.min, dial.max)}
-												class="w-full accent-[var(--color-gold-400)]"
-											/>
-										{:else}
-											<input
-												type="range"
-												aria-label={`${dial.label} slider`} value={String(settingValue(dial.key))}
-												use:syncRangeValue={settingValue(dial.key)}
-												min={dial.min}
-												max={dial.max}
-												step={dial.step}
-												oninput={(e) => saveUiNumber(dial.key, Number((e.target as HTMLInputElement).value), dial.min, dial.max)}
-												class="w-full accent-[var(--color-gold-400)]"
-											/>
-										{/if}
-										<input
-											type="number"
-											aria-label={dial.label} value={settingValue(dial.key)}
-											min={dial.min}
-											max={dial.max}
-											step={dial.step}
-											onchange={(e) => saveUiNumber(dial.key, Number((e.target as HTMLInputElement).value), dial.min, dial.max)}
-											class="w-full rounded-lg border border-[var(--border-primary)] bg-[var(--bg-primary)] px-2 py-1.5 text-right font-mono text-xs text-[var(--text-primary)] focus:border-[var(--color-gold-600)] focus:outline-none"
-										/>
-									</div>
-									<p class="text-[10px] leading-relaxed text-[var(--text-muted)]">{dial.description} Sent with turns you submit from this device.</p>
-								</div>
-							{/each}
-						</div>
+						{/each}
 					</section>
 
-					<section class="rounded-xl border border-[var(--border-primary)] bg-[var(--bg-tertiary)] p-4">
-						<div>
-							<h4 class="font-display text-xs uppercase tracking-wider text-[var(--text-accent)]">Summary Jobs</h4>
-							<p class="mt-1 text-[11px] leading-relaxed text-[var(--text-muted)]">The server summarizes each 20 completed story turns into a chapter, keeping your action and its narration together, and each 10 consecutive chapters into an arc. Summarization starts as soon as the window is complete; the World drawer can write a waiting arc immediately.</p>
+					<section class="models-section" aria-labelledby="memory-summary-title">
+						<div class="models-section-head">
+							<h4 id="memory-summary-title">Summary jobs</h4>
+							<p>The server summarizes each 20 completed story turns into a chapter, keeping your action and its narration together, and each 10 consecutive chapters into an arc. Summarization starts as soon as the window is complete; the World drawer can write a waiting arc immediately.</p>
 						</div>
 					</section>
 				</div>
 
 				<!-- ═══ TAB: IMAGE GENERATION ═══ -->
 				{:else if activeTab === 'images'}
-				<div class="space-y-5">
+				<div class="settings-stack">
 					<!-- Read-only: the image job's model comes from the server and is changed in Models. -->
-					<div class="rounded-xl border border-[var(--border-primary)] bg-[var(--bg-tertiary)] p-4 text-sm text-[var(--text-secondary)]">
-						<div class="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-2">
-							<span class="min-w-0 break-words">Image model:
+					<section class="models-section" aria-labelledby="images-model-title">
+						<div class="models-section-head">
+							<h4 id="images-model-title">Image model</h4>
+							<p>Scene images and character portraits use this job. Character appearance and scene details come from the saved game.</p>
+						</div>
+						<div class="image-model">
+							<span class="min-w-0 break-words">
 								{#if imageModel?.model}
-									<span class="text-[var(--text-primary)]">{providerName(imageModel.providerType ?? '')} · <span class="font-mono text-xs">{imageModel.model}</span></span>
+									<span class="text-fg">{providerName(imageModel.providerType ?? '')} · <span class="font-mono text-xs">{imageModel.model}</span></span>
 								{:else if imageModel}
-									<span class="text-[var(--text-primary)]">none chosen</span>
+									<span class="text-fg">None chosen</span>
 								{:else if imageModelError}
-									<span class="text-[var(--text-muted)]">could not load</span>
+									<span class="text-fg-muted">Could not load</span>
 								{:else}
-									<span class="text-[var(--text-muted)]">loading…</span>
+									<span class="text-fg-muted">Loading…</span>
 								{/if}
 							</span>
 							{#if imageModel}<span class="ui-pill {IMAGE_STATUS[imageModel.status].pill}">{IMAGE_STATUS[imageModel.status].word}</span>{/if}
 							<button type="button" class="ui-link text-xs" onclick={() => selectTab('models', 'image')}>Change in Models</button>
 						</div>
-						{#if imageModel?.status === 'needs_configuration' && imageModel.reason}<p class="mt-2 text-xs text-[var(--color-amber-300,#fcd34d)]">{imageModel.reason}</p>{/if}
-						{#if imageModelError}<p role="alert" class="mt-2 text-xs text-[var(--text-muted)]">{imageModelError}</p>{/if}
-						<p class="mt-2 text-xs text-[var(--text-muted)]">Scene images and character portraits use this job. Character appearance and scene details come from the saved game.</p>
-						<p class="mt-1 text-xs text-[var(--text-muted)]">Project art direction: <button type="button" class="ui-link" onclick={() => selectTab('agents')}>Agent Tools → Project image style</button></p>
-					</div>
-					<!-- Image Generation Mode -->
-					<div class="space-y-2 border-t border-[var(--border-primary)] pt-4">
-						<span class="font-display text-sm tracking-wide text-[var(--text-primary)]">Generation Mode <span class="text-xs tracking-normal text-[var(--text-muted)]">(this device)</span></span>
-						<p class="text-xs text-[var(--text-muted)] leading-relaxed">
-							Illustrate each new passage automatically after the turn completes. Images the Game Master requests itself follow Settings → Agent Tools.
-						</p>
-						<div class="grid grid-cols-2 gap-2">
-							{#each [
-								{ value: 'none', label: 'Off', desc: 'Only on request' },
-								{ value: 'inline', label: 'After each turn', desc: 'Automatic scene image' },
-							] as mode}
-								<!-- A saved 'agentic' value behaves like 'inline'. -->
-								<button class="rounded-lg border border-[var(--border-primary)] px-3 py-3 text-left transition-colors
-									{(settings.uiSettings.imageGenerationMode === 'agentic' ? 'inline' : settings.uiSettings.imageGenerationMode) === mode.value
-										? 'border-[var(--color-gold-600)] text-[var(--text-accent)] bg-[rgba(212,168,83,0.08)]'
-										: 'text-[var(--text-muted)] hover:border-[var(--color-gold-600)] hover:text-[var(--text-primary)]'}"
-									onclick={() => { settings.uiSettings.imageGenerationMode = mode.value as any; settings.saveUISettings(); }}>
-									<div class="font-display text-sm tracking-wide">{mode.label}</div>
-									<div class="mt-0.5 text-[10px] opacity-70">{mode.desc}</div>
-								</button>
-							{/each}
-						</div>
-					</div>
+						{#if imageModel?.status === 'needs_configuration' && imageModel.reason}<p class="text-xs text-warning">{imageModel.reason}</p>{/if}
+						{#if imageModelError}<p role="alert" class="ui-error">{imageModelError}</p>{/if}
+						<p class="ui-hint">Project art direction: <button type="button" class="ui-link" onclick={() => selectTab('agents')}>Agent tools → Project image style</button></p>
+					</section>
 
+					<section class="models-section" aria-labelledby="images-mode-title">
+						<div class="models-section-head">
+							<h4 id="images-mode-title">Generation mode <span class="section-scope">· this device</span></h4>
+							<p>Illustrate each new passage automatically after the turn completes. Images the Game Master requests itself follow Settings → Agent tools.</p>
+						</div>
+						<Segmented label="Generation mode" options={IMAGE_MODES} value={imageModeValue} onchange={chooseImageMode} />
+						<p class="ui-hint">{IMAGE_MODES.find(mode => mode.value === imageModeValue)?.hint ?? ''}</p>
+					</section>
 				</div>
 
 				<!-- ═══ TAB: INTERFACE ═══ -->
 				{:else if activeTab === 'interface'}
-				<div class="space-y-5">
-					<div class="space-y-2">
-						<span class="font-display text-sm tracking-wide text-[var(--text-primary)]">Font Size</span>
-						<div class="grid grid-cols-3 gap-2">
-							{#each ['small', 'medium', 'large'] as size}
-								<button class="rounded-lg border border-[var(--border-primary)] px-4 py-3 font-display text-sm capitalize tracking-wide transition-colors
-									{settings.uiSettings.fontSize === size
-										? 'border-[var(--color-gold-600)] text-[var(--text-accent)] bg-[rgba(212,168,83,0.08)]'
-										: 'text-[var(--text-muted)] hover:border-[var(--color-gold-600)] hover:text-[var(--text-primary)]'}"
-									onclick={() => settings.setFontSize(size as any)}>
-									{size}
-								</button>
-							{/each}
+				<div class="settings-stack">
+					<section class="models-section" aria-labelledby="interface-reading-title">
+						<div class="models-section-head">
+							<h4 id="interface-reading-title">Reading</h4>
 						</div>
-					</div>
-					<div class="space-y-3">
-						<label class="flex items-center justify-between">
-							<span class="text-sm text-[var(--text-primary)]">Auto-scroll to new content</span>
-							<input type="checkbox" class="h-4 w-4 accent-[var(--color-gold-400)]"
-								checked={settings.uiSettings.autoScroll}
-								onchange={(e) => { settings.uiSettings.autoScroll = (e.target as HTMLInputElement).checked; settings.saveUISettings(); }} />
-						</label>
-						<label class="flex items-center justify-between">
-							<span class="grid gap-0.5">
-								<span class="text-sm text-[var(--text-primary)]">Hide suggestions on this device</span>
-								<span class="text-[11px] leading-relaxed text-[var(--text-muted)]">Player suggestions must also be on in Models → Advanced → Tasks.</span>
-							</span>
-							<input type="checkbox" class="h-4 w-4 accent-[var(--color-gold-400)]"
-								checked={settings.uiSettings.disableSuggestions}
-								onchange={(e) => { settings.uiSettings.disableSuggestions = (e.target as HTMLInputElement).checked; settings.saveUISettings(); }} />
-						</label>
-					</div>
-
+						{#if THEME_CHOICES_READY}
+							<div class="setting-row">
+								<div class="setting-text">
+									<span class="setting-label">Theme</span>
+									<span class="ui-hint">Match device follows your system's light or dark setting.</span>
+								</div>
+								<Segmented label="Theme" options={THEME_OPTIONS} value={settings.uiSettings.theme} onchange={value => { void saveInterface(() => settings.setTheme(value)); }} />
+							</div>
+						{/if}
+						<div class="setting-row">
+							<div class="setting-text">
+								<span class="setting-label">Reader text size</span>
+								<span class="ui-hint">The size of story text in the reader.</span>
+							</div>
+							<Segmented label="Reader text size" options={READER_SIZES} value={settings.uiSettings.fontSize}
+								onchange={value => { void saveInterface(() => settings.setFontSize(value as UISettings['fontSize'])); }} />
+						</div>
+						<Switch class="setting-switch" label="Auto-scroll to new content" bind:checked={settings.uiSettings.autoScroll}
+							onchange={() => { void saveInterface(() => settings.saveUISettings()); }} />
+						<Switch class="setting-switch" label="Hide suggestions on this device" description="Player suggestions must also be on in Models → Advanced → Tasks."
+							bind:checked={settings.uiSettings.disableSuggestions} onchange={() => { void saveInterface(() => settings.saveUISettings()); }} />
+						{#if interfaceError}<p role="alert" class="ui-error">{interfaceError}</p>{/if}
+					</section>
 				</div>
 
 				<!-- ═══ TAB: INSPECTOR ═══ -->
@@ -579,13 +599,14 @@
 	.settings-overlay {
 		position: fixed;
 		inset: 0;
-		z-index: 50;
+		z-index: var(--z-sheet);
 		display: flex;
 		align-items: center;
 		justify-content: center;
 		padding: 28px;
 	}
-	.settings-backdrop { position: absolute; inset: 0; background: rgb(6 9 7 / 76%); backdrop-filter: blur(10px); }
+	.settings-backdrop { position: absolute; inset: 0; background: var(--bg-scrim); }
+	/* The one height rule for the shell (app.css's duplicate is deleted in Stage 4; this one wins meanwhile). */
 	.settings-modal-shell {
 		position: relative;
 		display: grid;
@@ -595,75 +616,97 @@
 		height: min(90dvh, 880px);
 		max-height: calc(100dvh - 56px);
 		min-height: 0;
+		padding-top: env(safe-area-inset-top, 0px);
+		padding-bottom: env(safe-area-inset-bottom, 0px);
 		overflow: hidden;
-		border: 1px solid var(--border-primary);
-		border-radius: 20px;
+		border-radius: var(--r-lg);
 		background: var(--bg-secondary);
-		box-shadow: 0 32px 100px rgb(0 0 0 / 45%);
+		box-shadow: var(--elevation-overlay);
 	}
 	.settings-modal-shell.settings-wide { max-width: 1440px; }
-	.settings-sidebar { display: flex; flex-direction: column; min-width: 0; min-height: 0; overflow-y: auto; background: var(--bg-primary); border-right: 1px solid var(--border-primary); }
-	.settings-brand { padding: 34px 26px 26px; }
-	.settings-eyebrow { display: block; color: var(--text-muted); font: 10px/1.5 var(--font-ui); font-weight: 600; text-transform: uppercase; letter-spacing: .17em; }
-	.settings-brand h2 { margin-top: 7px; font: 30px/1.2 var(--font-display); color: var(--text-primary); }
-	.settings-navigation { display: flex; flex-direction: column; gap: 5px; padding: 0 13px; }
-	.settings-nav-group { padding: 18px 12px 6px; color: var(--text-muted); font-size: 10px; font-weight: 600; letter-spacing: .1em; text-transform: uppercase; }
+	.settings-sidebar { display: flex; flex-direction: column; min-width: 0; min-height: 0; overflow-y: auto; background: var(--bg-primary); }
+	.settings-title { padding: 28px 22px 18px; color: var(--text-primary); font-size: var(--fs-22); line-height: var(--lh-tight); }
+	.settings-navigation { display: flex; flex-direction: column; gap: 2px; padding: 0 12px 20px; }
+	.settings-nav-group { padding: 16px 10px 4px; color: var(--text-muted); font: var(--weight-medium) var(--fs-12) / var(--lh-ui) var(--font-ui); }
 	.settings-nav-group:first-child { padding-top: 0; }
-	.settings-nav-item { display: flex; align-items: center; gap: 11px; min-height: 46px; padding: 12px; border: 1px solid transparent; border-radius: 9px; color: var(--text-muted); text-align: left; font-size: 12px; transition: color 150ms, background 150ms, border-color 150ms; }
+	.settings-nav-item {
+		display: flex;
+		align-items: center;
+		gap: 10px;
+		min-height: 36px;
+		padding: 0 10px;
+		border-radius: var(--r-md);
+		color: var(--text-secondary);
+		font: var(--weight-medium) var(--fs-13) / var(--lh-tight) var(--font-ui);
+		text-align: left;
+		transition: background-color var(--dur-1) var(--ease-out), color var(--dur-1) var(--ease-out);
+	}
+	.settings-nav-item :global(.settings-nav-icon) { color: var(--text-muted); }
 	.settings-nav-item:hover { background: var(--bg-tertiary); color: var(--text-primary); }
-	.settings-nav-item.active { border-color: color-mix(in srgb, var(--text-accent) 20%, transparent); color: var(--text-accent); background: color-mix(in srgb, var(--text-accent) 9%, transparent); }
+	.settings-nav-item.active { background: var(--bg-tertiary); color: var(--text-primary); }
+	.settings-nav-item.active :global(.settings-nav-icon) { color: var(--text-accent); }
 	.settings-nav-short { display: none; }
-	.settings-sidebar-note { display: flex; align-items: center; gap: 8px; margin-top: auto; padding: 28px 26px; font-size: 11px; color: var(--text-muted); }
-	.settings-sidebar-note span { height: 5px; width: 5px; border-radius: 50%; background: #96ab91; }
 	.settings-main { display: flex; flex-direction: column; min-width: 0; min-height: 0; }
-	.settings-header { display: flex; justify-content: space-between; align-items: flex-start; gap: 20px; padding: 30px 36px 25px; border-bottom: 1px solid var(--border-primary); }
-	.settings-header h3 { margin-top: 9px; font: 30px/1.15 var(--font-display); color: var(--text-primary); letter-spacing: -.025em; }
-	.settings-header p { max-width: 550px; margin-top: 10px; color: var(--text-muted); font-size: 12px; line-height: 1.7; }
-	.settings-close { display: flex; align-items: center; justify-content: center; flex-shrink: 0; width: 38px; height: 38px; border: 1px solid var(--border-primary); border-radius: 10px; color: var(--text-muted); }
-	.settings-close:hover { background: var(--bg-tertiary); color: var(--text-primary); }
-	.settings-close:focus-visible, .settings-nav-item:focus-visible { outline: 2px solid var(--text-accent); outline-offset: 2px; }
-	.settings-body { min-height: 0; min-width: 0; flex: 1; overflow: auto; overscroll-behavior: contain; padding: 30px 36px 42px; scrollbar-gutter: stable; }
+	.settings-header { display: flex; justify-content: space-between; align-items: flex-start; gap: 20px; padding: 28px 36px 22px; box-shadow: inset 0 -1px 0 var(--border-secondary); }
+	.settings-heading { min-width: 0; }
+	.settings-header h3 { color: var(--text-primary); font-size: var(--fs-22); line-height: var(--lh-tight); }
+	.settings-header p { max-width: 60ch; margin-top: 6px; color: var(--text-muted); font-size: var(--fs-13); line-height: var(--lh-ui); }
+	.settings-close { margin: -4px -8px 0 0; }
+	.settings-body { min-height: 0; min-width: 0; flex: 1; overflow: auto; overscroll-behavior: contain; padding: 28px 36px 40px; scrollbar-gutter: stable; }
 	.settings-body > :global(div) { max-width: 900px; margin-inline: auto; }
 	.settings-wide .settings-body > :global(div) { max-width: none; }
-	.settings-body :global(input:not([type='checkbox']):not([type='range'])),
-	.settings-body :global(select),
-	.settings-body :global(textarea) { min-width: 0; min-height: 42px; border-radius: 8px; font-size: 12px; line-height: 1.65; transition: border-color 150ms, box-shadow 150ms; }
-	.settings-body :global(textarea) { resize: vertical; }
-	.settings-body :global(input:focus-visible),
-	.settings-body :global(select:focus-visible),
-	.settings-body :global(textarea:focus-visible) { outline: 2px solid color-mix(in srgb, var(--text-accent) 45%, transparent); outline-offset: 2px; }
-	.settings-body :global(button.font-display), .settings-body :global(label.font-display) { font-family: var(--font-ui); letter-spacing: .01em; }
-	.settings-body :global(label) { line-height: 1.65; }
-	.settings-body :global(section) { padding: 24px; border-radius: 12px; }
-	.settings-body :global(section h4) { font: 21px/1.3 var(--font-display); text-transform: none; letter-spacing: 0; color: var(--text-primary); }
-	.settings-body :global(section p) { font-size: 11px; line-height: 1.7; }
 	.settings-body :global(input[type='range']) { min-height: 24px; }
-	.settings-body :global(label:has(> input[type='checkbox'])) { gap: 16px; padding: 16px 0; border-bottom: 1px solid var(--border-primary); }
+	/* Card titles for the Models sections and the tabs that share their .models-section card. */
+	.settings-body :global(.models-section h4) { color: var(--text-primary); font: var(--weight-medium) var(--fs-18) / 1.3 var(--font-display); letter-spacing: -0.01em; }
+	.settings-body :global(.models-section-head p) { font-size: var(--fs-12); line-height: 1.6; }
+
+	.settings-stack { display: grid; gap: var(--space-5); }
+	.section-top { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; }
+	.section-scope { color: var(--text-muted); font: var(--weight-regular) var(--fs-13) / var(--lh-ui) var(--font-ui); letter-spacing: 0; }
+	.dial { display: grid; gap: 8px; }
+	.dial + .dial { margin-top: 6px; }
+	.dial-head { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; }
+	.dial-label { color: var(--text-primary); font: var(--weight-medium) var(--fs-13) / var(--lh-ui) var(--font-ui); }
+	.dial-scope { color: var(--text-muted); font-weight: var(--weight-regular); }
+	.dial-value { flex-shrink: 0; color: var(--text-muted); font: var(--weight-regular) var(--fs-12) / var(--lh-ui) var(--font-mono); font-variant-numeric: tabular-nums; }
+	.dial-controls { display: grid; grid-template-columns: minmax(0, 1fr) 6rem; align-items: center; gap: 12px; }
+	.dial-number { padding: 0 8px; font-family: var(--font-mono); font-size: var(--fs-13); text-align: right; font-variant-numeric: tabular-nums; }
+	.dial-ticks { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); color: var(--text-muted); font-size: var(--fs-12); font-variant-numeric: tabular-nums; }
+	.image-model { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; min-width: 0; color: var(--text-secondary); font-size: var(--fs-14); }
+	.setting-row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px 16px; min-width: 0; }
+	.setting-text { display: grid; gap: 2px; min-width: 0; }
+	.setting-label { color: var(--text-primary); font-size: var(--fs-14); line-height: var(--lh-ui); }
+	.settings-stack :global(.setting-switch) { padding-top: 12px; box-shadow: inset 0 1px 0 var(--border-secondary); }
+
 	@media (max-width: 900px) {
 		.settings-overlay { padding: 18px; }
-		.settings-modal-shell { grid-template-columns: 195px minmax(0, 1fr); max-height: calc(100dvh - 36px); }
+		.settings-modal-shell { grid-template-columns: 196px minmax(0, 1fr); max-height: calc(100dvh - 36px); }
 		.settings-header, .settings-body { padding: 24px; }
-		.settings-brand { padding-inline: 23px; }
-		.settings-nav-item { font-size: 11px; gap: 8px; }
+		.settings-title { padding-inline: 20px; }
 	}
 	@media (max-width: 700px) {
 		.settings-overlay { padding: 0; }
-		.settings-modal-shell { display: flex; flex-direction: column; height: 100dvh; max-height: 100dvh; border: 0; border-radius: 0; }
-		.settings-sidebar { flex-shrink: 0; border-right: 0; border-bottom: 1px solid var(--border-primary); }
-		.settings-brand, .settings-sidebar-note, .settings-nav-label, .settings-nav-group { display: none; }
+		.settings-modal-shell {
+			display: flex;
+			flex-direction: column;
+			height: 100dvh;
+			max-height: 100dvh;
+			border-radius: 0;
+			box-shadow: none;
+		}
+		.settings-sidebar { flex-shrink: 0; box-shadow: inset 0 -1px 0 var(--border-secondary); }
+		.settings-title, .settings-nav-label, .settings-nav-group { display: none; }
 		/* All seven sections stay visible as a 4 + 3 grid; no hidden horizontal scroll. */
 		.settings-navigation { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 6px; overflow: visible; padding: 10px 16px; }
-		.settings-nav-item { flex-direction: column; justify-content: center; gap: 3px; min-width: 0; min-height: 52px; padding: 8px 4px; font-size: 10.5px; text-align: center; }
+		.settings-nav-item { flex-direction: column; justify-content: center; gap: 4px; min-width: 0; min-height: 52px; padding: 6px 4px; font-size: var(--fs-12); text-align: center; }
 		.settings-nav-short { display: inline; }
 		.settings-main { flex: 1; }
-		.settings-header { padding: 23px 20px 20px; }
-		.settings-header h3 { font-size: 26px; }
-		.settings-header p { font-size: 11px; margin-top: 8px; }
-		.settings-header .settings-eyebrow { font-size: 9px; }
-		.settings-body { padding: 22px 18px 32px; }
-		.settings-body :global(section) { padding: 18px; }
-		.settings-body :global(input:not([type='checkbox']):not([type='range'])),
-		.settings-body :global(select), .settings-body :global(textarea) { font-size: 16px; }
-		.settings-close { width: 42px; height: 42px; }
+		.settings-header { padding: 20px 16px 16px; }
+		.settings-header h3 { font-size: var(--fs-18); }
+		.settings-header p { margin-top: 4px; }
+		.settings-body { padding: 20px 16px 32px; }
+		.settings-body :global(.models-section) { padding: 18px; }
+		.settings-close { width: var(--tap); height: var(--tap); }
+		.dial-controls { grid-template-columns: minmax(0, 1fr) 5.5rem; }
 	}
 </style>

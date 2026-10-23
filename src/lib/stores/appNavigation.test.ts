@@ -125,4 +125,77 @@ describe('app view navigation', () => {
 		history.go(-1);
 		expect(app.storyTab).toBe('chapters');
 	});
+
+	it('opens an old ?workspace=terminal bookmark on System and rewrites it in place', async () => {
+		const { window, history } = browser('http://localhost/?workspace=terminal');
+		await app.init();
+		expect(app.workspacePanel).toBe('engine');
+		expect(new URL(window.location.href).searchParams.get('workspace')).toBe('engine');
+		expect(history.replaceState).toHaveBeenCalled();
+		expect(history.pushState).not.toHaveBeenCalled();
+		expect(history.length).toBe(1);
+	});
+
+	it('resolves selectWorkspace("terminal") to System', async () => {
+		const { window } = browser('http://localhost/?workspace=library');
+		await app.init();
+		expect(app.selectWorkspace('terminal')).toBe(true);
+		expect(app.workspacePanel).toBe('engine');
+		expect(new URL(window.location.href).searchParams.get('workspace')).toBe('engine');
+	});
+
+	it('opens and closes Settings without adding history', async () => {
+		const { history } = browser('http://localhost/?workspace=library');
+		await app.init();
+		const entries = history.length;
+		app.openSettings('models', 'narrative');
+		expect(app.settingsOpen).toBe(true);
+		expect(app.settingsTarget).toEqual({ tab: 'models', role: 'narrative' });
+		app.closeSettings();
+		expect(app.settingsOpen).toBe(false);
+		expect(app.settingsTarget).toBeNull();
+		app.openSettings();
+		expect(app.settingsTarget).toBeNull();
+		app.closeSettings();
+		expect(history.length).toBe(entries);
+		expect(history.pushState).not.toHaveBeenCalled();
+	});
+
+	it('opens Lore inside the open story without leaving it, by local or server id', async () => {
+		browser('http://localhost/?story=story-b&tab=play');
+		await app.init();
+		expect(app.openLore({ storyId: 'server-b', section: 'jobs' })).toBe(true);
+		expect([app.currentStoryId, app.storyTab]).toEqual(['story-b', 'lore']);
+		expect(app.loreTarget).toEqual({ storyId: 'server-b', section: 'jobs' });
+		app.selectStoryTab('play');
+		expect(app.openLore({ storyId: 'story-b' })).toBe(true);
+		expect([app.currentStoryId, app.storyTab]).toEqual(['story-b', 'lore']);
+	});
+
+	it('opens global Lore outside a story and keeps the target for WorldExplorer', async () => {
+		browser('http://localhost/?workspace=library');
+		await app.init();
+		expect(app.openLore({ storyId: 'server-b', recordId: 'char_1' })).toBe(true);
+		expect(app.currentStoryId).toBeNull();
+		expect(app.workspacePanel).toBe('database');
+		expect(app.loreTarget).toEqual({ storyId: 'server-b', recordId: 'char_1' });
+	});
+
+	it('clears the Lore target and changes nothing else when a guard refuses', async () => {
+		const { window, history } = browser('http://localhost/?story=story-a&tab=play');
+		await app.init();
+		const accepted = window.location.href;
+		const entries = history.length;
+		const removeGuard = app.registerNavigationGuard(() => false);
+		try {
+			expect(app.openLore({ storyId: 'story-a', section: 'characters' })).toBe(false);
+			expect(app.loreTarget).toBeNull();
+			expect([app.currentStoryId, app.storyTab, app.workspacePanel]).toEqual(['story-a', 'play', 'library']);
+			expect(app.openLore({ storyId: 'story-b' })).toBe(false);
+			expect(app.loreTarget).toBeNull();
+			expect(app.currentStoryId).toBe('story-a');
+			expect(window.location.href).toBe(accepted);
+			expect(history.length).toBe(entries);
+		} finally { removeGuard(); }
+	});
 });

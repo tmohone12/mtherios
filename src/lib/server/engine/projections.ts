@@ -5,6 +5,7 @@ import { arcs, chapters, entities, factionGoals, factionMemberships, factionProj
 import { getCampaignVaultStatus } from './campaignVault';
 import { getEngineCacheStatus } from './cache';
 import { isWorldSimEligibleFaction } from '$lib/services/ai/context/factionEligibility';
+import { frameStoryThreadIds } from '$lib/server/plotBrain/reconciler';
 
 type JsonRecord = Record<string, unknown>;
 
@@ -142,6 +143,54 @@ export function enrichFactionEntities(input: {
 	return [...entityById.values()];
 }
 
+/** Where a projected story thread's text came from. Only `story` threads are written as player-facing narrative. */
+export type ProjectedThreadSource = 'story' | 'scheme' | 'plot_card';
+
+/** Labels the plot Director writes into a plot card's thread text (reconciler.ts describePlotCard). */
+const PLOT_CARD_THREAD_LABEL = /^(Goal|Motive|Method|Stakes|Player touchpoints|If ignored|Agency guard): /m;
+
+/**
+ * Tags each projected story thread with `source` and `visibility` so player views can leave GM material out.
+ * Two writers put GM material into story_threads: every scheme has a linked thread (id = scheme id; text = owner,
+ * goal and stage hooks) whatever its secrecy, and the plot Director turns each activated plot card into a thread
+ * holding its goal, motive, method and fallback plan. A plot card may also point at an existing narrative thread;
+ * that thread keeps its own text and stays player material. Visibility is 'player_known', 'secret' (secret scheme)
+ * or 'gm' (Director plot plan).
+ */
+export function classifyProjectedThreads(input: {
+	storyId: string;
+	threads: JsonRecord[];
+	storyMetadata: unknown;
+	schemeNodes: Array<{ id: string; visibility: string | null }>;
+}): JsonRecord[] {
+	const schemeVisibility = new Map(input.schemeNodes.map((node) => [node.id.replace(/^mem_scheme_/, ''), node.visibility]));
+	const plotBrain = asRecord(asRecord(input.storyMetadata).plotBrain);
+	const plotCardTitles = new Map<string, string[]>();
+	for (const key of ['lastFrame', 'pendingFrame']) {
+		const frame = plotBrain[key];
+		const cards = Array.isArray(asRecord(frame).plotCards)
+			? (asRecord(frame).plotCards as unknown[]).filter((card) => Boolean(card && typeof card === 'object' && !Array.isArray(card))).map(asRecord)
+			: [];
+		frameStoryThreadIds(input.storyId, frame).forEach((threadId, index) => {
+			const title = typeof cards[index]?.title === 'string' ? (cards[index].title as string).trim() : '';
+			plotCardTitles.set(threadId, [...(plotCardTitles.get(threadId) ?? []), ...(title ? [title] : [])]);
+		});
+	}
+	return input.threads.map((thread) => {
+		const id = String(thread.id ?? '');
+		if (schemeVisibility.has(id)) {
+			return { ...thread, source: 'scheme' satisfies ProjectedThreadSource, visibility: schemeVisibility.get(id) === 'secret' ? 'secret' : 'player_known' };
+		}
+		const description = typeof thread.description === 'string' ? thread.description : '';
+		const boundTitles = plotCardTitles.get(id);
+		const writtenByDirector = id.startsWith('plot_thread_')
+			|| (boundTitles !== undefined && (PLOT_CARD_THREAD_LABEL.test(description) || boundTitles.some((title) => description.startsWith(`${title}: `))));
+		return writtenByDirector
+			? { ...thread, source: 'plot_card' satisfies ProjectedThreadSource, visibility: 'gm' }
+			: { ...thread, source: 'story' satisfies ProjectedThreadSource, visibility: 'player_known' };
+	});
+}
+
 export function buildCampaignProjection(
 	input: BuildCampaignProjectionInput,
 	options: { entryLimit?: number | null; entityLimit?: number | null; chapterLimit?: number | null; arcLimit?: number | null; sagaLimit?: number | null } = {},
@@ -206,6 +255,7 @@ export async function getCampaignProjection(
 		factionGoalRows,
 		factionProjectRows,
 		threadRows,
+		schemeNodeRows,
 		recentEventRows,
 		entryCountRows,
 		chapterRows,
@@ -248,6 +298,10 @@ export async function getCampaignProjection(
 			updatedAt: storyThreads.updatedAt,
 		}).from(storyThreads).where(eq(storyThreads.storyId, storyId))
 			.orderBy(sql`case when ${storyThreads.status} in ('closed', 'abandoned') then 1 else 0 end`, desc(storyThreads.updatedAt)).limit(120),
+		db.select({ id: memoryNodes.id, visibility: memoryNodes.visibility }).from(memoryNodes).where(and(
+			eq(memoryNodes.storyId, storyId),
+			sql`${memoryNodes.metadata}->>'sourceType' = 'scheme_import'`,
+		)),
 		db.select({
 			id: storyEvents.id,
 			title: storyEvents.title,
@@ -302,7 +356,7 @@ export async function getCampaignProjection(
 			goals: factionGoalRows,
 			projects: factionProjectRows,
 		}),
-		threads: threadRows,
+		threads: classifyProjectedThreads({ storyId, threads: threadRows, storyMetadata: story.metadata, schemeNodes: schemeNodeRows }),
 		recentEvents: recentEventRows,
 		chapters: [...chapterRows].sort((a, b) => a.number - b.number),
 		arcs: [...arcRows].sort((a, b) => a.number - b.number),

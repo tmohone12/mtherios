@@ -46,4 +46,60 @@ describe('formatNarrative', () => {
 		expect(html).toContain('&ldquo;A &lt;sharp&gt; word.&rdquo;');
 		expect(html).toContain('&lt;b&gt;Quiet&lt;/b&gt;');
 	});
+
+	it('renders paragraphs as bare <p> elements so the reader styles apply', () => {
+		expect(formatNarrative('The rain eased.\n\nSmoke rose from the forge.'))
+			.toBe('<p>The rain eased.</p><p>Smoke rose from the forge.</p>');
+		expect(formatNarrative('First line\nsecond line')).toBe('<p>First line<br/>second line</p>');
+	});
+
+	it('renders a paragraph wrapped in single asterisks as an aside without the asterisks', () => {
+		const html = formatNarrative('*Dear Jon, the wall is cold and I miss you.*\n\nHe folded the letter.');
+
+		expect(html).toBe('<p class="aside">Dear Jon, the wall is cold and I miss you.</p><p>He folded the letter.</p>');
+		expect(formatNarrative('*Come home*, she wrote. *Soon.*')).not.toContain('class="aside"');
+		expect(formatNarrative('**Bold claim**')).not.toContain('class="aside"');
+	});
+
+	it('keeps dialogue spans inside an aside', () => {
+		const html = formatNarrative('*Arya says, "Needle first."*', ['Arya Stark']);
+
+		expect(html).toBe('<p class="aside">Arya says, <span class="dialogue" data-speaker="Arya Stark" title="Arya Stark">&ldquo;Needle first.&rdquo;</span></p>');
+	});
+
+	it('turns inline *x* into <em> on escaped text only', () => {
+		expect(formatNarrative('She was *very* tired.')).toBe('<p>She was <em>very</em> tired.</p>');
+		expect(formatNarrative('A *<b>bold</b>* move.')).toBe('<p>A <em>&lt;b&gt;bold&lt;/b&gt;</em> move.</p>');
+		expect(formatNarrative('Fear & *dread* & rain.')).toBe('<p>Fear &amp; <em>dread</em> &amp; rain.</p>');
+	});
+
+	it('leaves double and unmatched asterisks literal', () => {
+		expect(formatNarrative('A **loud** knock.')).toBe('<p>A **loud** knock.</p>');
+		expect(formatNarrative('Two * three is six.')).toBe('<p>Two * three is six.</p>');
+		expect(formatNarrative('The *gate opened.')).toBe('<p>The *gate opened.</p>');
+		expect(formatNarrative('Not * spaced * out.')).toBe('<p>Not * spaced * out.</p>');
+	});
+
+	it('never lets emphasis cross a dialogue span or a paragraph', () => {
+		const html = formatNarrative('*He said "stay *close*" and *left.');
+
+		expect(html).not.toContain('<em>');
+		expect(html).toContain('<span class="dialogue">&ldquo;stay *close*&rdquo;</span>');
+		expect(formatNarrative('A *first\n\nsecond* line.')).toBe('<p>A *first</p><p>second* line.</p>');
+		expect(formatNarrative('A *split\nline* here.')).toBe('<p>A *split<br/>line* here.</p>');
+	});
+
+	it('still renders legacy dice markers as a .dice-card with an icon instead of emoji', () => {
+		const html = formatNarrative('{{dice:1d20+3|14|17|15|pass|Persuasion|<i>Charm</i> the guard|crit-success}}');
+
+		expect(html).toContain('class="dice-card dice-crit-success"');
+		expect(html).toContain('class="dice-card-label">Persuasion check<');
+		expect(html).toContain('class="dice-card-total">17<');
+		expect(html).toContain('1d20+3 (14+3) vs DC 15');
+		expect(html).toContain('class="dice-card-outcome">Critical success<');
+		expect(html).toContain('&lt;i&gt;Charm&lt;/i&gt; the guard');
+		expect(html).toContain('<svg class="dice-roll-icon"');
+		expect(html).not.toContain('&#127922;');
+		expect(html).not.toMatch(/\p{Extended_Pictographic}/u);
+	});
 });

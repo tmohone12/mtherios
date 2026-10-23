@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { terminalSyncDisplay } from './terminalSyncDisplay';
+import { terminalSyncDisplay, terminalSyncDotState } from './terminalSyncDisplay';
 
 describe('terminal sync display', () => {
 	it('shows gateway connected instead of stale offline when no queue needs attention', () => {
@@ -45,5 +45,13 @@ describe('terminal sync display', () => {
 			label: 'runtime required',
 			tone: 'offline',
 		});
+	});
+
+	it('maps each tone to a status dot state', () => {
+		expect(terminalSyncDotState('repair')).toBe('error');
+		expect(terminalSyncDotState('pending')).toBe('warn');
+		expect(terminalSyncDotState('offline')).toBe('warn');
+		expect(terminalSyncDotState('connected')).toBe('ok');
+		expect(terminalSyncDotState('synced')).toBe('ok');
 	});
 });

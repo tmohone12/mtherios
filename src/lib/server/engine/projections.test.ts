@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
-import { buildCampaignProjection, enrichFactionEntities } from './projections';
+import { buildCampaignProjection, classifyProjectedThreads, enrichFactionEntities } from './projections';
+import { frameStoryThreadIds } from '$lib/server/plotBrain/reconciler';
 
 describe('campaign projections', () => {
 	it('returns a bounded control-surface projection for long campaigns', () => {
@@ -162,5 +163,48 @@ describe('campaign projections', () => {
 		expect((entity.metadata as Record<string, unknown>).currentStoryEvidence).toBeUndefined();
 		expect((entity.metadata as Record<string, unknown>).worldSimEnabled).toBeUndefined();
 		expect((entity.metadata as Record<string, unknown>).factionType).toBeUndefined();
+	});
+
+	it('tags scheme-linked and Director plot-card threads so player views can leave them out', () => {
+		const storyMetadata = {
+			plotBrain: {
+				lastFrame: {
+					id: 'frame_1',
+					storyId: 'story_alpha',
+					plotCards: [
+						{ id: 'card_crown', title: 'Crown the dragon', logline: 'Torren is revealed as Aegon.', visibility: 'secret' },
+						{ id: 'card_custom', storyThreadId: 'thread_custom', title: 'Iron Bank debt', logline: 'The bank calls in its loan.' },
+						{ id: 'card_poison', title: 'Poisoned cup', logline: 'Pressure on the poisoner.', sourceRefs: [{ sourceType: 'thread', sourceId: 'thread_poison' }] },
+					],
+				},
+			},
+		};
+		const [crownThreadId] = frameStoryThreadIds('story_alpha', storyMetadata.plotBrain.lastFrame);
+		const threads = classifyProjectedThreads({
+			storyId: 'story_alpha',
+			storyMetadata,
+			schemeNodes: [
+				{ id: 'mem_scheme_scheme_secret', visibility: 'secret' },
+				{ id: 'mem_scheme_scheme_known', visibility: 'player_known' },
+			],
+			threads: [
+				{ id: 'scheme_secret', description: 'Varys: crown Aegon\nWin the Golden Company', status: 'open' },
+				{ id: 'scheme_known', description: 'Lord Tywin: hold the Riverlands', status: 'open' },
+				{ id: crownThreadId, description: 'Crown the dragon: Torren is revealed as Aegon.\nGoal: crown Aegon', status: 'open' },
+				{ id: 'thread_custom', description: 'Iron Bank debt: The bank calls in its loan.', status: 'open' },
+				{ id: 'thread_poison', description: 'Who poisoned the cup at the feast?', status: 'open' },
+				{ id: 'thread_plain', description: 'Find a ship to Pentos.', status: 'open' },
+			],
+		});
+		const byId = new Map(threads.map((thread) => [thread.id, thread]));
+
+		expect(crownThreadId.startsWith('plot_thread_')).toBe(true);
+		expect(byId.get('scheme_secret')).toMatchObject({ source: 'scheme', visibility: 'secret' });
+		expect(byId.get('scheme_known')).toMatchObject({ source: 'scheme', visibility: 'player_known' });
+		expect(byId.get(crownThreadId)).toMatchObject({ source: 'plot_card', visibility: 'gm' });
+		expect(byId.get('thread_custom')).toMatchObject({ source: 'plot_card', visibility: 'gm' });
+		// A plot card that builds on an existing narrative thread leaves that thread's own text player-facing.
+		expect(byId.get('thread_poison')).toMatchObject({ source: 'story', visibility: 'player_known' });
+		expect(byId.get('thread_plain')).toMatchObject({ source: 'story', visibility: 'player_known', description: 'Find a ship to Pentos.' });
 	});
 });

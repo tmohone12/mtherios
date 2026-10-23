@@ -1,9 +1,10 @@
 <script lang="ts">
 	import { untrack } from 'svelte';
-	import { KeyRound, ChevronDown, ChevronRight, Loader2, Eye } from 'lucide-svelte';
+	import { Eye, KeyRound, MapPin, MessageCircleQuestion, Hash, RefreshCw, Save, X } from 'lucide-svelte';
 	import { story } from '$lib/stores/story.svelte';
 	import { listBackendSecrets, revealBackendSecret, saveBackendSecretLeak } from '$lib/services/backendMemory';
 	import { describeSecretLeakCondition, type SecretLeakCondition, type SecretListItem } from '$lib/contracts/secretLeaks';
+	import { Button, ConfirmButton, EmptyState, IconButton, Notice, Pill, SearchInput, Section, Switch } from '$lib/components/ui';
 
 	interface Props {
 		open: boolean;
@@ -14,7 +15,7 @@
 	type Draft = { factId: string; how: string; conditions: SecretLeakCondition[] };
 
 	const serverStoryId = $derived(story.currentStory?.serverStoryId?.trim() || null);
-	let collapsed = $state(false);
+	let sectionOpen = $state(true);
 	let loadedFor = $state<string | null>(null);
 	let loading = $state(false);
 	let loadError = $state<string | null>(null);
@@ -131,115 +132,108 @@
 </script>
 
 {#if serverStoryId}
-	<section class="secrets" aria-label="Secrets">
-		<button type="button" class="header" onclick={() => collapsed = !collapsed} aria-expanded={!collapsed}>
-			{#if collapsed}<ChevronRight size={14} />{:else}<ChevronDown size={14} />{/if}
-			<KeyRound size={14} />
-			<span>Secrets</span>
-			<span class="muted">{armedCount} armed · {total} hidden{revealedCount ? ` · ${revealedCount} revealed` : ''}</span>
-		</button>
-		{#if !collapsed}
-			<p class="hint">A secret is a hidden fact. Give it leak conditions and the narrator brings it out when one holds; the fact then becomes player knowledge with a source-linked event.</p>
-			<div class="toolbar">
-				<input type="search" placeholder="Filter secrets" bind:value={filter} />
-				<label><input type="checkbox" bind:checked={showRevealed} /> show revealed</label>
-				<button type="button" onclick={() => serverStoryId && load(serverStoryId)} disabled={loading}>Reload</button>
+	<Section title="Secrets" level={3} icon={KeyRound} collapsible bind:open={sectionOpen}>
+		{#snippet actions()}
+			<span class="ui-meta"><span>{armedCount} armed</span><span>{total} hidden</span>{#if revealedCount}<span>{revealedCount} revealed</span>{/if}</span>
+		{/snippet}
+		<div class="secrets">
+			<p class="ui-hint">A secret is a hidden fact. Give it leak conditions and the narrator brings it out when one holds; the fact then becomes player knowledge with a source-linked event.</p>
+			<div class="secrets-toolbar">
+				<SearchInput label="Filter secrets" placeholder="Filter secrets" bind:value={filter} class="secrets-search" />
+				<Switch label="Show revealed" bind:checked={showRevealed} />
+				<IconButton label="Reload secrets" icon={RefreshCw} size="sm" disabled={loading} onclick={() => serverStoryId && load(serverStoryId)} />
 			</div>
-			{#if notice}<p class={notice.tone === 'error' ? 'error' : 'info'} role="status">{notice.text}</p>{/if}
+			{#if notice}<Notice tone={notice.tone === 'error' ? 'danger' : 'info'}>{notice.text}</Notice>{/if}
 			{#if loading && !secrets.length}
-				<p class="muted"><Loader2 size={14} class="spin" /> Loading secrets…</p>
+				<p class="ui-hint" role="status">Loading secrets…</p>
 			{:else if loadError}
-				<p class="error">{loadError}</p>
+				<Notice tone="danger">{loadError}</Notice>
 			{:else if !visible.length}
-				<p class="muted">{secrets.length ? 'No secrets match.' : 'No secret facts in this story yet.'}</p>
+				<EmptyState compact title={secrets.length ? 'No secrets match.' : 'No secret facts in this story yet.'} />
 			{:else}
-				<ul class="list">
+				<ul class="secrets-list">
 					{#each visible.slice(0, 80) as secret (secret.id)}
-						<li class:revealed={Boolean(secret.revealed)}>
-							<div class="row">
-								<div class="text">
-									<strong>{secret.title}</strong>
-									{#if secret.subjectName}<span class="muted"> · {secret.subjectName}</span>{/if}
-									<p class="statement">{secret.statement}</p>
+						<li class:is-revealed={Boolean(secret.revealed)}>
+							<div class="secret-row">
+								<div class="secret-text">
+									<p class="secret-title">{secret.title}{#if secret.subjectName}<span class="secret-subject"> · {secret.subjectName}</span>{/if}</p>
+									<p class="secret-statement">{secret.statement}</p>
 									{#if secret.revealed}
-										<p class="muted">Revealed on turn {secret.revealed.turn} ({secret.revealed.by === 'author' ? 'by the author' : secret.revealed.conditionKind ?? 'condition'}).</p>
+										<p class="ui-hint">Revealed on turn {secret.revealed.turn} ({secret.revealed.by === 'author' ? 'by the author' : secret.revealed.conditionKind ?? 'condition'}).</p>
 									{:else if secret.leak}
-										<p class="muted">Leaks when {secret.leak.conditions.map(condition => describeSecretLeakCondition(condition, names)).join(', or ')}.{#if secret.leak.how} How: {secret.leak.how}{/if}</p>
-										{#if Object.keys(secret.asks).length}<p class="muted">Asked so far: {Object.entries(secret.asks).map(([id, count]) => `${names.entity(id) ?? id} ×${count}`).join(', ')}</p>{/if}
+										<p class="ui-hint"><Pill tone="warning">Armed</Pill> Leaks when {secret.leak.conditions.map(condition => describeSecretLeakCondition(condition, names)).join(', or ')}.{#if secret.leak.how} How: {secret.leak.how}{/if}</p>
+										{#if Object.keys(secret.asks).length}<p class="ui-hint">Asked so far: {Object.entries(secret.asks).map(([id, count]) => `${names.entity(id) ?? id} ×${count}`).join(', ')}</p>{/if}
 									{:else}
-										<p class="muted">No leak conditions; stays hidden until you reveal it.</p>
+										<p class="ui-hint">No leak conditions; stays hidden until you reveal it.</p>
 									{/if}
 								</div>
 								{#if !secret.revealed}
-									<div class="actions">
-										<button type="button" onclick={() => startEdit(secret)} disabled={saving === secret.id}>{secret.leak ? 'Edit' : 'Arm'}</button>
-										<button type="button" onclick={() => reveal(secret)} disabled={saving === secret.id} title="Reveal now"><Eye size={13} /> Reveal</button>
+									<div class="secret-actions">
+										<Button variant="ghost" size="sm" disabled={saving === secret.id} onclick={() => startEdit(secret)}>{secret.leak ? 'Edit' : 'Arm'}</Button>
+										<ConfirmButton label="Reveal" confirmLabel="Reveal now" icon={Eye} tone="default" disabled={saving === secret.id} onconfirm={() => reveal(secret)} />
 									</div>
 								{/if}
 							</div>
 							{#if draft?.factId === secret.id}
-								<div class="editor">
+								<div class="secret-editor">
 									{#each draft.conditions as condition, index}
 										<div class="condition">
-											<span class="muted">when</span>
+											<span class="condition-word">When</span>
 											{#if condition.kind === 'location'}
 												<span>the player reaches</span>
-												<select bind:value={condition.locationId}>{#each locations as location}<option value={location.id}>{location.name}</option>{/each}</select>
+												<select class="ui-select condition-select" aria-label="Place" bind:value={condition.locationId}>{#each locations as location}<option value={location.id}>{location.name}</option>{/each}</select>
 											{:else if condition.kind === 'asked'}
 												<span>the player asks</span>
-												<select bind:value={condition.entityId}>{#each characters as character}<option value={character.id}>{character.name}</option>{/each}</select>
-												<input type="number" min="1" max="20" bind:value={condition.times} aria-label="times" /> <span>time(s)</span>
+												<select class="ui-select condition-select" aria-label="Character asked" bind:value={condition.entityId}>{#each characters as character}<option value={character.id}>{character.name}</option>{/each}</select>
+												<input class="ui-input condition-number" type="number" min="1" max="20" bind:value={condition.times} aria-label="times" /> <span>time(s)</span>
 											{:else}
 												<span>turn</span>
-												<input type="number" min="1" bind:value={condition.turn} aria-label="turn" /> <span>is reached</span>
+												<input class="ui-input condition-number" type="number" min="1" bind:value={condition.turn} aria-label="turn" /> <span>is reached</span>
 											{/if}
-											<button type="button" onclick={() => removeCondition(index)} aria-label="Remove condition">×</button>
+											<IconButton label="Remove condition" icon={X} size="sm" onclick={() => removeCondition(index)} />
 										</div>
 									{/each}
 									<div class="condition">
-										<span class="muted">add:</span>
-										<button type="button" onclick={() => addCondition('location')} disabled={!locations.length}>place</button>
-										<button type="button" onclick={() => addCondition('asked')} disabled={!characters.length}>question</button>
-										<button type="button" onclick={() => addCondition('turn')}>turn</button>
+										<span class="condition-word">Add</span>
+										<button type="button" class="chip" disabled={!locations.length || draft.conditions.length >= 6} onclick={() => addCondition('location')}><MapPin size={14} aria-hidden="true" />Place</button>
+										<button type="button" class="chip" disabled={!characters.length || draft.conditions.length >= 6} onclick={() => addCondition('asked')}><MessageCircleQuestion size={14} aria-hidden="true" />Question</button>
+										<button type="button" class="chip" disabled={draft.conditions.length >= 6} onclick={() => addCondition('turn')}><Hash size={14} aria-hidden="true" />Turn</button>
 									</div>
-									<label class="how">How it comes out (optional)<input bind:value={draft.how} maxlength="300" placeholder="a confession, a letter, a slip of the tongue…" /></label>
-									<div class="condition">
-										<button type="button" onclick={() => saveDraft(false)} disabled={saving === secret.id}>Save</button>
-										{#if secret.leak}<button type="button" onclick={() => saveDraft(true)} disabled={saving === secret.id}>Clear conditions</button>{/if}
-										<button type="button" onclick={() => draft = null}>Cancel</button>
+									<label class="secret-how"><span class="ui-label">How it comes out (optional)</span><input class="ui-input" bind:value={draft.how} maxlength="300" placeholder="a confession, a letter, a slip of the tongue…" /></label>
+									<div class="secret-editor-actions">
+										<Button variant="primary" size="sm" icon={Save} loading={saving === secret.id} onclick={() => saveDraft(false)}>Save</Button>
+										{#if secret.leak}<Button variant="ghost" size="sm" disabled={saving === secret.id} onclick={() => saveDraft(true)}>Clear conditions</Button>{/if}
+										<Button variant="ghost" size="sm" onclick={() => draft = null}>Cancel</Button>
 									</div>
 								</div>
 							{/if}
 						</li>
 					{/each}
 				</ul>
-				{#if visible.length > 80}<p class="muted">Showing 80 of {visible.length}; narrow the filter to see more.</p>{/if}
+				{#if visible.length > 80}<p class="ui-hint">Showing 80 of {visible.length}; narrow the filter to see more.</p>{/if}
 			{/if}
-		{/if}
-	</section>
+		</div>
+	</Section>
 {/if}
 
 <style>
-	.secrets { border: 1px solid var(--border-primary); border-radius: .5rem; padding: .5rem .7rem; margin: .75rem 0; }
-	.header { display: flex; align-items: center; gap: .4rem; width: 100%; background: none; border: 0; color: inherit; cursor: pointer; padding: .2rem 0; font-weight: 600; }
-	.hint, .muted, .statement { color: var(--text-secondary); font-size: .8rem; margin: .25rem 0; }
-	.statement { color: inherit; }
-	.toolbar { display: flex; gap: .5rem; align-items: center; flex-wrap: wrap; margin: .4rem 0; }
-	.toolbar input[type="search"] { flex: 1 1 10rem; }
-	.list { list-style: none; padding: 0; margin: 0; display: grid; gap: .5rem; max-height: 28rem; overflow: auto; }
-	.list li { border-top: 1px solid var(--border-primary); padding-top: .4rem; }
-	.list li.revealed { opacity: .7; }
-	.row { display: flex; gap: .5rem; justify-content: space-between; align-items: flex-start; }
-	.text { min-width: 0; flex: 1; }
-	.actions { display: flex; gap: .3rem; flex-shrink: 0; }
-	.editor { margin: .4rem 0 .2rem; padding: .4rem; border: 1px dashed var(--border-primary); border-radius: .4rem; display: grid; gap: .35rem; }
-	.condition { display: flex; flex-wrap: wrap; gap: .35rem; align-items: center; font-size: .8rem; }
-	.condition input[type="number"] { width: 4rem; }
-	.how { display: grid; gap: .2rem; font-size: .8rem; }
-	input, select, button { padding: .3rem .5rem; border: 1px solid var(--border-primary); border-radius: .35rem; background: var(--bg-secondary); color: inherit; font-size: .8rem; }
-	button { cursor: pointer; display: inline-flex; align-items: center; gap: .25rem; } button:disabled { opacity: .5; cursor: default; }
-	.error { color: var(--color-danger, #d9534f); font-size: .8rem; }
-	.info { font-size: .8rem; }
-	:global(.secrets .spin) { animation: spin 1s linear infinite; }
-	@keyframes spin { to { transform: rotate(360deg); } }
+	.secrets { display: grid; gap: var(--space-3); min-width: 0; }
+	.secrets-toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-3); }
+	.secrets-toolbar :global(.secrets-search) { flex: 1 1 12rem; }
+	.secrets-list { display: grid; gap: var(--space-4); }
+	.secrets-list li.is-revealed { opacity: 0.7; }
+	.secret-row { display: flex; align-items: flex-start; justify-content: space-between; gap: var(--space-3); }
+	.secret-text { display: grid; flex: 1 1 auto; gap: 2px; min-width: 0; }
+	.secret-title { color: var(--text-primary); font: var(--weight-medium) var(--fs-14) / var(--lh-tight) var(--font-ui); overflow-wrap: anywhere; }
+	.secret-subject { color: var(--text-muted); font-weight: var(--weight-regular); }
+	.secret-statement { color: var(--text-secondary); font-size: var(--fs-14); line-height: var(--lh-ui); overflow-wrap: anywhere; }
+	.secret-actions { display: flex; flex-shrink: 0; flex-wrap: wrap; justify-content: flex-end; gap: var(--space-1); }
+	.secret-editor { display: grid; gap: var(--space-3); margin-top: var(--space-3); padding: var(--space-3); border-radius: var(--r-lg); background: var(--tint-1); }
+	.condition { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); color: var(--text-secondary); font-size: var(--fs-13); }
+	.condition-word { color: var(--text-muted); }
+	.condition-select { width: auto; min-width: 10rem; flex: 1 1 10rem; }
+	.condition-number { width: 5rem; }
+	.secret-how { display: grid; gap: 6px; }
+	.secret-editor-actions { display: flex; flex-wrap: wrap; gap: var(--space-2); }
+	@media (max-width: 639px) { .secret-row { flex-direction: column; } .secret-actions { justify-content: flex-start; } }
 </style>

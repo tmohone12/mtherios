@@ -1,10 +1,13 @@
 <script lang="ts">
 	import { onMount } from 'svelte';
+	import { RefreshCw } from 'lucide-svelte';
 	import { story } from '$lib/stores/story.svelte';
 	import { fetchBackendCommitments } from '$lib/services/backendMemory';
 	import { isCurrentAgreement } from '$lib/contracts/agreements';
 	import CommitmentEditor from './CommitmentEditor.svelte';
 	import type { Agreement, Scheme } from '$lib/types';
+	import { Button, EmptyState, Notice, Pill, Section, Switch } from '$lib/components/ui';
+
 	let agreements = $state<(Agreement & { deleted: boolean })[]>([]);
 	let schemes = $state<(Scheme & { deleted: boolean })[]>([]);
 	let serverVersion = $state(0);
@@ -27,14 +30,41 @@
 	const visibleSchemes = $derived(schemes.filter(row => (secrets || row.secrecy !== 'secret') && (row.deleted ? deleted : history || !['resolved', 'foiled', 'abandoned'].includes(row.status))));
 </script>
 
-<section aria-label="Agreements and schemes" class="space-y-3">
-	<div class="flex items-center justify-between"><h3 class="text-sm font-semibold">Agreements and schemes</h3><button class="min-h-11 text-xs text-[var(--text-accent)]" disabled={busy} onclick={refresh}>Refresh records</button></div>
-	<label class="flex min-h-11 items-center gap-2 text-xs"><input type="checkbox" bind:checked={history} /> Show history and resolved records</label>
-	<label class="flex min-h-11 items-center gap-2 text-xs"><input type="checkbox" bind:checked={secrets} /> Show secret records (author view)</label>
-	<label class="flex min-h-11 items-center gap-2 text-xs"><input type="checkbox" bind:checked={deleted} /> Show deleted records</label>
-	{#if error}<p role="alert" class="text-xs text-red-400">{error}</p>{/if}
-	{#if busy}<p class="text-xs text-[var(--text-muted)]">Loading campaign records…</p>{/if}
-	{#each visibleSchemes as scheme (scheme.id)}<article class="rounded-xl bg-[var(--bg-tertiary)] p-4"><p class="text-xs text-[var(--text-accent)]">Scheme · {scheme.ownerName}</p><h4 class="mt-1 text-sm">{scheme.goal}</h4><p class="text-xs text-[var(--text-muted)]">{scheme.deleted ? 'deleted' : scheme.status} · {scheme.pressure}% pressure · {scheme.secrecy}</p><CommitmentEditor {scheme} deleted={scheme.deleted} {serverVersion} onSaved={refresh} /></article>{/each}
-	{#each visibleAgreements as agreement (agreement.id)}<article class="rounded-xl bg-[var(--bg-tertiary)] p-4"><p class="text-xs text-[var(--text-accent)]">{agreement.category} · {agreement.status} · {agreement.secrecy}</p><p class="mt-1 text-sm">{agreement.terms}</p><p class="text-xs text-[var(--text-muted)]">{agreement.parties.join(' · ')}</p><CommitmentEditor {agreement} deleted={agreement.deleted} {serverVersion} onSaved={refresh} /></article>{/each}
-	{#if !busy && !error && !visibleAgreements.length && !visibleSchemes.length}<p class="text-xs text-[var(--text-muted)]">No records match these filters.</p>{/if}
-</section>
+<Section title="Agreements and schemes" level={3} count={visibleAgreements.length + visibleSchemes.length}>
+	{#snippet actions()}
+		<Button variant="ghost" size="sm" icon={RefreshCw} loading={busy} onclick={refresh}>Refresh records</Button>
+	{/snippet}
+	<div class="commitments">
+		<div class="commitment-filters">
+			<Switch label="Show history and resolved records" bind:checked={history} />
+			<Switch label="Show secret records (author view)" bind:checked={secrets} />
+			<Switch label="Show deleted records" bind:checked={deleted} />
+		</div>
+		{#if error}<Notice tone="danger">{error}</Notice>{/if}
+		{#if busy}<p class="ui-hint" role="status">Loading campaign records…</p>{/if}
+		{#each visibleSchemes as scheme (scheme.id)}
+			<article class="commitment">
+				<p class="ui-meta"><span>Scheme</span><span>{scheme.ownerName}</span>{#if scheme.secrecy === 'secret'}<span><Pill tone="warning">Secret</Pill></span>{/if}</p>
+				<p class="commitment-text">{scheme.goal}</p>
+				<p class="ui-meta"><span>{scheme.deleted ? 'deleted' : scheme.status}</span><span>{scheme.pressure}% pressure</span><span>{scheme.secrecy}</span></p>
+				<CommitmentEditor {scheme} deleted={scheme.deleted} {serverVersion} onSaved={refresh} />
+			</article>
+		{/each}
+		{#each visibleAgreements as agreement (agreement.id)}
+			<article class="commitment">
+				<p class="ui-meta"><span>{agreement.category}</span><span>{agreement.status}</span>{#if agreement.secrecy === 'secret'}<span><Pill tone="warning">Secret</Pill></span>{:else}<span>{agreement.secrecy}</span>{/if}</p>
+				<p class="commitment-text">{agreement.terms}</p>
+				<p class="ui-meta"><span>{agreement.parties.join(' · ')}</span></p>
+				<CommitmentEditor {agreement} deleted={agreement.deleted} {serverVersion} onSaved={refresh} />
+			</article>
+		{/each}
+		{#if !busy && !error && !visibleAgreements.length && !visibleSchemes.length}<EmptyState compact title="No records match these filters." />{/if}
+	</div>
+</Section>
+
+<style>
+	.commitments { display: grid; gap: var(--space-5); min-width: 0; }
+	.commitment-filters { display: grid; gap: var(--space-2); }
+	.commitment { display: grid; gap: var(--space-1); min-width: 0; }
+	.commitment-text { color: var(--text-primary); font-size: var(--fs-14); line-height: var(--lh-ui); overflow-wrap: anywhere; }
+</style>

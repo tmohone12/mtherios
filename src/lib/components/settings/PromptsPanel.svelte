@@ -1,6 +1,7 @@
 <script lang="ts">
 	import { onMount } from 'svelte';
-	import { AlertCircle, Check, RefreshCw, RotateCcw, Save, Search } from 'lucide-svelte';
+	import { RefreshCw, RotateCcw, Save } from 'lucide-svelte';
+	import { Button, Notice, Pill, SearchInput } from '$lib/components/ui';
 	import type { LlmServiceSetting } from '$lib/contracts/engine';
 	import type { NarrativePromptPreview } from '$lib/contracts/prompts';
 	import { SERVICE_DEFINITIONS, settings } from '$lib/stores/settings.svelte';
@@ -180,92 +181,55 @@
 <div class="grid min-h-0 gap-4 lg:grid-cols-[14rem_minmax(0,1fr)]">
 	<aside class="min-h-0 space-y-3">
 		<div class="flex items-center gap-2">
-			<div class="relative flex-1">
-				<Search class="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[var(--text-muted)]" />
-				<input
-					type="text"
-					bind:value={query}
-					placeholder="Search prompts"
-					class="w-full rounded-lg border border-[var(--border-primary)] bg-[var(--bg-tertiary)] py-2 pl-8 pr-3 text-xs text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-[var(--color-gold-600)] focus:outline-none"
-				/>
-			</div>
-			<button
-				class="flex h-11 w-11 shrink-0 items-center justify-center rounded-lg border border-[var(--border-primary)] text-[var(--text-muted)] hover:text-[var(--text-accent)] disabled:opacity-50 sm:h-9 sm:w-9"
-				onclick={reload}
-				disabled={loading || saving}
-				title="Reload prompts from the server"
-			>
+			<SearchInput class="min-w-0 flex-1" bind:value={query} label="Search prompts" placeholder="Search prompts" />
+			<button type="button" class="ui-icon-btn" onclick={reload} disabled={loading || saving} aria-label="Reload prompts from the server" title="Reload prompts from the server">
 				<RefreshCw class="h-4 w-4 {loading ? 'animate-spin' : ''}" />
 			</button>
 		</div>
 
-		<div class="max-h-[40dvh] overflow-y-auto overscroll-contain rounded-xl border border-[var(--border-primary)] bg-[var(--bg-tertiary)] sm:max-h-[52vh]">
+		<div class="prompt-list">
 			{#if loading && rows.length === 0}
-				<div class="px-3 py-4 text-xs text-[var(--text-muted)]">Loading prompts...</div>
+				<p class="prompt-list-note">Loading prompts…</p>
 			{:else if orderedRows.length === 0}
-				<div class="px-3 py-4 text-xs text-[var(--text-muted)]">No prompt services found.</div>
+				<p class="prompt-list-note">No prompt services found.</p>
 			{:else}
 				{#each orderedRows as row}
-					<button
-						class="w-full border-b border-[var(--border-secondary)] px-3 py-2.5 text-left last:border-b-0 hover:bg-[rgba(212,168,83,0.06)]
-							{selectedRow?.serviceId === row.serviceId ? 'bg-[rgba(212,168,83,0.1)]' : ''}"
-						onclick={() => selectedServiceId = row.serviceId}
-					>
-						<div class="flex items-center justify-between gap-2">
-							<span class="truncate text-xs font-medium text-[var(--text-primary)]">{serviceLabel(row.serviceId)}</span>
-							<span class="shrink-0 rounded border border-[var(--border-secondary)] px-1.5 py-0.5 text-[9px] {row.serviceId === 'narrative' ? 'text-sky-300' : hasOverride(row.serviceId) ? 'text-amber-300' : 'text-emerald-300'}">
-								{row.serviceId === 'narrative' ? 'Presets' : hasOverride(row.serviceId) ? 'Override' : 'Built-in'}
-							</span>
-						</div>
-						<div class="mt-1 truncate font-mono text-[10px] text-[var(--text-muted)]">{row.model ?? 'default model'}</div>
+					<button type="button" class="prompt-item" aria-pressed={selectedRow?.serviceId === row.serviceId} onclick={() => selectedServiceId = row.serviceId}>
+						<span class="prompt-item-line">
+							<span class="truncate">{serviceLabel(row.serviceId)}</span>
+							<Pill tone={row.serviceId === 'narrative' ? 'info' : hasOverride(row.serviceId) ? 'accent' : 'neutral'}>{row.serviceId === 'narrative' ? 'Presets' : hasOverride(row.serviceId) ? 'Override' : 'Built-in'}</Pill>
+						</span>
+						<span class="prompt-model">{row.model ?? 'default model'}</span>
 					</button>
 				{/each}
 			{/if}
 		</div>
 	</aside>
 
-	<section class="min-h-0 rounded-xl border border-[var(--border-primary)] bg-[var(--bg-tertiary)]">
+	<section class="prompt-detail" aria-label="Prompt">
 		{#if selectedRow}
-			<div class="border-b border-[var(--border-primary)] px-4 py-3">
-				<div class="flex flex-wrap items-start justify-between gap-3">
-					<div class="min-w-0">
-						<div class="flex flex-wrap items-center gap-2">
-							<h4 class="font-display text-sm tracking-wide text-[var(--text-primary)]">{serviceLabel(selectedRow.serviceId)}</h4>
-							<span class="rounded border border-[var(--border-secondary)] px-2 py-0.5 text-[10px] text-[var(--text-muted)]">{selectedRow.providerType}</span>
-							<span class="rounded border border-[var(--border-secondary)] px-2 py-0.5 text-[10px] {hasOverride(selectedRow.serviceId) ? 'text-amber-300' : 'text-emerald-300'}">
-								{promptModeLabel(selectedRow.serviceId)}
-							</span>
-						</div>
-						<div class="mt-1 truncate text-[11px] text-[var(--text-muted)]">{serviceDescription(selectedRow.serviceId)}</div>
-						<div class="mt-1 truncate font-mono text-[10px] text-[var(--text-muted)]">{selectedRow.model ?? 'default model'}</div>
+			<div class="prompt-detail-head">
+				<div class="min-w-0">
+					<div class="flex flex-wrap items-center gap-2">
+						<h4 class="prompt-title">{serviceLabel(selectedRow.serviceId)}</h4>
+						<Pill>{selectedRow.providerType}</Pill>
+						<Pill tone={hasOverride(selectedRow.serviceId) ? 'accent' : 'neutral'}>{promptModeLabel(selectedRow.serviceId)}</Pill>
 					</div>
-					<div class="flex shrink-0 gap-2" class:hidden={selectedRow.serviceId === 'narrative'}>
-						<button
-							class="inline-flex min-h-11 items-center gap-1.5 rounded-lg border border-[var(--border-primary)] px-3 py-2 text-xs text-[var(--text-muted)] hover:text-[var(--text-accent)] disabled:opacity-50"
-							onclick={() => resetDraft(selectedRow.serviceId)}
-							disabled={loading || saving}
-						>
-							<RotateCcw class="h-3.5 w-3.5" />
-							Use Built-in
-						</button>
-						<button
-							class="inline-flex min-h-11 items-center gap-1.5 rounded-lg bg-[var(--color-gold-400)]/20 px-3 py-2 text-xs font-semibold text-[var(--text-accent)] hover:bg-[var(--color-gold-400)]/30 disabled:opacity-50"
-							onclick={save}
-							disabled={loading || saving || changedRows.length === 0}
-						>
-							<Save class="h-3.5 w-3.5" />
-							{saving ? 'Saving...' : `Save ${changedRows.length || ''}`}
-						</button>
-					</div>
+					<p class="ui-hint mt-1 truncate">{serviceDescription(selectedRow.serviceId)}</p>
+					<p class="prompt-model mt-0.5">{selectedRow.model ?? 'default model'}</p>
+				</div>
+				<div class="flex shrink-0 flex-wrap gap-2" class:hidden={selectedRow.serviceId === 'narrative'}>
+					<Button size="sm" variant="ghost" icon={RotateCcw} onclick={() => resetDraft(selectedRow.serviceId)} disabled={loading || saving}>Use built-in</Button>
+					<Button size="sm" variant="primary" icon={Save} onclick={save} disabled={loading || saving || changedRows.length === 0}>{saving ? 'Saving…' : `Save ${changedRows.length || ''}`}</Button>
 				</div>
 			</div>
 
-			<div class="space-y-3 p-4">
+			<div class="prompt-body">
 				{#if selectedRow.serviceId === 'narrative'}
 					<!-- Narration uses per-story presets; the old global override was migrated into a preset. -->
 					<NarrativePresetsEditor storyId={activeStoryId} storyTitle={story.currentStory?.title ?? previewStories.find((row) => row.id === activeStoryId)?.title ?? null} />
 				{:else}
-				<label for="prompt-editor" class="block text-xs font-medium text-[var(--text-secondary)]">{serviceLabel(selectedRow.serviceId)} {selectedRow.serviceId === 'dialogue' ? 'style guidance' : 'system prompt'}</label>
+				<label for="prompt-editor" class="ui-label">{serviceLabel(selectedRow.serviceId)} {selectedRow.serviceId === 'dialogue' ? 'style guidance' : 'system prompt'}</label>
 				<textarea
 					id="prompt-editor"
 					value={draftFor(selectedRow.serviceId)}
@@ -276,34 +240,43 @@
 					placeholder={selectedRow.serviceId === 'dialogue' ? 'Optional voice and style guidance; core dialogue rules stay active.' : 'Leave empty to use the built-in server prompt.'}
 					disabled={loading || saving || (selectedRow.serviceId === 'narrative' && showingBuiltIn && (previewLoading || !preview))}
 					spellcheck={false}
-					class="min-h-[22rem] w-full resize-y rounded-lg border border-[var(--border-secondary)] bg-[var(--bg-primary)] px-3 py-3 font-mono text-xs leading-relaxed {selectedRow.serviceId === 'narrative' && showingBuiltIn ? 'text-[var(--text-muted)]' : 'text-[var(--text-primary)]'} placeholder:text-[var(--text-muted)] focus:border-[var(--color-gold-600)] focus:outline-none disabled:opacity-50"
+					class="ui-code prompt-editor"
+					class:is-built-in={selectedRow.serviceId === 'narrative' && showingBuiltIn}
 				></textarea>
 				{#if selectedRow.serviceId === 'dialogue'}
-					<p class="text-[10px] text-[var(--text-muted)]">This guides NPC voices. The GameMaster keeps scene facts, decisions, and player agency.</p>
+					<p class="ui-hint">This guides NPC voices. The GameMaster keeps scene facts, decisions, and player agency.</p>
 				{/if}
 
-				<div class="flex flex-wrap items-center justify-between gap-3 text-[10px] text-[var(--text-muted)]">
+				<div class="prompt-meta">
 					<span>{draftFor(selectedRow.serviceId).length.toLocaleString()} chars</span>
 					<span>{changedRows.length.toLocaleString()} unsaved</span>
 				</div>
 				{/if}
 
-				{#if error}
-					<div class="flex items-start gap-2 rounded-lg border border-red-500/30 bg-red-500/10 px-3 py-2 text-xs text-red-300">
-						<AlertCircle class="mt-0.5 h-3.5 w-3.5 shrink-0" />
-						<span>{error}</span>
-					</div>
-				{/if}
-
-				{#if status}
-					<div class="flex items-start gap-2 rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-3 py-2 text-xs text-emerald-300">
-						<Check class="mt-0.5 h-3.5 w-3.5 shrink-0" />
-						<span>{status}</span>
-					</div>
-				{/if}
+				{#if error}<Notice tone="danger">{error}</Notice>{/if}
+				{#if status}<Notice tone="success">{status}</Notice>{/if}
 			</div>
 		{:else}
-			<div class="p-4 text-xs {error ? 'text-red-300' : 'text-[var(--text-muted)]'}">{error || 'No prompt service selected.'}</div>
+			<p class="prompt-list-note {error ? 'text-danger' : ''}">{error || 'No prompt service selected.'}</p>
 		{/if}
 	</section>
 </div>
+
+<style>
+	.prompt-list { display: grid; gap: 2px; max-height: 40dvh; overflow-y: auto; overscroll-behavior: contain; padding: 4px; border-radius: var(--r-lg); background: var(--bg-tertiary); }
+	@media (min-width: 640px) { .prompt-list { max-height: 52vh; } }
+	.prompt-list-note { padding: 12px; color: var(--text-muted); font-size: var(--fs-13); }
+	.prompt-item { display: grid; gap: 2px; width: 100%; min-width: 0; padding: 8px 10px; border-radius: var(--r-md); text-align: left; transition: background-color var(--dur-1) var(--ease-out); }
+	.prompt-item:hover { background: var(--tint-1); }
+	.prompt-item[aria-pressed='true'] { background: var(--accent-soft); }
+	.prompt-item-line { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-width: 0; color: var(--text-primary); font: var(--weight-medium) var(--fs-13) / var(--lh-tight) var(--font-ui); }
+	.prompt-model { overflow: hidden; color: var(--text-muted); font: var(--weight-regular) var(--fs-12) / var(--lh-ui) var(--font-mono); text-overflow: ellipsis; white-space: nowrap; }
+	.prompt-detail { min-width: 0; min-height: 0; border-radius: var(--r-lg); background: var(--bg-tertiary); }
+	.prompt-detail-head { display: flex; flex-wrap: wrap; align-items: flex-start; justify-content: space-between; gap: 12px; padding: 14px 16px; box-shadow: inset 0 -1px 0 var(--border-secondary); }
+	.prompt-title { color: var(--text-primary); font: var(--weight-strong) var(--fs-14) / var(--lh-tight) var(--font-ui); }
+	.prompt-body { display: grid; gap: 12px; padding: 16px; }
+	.prompt-editor { min-height: 22rem; background: var(--bg-primary); color: var(--text-primary); }
+	.prompt-editor.is-built-in { color: var(--text-muted); }
+	.prompt-editor:disabled { opacity: 0.5; }
+	.prompt-meta { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; color: var(--text-muted); font-size: var(--fs-12); font-variant-numeric: tabular-nums; }
+</style>

@@ -1,18 +1,15 @@
 <script lang="ts">
-	import { isCurrentAgreement } from '$lib/contracts/agreements';
 	import { onMount } from 'svelte';
-	import { BookOpen, CloudUpload, Edit3, GitBranch, Loader2, RotateCcw, Save, ScrollText, Search, Shield, Trash2, X } from 'lucide-svelte';
+	import { CloudUpload, Layers, Loader2, MoreHorizontal, Pencil, RotateCcw, Save, ScrollText, Trash2 } from 'lucide-svelte';
 	import {
-		getAgreements,
 		getArcs,
 		getChapters,
-		getConversationMemory,
-		getFactionActions,
 		getSagas,
 		getStoryThreads,
 	} from '$lib/services/database';
 	import { sagaBlocks, sagaSpan, splitSagaConsequence } from '$lib/utils/sagaDisplay';
-	import { importLocalStoryToBackend } from '$lib/services/backendMemory';
+	import { importLocalStoryToBackend, runBackendArcRollup } from '$lib/services/backendMemory';
+	import { selectArcRollupBatches } from '$lib/services/chapterCadence';
 	import { deleteCanonicalArc, deleteCanonicalChapter, saveCanonicalArc, saveCanonicalChapter } from '$lib/services/canonicalWrites';
 	import {
 		createContextCheckpoint,
@@ -21,7 +18,10 @@
 		revertToContextCheckpoint,
 	} from '$lib/services/serverStories';
 	import { story } from '$lib/stores/story.svelte';
-	import type { Agreement, Arc, Chapter, ConversationMemoryEntry, FactionActionRecord, Saga, Story, StoryThread } from '$lib/types';
+	import type { Arc, Chapter, Saga, Story, StoryThread } from '$lib/types';
+	import { Button, ConfirmButton, ConfirmMenuItem, Disclosure, EmptyState, Field, IconButton, Menu, MenuItem, Notice, Pill, SearchInput, Section, Segmented, Sheet, Switch, media } from '$lib/components/ui';
+
+	type SummaryBlock = { kind: 'text'; text: string } | { kind: 'list'; items: string[] };
 
 	let { storyId = null }: { storyId?: string | null } = $props();
 	let stories = $state<Story[]>([]);
@@ -31,22 +31,24 @@
 	let sagas = $state<Saga[]>([]);
 	let loading = $state(false);
 	let searchQuery = $state('');
-	let viewMode = $state<'ledger' | 'chapters' | 'arcs' | 'sagas'>('chapters');
+	let viewMode = $state<string>('chapters');
 	let backendSyncing = $state(false);
 	let backendMessage = $state<string | null>(null);
 	let storyThreads = $state<StoryThread[]>([]);
-	let agreements = $state<Agreement[]>([]);
-	let factionActions = $state<FactionActionRecord[]>([]);
-	let conversationMemory = $state<ConversationMemoryEntry[]>([]);
 	let editingChapter = $state<Chapter | null>(null);
 	let editingArc = $state<Arc | null>(null);
 	let savingEdit = $state(false);
 	let editError = $state<string | null>(null);
 	let deletingRecordId = $state<string | null>(null);
+	let recordError = $state<string | null>(null);
 	let contextCheckpoints = $state<Array<Record<string, unknown>>>([]);
 	let checkpointLabel = $state('');
 	let checkpointBusy = $state(false);
 	let checkpointMessage = $state<string | null>(null);
+	let checkpointsOpen = $state(false);
+	let rollingUpArc = $state(false);
+	let arcRollupNotice = $state<{ tone: 'info' | 'error'; text: string } | null>(null);
+	let expandedSummaries = $state<string[]>([]);
 
 	let chapterTitleDraft = $state('');
 	let chapterSummaryDraft = $state('');
@@ -63,6 +65,12 @@
 	let arcCharacterArcsDraft = $state('');
 	let arcThreadsDraft = $state('');
 	let arcEmotionDraft = $state('');
+
+	const VIEW_OPTIONS = [
+		{ value: 'chapters', label: 'Chapters' },
+		{ value: 'arcs', label: 'Arcs' },
+		{ value: 'sagas', label: 'Sagas', hint: 'Two arcs each; the GM reads these instead of their arcs' },
+	];
 
 	onMount(async () => {
 		stories = storyId && story.currentStory?.id === storyId ? [story.currentStory] : await refreshStoryCatalog();
@@ -114,9 +122,6 @@
 			arcs = [];
 			sagas = [];
 			storyThreads = [];
-			agreements = [];
-			factionActions = [];
-			conversationMemory = [];
 			contextCheckpoints = [];
 			return;
 		}
@@ -131,23 +136,17 @@
 			const terminalStoryId = story.currentStory?.id === selectedStoryId
 				? story.currentStory.serverStoryId
 				: selectedStory?.serverStoryId;
-			const [loadedChapters, loadedArcs, loadedSagas, loadedThreads, loadedAgreements, loadedFactionActions, loadedConversationMemory, loadedCheckpoints] = await Promise.all([
+			const [loadedChapters, loadedArcs, loadedSagas, loadedThreads, loadedCheckpoints] = await Promise.all([
 				getChapters(selectedStoryId),
 				getArcs(selectedStoryId),
 				getSagas(selectedStoryId),
 				getStoryThreads(selectedStoryId),
-				getAgreements(selectedStoryId),
-				getFactionActions(selectedStoryId),
-				getConversationMemory(selectedStoryId),
 				terminalStoryId ? listContextCheckpoints(terminalStoryId, 20).then((result) => result.checkpoints) : Promise.resolve([]),
 			]);
 			chapters = loadedChapters;
 			arcs = loadedArcs;
 			sagas = loadedSagas;
 			storyThreads = loadedThreads;
-			agreements = loadedAgreements;
-			factionActions = loadedFactionActions;
-			conversationMemory = loadedConversationMemory;
 			contextCheckpoints = loadedCheckpoints;
 		} finally {
 			loading = false;
@@ -195,13 +194,20 @@
 
 	const openThreads = $derived(storyThreads.filter(thread => thread.status !== 'closed' && thread.status !== 'abandoned'));
 	const openThreadCount = $derived(openThreads.length || arcs.reduce((count, arc) => count + arc.unresolvedThreads.length, 0));
-	const activeAgreements = $derived(agreements.filter(isCurrentAgreement));
-	const recentFactionPressure = $derived([...factionActions].sort((a, b) => b.createdAt - a.createdAt).slice(0, 8));
-	const criticalNpcMemory = $derived(conversationMemory
-		.filter(memory => memory.importance === 'critical' || memory.importance === 'significant')
-		.sort((a, b) => b.storyPosition - a.storyPosition)
-		.slice(0, 8));
 	const chapterLookup = $derived.by(() => new Map(chapters.map(chapter => [chapter.id, chapter])));
+
+	// Chapters not yet condensed into an arc, and the worker's rule for the next arc:
+	// exactly 10 consecutive chapters not yet in an arc.
+	const uncoveredChapters = $derived(chapters.filter(chapter => !coveredChapterIds.has(chapter.id)));
+	const nextArcChapters = $derived(selectArcRollupBatches([...chapters].sort((a, b) => a.number - b.number), arcs)[0] ?? []);
+	const canWriteArc = $derived(Boolean(chapterRefreshStoryId) && nextArcChapters.length > 0 && !rollingUpArc);
+	const writeArcHint = $derived(nextArcChapters.length
+		? `Chapters ${nextArcChapters[0].number}–${nextArcChapters[nextArcChapters.length - 1].number}`
+		: !chapterRefreshStoryId ? 'Needs a server story' : `${uncoveredChapters.length} of 10 chapters outside an arc`);
+
+	function plural(count: number, word: string): string {
+		return `${count} ${word}${count === 1 ? '' : 's'}`;
+	}
 
 	function applyBackendVersion(localStoryId: string, serverVersion: number) {
 		stories = stories.map(s => s.id === localStoryId
@@ -236,6 +242,33 @@
 		}
 	}
 
+	async function rollUpArcOnServer() {
+		const current = story.currentStory;
+		const serverStoryId = current?.serverStoryId?.trim();
+		if (!current || current.id !== selectedStoryId || !serverStoryId || nextArcChapters.length === 0 || rollingUpArc) return;
+		rollingUpArc = true;
+		arcRollupNotice = null;
+		try {
+			const outcome = await runBackendArcRollup(serverStoryId);
+			if (story.currentStory?.id !== current.id) return;
+			if (outcome.error) {
+				arcRollupNotice = { tone: 'error', text: `The arc job failed: ${outcome.error}` };
+			} else if (!outcome.created) {
+				arcRollupNotice = { tone: 'info', text: outcome.reason === 'arc_threshold_not_met'
+					? 'The server does not have 10 consecutive chapters outside an arc yet.'
+					: `No arc was written (${outcome.reason ?? 'no reason recorded'}). The saved chapters may have changed; try again after they refresh.` };
+			} else {
+				arcRollupNotice = { tone: 'info', text: outcome.arcNumber ? `Arc ${outcome.arcNumber} saved.` : 'Arc saved.' };
+			}
+			await story.refreshCampaignProjection();
+			await loadMemory();
+		} catch (error) {
+			if (story.currentStory?.id === current.id) arcRollupNotice = { tone: 'error', text: error instanceof Error ? error.message : String(error) };
+		} finally {
+			rollingUpArc = false;
+		}
+	}
+
 	async function saveChapterMemory(chapter: Chapter) {
 		const serverVersion = await saveCanonicalChapter(chapter, 'update');
 		if (serverVersion) applyBackendVersion(chapter.storyId, serverVersion);
@@ -246,10 +279,11 @@
 		if (serverVersion) applyBackendVersion(arc.storyId, serverVersion);
 	}
 
+	// Confirmation happens in the row menu (ConfirmMenuItem) before these run.
 	async function deleteChapterMemory(chapter: Chapter) {
 		if (deletingRecordId) return;
-		if (!confirm(`Delete ${chapterTitle(chapter)}?`)) return;
 		deletingRecordId = chapter.id;
+		recordError = null;
 		try {
 			const serverVersion = await deleteCanonicalChapter(chapter.storyId, chapter.id);
 			if (serverVersion) applyBackendVersion(chapter.storyId, serverVersion);
@@ -258,6 +292,8 @@
 				...arc,
 				chapterIds: arc.chapterIds.filter(id => id !== chapter.id),
 			}));
+		} catch (error) {
+			recordError = `Could not delete ${chapterTitle(chapter)}: ${error instanceof Error ? error.message : String(error)}`;
 		} finally {
 			deletingRecordId = null;
 		}
@@ -265,12 +301,14 @@
 
 	async function deleteArcMemory(arc: Arc) {
 		if (deletingRecordId) return;
-		if (!confirm(`Delete ${arc.title}?`)) return;
 		deletingRecordId = arc.id;
+		recordError = null;
 		try {
 			const serverVersion = await deleteCanonicalArc(arc.storyId, arc.id);
 			if (serverVersion) applyBackendVersion(arc.storyId, serverVersion);
 			arcs = arcs.filter(item => item.id !== arc.id);
+		} catch (error) {
+			recordError = `Could not delete ${arc.title}: ${error instanceof Error ? error.message : String(error)}`;
 		} finally {
 			deletingRecordId = null;
 		}
@@ -296,11 +334,12 @@
 		}
 	}
 
+	// Confirmation happens in the row's ConfirmButton before this runs.
 	async function revertCheckpoint(checkpoint: Record<string, unknown>) {
 		if (!selectedStory?.serverStoryId || checkpointBusy) return;
 		const checkpointId = typeof checkpoint.id === 'string' ? checkpoint.id : '';
-		const label = typeof checkpoint.label === 'string' ? checkpoint.label : checkpointId;
-		if (!checkpointId || !confirm(`Revert context to ${label}?`)) return;
+		const label = checkpointName(checkpoint);
+		if (!checkpointId) return;
 		checkpointBusy = true;
 		checkpointMessage = null;
 		try {
@@ -316,6 +355,11 @@
 		}
 	}
 
+	function checkpointName(checkpoint: Record<string, unknown>): string {
+		const checkpointId = typeof checkpoint.id === 'string' ? checkpoint.id : '';
+		return typeof checkpoint.label === 'string' && checkpoint.label ? checkpoint.label : checkpointId || 'Checkpoint';
+	}
+
 	function chapterTitle(chapter: Chapter): string {
 		return chapter.title?.trim() || `Chapter ${chapter.number}`;
 	}
@@ -328,6 +372,31 @@
 		if (typeof value !== 'string') return '';
 		const time = new Date(value).getTime();
 		return Number.isFinite(time) ? new Date(time).toLocaleString('en-US', { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' }) : '';
+	}
+
+	/** Summary text as paragraphs, with runs of "- " lines as real lists. */
+	function summaryBlocks(text: string): SummaryBlock[] {
+		const blocks: SummaryBlock[] = [];
+		for (const raw of text.split('\n')) {
+			const line = raw.trim();
+			if (!line) continue;
+			if (line.startsWith('- ')) {
+				const last = blocks[blocks.length - 1];
+				if (last?.kind === 'list') last.items.push(line.slice(2).trim());
+				else blocks.push({ kind: 'list', items: [line.slice(2).trim()] });
+			} else {
+				blocks.push({ kind: 'text', text: line });
+			}
+		}
+		return blocks;
+	}
+
+	function isLongSummary(text: string): boolean {
+		return text.length > 420 || text.split('\n').filter(line => line.trim()).length > 6;
+	}
+
+	function toggleSummary(id: string) {
+		expandedSummaries = expandedSummaries.includes(id) ? expandedSummaries.filter(item => item !== id) : [...expandedSummaries, id];
 	}
 
 	function splitList(text: string): string[] {
@@ -346,6 +415,7 @@
 
 	function openChapterEditor(chapter: Chapter) {
 		editingChapter = chapter;
+		editError = null;
 		chapterTitleDraft = chapter.title ?? '';
 		chapterSummaryDraft = chapter.summary;
 		chapterKeywordsDraft = chapter.keywords.join(', ');
@@ -399,6 +469,7 @@
 
 	function openArcEditor(arc: Arc) {
 		editingArc = arc;
+		editError = null;
 		arcTitleDraft = arc.title;
 		arcSummaryDraft = arc.summary;
 		arcKeyPointsDraft = arc.keyPlotPoints.join('\n');
@@ -456,322 +527,101 @@
 	}
 </script>
 
-<div class="memory-workspace h-full overflow-y-auto">
-	<div class="memory-header">
-		<div class="workspace-page-heading">
-			<div class="min-w-0">
-				<p class="workspace-eyebrow">The story so far</p>
-				<h2>Chapters, arcs & sagas.</h2>
-				{#if selectedStory}
-					<p class="workspace-subtitle">{selectedStory.title} <span aria-hidden="true">·</span> The moments, memories, and threads that shape your world.</p>
-				{/if}
-			</div>
-
-			<div class="flex flex-wrap items-center gap-1 rounded-lg border border-[var(--border-primary)] bg-[var(--bg-tertiary)] p-1">
-				<button
-					class="flex items-center gap-1.5 rounded-md px-2.5 py-1.5 text-xs transition-colors {viewMode === 'ledger' ? 'bg-[rgba(212,168,83,0.14)] text-[var(--text-accent)]' : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'}"
-					onclick={() => viewMode = 'ledger'}
-					aria-pressed={viewMode === 'ledger'}
-					title="What matters now"
-				>
-					<Shield class="h-3.5 w-3.5" />
-					Ledger
-				</button>
-				<button
-					class="flex items-center gap-1.5 rounded-md px-2.5 py-1.5 text-xs transition-colors {viewMode === 'chapters' ? 'bg-[rgba(212,168,83,0.14)] text-[var(--text-accent)]' : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'}"
-					onclick={() => viewMode = 'chapters'}
-					aria-pressed={viewMode === 'chapters'}
-				>
-					<BookOpen class="h-3.5 w-3.5" />
-					Chapters
-				</button>
-				<button
-					class="flex items-center gap-1.5 rounded-md px-2.5 py-1.5 text-xs transition-colors {viewMode === 'arcs' ? 'bg-[rgba(212,168,83,0.14)] text-[var(--text-accent)]' : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'}"
-					onclick={() => viewMode = 'arcs'}
-					aria-pressed={viewMode === 'arcs'}
-				>
-					<GitBranch class="h-3.5 w-3.5" />
-					Arcs
-				</button>
-				<button
-					class="flex items-center gap-1.5 rounded-md px-2.5 py-1.5 text-xs transition-colors {viewMode === 'sagas' ? 'bg-[rgba(212,168,83,0.14)] text-[var(--text-accent)]' : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'}"
-					onclick={() => viewMode = 'sagas'}
-					aria-pressed={viewMode === 'sagas'}
-					title="Two arcs each; the GM reads these instead of their arcs"
-				>
-					<ScrollText class="h-3.5 w-3.5" />
-					Sagas
-				</button>
-			</div>
-		</div>
-
-		{#if !storyId && stories.length > 1}
-			<select
-				bind:value={selectedStoryId}
-				aria-label="Story for chapters and arcs"
-				onchange={handleStoryChange}
-				class="mb-3 w-full rounded-lg border border-[var(--border-primary)] bg-[var(--bg-tertiary)] px-3 py-2 text-sm text-[var(--text-primary)]"
-			>
-				{#each stories as storyOption}
-					<option value={storyOption.id}>{storyOption.title}</option>
-				{/each}
-			</select>
-		{/if}
-
-		{#if selectedStory}
-			<details class="memory-tools">
-				<summary><CloudUpload size={15} />Sync & checkpoints<span>Manage saved context</span></summary>
-				<div class="memory-tools-content">
-			<div class="mb-3 rounded-lg border border-[var(--border-primary)] bg-[var(--bg-tertiary)] p-3">
-				<div class="flex items-center justify-between gap-3">
-					<div class="min-w-0">
-						<div class="text-[10px] uppercase tracking-wider text-[var(--text-muted)]">GM memory source</div>
-						<p class="mt-1 truncate text-xs text-[var(--text-secondary)]">
-							{selectedStory.serverStoryId
-								? `Story server v${selectedStory.serverVersion ?? 0} (${selectedStory.syncStatus ?? 'synced'})`
-								: 'Saved only in this browser. Import it to keep playing with server memory and sync.'}
-						</p>
-						{#if selectedStory.serverStoryId}
-							<p class="mt-1 text-[10px] leading-relaxed text-[var(--text-muted)]">These chapter and arc records are refreshed from the same database used to build GM context. Each narrated turn’s receipt shows its exact final selection.</p>
-						{/if}
-					</div>
-					<button
-						class="flex shrink-0 items-center gap-1.5 rounded-md border border-[var(--border-primary)] px-2.5 py-1.5 text-xs text-[var(--text-muted)] hover:border-[var(--color-gold-600)] hover:text-[var(--text-accent)] disabled:opacity-50"
-						disabled={backendSyncing}
-						onclick={bindStoryToBackend}
-						title="Import this browser save to the story server"
-					>
-						{#if backendSyncing}<Loader2 class="h-3.5 w-3.5 animate-spin" />{:else}<CloudUpload class="h-3.5 w-3.5" />{/if}
-						{selectedStory.serverStoryId ? 'Reimport' : 'Import'}
-					</button>
-				</div>
-				{#if backendMessage}
-					<p class="mt-2 text-xs leading-relaxed text-[var(--text-muted)]">{backendMessage}</p>
-				{/if}
-			</div>
-
-			{#if selectedStory.serverStoryId}
-				<div class="mb-3 rounded-lg border border-[var(--border-primary)] bg-[var(--bg-tertiary)] p-3">
-					<div class="mb-2 flex items-center justify-between gap-3">
-						<div class="min-w-0">
-							<div class="text-[10px] uppercase tracking-wider text-[var(--text-muted)]">Context Checkpoints</div>
-							<p class="mt-1 truncate text-xs text-[var(--text-secondary)]">{contextCheckpoints.length} saved</p>
-						</div>
-						<button
-							class="flex shrink-0 items-center gap-1.5 rounded-md border border-[var(--border-primary)] px-2.5 py-1.5 text-xs text-[var(--text-muted)] hover:border-[var(--color-gold-600)] hover:text-[var(--text-accent)] disabled:opacity-50"
-							disabled={checkpointBusy}
-							onclick={makeCheckpoint}
-							title="Save context checkpoint"
-						>
-							{#if checkpointBusy}<Loader2 class="h-3.5 w-3.5 animate-spin" />{:else}<Save class="h-3.5 w-3.5" />{/if}
-							Save
-						</button>
-					</div>
-					<input
-						type="text"
-						bind:value={checkpointLabel}
-						placeholder="Checkpoint label"
-						class="mb-2 w-full rounded-md border border-[var(--border-primary)] bg-[var(--bg-primary)] px-2.5 py-1.5 text-xs text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-[var(--color-gold-600)] focus:outline-none"
-					/>
-					{#if contextCheckpoints.length > 0}
-						<div class="max-h-28 space-y-1 overflow-y-auto">
-							{#each contextCheckpoints.slice(0, 5) as checkpoint}
-								<div class="flex items-center justify-between gap-2 rounded-md bg-[var(--bg-primary)] px-2 py-1.5">
-									<div class="min-w-0">
-										<div class="truncate text-xs text-[var(--text-primary)]">{typeof checkpoint.label === 'string' ? checkpoint.label : 'Checkpoint'}</div>
-										<div class="text-[10px] text-[var(--text-muted)]">{formatCheckpointDate(checkpoint.createdAt)} · turn {typeof checkpoint.currentTurn === 'number' ? checkpoint.currentTurn : 0}</div>
-									</div>
-									<button
-										class="shrink-0 rounded p-1 text-[var(--text-muted)] hover:bg-[rgba(212,168,83,0.08)] hover:text-[var(--text-accent)] disabled:opacity-50"
-										disabled={checkpointBusy}
-										onclick={() => revertCheckpoint(checkpoint)}
-										title="Revert to checkpoint"
-									>
-										<RotateCcw class="h-3.5 w-3.5" />
-									</button>
-								</div>
-							{/each}
-						</div>
-					{/if}
-					{#if checkpointMessage}
-						<p class="mt-2 text-xs leading-relaxed text-[var(--text-muted)]">{checkpointMessage}</p>
-					{/if}
-				</div>
+{#snippet summaryText(id: string, text: string)}
+	{@const long = isLongSummary(text)}
+	{@const expanded = expandedSummaries.includes(id)}
+	<div id="summary-{id}" class="summary" class:is-clamped={long && !expanded}>
+		{#each summaryBlocks(text) as block, index (index)}
+			{#if block.kind === 'list'}
+				<ul class="summary-list">{#each block.items as item, itemIndex (itemIndex)}<li>{item}</li>{/each}</ul>
+			{:else}
+				<p>{block.text}</p>
 			{/if}
-				</div>
-			</details>
-		{/if}
+		{/each}
+	</div>
+	{#if long}
+		<button type="button" class="ui-link summary-toggle" aria-expanded={expanded} aria-controls="summary-{id}" onclick={() => toggleSummary(id)}>{expanded ? 'Show less' : 'Show more'}</button>
+	{/if}
+{/snippet}
 
-		<div class="memory-stats mb-3 grid grid-cols-4 gap-2">
-			<div class="rounded-lg border border-[var(--border-primary)] bg-[var(--bg-tertiary)] px-3 py-2">
-				<div class="text-[10px] uppercase tracking-wider text-[var(--text-muted)]">Chapters</div>
-				<div class="mt-1 font-mono text-sm text-[var(--text-primary)]">{chapters.length}</div>
-			</div>
-			<div class="rounded-lg border border-[var(--border-primary)] bg-[var(--bg-tertiary)] px-3 py-2">
-				<div class="text-[10px] uppercase tracking-wider text-[var(--text-muted)]">Arcs</div>
-				<div class="mt-1 font-mono text-sm text-[var(--text-primary)]">{arcs.length}</div>
-			</div>
-			<div class="rounded-lg border border-[var(--border-primary)] bg-[var(--bg-tertiary)] px-3 py-2">
-				<div class="text-[10px] uppercase tracking-wider text-[var(--text-muted)]">Sagas</div>
-				<div class="mt-1 font-mono text-sm text-[var(--text-primary)]">{sagas.length}</div>
-			</div>
-			<div class="rounded-lg border border-[var(--border-primary)] bg-[var(--bg-tertiary)] px-3 py-2">
-				<div class="text-[10px] uppercase tracking-wider text-[var(--text-muted)]">Open Threads</div>
-				<div class="mt-1 font-mono text-sm text-[var(--text-primary)]">{openThreadCount}</div>
-			</div>
-		</div>
+{#snippet openQuestion(text: string)}
+	<Pill title="Open question: {text}"><span class="status-dot is-warn tag-dot" aria-hidden="true"></span><span class="tag-text">{text}</span><span class="sr-only"> (open question)</span></Pill>
+{/snippet}
 
-		{#if viewMode !== 'ledger'}
-		<div class="relative">
-			<Search class="absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-[var(--text-muted)]" />
-			<input
-				type="text"
-				bind:value={searchQuery}
-				aria-label="Search chapters, arcs and sagas"
-				placeholder={viewMode === 'chapters' ? 'Find a chapter...' : viewMode === 'sagas' ? 'Find a saga...' : 'Find an arc...'}
-				class="w-full rounded-lg border border-[var(--border-primary)] bg-[var(--bg-tertiary)] py-2 pl-9 pr-3 text-sm text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-[var(--color-gold-600)] focus:outline-none"
-			/>
+<div class="memory-workspace h-full overflow-y-auto">
+	<div class="memory-toolbar">
+		<div class="memory-column toolbar-inner">
+			<div class="toolbar-row">
+				<Segmented label="Show" size="sm" options={VIEW_OPTIONS} bind:value={viewMode} />
+				<SearchInput label="Search chapters, arcs and sagas" placeholder={viewMode === 'chapters' ? 'Find a chapter' : viewMode === 'sagas' ? 'Find a saga' : 'Find an arc'} bind:value={searchQuery} class="toolbar-search" />
+				<Menu label="Chapter tools">
+					{#snippet trigger({ props })}
+						<IconButton label="Chapter tools" icon={MoreHorizontal} {...props} />
+					{/snippet}
+					<MenuItem label={rollingUpArc ? 'Writing arc…' : 'Write arc now'} icon={Layers} hint={writeArcHint} disabled={!canWriteArc} onselect={rollUpArcOnServer} />
+					<MenuItem label="Checkpoints & sync…" icon={CloudUpload} disabled={!selectedStory} onselect={() => checkpointsOpen = true} />
+				</Menu>
+			</div>
+			<p class="ui-meta">
+				<span>{plural(chapters.length, 'chapter')}</span>
+				<span>{plural(arcs.length, 'arc')}</span>
+				<span>{plural(sagas.length, 'saga')}</span>
+				<span>{plural(openThreadCount, 'open thread')}</span>
+				{#if uncoveredChapters.length && chapters.length}<span>{plural(uncoveredChapters.length, 'chapter')} not in an arc</span>{/if}
+			</p>
+			{#if !storyId && stories.length > 1}
+				<select class="ui-select" bind:value={selectedStoryId} aria-label="Story for chapters and arcs" onchange={handleStoryChange}>
+					{#each stories as storyOption}
+						<option value={storyOption.id}>{storyOption.title}</option>
+					{/each}
+				</select>
+			{/if}
 		</div>
-		{/if}
 	</div>
 
-	<div class="memory-content">
+	<div class="memory-column memory-content">
+		{#if rollingUpArc && nextArcChapters.length}
+			<Notice tone="info">Writing the arc for chapters {nextArcChapters[0].number}–{nextArcChapters[nextArcChapters.length - 1].number}…</Notice>
+		{/if}
+		{#if arcRollupNotice}
+			<Notice tone={arcRollupNotice.tone === 'error' ? 'danger' : 'info'} onDismiss={() => arcRollupNotice = null}>{arcRollupNotice.text}</Notice>
+		{/if}
+		{#if recordError}
+			<Notice tone="danger" onDismiss={() => recordError = null}>{recordError}</Notice>
+		{/if}
+
 		{#if loading}
-			<div class="flex items-center justify-center py-16 text-[var(--text-accent)]">
-				<Loader2 class="h-6 w-6 animate-spin" />
-			</div>
+			<p class="memory-loading" role="status"><Loader2 size={16} class="animate-spin" aria-hidden="true" />Loading chapters…</p>
 		{:else if stories.length === 0}
-			<p class="py-10 text-center text-sm text-[var(--text-muted)]">Create a story first to build chapters and arcs.</p>
-		{:else if viewMode === 'ledger'}
-			<div class="memory-ledger">
-				<section class="rounded-xl border border-[var(--border-primary)] bg-[var(--bg-tertiary)] p-3">
-					<div class="mb-2 text-[10px] uppercase tracking-wider text-[var(--text-accent)]">What Matters Now</div>
-					{#if openThreads.length === 0 && activeAgreements.length === 0 && recentFactionPressure.length === 0}
-						<p class="text-sm text-[var(--text-muted)]">No open ledger pressure yet.</p>
-					{:else}
-						<div class="space-y-2">
-							{#each openThreads.slice(0, 6) as thread}
-								<div class="rounded-lg bg-[var(--bg-primary)] px-3 py-2">
-									<div class="text-[10px] uppercase tracking-wider text-amber-300">{thread.significance} thread</div>
-									<p class="mt-1 text-sm leading-relaxed text-[var(--text-secondary)]">{thread.description}</p>
-								</div>
-							{/each}
-							{#each activeAgreements.slice(0, 5) as agreement}
-								<div class="rounded-lg bg-[var(--bg-primary)] px-3 py-2">
-									<div class="text-[10px] uppercase tracking-wider text-sky-300">{agreement.category} - {agreement.status}</div>
-									<p class="mt-1 text-sm leading-relaxed text-[var(--text-secondary)]">{agreement.parties.join(' / ')}: {agreement.terms}</p>
-								</div>
-							{/each}
-						</div>
-					{/if}
-				</section>
-
-				<section class="rounded-xl border border-[var(--border-primary)] bg-[var(--bg-tertiary)] p-3">
-					<div class="mb-2 text-[10px] uppercase tracking-wider text-[var(--text-accent)]">Faction Pressure</div>
-					{#if recentFactionPressure.length === 0}
-						<p class="text-sm text-[var(--text-muted)]">No recorded faction moves yet.</p>
-					{:else}
-						<div class="space-y-2">
-							{#each recentFactionPressure as action}
-								<div class="rounded-lg bg-[var(--bg-primary)] px-3 py-2">
-									<div class="flex items-center justify-between gap-3">
-										<span class="text-xs font-semibold text-[var(--text-primary)]">{action.factionName}</span>
-										<div class="flex items-center gap-1.5">
-											<span class="rounded bg-[var(--bg-tertiary)] px-1.5 py-0.5 text-[9px] uppercase tracking-wider text-[var(--text-muted)]">{action.actionType}</span>
-											<span class="text-[10px] uppercase tracking-wider text-[var(--text-muted)]">{action.urgency}</span>
-										</div>
-									</div>
-									{#if action.motivation}
-										<div class="mt-1 text-[10px] uppercase tracking-wider text-[var(--text-accent)]/80">{action.motivation}</div>
-									{/if}
-									<p class="mt-1 text-xs leading-relaxed text-[var(--text-secondary)]">{action.action}</p>
-									{#if action.consequences.length > 0}
-										<p class="mt-1 text-[11px] text-[var(--text-muted)]">{action.consequences.slice(0, 2).join('; ')}</p>
-									{/if}
-								</div>
-							{/each}
-						</div>
-					{/if}
-				</section>
-
-				<section class="rounded-xl border border-[var(--border-primary)] bg-[var(--bg-tertiary)] p-3">
-					<div class="mb-2 text-[10px] uppercase tracking-wider text-[var(--text-accent)]">NPC Belief Seeds</div>
-					{#if criticalNpcMemory.length === 0}
-						<p class="text-sm text-[var(--text-muted)]">No significant NPC-specific memories yet.</p>
-					{:else}
-						<div class="space-y-2">
-							{#each criticalNpcMemory as memory}
-								<div class="rounded-lg bg-[var(--bg-primary)] px-3 py-2">
-									<div class="text-xs font-semibold text-[var(--text-primary)]">{memory.npcName}</div>
-									<p class="mt-1 text-xs leading-relaxed text-[var(--text-secondary)]">{memory.topic}</p>
-									{#if memory.npcLearned.length > 0}
-										<p class="mt-1 text-[11px] text-[var(--text-muted)]">{memory.npcLearned.slice(0, 3).join('; ')}</p>
-									{/if}
-								</div>
-							{/each}
-						</div>
-					{/if}
-				</section>
-			</div>
+			<EmptyState icon={ScrollText} title="No story yet" description="Create a story first to build chapters and arcs." />
 		{:else if viewMode === 'chapters'}
 			{#if filteredChapters.length === 0}
-				<p class="py-10 text-center text-sm text-[var(--text-muted)]">{searchQuery ? 'No chapter matches.' : 'No chapters yet. They appear after chapter analysis runs.'}</p>
+				<EmptyState icon={ScrollText} title={searchQuery ? 'No chapter matches.' : 'No chapters yet'} description={searchQuery ? undefined : 'They appear after chapter analysis runs.'} />
 			{:else}
-				<div class="space-y-2">
-					{#each filteredChapters as chapter}
-						<article class="rounded-xl border border-[var(--border-primary)] bg-[var(--bg-tertiary)] p-3">
-							<div class="flex items-start justify-between gap-3">
-								<div class="min-w-0">
-									<div class="flex flex-wrap items-center gap-2">
-										<span class="font-mono text-[10px] uppercase tracking-wider text-[var(--text-accent)]">Chapter {chapter.number}</span>
-										{#if chapter.pinned}
-											<span class="rounded bg-purple-500/10 px-1.5 py-0.5 text-[10px] text-purple-300">Pinned</span>
-										{/if}
-										<span class="rounded bg-[var(--bg-primary)] px-1.5 py-0.5 text-[10px] text-[var(--text-muted)]">
-											{coveredChapterIds.has(chapter.id) ? 'In arc' : 'Recent'}
-										</span>
-									</div>
-									<h3 class="mt-1 font-story text-base font-semibold text-[var(--text-primary)]">{chapterTitle(chapter)}</h3>
+				<div class="records">
+					{#each filteredChapters as chapter (chapter.id)}
+						<article class="record reveal-host">
+							<div class="record-head">
+								<p class="ui-meta"><span>Chapter {chapter.number}</span><span>{formatDate(chapter.createdAt)}</span><span>{chapter.entryCount} {chapter.entryCount === 1 ? 'entry' : 'entries'}</span></p>
+								<div class="record-pills">
+									{#if chapter.pinned}<Pill tone="accent">Pinned</Pill>{/if}
+									<Pill>{coveredChapterIds.has(chapter.id) ? 'In arc' : 'Recent'}</Pill>
 								</div>
-								<div class="shrink-0 text-right text-[10px] text-[var(--text-muted)]">
-									<div>{chapter.entryCount} entries</div>
-									<div>{formatDate(chapter.createdAt)}</div>
-								</div>
+								<Menu label="Chapter {chapter.number} actions">
+									{#snippet trigger({ props })}
+										<IconButton label="Actions for chapter {chapter.number}" icon={MoreHorizontal} size="sm" class="reveal" disabled={deletingRecordId === chapter.id} {...props} />
+									{/snippet}
+									<MenuItem label="Edit chapter" icon={Pencil} onselect={() => openChapterEditor(chapter)} />
+									<ConfirmMenuItem label="Delete chapter…" confirmLabel="Delete {chapterTitle(chapter)}" icon={Trash2} onconfirm={() => deleteChapterMemory(chapter)} />
+								</Menu>
 							</div>
-
-							<div class="mt-2 flex justify-end">
-								<button
-									class="flex items-center gap-1.5 rounded-md px-2 py-1 text-[10px] text-[var(--text-muted)] hover:bg-[rgba(212,168,83,0.08)] hover:text-[var(--text-accent)]"
-									onclick={() => openChapterEditor(chapter)}
-									title="Edit chapter memory"
-								>
-									<Edit3 class="h-3 w-3" />
-									Edit
-								</button>
-								<button
-									class="ml-1 flex items-center gap-1.5 rounded-md px-2 py-1 text-[10px] text-[var(--text-muted)] hover:bg-red-500/10 hover:text-red-300 disabled:opacity-50"
-									disabled={deletingRecordId === chapter.id}
-									onclick={() => deleteChapterMemory(chapter)}
-									title="Delete chapter"
-								>
-									{#if deletingRecordId === chapter.id}<Loader2 class="h-3 w-3 animate-spin" />{:else}<Trash2 class="h-3 w-3" />{/if}
-									Delete
-								</button>
-							</div>
-
-							<p class="mt-2 whitespace-pre-line text-sm leading-relaxed text-[var(--text-secondary)]">{chapter.summary}</p>
-
+							<h3 class="record-title">{chapterTitle(chapter)}</h3>
+							{@render summaryText(chapter.id, chapter.summary)}
 							{#if chapter.characters.length > 0 || chapter.locations.length > 0 || chapter.plotThreads.length > 0}
-								<div class="mt-3 flex flex-wrap gap-1.5">
-									{#each chapter.characters.slice(0, 5) as character}
-										<span class="rounded bg-[var(--bg-primary)] px-1.5 py-0.5 text-[10px] text-[var(--text-muted)]">{character}</span>
-									{/each}
-									{#each chapter.locations.slice(0, 4) as location}
-										<span class="rounded bg-sky-500/10 px-1.5 py-0.5 text-[10px] text-sky-300">{location}</span>
-									{/each}
-									{#each chapter.plotThreads.slice(0, 4) as thread}
-										<span class="rounded bg-amber-500/10 px-1.5 py-0.5 text-[10px] text-amber-300">{thread}</span>
-									{/each}
+								<div class="tag-row ui-scroll-x">
+									{#each chapter.characters.slice(0, 5) as character, index (`c${index}`)}<Pill><span class="tag-text">{character}</span></Pill>{/each}
+									{#each chapter.locations.slice(0, 4) as location, index (`l${index}`)}<Pill><span class="tag-text">{location}</span></Pill>{/each}
+									{#each chapter.plotThreads.slice(0, 4) as thread, index (`t${index}`)}{@render openQuestion(thread)}{/each}
 								</div>
 							{/if}
 						</article>
@@ -780,130 +630,95 @@
 			{/if}
 		{:else if viewMode === 'sagas'}
 			{#if filteredSagas.length === 0}
-				<p class="py-10 text-center text-sm text-[var(--text-muted)]">{searchQuery ? 'No saga matches.' : 'No sagas yet. Each saga condenses two arcs once both are written.'}</p>
+				<EmptyState icon={ScrollText} title={searchQuery ? 'No saga matches.' : 'No sagas yet'} description={searchQuery ? undefined : 'Each saga condenses two arcs once both are written.'} />
 			{:else}
-				<div class="space-y-3">
+				<div class="records">
 					{#each filteredSagas as saga (saga.id)}
 						{@const parts = splitSagaConsequence(sagaBlocks(saga.summary))}
-						<article class="rounded-xl border border-[var(--border-primary)] bg-[var(--bg-tertiary)] p-4">
-							<div class="flex items-start justify-between gap-3">
-								<div class="min-w-0">
-									<div class="font-mono text-[10px] uppercase tracking-wider text-[var(--text-accent)]">Saga {saga.sagaNumber} - {sagaSpan(saga, arcs, chapters)}</div>
-									<h3 class="mt-1 font-story text-lg font-semibold text-[var(--text-primary)]">{saga.title}</h3>
-								</div>
-								<div class="shrink-0 text-right text-[10px] text-[var(--text-muted)]">{formatDate(saga.createdAt)}</div>
+						<article class="record">
+							<div class="record-head">
+								<p class="ui-meta"><span>Saga {saga.sagaNumber}</span><span>{sagaSpan(saga, arcs, chapters)}</span><span>{formatDate(saga.createdAt)}</span></p>
 							</div>
+							<h3 class="record-title">{saga.title}</h3>
 							{#if parts.consequence}
-								<p class="mt-3 text-sm leading-relaxed text-[var(--text-secondary)]"><span class="font-semibold text-[var(--text-accent)]">Saga consequence:</span> {parts.consequence}</p>
+								<p class="record-text"><span class="consequence-label">Saga consequence:</span> {parts.consequence}</p>
 							{/if}
-							<details class="mt-3" open={Boolean(searchQuery.trim())}>
-								<summary class="cursor-pointer text-xs text-[var(--text-accent)] hover:underline">Read the full saga</summary>
-							<div class="mt-3 space-y-3">
-								{#each parts.rest as block}
-									<section>
-										{#if block.heading}
-											<h4 class="mb-1 font-story text-sm font-semibold text-[var(--text-accent)]">{block.heading}</h4>
-										{/if}
-										{#each block.lines as line}
-											{#if line.startsWith('- ')}
-												<p class="mt-1 border-l border-[rgba(212,168,83,0.3)] pl-2 text-xs leading-relaxed text-[var(--text-muted)]">{line.slice(2)}</p>
-											{:else}
-												<p class="text-sm leading-relaxed text-[var(--text-secondary)]">{line}</p>
-											{/if}
-										{/each}
-									</section>
-								{/each}
-							</div>
-							</details>
+							<Disclosure summary="Read the full saga" quiet open={Boolean(searchQuery.trim())}>
+								<div class="saga-blocks">
+									{#each parts.rest as block, index (index)}
+										<section class="saga-block">
+											{#if block.heading}<h4 class="saga-heading">{block.heading}</h4>{/if}
+											{#each block.lines as line, lineIndex (lineIndex)}
+												{#if line.startsWith('- ')}
+													<p class="saga-point">{line.slice(2)}</p>
+												{:else}
+													<p class="record-text">{line}</p>
+												{/if}
+											{/each}
+										</section>
+									{/each}
+								</div>
+							</Disclosure>
 						</article>
 					{/each}
 				</div>
 			{/if}
 		{:else}
 			{#if filteredArcs.length === 0}
-				<p class="py-10 text-center text-sm text-[var(--text-muted)]">{searchQuery ? 'No arc matches.' : 'No arcs yet. Arcs appear after enough chapters are condensed.'}</p>
+				<EmptyState icon={ScrollText} title={searchQuery ? 'No arc matches.' : 'No arcs yet'} description={searchQuery ? undefined : 'Arcs appear after enough chapters are condensed.'} />
 			{:else}
-				<div class="space-y-3">
-					{#each filteredArcs as arc}
-						<article class="rounded-xl border border-[var(--border-primary)] bg-[var(--bg-tertiary)] p-3">
-							<div class="flex items-start justify-between gap-3">
-								<div class="min-w-0">
-									<div class="font-mono text-[10px] uppercase tracking-wider text-[var(--text-accent)]">Arc {arc.arcNumber} - Chapters {arc.chapterRange}{#if sagaByArc.has(arc.id)} - In saga {sagaByArc.get(arc.id)}{/if}</div>
-									<h3 class="mt-1 font-story text-base font-semibold text-[var(--text-primary)]">{arc.title}</h3>
+				<div class="records">
+					{#each filteredArcs as arc (arc.id)}
+						<article class="record reveal-host">
+							<div class="record-head">
+								<p class="ui-meta"><span>Arc {arc.arcNumber}</span><span>Chapters {arc.chapterRange}</span><span>{formatDate(arc.createdAt)}</span></p>
+								<div class="record-pills">
+									{#if sagaByArc.has(arc.id)}<Pill tone="accent" title="The GM reads this arc through its saga">In saga {sagaByArc.get(arc.id)}</Pill>{/if}
+									<Pill>{plural(arc.chapterIds.length, 'chapter')}</Pill>
 								</div>
-								<div class="shrink-0 text-right text-[10px] text-[var(--text-muted)]">
-									<div>{arc.chapterIds.length} chapters</div>
-									<div>{formatDate(arc.createdAt)}</div>
-								</div>
+								<Menu label="Arc {arc.arcNumber} actions">
+									{#snippet trigger({ props })}
+										<IconButton label="Actions for arc {arc.arcNumber}" icon={MoreHorizontal} size="sm" class="reveal" disabled={deletingRecordId === arc.id} {...props} />
+									{/snippet}
+									<MenuItem label="Edit arc" icon={Pencil} onselect={() => openArcEditor(arc)} />
+									<ConfirmMenuItem label="Delete arc…" confirmLabel="Delete {arc.title}" icon={Trash2} onconfirm={() => deleteArcMemory(arc)} />
+								</Menu>
 							</div>
-
-							<div class="mt-2 flex justify-end">
-								<button
-									class="flex items-center gap-1.5 rounded-md px-2 py-1 text-[10px] text-[var(--text-muted)] hover:bg-[rgba(212,168,83,0.08)] hover:text-[var(--text-accent)]"
-									onclick={() => openArcEditor(arc)}
-									title="Edit arc memory"
-								>
-									<Edit3 class="h-3 w-3" />
-									Edit
-								</button>
-								<button
-									class="ml-1 flex items-center gap-1.5 rounded-md px-2 py-1 text-[10px] text-[var(--text-muted)] hover:bg-red-500/10 hover:text-red-300 disabled:opacity-50"
-									disabled={deletingRecordId === arc.id}
-									onclick={() => deleteArcMemory(arc)}
-									title="Delete arc"
-								>
-									{#if deletingRecordId === arc.id}<Loader2 class="h-3 w-3 animate-spin" />{:else}<Trash2 class="h-3 w-3" />{/if}
-									Delete
-								</button>
-							</div>
-
-							<p class="mt-2 text-sm leading-relaxed text-[var(--text-secondary)]">{arc.summary}</p>
+							<h3 class="record-title">{arc.title}</h3>
+							{@render summaryText(arc.id, arc.summary)}
 
 							{#if arc.keyPlotPoints.length > 0}
-								<div class="mt-3">
-									<div class="mb-1 text-[10px] uppercase tracking-wider text-[var(--text-muted)]">Key Beats</div>
-									<ul class="space-y-1 text-xs leading-relaxed text-[var(--text-secondary)]">
-										{#each arc.keyPlotPoints.slice(0, 5) as point}
-											<li>{point}</li>
-										{/each}
+								<div class="record-block">
+									<p class="ui-label">Key beats</p>
+									<ul class="summary-list">
+										{#each arc.keyPlotPoints.slice(0, 5) as point, index (index)}<li>{point}</li>{/each}
 									</ul>
 								</div>
 							{/if}
 
 							{#if arc.characterArcs.length > 0}
-								<div class="mt-3">
-									<div class="mb-1 text-[10px] uppercase tracking-wider text-[var(--text-muted)]">Character Arcs</div>
-									<div class="space-y-1">
-										{#each arc.characterArcs.slice(0, 4) as characterArc}
-											<p class="text-xs leading-relaxed text-[var(--text-secondary)]">
-												<span class="font-semibold text-[var(--text-primary)]">{characterArc.name}:</span>
-												{characterArc.development}
-											</p>
-										{/each}
-									</div>
+								<div class="record-block">
+									<p class="ui-label">Character arcs</p>
+									{#each arc.characterArcs.slice(0, 4) as characterArc, index (index)}
+										<p class="record-text"><span class="character-name">{characterArc.name}:</span> {characterArc.development}</p>
+									{/each}
 								</div>
 							{/if}
 
 							{#if arc.unresolvedThreads.length > 0}
-								<div class="mt-3 flex flex-wrap gap-1.5">
-									{#each arc.unresolvedThreads.slice(0, 6) as thread}
-										<span class="rounded bg-amber-500/10 px-1.5 py-0.5 text-[10px] text-amber-300">{thread}</span>
-									{/each}
+								<div class="tag-row ui-scroll-x">
+									{#each arc.unresolvedThreads.slice(0, 6) as thread, index (index)}{@render openQuestion(thread)}{/each}
 								</div>
 							{/if}
 
 							{#if arc.chapterIds.length > 0}
-								<div class="mt-3 flex flex-wrap gap-1.5 border-t border-[var(--border-primary)] pt-2">
-									{#each arc.chapterIds.slice(0, 8) as chapterId}
+								<p class="ui-meta">
+									{#each arc.chapterIds.slice(0, 8) as chapterId, index (index)}
 										{@const linkedChapter = chapterLookup.get(chapterId)}
-										<span class="rounded bg-[var(--bg-primary)] px-1.5 py-0.5 text-[10px] text-[var(--text-muted)]">
-											{linkedChapter ? `Ch. ${linkedChapter.number}` : 'Chapter'}
-										</span>
+										<span>{linkedChapter ? `Ch. ${linkedChapter.number}` : 'Chapter'}</span>
 									{/each}
-									{#if arc.chapterIds.length > 8}
-										<span class="text-[10px] text-[var(--text-muted)]">+{arc.chapterIds.length - 8}</span>
-									{/if}
-								</div>
+									{#if arc.chapterIds.length > 8}<span>+{arc.chapterIds.length - 8}</span>{/if}
+								</p>
 							{/if}
 						</article>
 					{/each}
@@ -913,154 +728,136 @@
 	</div>
 </div>
 
-{#if editingChapter}
-	<div class="fixed inset-0 z-50 flex items-end justify-center sm:items-center">
-		<button class="absolute inset-0 bg-black/60 backdrop-blur-sm" onclick={closeChapterEditor} aria-label="Close chapter editor"></button>
-		<div class="relative z-10 flex max-h-[88dvh] w-full max-w-2xl flex-col rounded-t-2xl border border-[var(--border-primary)] bg-[var(--bg-secondary)] pb-[env(safe-area-inset-bottom)] shadow-2xl sm:rounded-2xl sm:pb-0">
-			<div class="flex items-center justify-between border-b border-[var(--border-primary)] px-5 py-4">
-				<div>
-					<div class="font-mono text-[10px] uppercase tracking-wider text-[var(--text-accent)]">Chapter {editingChapter.number}</div>
-					<h3 class="font-display text-sm tracking-wide text-[var(--text-primary)]">Edit Chapter Memory</h3>
+<Sheet open={checkpointsOpen} onClose={() => checkpointsOpen = false} beforeClose={() => !checkpointBusy && !backendSyncing} title="Checkpoints & sync" subtitle={selectedStory?.title} side={media.phone ? 'bottom' : 'center'} size="md">
+	{#if selectedStory}
+		<div class="sheet-sections">
+			<Section title="GM memory source" level={3}>
+				{#snippet actions()}
+					<Button size="sm" icon={CloudUpload} loading={backendSyncing} title="Import this browser save to the story server" onclick={bindStoryToBackend}>{selectedStory.serverStoryId ? 'Reimport' : 'Import'}</Button>
+				{/snippet}
+				<div class="sheet-stack-tight">
+					<p class="record-text">
+						{selectedStory.serverStoryId
+							? `Story server v${selectedStory.serverVersion ?? 0} (${selectedStory.syncStatus ?? 'synced'})`
+							: 'Saved only in this browser. Import it to keep playing with server memory and sync.'}
+					</p>
+					{#if selectedStory.serverStoryId}
+						<p class="ui-hint">These chapter and arc records are refreshed from the same database used to build GM context. Each narrated turn’s receipt shows its exact final selection.</p>
+					{/if}
+					{#if backendMessage}<Notice tone="info">{backendMessage}</Notice>{/if}
 				</div>
-				<button onclick={closeChapterEditor} class="flex h-11 w-11 items-center justify-center rounded-lg text-[var(--text-muted)] hover:bg-[var(--bg-tertiary)] hover:text-[var(--text-primary)] sm:h-8 sm:w-8" title="Close" aria-label="Close chapter editor">
-					<X class="h-4 w-4" />
-				</button>
-			</div>
+			</Section>
 
-			<div class="min-h-0 flex-1 space-y-4 overflow-y-auto overscroll-contain px-5 py-4">
-				<div class="space-y-1.5">
-					<label for="chapter-title" class="text-xs text-[var(--text-muted)]">Title</label>
-					<input id="chapter-title" bind:value={chapterTitleDraft} class="w-full rounded-lg border border-[var(--border-primary)] bg-[var(--bg-tertiary)] px-3 py-2 text-sm text-[var(--text-primary)] focus:border-[var(--color-gold-600)] focus:outline-none" />
-				</div>
-
-				<div class="space-y-1.5">
-					<label for="chapter-summary" class="text-xs text-[var(--text-muted)]">Summary</label>
-					<textarea id="chapter-summary" bind:value={chapterSummaryDraft} rows="8" class="w-full resize-none rounded-lg border border-[var(--border-primary)] bg-[var(--bg-tertiary)] px-3 py-2 text-sm leading-relaxed text-[var(--text-primary)] focus:border-[var(--color-gold-600)] focus:outline-none"></textarea>
-				</div>
-
-				<div class="grid gap-3 sm:grid-cols-2">
-					<div class="space-y-1.5">
-						<label for="chapter-characters" class="text-xs text-[var(--text-muted)]">Characters</label>
-						<input id="chapter-characters" bind:value={chapterCharactersDraft} placeholder="Comma separated" class="w-full rounded-lg border border-[var(--border-primary)] bg-[var(--bg-tertiary)] px-3 py-2 text-xs text-[var(--text-primary)] focus:border-[var(--color-gold-600)] focus:outline-none" />
+			{#if selectedStory.serverStoryId}
+				<Section title="Context checkpoints" level={3} count={contextCheckpoints.length}>
+					<div class="sheet-stack-tight">
+						<form class="checkpoint-form" onsubmit={(event) => { event.preventDefault(); void makeCheckpoint(); }}>
+							<input class="ui-input" type="text" bind:value={checkpointLabel} placeholder="Checkpoint label" aria-label="Checkpoint label" />
+							<Button type="submit" icon={Save} loading={checkpointBusy} title="Save context checkpoint">Save</Button>
+						</form>
+						{#if contextCheckpoints.length > 0}
+							<ul class="checkpoints">
+								{#each contextCheckpoints.slice(0, 5) as checkpoint, index (index)}
+									<li class="checkpoint">
+										<div class="checkpoint-text">
+											<p class="checkpoint-name">{typeof checkpoint.label === 'string' && checkpoint.label ? checkpoint.label : 'Checkpoint'}</p>
+											<p class="ui-meta"><span>{formatCheckpointDate(checkpoint.createdAt)}</span><span>Turn {typeof checkpoint.currentTurn === 'number' ? checkpoint.currentTurn : 0}</span></p>
+										</div>
+										<ConfirmButton label="Revert" confirmLabel="Revert context" icon={RotateCcw} disabled={checkpointBusy} onconfirm={() => revertCheckpoint(checkpoint)} />
+									</li>
+								{/each}
+							</ul>
+						{/if}
+						{#if checkpointMessage}<p class="ui-hint" role="status">{checkpointMessage}</p>{/if}
 					</div>
-					<div class="space-y-1.5">
-						<label for="chapter-locations" class="text-xs text-[var(--text-muted)]">Locations</label>
-						<input id="chapter-locations" bind:value={chapterLocationsDraft} placeholder="Comma separated" class="w-full rounded-lg border border-[var(--border-primary)] bg-[var(--bg-tertiary)] px-3 py-2 text-xs text-[var(--text-primary)] focus:border-[var(--color-gold-600)] focus:outline-none" />
-					</div>
-				</div>
-
-				<div class="space-y-1.5">
-					<label for="chapter-keywords" class="text-xs text-[var(--text-muted)]">Keywords</label>
-					<input id="chapter-keywords" bind:value={chapterKeywordsDraft} placeholder="Comma separated" class="w-full rounded-lg border border-[var(--border-primary)] bg-[var(--bg-tertiary)] px-3 py-2 text-xs text-[var(--text-primary)] focus:border-[var(--color-gold-600)] focus:outline-none" />
-				</div>
-
-				<div class="space-y-1.5">
-					<label for="chapter-threads" class="text-xs text-[var(--text-muted)]">Plot Threads</label>
-					<textarea id="chapter-threads" bind:value={chapterThreadsDraft} rows="4" placeholder="One thread per line" class="w-full resize-none rounded-lg border border-[var(--border-primary)] bg-[var(--bg-tertiary)] px-3 py-2 text-xs text-[var(--text-primary)] focus:border-[var(--color-gold-600)] focus:outline-none"></textarea>
-				</div>
-
-				<div class="grid gap-3 sm:grid-cols-[1fr_auto]">
-					<div class="space-y-1.5">
-						<label for="chapter-tone" class="text-xs text-[var(--text-muted)]">Emotional Tone</label>
-						<input id="chapter-tone" bind:value={chapterToneDraft} class="w-full rounded-lg border border-[var(--border-primary)] bg-[var(--bg-tertiary)] px-3 py-2 text-xs text-[var(--text-primary)] focus:border-[var(--color-gold-600)] focus:outline-none" />
-					</div>
-					<label class="flex items-center gap-2 self-end rounded-lg border border-[var(--border-primary)] bg-[var(--bg-tertiary)] px-3 py-2 text-xs text-[var(--text-primary)]">
-						<input type="checkbox" bind:checked={chapterPinnedDraft} class="h-4 w-4 accent-[var(--color-gold-400)]" />
-						Pinned
-					</label>
-				</div>
-			</div>
-
-			{#if editError}<p class="border-t border-[var(--border-primary)] px-5 pt-3 text-xs text-rose-400" role="alert">Not saved: {editError}</p>{/if}
-			<div class="flex gap-3 border-t border-[var(--border-primary)] px-5 py-4">
-				<button onclick={closeChapterEditor} class="min-h-11 flex-1 rounded-lg border border-[var(--border-primary)] py-2 text-xs text-[var(--text-muted)] hover:text-[var(--text-primary)]">Cancel</button>
-				<button onclick={saveChapterEdit} disabled={savingEdit || !chapterSummaryDraft.trim()} class="flex min-h-11 flex-1 items-center justify-center gap-2 rounded-lg bg-gradient-to-r from-[var(--color-gold-400)] to-[var(--color-gold-600)] py-2 font-display text-xs font-semibold tracking-wide text-[var(--bg-primary)] disabled:opacity-50">
-					{#if savingEdit}<Loader2 class="h-3.5 w-3.5 animate-spin" />{:else}<Save class="h-3.5 w-3.5" />{/if}
-					Save Chapter
-				</button>
-			</div>
+				</Section>
+			{/if}
 		</div>
-	</div>
-{/if}
+	{/if}
+</Sheet>
 
-{#if editingArc}
-	<div class="fixed inset-0 z-50 flex items-end justify-center sm:items-center">
-		<button class="absolute inset-0 bg-black/60 backdrop-blur-sm" onclick={closeArcEditor} aria-label="Close arc editor"></button>
-		<div class="relative z-10 flex max-h-[88dvh] w-full max-w-2xl flex-col rounded-t-2xl border border-[var(--border-primary)] bg-[var(--bg-secondary)] pb-[env(safe-area-inset-bottom)] shadow-2xl sm:rounded-2xl sm:pb-0">
-			<div class="flex items-center justify-between border-b border-[var(--border-primary)] px-5 py-4">
-				<div>
-					<div class="font-mono text-[10px] uppercase tracking-wider text-[var(--text-accent)]">Arc {editingArc.arcNumber}</div>
-					<h3 class="font-display text-sm tracking-wide text-[var(--text-primary)]">Edit Arc Memory</h3>
-				</div>
-				<button onclick={closeArcEditor} class="flex h-11 w-11 items-center justify-center rounded-lg text-[var(--text-muted)] hover:bg-[var(--bg-tertiary)] hover:text-[var(--text-primary)] sm:h-8 sm:w-8" title="Close" aria-label="Close arc editor">
-					<X class="h-4 w-4" />
-				</button>
-			</div>
-
-			<div class="min-h-0 flex-1 space-y-4 overflow-y-auto overscroll-contain px-5 py-4">
-				<div class="space-y-1.5">
-					<label for="arc-title" class="text-xs text-[var(--text-muted)]">Title</label>
-					<input id="arc-title" bind:value={arcTitleDraft} class="w-full rounded-lg border border-[var(--border-primary)] bg-[var(--bg-tertiary)] px-3 py-2 text-sm text-[var(--text-primary)] focus:border-[var(--color-gold-600)] focus:outline-none" />
-				</div>
-
-				<div class="space-y-1.5">
-					<label for="arc-summary" class="text-xs text-[var(--text-muted)]">Summary</label>
-					<textarea id="arc-summary" bind:value={arcSummaryDraft} rows="8" class="w-full resize-none rounded-lg border border-[var(--border-primary)] bg-[var(--bg-tertiary)] px-3 py-2 text-sm leading-relaxed text-[var(--text-primary)] focus:border-[var(--color-gold-600)] focus:outline-none"></textarea>
-				</div>
-
-				<div class="space-y-1.5">
-					<label for="arc-key-points" class="text-xs text-[var(--text-muted)]">Key Beats</label>
-					<textarea id="arc-key-points" bind:value={arcKeyPointsDraft} rows="4" placeholder="One beat per line" class="w-full resize-none rounded-lg border border-[var(--border-primary)] bg-[var(--bg-tertiary)] px-3 py-2 text-xs text-[var(--text-primary)] focus:border-[var(--color-gold-600)] focus:outline-none"></textarea>
-				</div>
-
-				<div class="space-y-1.5">
-					<label for="arc-character-arcs" class="text-xs text-[var(--text-muted)]">Character Arcs</label>
-					<textarea id="arc-character-arcs" bind:value={arcCharacterArcsDraft} rows="4" placeholder="Name: development" class="w-full resize-none rounded-lg border border-[var(--border-primary)] bg-[var(--bg-tertiary)] px-3 py-2 text-xs text-[var(--text-primary)] focus:border-[var(--color-gold-600)] focus:outline-none"></textarea>
-				</div>
-
-				<div class="space-y-1.5">
-					<label for="arc-threads" class="text-xs text-[var(--text-muted)]">Open Threads</label>
-					<textarea id="arc-threads" bind:value={arcThreadsDraft} rows="4" placeholder="One thread per line" class="w-full resize-none rounded-lg border border-[var(--border-primary)] bg-[var(--bg-tertiary)] px-3 py-2 text-xs text-[var(--text-primary)] focus:border-[var(--color-gold-600)] focus:outline-none"></textarea>
-				</div>
-
-				<div class="space-y-1.5">
-					<label for="arc-emotion" class="text-xs text-[var(--text-muted)]">Emotional Progression</label>
-					<textarea id="arc-emotion" bind:value={arcEmotionDraft} rows="3" class="w-full resize-none rounded-lg border border-[var(--border-primary)] bg-[var(--bg-tertiary)] px-3 py-2 text-xs text-[var(--text-primary)] focus:border-[var(--color-gold-600)] focus:outline-none"></textarea>
-				</div>
-			</div>
-
-			{#if editError}<p class="border-t border-[var(--border-primary)] px-5 pt-3 text-xs text-rose-400" role="alert">Not saved: {editError}</p>{/if}
-			<div class="flex gap-3 border-t border-[var(--border-primary)] px-5 py-4">
-				<button onclick={closeArcEditor} class="min-h-11 flex-1 rounded-lg border border-[var(--border-primary)] py-2 text-xs text-[var(--text-muted)] hover:text-[var(--text-primary)]">Cancel</button>
-				<button onclick={saveArcEdit} disabled={savingEdit || !arcSummaryDraft.trim()} class="flex min-h-11 flex-1 items-center justify-center gap-2 rounded-lg bg-gradient-to-r from-[var(--color-gold-400)] to-[var(--color-gold-600)] py-2 font-display text-xs font-semibold tracking-wide text-[var(--bg-primary)] disabled:opacity-50">
-					{#if savingEdit}<Loader2 class="h-3.5 w-3.5 animate-spin" />{:else}<Save class="h-3.5 w-3.5" />{/if}
-					Save Arc
-				</button>
-			</div>
+<Sheet open={Boolean(editingChapter)} onClose={closeChapterEditor} beforeClose={() => !savingEdit} title={editingChapter ? `Edit chapter ${editingChapter.number}` : 'Edit chapter'} side={media.phone ? 'bottom' : 'center'} size="lg">
+	<div class="sheet-stack">
+		<Field label="Title">{#snippet children({ id })}<input {id} class="ui-input" bind:value={chapterTitleDraft} />{/snippet}</Field>
+		<Field label="Summary" required>{#snippet children({ id })}<textarea {id} class="ui-textarea" rows="8" bind:value={chapterSummaryDraft}></textarea>{/snippet}</Field>
+		<div class="form-grid">
+			<Field label="Characters" hint="Separated by commas.">{#snippet children({ id, describedBy })}<input {id} class="ui-input" aria-describedby={describedBy} bind:value={chapterCharactersDraft} />{/snippet}</Field>
+			<Field label="Locations" hint="Separated by commas.">{#snippet children({ id, describedBy })}<input {id} class="ui-input" aria-describedby={describedBy} bind:value={chapterLocationsDraft} />{/snippet}</Field>
 		</div>
+		<Field label="Keywords" hint="Separated by commas.">{#snippet children({ id, describedBy })}<input {id} class="ui-input" aria-describedby={describedBy} bind:value={chapterKeywordsDraft} />{/snippet}</Field>
+		<Field label="Plot threads" hint="One thread per line.">{#snippet children({ id, describedBy })}<textarea {id} class="ui-textarea" aria-describedby={describedBy} rows="4" bind:value={chapterThreadsDraft}></textarea>{/snippet}</Field>
+		<Field label="Emotional tone">{#snippet children({ id })}<input {id} class="ui-input" bind:value={chapterToneDraft} />{/snippet}</Field>
+		<Switch label="Pinned" bind:checked={chapterPinnedDraft} />
+		{#if editError}<Notice tone="danger">Not saved: {editError}</Notice>{/if}
 	</div>
-{/if}
+	{#snippet footer()}
+		<Button variant="ghost" disabled={savingEdit} onclick={closeChapterEditor}>Cancel</Button>
+		<Button variant="primary" icon={Save} loading={savingEdit} disabled={!chapterSummaryDraft.trim()} onclick={saveChapterEdit}>Save chapter</Button>
+	{/snippet}
+</Sheet>
+
+<Sheet open={Boolean(editingArc)} onClose={closeArcEditor} beforeClose={() => !savingEdit} title={editingArc ? `Edit arc ${editingArc.arcNumber}` : 'Edit arc'} side={media.phone ? 'bottom' : 'center'} size="lg">
+	<div class="sheet-stack">
+		<Field label="Title">{#snippet children({ id })}<input {id} class="ui-input" bind:value={arcTitleDraft} />{/snippet}</Field>
+		<Field label="Summary" required>{#snippet children({ id })}<textarea {id} class="ui-textarea" rows="8" bind:value={arcSummaryDraft}></textarea>{/snippet}</Field>
+		<Field label="Key beats" hint="One beat per line.">{#snippet children({ id, describedBy })}<textarea {id} class="ui-textarea" aria-describedby={describedBy} rows="4" bind:value={arcKeyPointsDraft}></textarea>{/snippet}</Field>
+		<Field label="Character arcs" hint="One per line, as Name: development.">{#snippet children({ id, describedBy })}<textarea {id} class="ui-textarea" aria-describedby={describedBy} rows="4" bind:value={arcCharacterArcsDraft}></textarea>{/snippet}</Field>
+		<Field label="Open threads" hint="One thread per line.">{#snippet children({ id, describedBy })}<textarea {id} class="ui-textarea" aria-describedby={describedBy} rows="4" bind:value={arcThreadsDraft}></textarea>{/snippet}</Field>
+		<Field label="Emotional progression">{#snippet children({ id })}<textarea {id} class="ui-textarea" rows="3" bind:value={arcEmotionDraft}></textarea>{/snippet}</Field>
+		{#if editError}<Notice tone="danger">Not saved: {editError}</Notice>{/if}
+	</div>
+	{#snippet footer()}
+		<Button variant="ghost" disabled={savingEdit} onclick={closeArcEditor}>Cancel</Button>
+		<Button variant="primary" icon={Save} loading={savingEdit} disabled={!arcSummaryDraft.trim()} onclick={saveArcEdit}>Save arc</Button>
+	{/snippet}
+</Sheet>
 
 <style>
-	.memory-workspace { max-width: 1400px; margin: 0 auto; }
-	.memory-header { padding: clamp(22px, 3.4vw, 42px) clamp(20px, 3.4vw, 42px) 20px; }
-	.memory-content { padding: 0 clamp(20px, 3.4vw, 42px) 40px; }
-	.memory-tools { margin-bottom: 22px; border: 1px solid var(--border-secondary); border-radius: 8px; background: var(--bg-secondary); }
-	.memory-tools > summary { display: flex; align-items: center; gap: 10px; padding: 14px 16px; font-size: 12px; color: var(--text-secondary); }
-	.memory-tools > summary > span { margin-left: auto; font-size: 10px; color: var(--text-muted); }
-	.memory-tools[open] > summary { color: var(--text-accent); border-bottom: 1px solid var(--border-secondary); }
-	.memory-tools-content { padding: 16px 16px 4px; }
-	.memory-stats { gap: 0; margin-bottom: 24px; padding-block: 10px; border-block: 1px solid var(--border-secondary); }
-	.memory-stats > div { background: transparent; border: 0; border-radius: 0; padding: 10px 22px; border-right: 1px solid var(--border-secondary); }
-	.memory-stats > div:first-child { padding-left: 0; }
-	.memory-stats > div:last-child { border: 0; }
-	.memory-stats .font-mono { font: 30px/1.2 var(--font-display); }
-	.memory-ledger { display: grid; gap: 18px; align-items: start; }
-	.memory-ledger > section, .memory-content article { background: var(--bg-secondary); padding: 22px; border-color: var(--border-secondary); border-radius: 9px; }
-	.memory-content article { margin-bottom: 16px; }
-	.memory-content article h3 { margin-top: 8px; font-size: 24px; font-weight: 400; }
-	.memory-content article > p { line-height: 1.8; }
-	.memory-ledger > section > div:first-child { margin-bottom: 18px; font-size: 10px; letter-spacing: .15em; }
-	@media (min-width: 1200px) { .memory-ledger { grid-template-columns: repeat(2, minmax(0, 1fr)); } .memory-ledger > section:first-child { grid-row: span 2; } }
-	@media (max-width: 639px) { .memory-tools > summary > span { display: none; } .memory-ledger > section, .memory-content article { padding: 18px; } .memory-stats > div { padding-inline: 12px; } }
+	.memory-workspace { background: var(--bg-primary); }
+	.memory-column { width: 100%; max-width: 48rem; margin: 0 auto; }
+	.memory-toolbar { position: sticky; top: 0; z-index: var(--z-sticky); padding: var(--space-4) var(--gutter) var(--space-3); background: var(--bg-primary); }
+	.toolbar-inner { display: grid; gap: var(--space-2); }
+	.toolbar-row { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); }
+	.toolbar-row :global(.toolbar-search) { flex: 1 1 12rem; }
+	.memory-content { display: grid; gap: var(--space-4); padding: var(--space-4) var(--gutter) var(--space-12); }
+	.memory-loading { display: inline-flex; align-items: center; gap: var(--space-2); color: var(--text-muted); font-size: var(--fs-13); }
+
+	.records { display: grid; gap: var(--space-8); }
+	.record { display: grid; gap: var(--space-2); min-width: 0; }
+	.record-head { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); min-height: 30px; }
+	.record-head > .ui-meta { flex: 1 1 auto; }
+	.record-pills { display: flex; flex-wrap: wrap; gap: 6px; }
+	.record-title { color: var(--text-primary); font: var(--weight-medium) 1.25rem / var(--lh-tight) var(--font-display); letter-spacing: -0.01em; overflow-wrap: anywhere; }
+	.record-text { color: var(--text-secondary); font-size: var(--fs-14); line-height: 1.7; overflow-wrap: anywhere; }
+	.record-block { display: grid; gap: var(--space-1); }
+	.consequence-label, .character-name { color: var(--text-primary); font-weight: var(--weight-medium); }
+
+	.summary { display: grid; gap: var(--space-2); color: var(--text-secondary); font-size: 0.9375rem; line-height: 1.7; overflow-wrap: anywhere; }
+	.summary.is-clamped { max-height: calc(6 * 1.7em); overflow: hidden; mask-image: linear-gradient(to bottom, var(--bg-primary) calc(100% - 1.7em), transparent); }
+	.summary-list { display: grid; gap: var(--space-1); padding-left: 1.1em; color: var(--text-secondary); font-size: 0.9375rem; line-height: 1.7; list-style: disc; }
+	.summary-toggle { justify-self: start; font-size: var(--fs-13); }
+	.tag-row { display: flex; flex-wrap: nowrap; gap: 6px; padding-top: var(--space-1); }
+	.tag-row :global(.ui-pill) { flex-shrink: 0; }
+	.tag-text { display: inline-block; max-width: 14rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; vertical-align: bottom; }
+	.tag-dot { width: 6px; height: 6px; }
+
+	.saga-blocks { display: grid; gap: var(--space-3); }
+	.saga-block { display: grid; gap: var(--space-1); }
+	.saga-heading { color: var(--text-primary); font: var(--weight-strong) var(--fs-13) / var(--lh-tight) var(--font-ui); }
+	.saga-point { padding-left: var(--space-3); box-shadow: inset 2px 0 0 var(--border-primary); color: var(--text-secondary); font-size: var(--fs-13); line-height: var(--lh-ui); }
+
+	.sheet-sections { display: grid; gap: var(--section-gap); min-width: 0; }
+	.sheet-stack { display: grid; gap: var(--space-4); min-width: 0; }
+	.sheet-stack-tight { display: grid; gap: var(--space-2); min-width: 0; }
+	.form-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--space-3); }
+	.checkpoint-form { display: flex; gap: var(--space-2); }
+	.checkpoints { display: grid; gap: var(--space-3); }
+	.checkpoint { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--space-2); }
+	.checkpoint-text { display: grid; gap: 2px; min-width: 0; }
+	.checkpoint-name { color: var(--text-primary); font-size: var(--fs-14); overflow-wrap: anywhere; }
+
+	@media (max-width: 639px) {
+		.form-grid { grid-template-columns: minmax(0, 1fr); }
+		.records { gap: var(--space-6); }
+	}
 </style>

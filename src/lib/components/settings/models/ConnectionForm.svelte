@@ -341,18 +341,18 @@
 	.form-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
 	.form-title { color: var(--text-primary); font: 500 14px/1.4 var(--font-ui); overflow-wrap: anywhere; }
 	.form-field { display: grid; gap: 6px; min-width: 0; }
-	.form-label { color: var(--text-secondary); font-size: 11px; font-weight: 600; letter-spacing: .02em; }
+	.form-label { color: var(--text-secondary); font-size: var(--fs-12); font-weight: var(--weight-strong); }
 	.form-value { color: var(--text-primary); font-size: 13px; }
-	.form-help { color: var(--text-muted); font-size: 11px; line-height: 1.6; overflow-wrap: anywhere; }
-	.form-small { font-size: 11px; }
-	.form-error { color: var(--color-rose-300, #fda4af); font-size: 11px; line-height: 1.6; overflow-wrap: anywhere; }
-	.form-warn { color: var(--color-amber-300, #fcd34d); font-size: 11px; line-height: 1.6; overflow-wrap: anywhere; }
+	.form-help { color: var(--text-muted); font-size: var(--fs-12); line-height: 1.6; overflow-wrap: anywhere; }
+	.form-small { font-size: var(--fs-12); }
+	.form-error { color: var(--danger); font-size: var(--fs-12); line-height: 1.6; overflow-wrap: anywhere; }
+	.form-warn { color: var(--warning); font-size: var(--fs-12); line-height: 1.6; overflow-wrap: anywhere; }
 	.form-actions { display: flex; flex-wrap: wrap; gap: 8px; }
-	.form-confirm { display: grid; gap: 10px; padding: 12px; border: 1px solid color-mix(in srgb, var(--text-accent) 30%, transparent); border-radius: 9px; background: var(--bg-primary); color: var(--text-secondary); font-size: 12px; line-height: 1.6; }
-	.form-status { padding: 8px 10px; border: 1px solid var(--border-secondary); border-radius: 8px; background: var(--bg-primary); color: var(--text-secondary); font-size: 12px; line-height: 1.6; overflow-wrap: anywhere; }
+	.form-confirm { display: grid; gap: 10px; padding: 12px; border: 1px solid color-mix(in srgb, var(--text-accent) 30%, transparent); border-radius: var(--r-md); background: var(--bg-primary); color: var(--text-secondary); font-size: var(--fs-12); line-height: 1.6; }
+	.form-status { padding: 8px 10px; border: 1px solid var(--border-secondary); border-radius: var(--r-md); background: var(--bg-primary); color: var(--text-secondary); font-size: var(--fs-12); line-height: 1.6; overflow-wrap: anywhere; }
 	.form-status.is-ok { border-color: color-mix(in srgb, var(--success) 35%, transparent); color: var(--success); }
-	.form-status.is-warn { border-color: color-mix(in srgb, var(--color-amber-400, #fbbf24) 30%, transparent); color: var(--color-amber-300, #fcd34d); }
-	.form-status.is-error { border-color: color-mix(in srgb, var(--color-rose-400, #fb7185) 35%, transparent); color: var(--color-rose-300, #fda4af); }
-	.key-toggle { position: absolute; top: 50%; right: 4px; display: flex; align-items: center; justify-content: center; width: 36px; height: 36px; transform: translateY(-50%); border-radius: 7px; color: var(--text-muted); }
+	.form-status.is-warn { border-color: color-mix(in srgb, var(--warning) 30%, transparent); color: var(--warning); }
+	.form-status.is-error { border-color: color-mix(in srgb, var(--danger) 35%, transparent); color: var(--danger); }
+	.key-toggle { position: absolute; top: 50%; right: 4px; display: flex; align-items: center; justify-content: center; width: 36px; height: 36px; transform: translateY(-50%); border-radius: var(--r-sm); color: var(--text-muted); }
 	.key-toggle:hover { color: var(--text-primary); }
 </style>

@@ -1,34 +1,56 @@
 <script lang="ts">
 	import { characterStateView, editCharacterState } from '$lib/utils/characterState';
 	import { NPC_AGENCY_FIELDS } from '$lib/contracts/npcAgency';
-	import { onMount, onDestroy } from 'svelte';
+	import { onMount, onDestroy, untrack } from 'svelte';
 	import LoreEntryPreview from './LoreEntryPreview.svelte';
 	import CharacterContinuityReview from '$lib/components/canon/CharacterContinuityReview.svelte';
 	import FactionProfileEditor from '$lib/components/content/FactionProfileEditor.svelte';
 	import LocationWorkspace from './LocationWorkspace.svelte';
+	import { app, type LoreTarget } from '$lib/stores/app.svelte';
+	import { Button, CodeBlock, Disclosure, EmptyState, Field, IconButton, Menu, MenuItem, MenuSeparator, NavItem, Notice, PageHeader, Pill, SearchInput, Sheet, Switch } from '$lib/components/ui';
 	import {
-		RefreshCw,
-		Save,
-		Search,
-		ServerCog,
-		Rows3,
-		Braces,
-		History,
-		Play,
-		Sparkles,
-		Check,
-		X,
-		Plus,
-		BookOpen,
-		Users,
-		MapPin,
-		Package,
-		Lightbulb,
-		Flag,
-		ChevronRight,
+		Activity,
 		ArrowLeft,
+		ArrowUpRight,
+		BookOpen,
+		Brain,
+		CalendarClock,
+		Check,
+		ChevronDown,
+		ChevronRight,
+		ClipboardCheck,
+		Coins,
+		Cpu,
+		FileClock,
+		Flag,
+		GitBranch,
+		Handshake,
+		History,
+		Lightbulb,
+		ListChecks,
+		Loader2,
+		MapPin,
+		MessageSquareText,
+		Package,
 		Pencil,
+		Play,
+		Plus,
+		RefreshCw,
+		Rows3,
+		Save,
+		ScrollText,
+		Search,
+		SearchCheck,
+		ServerCog,
 		Settings2,
+		Shapes,
+		Sparkles,
+		Target,
+		UserPlus,
+		UserRound,
+		UserSearch,
+		Users,
+		X,
 	} from 'lucide-svelte';
 	import { formatProposalDescription, formatProposalSummary, proposalRecordView } from '$lib/services/canonProposalDisplay';
 
@@ -70,7 +92,7 @@
 		updatedAt?: string | null;
 	};
 
-	let { storyId: fixedStoryId = null, title = 'World Database', onDirtyChange } = $props<{
+	let { storyId: fixedStoryId = null, title = 'Lore', onDirtyChange } = $props<{
 		storyId?: string | null;
 		title?: string;
 		onDirtyChange?: (dirty: boolean) => void;
@@ -99,7 +121,7 @@
 		{ id: 'searchIndex', label: 'Index', isAdvanced: true },
 		{ id: 'jobs', label: 'Jobs', isAdvanced: true },
 		{ id: 'apiCallLogs', label: 'API Calls', isAdvanced: true },
-		{ id: 'llmSettings', label: 'LLM', isAdvanced: true },
+		{ id: 'llmSettings', label: 'LLM service (legacy)', isAdvanced: true },
 	];
 
 	let stories = $state<StorySummary[]>([]);
@@ -168,6 +190,13 @@
 	let findingCandidates = $state(false);
 	let jobStatusFilter = $state('failed');
 	let retryingJobId = $state('');
+	// null follows the active category; true or false is the reader's own choice.
+	let storyRecordsOpen = $state<boolean | null>(null);
+	let showCreateStory = $state(false);
+	let storyPickerButton = $state<HTMLElement | null>(null);
+	let gmToolkitFocus = $state<'explore' | 'create'>('explore');
+	// Lore targets wait until the first story list and section load have settled.
+	let loreReady = $state(false);
 
 	const visibleSections = $derived.by(() => {
 		return sections.filter((section) => !section.isAdvanced || showDiagnostics);
@@ -175,11 +204,17 @@
 	const sectionGroups = [
 		{ label: 'World', ids: ['characters', 'locations', 'items', 'concepts', 'entities'] },
 		{ label: 'Powers & alliances', ids: ['factions', 'factionGoals', 'factionResources', 'factionMemberships', 'agreements'] },
-		{ label: 'Chronicle', ids: ['threads', 'events', 'chapters', 'arcs', 'transcript', 'memoryNodes'] },
+		{ label: 'Story records', ids: ['transcript', 'chapters', 'arcs', 'memoryNodes', 'threads', 'events'], collapsible: true },
 		{ label: 'Review', ids: ['npcCandidates', 'patchProposals'] },
-		{ label: 'Diagnostics', ids: sections.filter((item) => item.isAdvanced).map((item) => item.id) },
+		{ label: 'Advanced', ids: sections.filter((item) => item.isAdvanced).map((item) => item.id) },
 	];
-	const sectionIcons = { characters: Users, locations: MapPin, items: Package, concepts: Lightbulb, factions: Flag };
+	const sectionIcons: Record<string, typeof BookOpen> = {
+		transcript: MessageSquareText, characters: Users, locations: MapPin, items: Package, concepts: Lightbulb, entities: Shapes,
+		factions: Flag, factionGoals: Target, factionResources: Coins, factionMemberships: UserRound, agreements: Handshake,
+		threads: GitBranch, events: CalendarClock, chapters: ScrollText, arcs: BookOpen, memoryNodes: Brain,
+		npcCandidates: UserSearch, patchProposals: ClipboardCheck,
+		patches: FileClock, searchIndex: SearchCheck, jobs: ListChecks, apiCallLogs: Activity, llmSettings: Cpu,
+	};
 	const activeSectionLabel = $derived(sections.find((item) => item.id === activeSection)?.label ?? activeSection);
 	let showTable = $state(false);
 
@@ -326,7 +361,37 @@
 	}
 
 	function cacheStatusClass(value: unknown): string {
-		return value === true ? 'text-emerald-400' : 'text-amber-400';
+		return value === true ? 'text-success' : 'text-warning';
+	}
+
+	function humanize(value: unknown): string {
+		const text = stringValue(value).replaceAll('_', ' ').trim();
+		return text ? text.charAt(0).toUpperCase() + text.slice(1) : '';
+	}
+
+	function statusTone(value: unknown): 'neutral' | 'success' | 'warning' | 'danger' {
+		const text = String(value ?? '');
+		if (['pending', 'needs_review', 'retry', 'running', 'queued'].includes(text)) return 'warning';
+		if (['failed', 'rejected', 'error'].includes(text)) return 'danger';
+		if (['approved', 'applied', 'completed', 'succeeded'].includes(text)) return 'success';
+		return 'neutral';
+	}
+
+	function visibilityLabel(value: unknown): string {
+		return value === 'gm' ? 'GM only' : humanize(value);
+	}
+
+	function sectionsIn(ids: string[]): SectionEntry[] {
+		return ids.map((id) => visibleSections.find((item) => item.id === id)).filter((item): item is SectionEntry => Boolean(item));
+	}
+
+	// The search field's setter: clearing it restores the unfiltered list, as the old clear button did.
+	function setQuery(next: string) {
+		query = next;
+		if (!next && loadedQuery) {
+			searchResults = [];
+			loadSection();
+		}
 	}
 
 	function recordCommandType(sectionId = activeSection): string {
@@ -537,15 +602,96 @@
 			});
 			const storyId = typeof body.storyId === 'string' ? body.storyId : '';
 			newDatabaseTitle = '';
+			showCreateStory = false;
 			await loadStories();
 			if (storyId) selectedStoryId = storyId;
 			await loadSection();
-			status = `Created database ${title}.`;
+			status = `Created story ${title}.`;
 		} catch (error) {
 			status = error instanceof Error ? error.message : String(error);
 		} finally {
 			creatingDatabase = false;
 		}
+	}
+
+	function chooseStory(storyId: string) {
+		if (hasUnsavedChanges || saving || storyId === selectedStoryId) return;
+		selectedStoryId = storyId;
+		ensureActiveSectionVisible();
+		loadSection();
+	}
+
+	function openCreateStory() {
+		if (isStoryLocked) return;
+		status = '';
+		showCreateStory = true;
+	}
+
+	function cancelCreateStory() {
+		if (creatingDatabase) return;
+		showCreateStory = false;
+		newDatabaseTitle = '';
+		storyPickerButton?.focus();
+	}
+
+	function focusOnMount(node: HTMLElement) {
+		node.focus();
+	}
+
+	function openGmToolkit(focus: 'explore' | 'create' = 'explore') {
+		if (focus === 'create') status = '';
+		gmToolkitFocus = focus;
+		showGmToolkit = true;
+		gmToolResult = null;
+	}
+
+	function toggleAdvanced() {
+		if (hasUnsavedChanges || saving) return;
+		showDiagnostics = !showDiagnostics;
+		if (!visibleSections.some((item) => item.id === activeSection)) {
+			ensureActiveSectionVisible();
+			loadSection();
+		}
+	}
+
+	function selectCategory(event: Event) {
+		const select = event.currentTarget as HTMLSelectElement;
+		setActiveSection(select.value);
+		// A refused change (unsaved edits) leaves the picker on the current category.
+		select.value = activeSection;
+	}
+
+	// Applies a deep link from app.openLore. The caller reads and clears the store target,
+	// so this function only sees the plain object.
+	async function applyLoreTarget(target: LoreTarget) {
+		if (hasUnsavedChanges || saving) {
+			status = 'Save or discard your changes before opening another entry.';
+			return;
+		}
+		if (!isStoryLocked && target.storyId && target.storyId !== selectedStoryId) {
+			if (!stories.some((item) => item.id === target.storyId)) {
+				status = 'That story is not in Lore.';
+				return;
+			}
+			selectedStoryId = target.storyId;
+		}
+		const sectionId = sections.some((item) => item.id === target.section) ? String(target.section) : activeSection;
+		if (sections.find((item) => item.id === sectionId)?.isAdvanced) showDiagnostics = true;
+		recordHistory = [];
+		searchResults = [];
+		if (target.recordId) {
+			if (await openRecord(sectionId, target.recordId, {}, false)) return;
+			// World rows pass client ids, which are not always this section's record id
+			// (factions are listed by entity id), so fall back to the section and a name search.
+			if (!target.query?.trim()) return;
+		}
+		activeSection = sectionId;
+		query = '';
+		await loadSection();
+		const searchText = target.query?.trim() ?? '';
+		if (!searchText || sectionId === 'jobs' || sectionId !== activeSection) return;
+		query = searchText;
+		if (await loadSection()) await searchStory();
 	}
 
 	async function loadSection(cursor: string | null = null): Promise<boolean> {
@@ -1067,6 +1213,8 @@
 				await loadSection();
 			} catch (error) {
 				status = error instanceof Error ? error.message : String(error);
+			} finally {
+				loreReady = true;
 			}
 		})();
 
@@ -1083,310 +1231,292 @@
 		selectedStoryId = fixedStoryId;
 		void loadSection();
 	});
+
+	// app.openLore deep links (System's 'Open jobs', World's 'Open in Lore'). The store is read
+	// only here: the lifecycle test runs this script with every import stubbed as a function.
+	$effect(() => {
+		const target = app.loreTarget;
+		if (!target || !loreReady) return;
+		app.loreTarget = null;
+		untrack(() => void applyLoreTarget(target));
+	});
 </script>
 
 <svelte:window onbeforeunload={protectDraft} />
 
-<style>
-	.lore-workspace { display: flex; flex-direction: column; container: lore / inline-size; height: 100%; min-height: 0; min-width: 0; background: var(--bg-primary); color: var(--text-primary); }
-	.lore-header { display: flex; flex-shrink: 0; align-items: center; flex-wrap: wrap; gap: 16px; padding: 25px 30px; border-bottom: 1px solid var(--border-primary); background: var(--bg-primary); }
-	.lore-brand { display: flex; gap: 12px; align-items: center; min-width: 0; }
-	.lore-brand-icon { display: grid; place-items: center; flex-shrink: 0; width: 46px; height: 52px; border: 1px solid color-mix(in srgb, var(--text-accent) 25%, transparent); border-radius: 24px 24px 7px 7px; color: var(--text-accent); background: color-mix(in srgb, var(--text-accent) 5%, transparent); }
-	.lore-kicker { display: block; margin-bottom: 5px; color: var(--text-accent); font-size: 9px; font-weight: 600; letter-spacing: .16em; text-transform: uppercase; }
-	.lore-brand h2 { margin: 0; font-family: var(--font-display); font-size: 27px; line-height: 1.2; font-weight: 400; letter-spacing: -.025em; }
-	.lore-brand p { margin: 4px 0 0; font-size: 12px; color: var(--text-muted); }
-	.lore-header-actions { display: flex; gap: 8px; margin-left: auto; }
-	.lore-button { display: inline-flex; align-items: center; justify-content: center; gap: 7px; flex-shrink: 0; min-height: 39px; padding: 9px 12px; border: 1px solid var(--border-primary); border-radius: 7px; color: var(--text-secondary); font-size: 12px; line-height: 1.3; background: var(--bg-secondary); cursor: pointer; transition: background .15s, border-color .15s; }
-	.lore-button:hover { color: var(--text-accent); background: color-mix(in srgb, var(--text-accent) 5%, transparent); border-color: color-mix(in srgb, var(--text-accent) 30%, transparent); }
-	.lore-button.primary { background: var(--text-accent); border-color: var(--text-accent); color: var(--bg-primary); font-weight: 600; }
-	.lore-button.subtle { border-color: transparent; color: var(--text-muted); }
-	.lore-workspace :global(button:disabled) { cursor: default; opacity: .4; }
-	.lore-workspace :global(button:focus-visible), .lore-workspace :global(summary:focus-visible), .lore-workspace :global(input:focus-visible), .lore-workspace :global(select:focus-visible), .lore-workspace :global(textarea:focus-visible) { outline: 2px solid var(--text-accent); outline-offset: 3px; }
-	.story-select { max-width: 220px; min-width: 0; min-height: 39px; border: 1px solid var(--border-primary); border-radius: 7px; background: var(--bg-secondary); padding: 9px 11px; color: var(--text-secondary); font-size: 12px; }
-	.new-database { position: relative; font-size: 12px; color: var(--text-secondary); }
-	.new-database summary { display: flex; align-items: center; gap: 6px; min-height: 39px; cursor: pointer; list-style: none; }
-	.new-database summary::-webkit-details-marker { display: none; }
-	.new-database > div { position: absolute; z-index: 20; display: flex; gap: 8px; padding: 14px; margin-top: 12px; background: var(--bg-elevated); border: 1px solid var(--border-primary); border-radius: 10px; box-shadow: 0 18px 45px #0004; }
-	.new-database input { min-width: 0; width: 160px; border: 1px solid var(--border-primary); background: var(--bg-primary); border-radius: 5px; padding: 8px; }
-	.lore-body { display: flex; flex: 1; min-height: 0; overflow: hidden; }
-	.lore-navigation { width: 172px; flex-shrink: 0; overflow-y: auto; padding: 25px 10px; border-right: 1px solid var(--border-primary); background: var(--bg-secondary); }
-	.nav-group + .nav-group { margin-top: 24px; }
-	.nav-group h3 { margin: 0 10px 9px; color: var(--text-muted); font-size: 10px; font-weight: 500; text-transform: uppercase; letter-spacing: .12em; }
-	.nav-group button { display: flex; align-items: center; gap: 9px; width: 100%; min-height: 38px; padding: 9px 10px; text-align: left; color: var(--text-secondary); font-size: 12px; border-radius: 6px; margin: 2px 0; cursor: pointer; }
-	.nav-group button :global(svg) { opacity: .6; flex-shrink: 0; }
-	.nav-group button:hover { background: var(--bg-tertiary); }
-	.nav-group button.active { background: color-mix(in srgb, var(--text-accent) 11%, transparent); color: var(--text-accent); }
-	.nav-group button.active :global(svg) { opacity: 1; }
-	.lore-content { display: flex; flex: 1; flex-direction: column; overflow: hidden; min-width: 0; }
-	.lore-search select { min-width: 0; width: 100%; border: 0; background: var(--bg-primary); color: var(--text-primary); font-size: 12px; padding: 8px; }
-	.lore-status { padding: 10px 20px; font-size: 12px; line-height: 1.5; color: var(--text-accent); border-bottom: 1px solid var(--border-primary); background: var(--bg-secondary); }
-	.lore-status.unsaved { background: color-mix(in srgb, var(--text-accent) 8%, transparent); }
-	.lore-panes { display: grid; grid-template-columns: minmax(260px, 32%) minmax(0, 1fr); flex: 1; min-height: 0; }
-	.lore-list-pane { display: flex; flex-direction: column; min-width: 0; min-height: 0; border-right: 1px solid var(--border-primary); }
-	.lore-list-header { padding: 24px 20px 20px; background: var(--bg-primary); border-bottom: 1px solid var(--border-secondary); }
-	.list-heading { display: flex; align-items: center; gap: 8px; margin-bottom: 14px; }
-	.list-heading h3 { font-family: var(--font-display); font-size: 21px; font-weight: 400; letter-spacing: -.02em; margin: 0; }
-	.entry-count { font-size: 10px; color: var(--text-muted); border: 1px solid var(--border-primary); border-radius: 5px; padding: 1px 6px; font-variant-numeric: tabular-nums; }
-	.lore-icon-button { display: grid; place-items: center; margin-left: auto; width: 30px; height: 30px; border-radius: 6px; color: var(--text-muted); cursor: pointer; }
-	.lore-icon-button:hover { color: var(--text-accent); background: var(--bg-tertiary); }
-	.lore-search { display: flex; align-items: center; gap: 8px; min-height: 42px; border: 1px solid var(--border-primary); background: var(--bg-secondary); border-radius: 7px; padding: 7px 10px; color: var(--text-muted); }
-	.lore-search:focus-within { border-color: var(--text-accent); }
-	.lore-search > :global(svg) { flex-shrink: 0; }
-	.lore-search input { width: 100%; min-width: 0; height: 24px; background: transparent; color: var(--text-primary); font-size: 12px; outline: none; }
-	.lore-search button { flex-shrink: 0; padding: 4px; cursor: pointer; }
-	.lore-advanced-actions { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 12px; }
-	.lore-advanced-actions button { display: inline-flex; align-items: center; gap: 5px; font-size: 10px; color: var(--text-muted); cursor: pointer; }
-	.lore-entry-list { flex: 1; min-height: 0; overflow: auto; padding: 12px; }
-	.lore-entry { display: flex; flex-direction: column; gap: 7px; width: 100%; min-width: 0; padding: 17px 14px; margin-bottom: 5px; border: 1px solid transparent; border-left: 2px solid transparent; border-radius: 8px; text-align: left; cursor: pointer; transition: background .15s; }
-	.lore-entry:hover { background: var(--bg-secondary); }
-	.lore-entry.selected { background: color-mix(in srgb, var(--text-accent) 7%, transparent); border-color: color-mix(in srgb, var(--text-accent) 15%, transparent); border-left-color: var(--text-accent); }
-	.entry-kind { display: flex; align-items: center; gap: 8px; color: var(--text-muted); font-size: 10px; text-transform: uppercase; letter-spacing: .1em; }
-	.lore-entry strong { display: -webkit-box; -webkit-line-clamp: 2; line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; font-family: var(--font-display); font-size: 19px; line-height: 1.3; font-weight: 400; color: var(--text-primary); overflow-wrap: anywhere; }
-	.lore-entry.selected strong { color: var(--text-accent); }
-	.entry-excerpt { display: -webkit-box; -webkit-line-clamp: 2; line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; color: var(--text-muted); font-size: 12px; line-height: 1.65; overflow-wrap: anywhere; }
-	.current-location { color: var(--text-accent); font-size: 9px; }
-	.load-more { display: flex; justify-content: center; padding: 16px 0; }
-	.lore-detail { min-width: 0; min-height: 0; overflow-y: auto; background: var(--bg-secondary); }
-	.detail-toolbar { position: sticky; top: 0; z-index: 5; display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 12px 24px; border-bottom: 1px solid var(--border-secondary); background: var(--bg-secondary); }
-	.detail-breadcrumb { display: flex; align-items: center; gap: 8px; min-width: 0; margin-right: auto; color: var(--text-muted); font-size: 11px; }
-	.detail-breadcrumb span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-	.detail-breadcrumb :global(svg) { flex-shrink: 0; }
-	.detail-content { max-width: 920px; padding: 34px clamp(22px, 3vw, 46px) 64px; margin: 0 auto; }
-	.detail-title { margin-bottom: 28px; padding-bottom: 24px; border-bottom: 1px solid var(--border-primary); }
-	.detail-title h2 { font-family: var(--font-display); font-size: clamp(25px, 2.5vw, 36px); line-height: 1.25; font-weight: 400; margin: 10px 0 14px; overflow-wrap: anywhere; }
-	.entry-meta { display: flex; flex-wrap: wrap; gap: 8px; }
-	.entry-meta span { font-size: 10px; color: var(--text-secondary); border: 1px solid var(--border-primary); border-radius: 4px; padding: 3px 8px; text-transform: capitalize; }
-	.lore-empty { display: flex; flex-direction: column; align-items: center; gap: 12px; text-align: center; padding: 64px 16px; color: var(--text-muted); }
-	.lore-empty :global(svg) { color: var(--text-accent); opacity: .6; }
-	.lore-empty h4 { margin: 4px 0 0; color: var(--text-secondary); font-family: var(--font-display); font-size: 20px; font-weight: 400; }
-	.lore-empty p { max-width: 260px; font-size: 12px; line-height: 1.7; margin: 0 0 8px; }
-	.lore-editor { display: grid; gap: 20px; }
-	.lore-editor.entry-basics { margin-bottom: 24px; }
-	.new-character-action { width: 100%; margin-top: 12px; color: var(--text-accent); }
-	.creation-review { margin-bottom: 28px; padding: 20px; border: 1px solid color-mix(in srgb, var(--text-accent) 25%, transparent); border-radius: 10px; background: color-mix(in srgb, var(--text-accent) 5%, transparent); }
-	.creation-review h3 { margin: 0 0 7px; font-family: var(--font-display); font-size: 21px; font-weight: 400; color: var(--text-primary); }
-	.creation-review p { margin: 0; font-size: 12px; line-height: 1.7; color: var(--text-secondary); }
-	.creation-review-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 16px; }
-	.lore-editor :global(label) { display: flex; flex-direction: column; gap: 7px; min-width: 0; font-size: 11px; line-height: 1.4; letter-spacing: .02em; text-transform: none; color: var(--text-secondary); }
-	.lore-editor :global(input:not([type='checkbox'])), .lore-editor :global(textarea), .lore-editor :global(select) { width: 100%; min-width: 0; font-size: 13px; line-height: 1.7; color: var(--text-primary); background: var(--bg-primary); border: 1px solid var(--border-primary); border-radius: 6px; padding: 10px 12px; }
-	.lore-editor :global(textarea) { resize: vertical; min-height: 96px; }
-	.lore-editor :global(.grid) { gap: 16px; }
-	.raw-record { margin-top: 28px; border: 1px solid var(--border-primary); border-radius: 8px; padding: 12px 14px; }
-	.raw-record summary { display: flex; align-items: center; gap: 8px; color: var(--text-muted); font-size: 12px; cursor: pointer; }
-	.raw-record summary span { margin-left: auto; font-family: var(--font-mono); font-size: 10px; }
-	.raw-record textarea { margin-top: 14px; font-size: 11px; }
-	.raw-hint { font-size: 11px; color: var(--text-muted); margin: 12px 0 0; }
-	.entry-sources { border-top: 1px solid var(--border-secondary); margin-top: 20px; padding-top: 18px; }
-	.entry-sources summary { cursor: pointer; font-size: 12px; color: var(--text-muted); }
-	.entry-sources summary span { margin-left: 8px; color: var(--text-accent); font-size: 10px; }
-	.source-list { display: grid; gap: 8px; margin-top: 12px; }
-	.source-list button { display: flex; align-items: center; gap: 10px; border: 1px solid var(--border-primary); border-radius: 7px; padding: 12px; color: var(--text-secondary); font-size: 12px; line-height: 1.6; text-align: left; cursor: pointer; }
-	.source-list button span { color: var(--text-accent); font-size: 10px; }
-	.source-list button :global(svg) { flex-shrink: 0; margin-left: auto; }
-	.lore-table { min-width: 760px; }
-	.table-head, .table-row { display: grid; width: 100%; text-align: left; border-bottom: 1px solid var(--border-secondary); }
-	.table-head { color: var(--text-muted); font-size: 10px; text-transform: uppercase; }
-	.table-row { color: var(--text-secondary); font-size: 12px; cursor: pointer; }
-	.table-head span, .table-row span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; padding: 10px; }
-	.search-results { border-bottom: 1px solid var(--border-primary); margin-bottom: 12px; }
-	.search-results h4 { color: var(--text-muted); font-size: 10px; text-transform: uppercase; padding: 10px; }
-	.back-to-entries { display: none; }
-	@container lore (max-width: 840px) {
-		.lore-panes { grid-template-columns: minmax(0, 1fr); }
-		.lore-detail { display: none; }
-		.detail-open .lore-detail { display: block; }
-		.detail-open .lore-list-pane { display: none; }
-		.lore-list-pane { border-right: 0; }
-		.back-to-entries { display: inline-flex; }
-		.detail-breadcrumb { visibility: hidden; font-size: 0; }
-		.detail-breadcrumb :global(svg) { display: none; }
-		.detail-toolbar { padding: 12px 16px; }
-	}
-	@container lore (max-width: 640px) {
-		.lore-header { padding: 19px 20px; gap: 13px; }
-		.lore-brand-icon { display: none; }
-		.lore-brand h2 { font-size: 25px; }
-		.lore-header-actions { gap: 2px; }
-		.lore-header-actions .lore-button { padding: 8px; font-size: 11px; }
-		.lore-header-actions .subtle span { display: none; }
-		.lore-body { flex-direction: column; }
-		.lore-navigation { display: flex; width: 100%; padding: 8px 10px; gap: 8px; overflow-x: auto; overflow-y: hidden; border-right: 0; border-bottom: 1px solid var(--border-primary); }
-		.nav-group { display: flex; gap: 3px; flex-shrink: 0; }
-		.nav-group + .nav-group { margin: 0; border-left: 1px solid var(--border-primary); padding-left: 8px; }
-		.nav-group h3 { display: none; }
-		.nav-group button { white-space: nowrap; gap: 6px; margin: 0; width: auto; min-height: 36px; }
-		.detail-content { padding: 24px 20px 40px; }
-		.lore-list-header { padding: 14px 16px; }
-		.lore-entry-list { padding: 8px 12px; }
-		.lore-entry { padding: 16px; }
-		.lore-entry strong { font-size: 20px; }
-		.lore-entry .entry-excerpt { font-size: 13px; }
-		.story-select { max-width: 160px; }
-		.new-database > div { left: auto; right: 0; }
-	}
-	@container lore (max-width: 420px) {
-		.lore-brand { width: 100%; }
-		.lore-header-actions { margin-left: 0; }
-		.detail-toolbar { flex-wrap: wrap; gap: 7px; }
-		.detail-breadcrumb { display: none; }
-		.detail-toolbar .back-to-entries { margin-right: auto; }
-		.new-database > div { position: fixed; left: 20px; right: 20px; }
-		.new-database input { width: 100%; }
-	}
-	@media (prefers-reduced-motion: reduce) { .lore-button, .lore-entry { transition: none; } }
-</style>
+{#snippet toolkitButtons()}
+	<Button icon={Sparkles} class="lore-tool-btn" aria-label="GM Toolkit" onclick={() => openGmToolkit()} disabled={!selectedStoryId || hasUnsavedChanges || saving}>GM Toolkit</Button>
+	<Button variant="ghost" icon={Settings2} class="lore-tool-btn" aria-label="Advanced" aria-pressed={showDiagnostics} onclick={toggleAdvanced} disabled={hasUnsavedChanges || saving}>Advanced</Button>
+{/snippet}
+
+{#snippet createStoryForm()}
+	<form class="create-story" onsubmit={(event) => { event.preventDefault(); void createDatabase(); }}>
+		<Field label="Story title" hint="Creates an empty story without the setup wizard.">
+			{#snippet children(field)}
+				<input class="ui-input" id={field.id} aria-describedby={field.describedBy} bind:value={newDatabaseTitle} disabled={creatingDatabase} placeholder="Untitled story" autocomplete="off" use:focusOnMount onkeydown={(event) => { if (event.key === 'Escape') { event.preventDefault(); cancelCreateStory(); } }} />
+			{/snippet}
+		</Field>
+		<div class="create-story-actions">
+			<Button variant="ghost" onclick={cancelCreateStory} disabled={creatingDatabase}>Cancel</Button>
+			<Button type="submit" variant="primary" loading={creatingDatabase} disabled={!newDatabaseTitle.trim() || creatingDatabase || hasUnsavedChanges}>Create story</Button>
+		</div>
+	</form>
+{/snippet}
+
+{#snippet clearSearchAction()}
+	<Button size="sm" onclick={() => { query = ''; loadSection(); }}>Clear search</Button>
+{/snippet}
+
+{#snippet noStoriesAction()}
+	<Button size="sm" icon={Plus} onclick={openCreateStory}>Create empty story…</Button>
+{/snippet}
 
 <div class="lore-workspace">
-	<header class="lore-header">
-		<div class="lore-brand">
-			<div class="lore-brand-icon"><BookOpen size={22} strokeWidth={1.5} /></div>
-			<div><span class="lore-kicker">The world behind the story</span><h2>{title}</h2><p>{selectedStory?.title ?? 'Your world, collected'}</p></div>
+	{#if isStoryLocked}
+		<h2 class="sr-only">{title}</h2>
+	{:else}
+		<div class="lore-header">
+			<PageHeader {title} below={showCreateStory ? createStoryForm : undefined}>
+				{#snippet actions()}
+					<div class="lore-header-actions">
+						<Menu label="Choose story">
+							{#snippet trigger({ props })}
+								<Button {...props} bind:element={storyPickerButton} iconEnd={ChevronDown} class="story-picker" title={selectedStory?.title ?? undefined} disabled={hasUnsavedChanges || saving}>
+									<span class="sr-only">{'Story: '}</span>{selectedStory ? selectedStory.title ?? selectedStory.id : stories.length ? 'Choose story' : 'No stories yet'}
+								</Button>
+							{/snippet}
+							{#each stories as item (item.id)}
+								<MenuItem label={item.title ?? item.id} checked={item.id === selectedStoryId} onselect={() => chooseStory(item.id)} />
+							{/each}
+							{#if stories.length}<MenuSeparator />{/if}
+							<MenuItem label="Create empty story…" icon={Plus} onselect={openCreateStory} />
+						</Menu>
+						{@render toolkitButtons()}
+					</div>
+				{/snippet}
+			</PageHeader>
 		</div>
-		{#if !isStoryLocked}
-			<select class="story-select" aria-label="Choose story" bind:value={selectedStoryId} disabled={hasUnsavedChanges || saving} onchange={() => { ensureActiveSectionVisible(); loadSection(); }}>
-				{#each stories as item}<option value={item.id}>{item.title ?? item.id}</option>{/each}
+	{/if}
+
+	<div class="lore-toolbar">
+		<label class="lore-category">
+			<span class="sr-only">Category</span>
+			<select class="ui-select" value={activeSection} onchange={selectCategory} disabled={hasUnsavedChanges || saving}>
+				{#each sectionGroups as group (group.label)}
+					{@const items = sectionsIn(group.ids)}
+					{#if items.length}
+						<optgroup label={group.label}>{#each items as item (item.id)}<option value={item.id}>{item.label}</option>{/each}</optgroup>
+					{/if}
+				{/each}
 			</select>
-			<details class="new-database"><summary><Plus size={14} /> New database</summary><div>
-				<input bind:value={newDatabaseTitle} aria-label="New database name" onkeydown={(event) => event.key === 'Enter' && createDatabase()} disabled={creatingDatabase} placeholder="Database name" />
-				<button class="lore-button" onclick={createDatabase} disabled={!newDatabaseTitle.trim() || creatingDatabase || hasUnsavedChanges}>Create</button>
-			</div></details>
+		</label>
+		{#if activeSection === 'jobs'}
+			<label class="lore-job-filter">
+				<span class="ui-label">Show</span>
+				<select class="ui-select" aria-label="Job status" bind:value={jobStatusFilter} onchange={() => loadSection()}><option value="failed">Failed jobs</option><option value="">All jobs</option><option value="retry">Waiting to retry</option><option value="running">Running jobs</option></select>
+			</label>
+		{:else}
+			<fieldset class="lore-search" disabled={hasUnsavedChanges || saving}>
+				<SearchInput bind:value={() => query, setQuery} label={`Search ${activeSectionLabel.toLowerCase()}`} placeholder={`Search ${activeSectionLabel.toLowerCase()}…`} onsubmit={() => loadSection()} />
+			</fieldset>
 		{/if}
-		<div class="lore-header-actions">
-			<button class="lore-button" onclick={() => { showGmToolkit = true; gmToolResult = null; }} disabled={!selectedStoryId || hasUnsavedChanges || saving}><Sparkles size={15} /> GM Toolkit</button>
-			<button class="lore-button subtle" aria-label="Toggle advanced lore categories" aria-pressed={showDiagnostics} onclick={() => { showDiagnostics = !showDiagnostics; if (!visibleSections.some((item) => item.id === activeSection)) { ensureActiveSectionVisible(); loadSection(); } }} disabled={hasUnsavedChanges || saving}><Settings2 size={15} /><span>Advanced</span></button>
+		<div class="toolbar-actions">
+			<Menu label="New">
+				{#snippet trigger({ props })}
+					<Button {...props} icon={Plus} iconEnd={ChevronDown} disabled={!selectedStoryId || hasUnsavedChanges || saving}>New</Button>
+				{/snippet}
+				<MenuItem label="Character…" icon={UserPlus} onselect={() => openGmToolkit('create')} />
+			</Menu>
+			{#if isStoryLocked}{@render toolkitButtons()}{/if}
 		</div>
-	</header>
+	</div>
+
+	{#if status || hasUnsavedChanges}
+		<div class="lore-notices">
+			{#if status}<Notice onDismiss={() => { status = ''; }}>{status}</Notice>{/if}
+			{#if hasUnsavedChanges}<Notice tone="warning">Unsaved changes. Save or discard before opening another entry.</Notice>{/if}
+		</div>
+	{/if}
+
 	<div class="lore-body">
 		<nav class="lore-navigation" aria-label="Lore categories">
-			{#each sectionGroups as group}
-				{@const items = group.ids.map((id) => visibleSections.find((item) => item.id === id)).filter((item): item is SectionEntry => Boolean(item))}
+			{#each sectionGroups as group (group.label)}
+				{@const items = sectionsIn(group.ids)}
 				{#if items.length}
-					<div class="nav-group"><h3>{group.label}</h3>
-						{#each items as item}
-							{@const Icon = sectionIcons[item.id as keyof typeof sectionIcons] ?? BookOpen}
-							<button class:active={activeSection === item.id} aria-current={activeSection === item.id ? 'page' : undefined} onclick={() => setActiveSection(item.id)} disabled={hasUnsavedChanges || saving}><Icon size={15} strokeWidth={1.6} /><span>{item.label}</span></button>
-						{/each}
+					{@const holdsActive = items.some((item) => item.id === activeSection)}
+					{@const expanded = !group.collapsible || (storyRecordsOpen ?? holdsActive)}
+					<div class="nav-group">
+						{#if group.collapsible}
+							<button type="button" class="nav-group-label nav-group-toggle" aria-expanded={expanded} onclick={() => { storyRecordsOpen = !expanded; }}><ChevronRight size={14} aria-hidden="true" />{group.label}</button>
+						{:else}
+							<h3 class="nav-group-label">{group.label}</h3>
+						{/if}
+						{#if expanded}
+							{#each items as item (item.id)}
+								<NavItem icon={sectionIcons[item.id] ?? BookOpen} label={item.label} active={activeSection === item.id} disabled={hasUnsavedChanges || saving} onclick={() => setActiveSection(item.id)} />
+							{/each}
+							{#if group.collapsible && isStoryLocked}
+								<p class="nav-group-note">Chapters and arcs are managed in the <button type="button" class="ui-link" onclick={() => app.selectStoryTab('chapters')}>Chapters tab</button>.</p>
+							{/if}
+						{/if}
 					</div>
 				{/if}
 			{/each}
 		</nav>
 		<section class="lore-content" aria-label={activeSectionLabel}>
-			{#if status}<div class="lore-status" role="status">{status}</div>{/if}
-			{#if hasUnsavedChanges}<div class="lore-status unsaved" role="status">Unsaved changes. Save or discard before opening another entry.</div>{/if}
 			<div class="lore-panes" class:detail-open={showMobileDetail}>
 				<div class="lore-list-pane">
 					<div class="lore-list-header">
-						<div class="list-heading"><h3>{activeSectionLabel}</h3><span class="entry-count">{records.length}{nextCursor ? '+' : ''}</span>
-							<button class="lore-icon-button" onclick={() => loadSection()} disabled={loading || hasUnsavedChanges || saving} title="Refresh entries" aria-label="Refresh entries"><RefreshCw size={15} class={loading ? 'animate-spin' : ''} /></button>
+						<div class="list-heading">
+							<h3 class="list-title">{activeSectionLabel}</h3>
+							<Pill>{records.length}{nextCursor ? '+' : ''}</Pill>
+							{#if loading}<Loader2 size={14} class="animate-spin list-spinner" aria-hidden="true" />{/if}
+							<span class="list-heading-end">
+								<IconButton size="sm" label="Refresh entries" icon={RefreshCw} onclick={() => loadSection()} disabled={loading || hasUnsavedChanges || saving} />
+							</span>
 						</div>
-						{#if activeSection === 'jobs'}
-							<label class="lore-search"><span>Show</span><select aria-label="Job status" bind:value={jobStatusFilter} onchange={() => loadSection()}><option value="failed">Failed jobs</option><option value="">All jobs</option><option value="retry">Waiting to retry</option><option value="running">Running jobs</option></select></label>
-						{:else}
-						<form class="lore-search" onsubmit={(event) => { event.preventDefault(); loadSection(); }}>
-							<Search size={16} />
-							<input bind:value={query} aria-label={`Search ${activeSectionLabel.toLowerCase()}`} placeholder={`Search ${activeSectionLabel.toLowerCase()}…`} disabled={hasUnsavedChanges || saving} />
-							{#if query}<button type="button" aria-label="Clear search" disabled={hasUnsavedChanges || saving} onclick={() => { query = ''; searchResults = []; loadSection(); }}><X size={14} /></button>{/if}
-							<button type="submit" aria-label="Search entries" disabled={loading || hasUnsavedChanges || saving}><ChevronRight size={16} /></button>
-						</form>
+						{#if activeSection === 'npcCandidates'}
+							<div class="list-actions">
+								<Button size="sm" icon={Search} onclick={findCharacterCandidates} disabled={!selectedStoryId || findingCandidates || Boolean(draftingCandidateId) || reviewingProposal || hasUnsavedChanges || saving}>{findingCandidates ? 'Reading chapters…' : 'Find from chapters'}</Button>
+							</div>
 						{/if}
-						{#if activeSection === 'characters'}
-							<button class="lore-button new-character-action" onclick={() => { status = ''; showGmToolkit = true; gmToolResult = null; }} disabled={!selectedStoryId || hasUnsavedChanges || saving}><Plus size={15} /> New character</button>
+						{#if isStoryLocked && (activeSection === 'chapters' || activeSection === 'arcs')}
+							<p class="list-note">Chapters and arcs are managed in the <button type="button" class="ui-link" onclick={() => app.selectStoryTab('chapters')}>Chapters tab</button>.</p>
 						{/if}
-						{#if activeSection === 'npcCandidates'}<button class="lore-button new-character-action" onclick={findCharacterCandidates} disabled={!selectedStoryId || findingCandidates || Boolean(draftingCandidateId) || reviewingProposal || hasUnsavedChanges || saving}><Search size={15} />{findingCandidates ? 'Reading chapters…' : 'Find from chapters'}</button>{/if}
 						{#if showDiagnostics && activeSection !== 'jobs'}
-							<div class="lore-advanced-actions">
-								<button onclick={() => { showTable = !showTable; }} aria-pressed={showTable}><Rows3 size={13} /> {showTable ? 'Cards' : 'Table'}</button>
-								<button onclick={searchStory} disabled={!query.trim() || hasUnsavedChanges || saving}><Search size={13} /> Hybrid search</button>
-								<button onclick={() => reindexStory(false)} title="Queue reindex"><History size={13} /> Reindex</button>
-								<button onclick={() => reindexStory(true)} title="Run reindex now"><Play size={13} /> Run now</button>
+							<div class="list-actions">
+								<Button variant="ghost" size="sm" icon={Rows3} aria-pressed={showTable} onclick={() => { showTable = !showTable; }}>{showTable ? 'Cards' : 'Table'}</Button>
+								<Button variant="ghost" size="sm" icon={Search} onclick={searchStory} disabled={!query.trim() || hasUnsavedChanges || saving}>Hybrid search</Button>
+								<Button variant="ghost" size="sm" icon={History} title="Queue reindex" onclick={() => reindexStory(false)}>Reindex</Button>
+								<Button variant="ghost" size="sm" icon={Play} title="Run reindex now" onclick={() => reindexStory(true)}>Run now</Button>
 							</div>
 						{/if}
 					</div>
 					<div class="lore-entry-list" aria-busy={loading}>
 						{#if searchResults.length > 0}
-							<div class="search-results"><h4>Search results</h4>{#each searchResults as result}<button class="lore-entry" disabled={hasUnsavedChanges || saving} onclick={() => openSearchResult(result)}><strong>{result.title ?? result.recordId}</strong><span>{result.source}</span></button>{/each}</div>
+							<div class="search-results">
+								<p class="ui-label search-results-label">Search results</p>
+								{#each searchResults as result}
+									<button type="button" class="lore-entry" disabled={hasUnsavedChanges || saving} onclick={() => openSearchResult(result)}>
+										<span class="entry-kind">{humanize(result.recordType ?? 'record')}</span>
+										<span class="entry-title">{result.title ?? result.recordId}</span>
+										{#if result.source}<span class="entry-excerpt">{result.source}</span>{/if}
+									</button>
+								{/each}
+							</div>
 						{/if}
-						{#if loading && records.length === 0}
-							<div class="lore-empty"><RefreshCw size={22} class="animate-spin" /><h4>Opening the archive</h4><p>Loading {activeSectionLabel.toLowerCase()}…</p></div>
+						{#if records.length === 0 && (loading || !loreReady)}
+							<p class="lore-loading" role="status"><Loader2 size={16} class="animate-spin" aria-hidden="true" />Loading {activeSectionLabel.toLowerCase()}…</p>
+						{:else if !selectedStoryId && !isStoryLocked && activeSection !== 'llmSettings'}
+							<EmptyState icon={BookOpen} title="No stories yet" description="Lore holds the records of a story. Start one from the Library, or create an empty story here." actions={noStoriesAction} />
 						{:else if records.length === 0}
-							<div class="lore-empty"><BookOpen size={28} strokeWidth={1.3} /><h4>{query ? 'No matching entries' : 'Nothing here yet'}</h4><p>{query ? 'Try another name or clear your search.' : `Your story’s ${activeSectionLabel.toLowerCase()} will appear here.`}</p>{#if query}<button class="lore-button" onclick={() => { query = ''; loadSection(); }}>Clear search</button>{/if}</div>
+							<EmptyState icon={BookOpen} title={query ? 'No matching entries' : 'Nothing here yet'} description={query ? 'Try another name or clear your search.' : `This story’s ${activeSectionLabel.toLowerCase()} will appear here.`} actions={query ? clearSearchAction : undefined} />
 						{:else if showTable && showDiagnostics}
 							<div class="lore-table">
 								<div class="table-head" style={`grid-template-columns: repeat(${Math.max(visibleColumns.length, 1)}, minmax(120px, 1fr));`}>{#each visibleColumns as column}<span>{column}</span>{/each}</div>
-								{#each records as row}<button class="table-row" disabled={hasUnsavedChanges || saving} style={`grid-template-columns: repeat(${Math.max(visibleColumns.length, 1)}, minmax(120px, 1fr));`} onclick={() => selectRecord(row)}>{#each visibleColumns as column}<span title={preview(cellValue(row, column))}>{preview(cellValue(row, column))}</span>{/each}</button>{/each}
+								{#each records as row}<button type="button" class="table-row" disabled={hasUnsavedChanges || saving} style={`grid-template-columns: repeat(${Math.max(visibleColumns.length, 1)}, minmax(120px, 1fr));`} onclick={() => selectRecord(row)}>{#each visibleColumns as column}<span title={preview(cellValue(row, column))}>{preview(cellValue(row, column))}</span>{/each}</button>{/each}
 							</div>
 						{:else}
 							{#each records as row}
-								<button class="lore-entry" class:selected={selectedRecord === row || Boolean(row.id && selectedRecord?.id === row.id)} aria-pressed={selectedRecord === row || Boolean(row.id && selectedRecord?.id === row.id)} disabled={hasUnsavedChanges || saving} onclick={() => selectRecord(row)}>
-									<span class="entry-kind">{stringValue(row.type || row.status || activeSectionLabel).replaceAll('_', ' ')}{#if asRecord(row.state)?.current === true}<span class="current-location">Current</span>{/if}</span>
-									<strong>{recordTitle(row)}</strong>
+								{@const isSelected = selectedRecord === row || Boolean(row.id && selectedRecord?.id === row.id)}
+								<button type="button" class="lore-entry" class:selected={isSelected} aria-pressed={isSelected} disabled={hasUnsavedChanges || saving} onclick={() => selectRecord(row)}>
+									<span class="entry-title"><span class="entry-name">{recordTitle(row)}</span>{#if asRecord(row.state)?.current === true}<Pill tone="accent">Current</Pill>{/if}</span>
 									{#if recordSubtitle(row)}<span class="entry-excerpt">{recordSubtitle(row)}</span>{/if}
+									{#if isReviewSection() && row.status}<span class="entry-kind">{humanize(row.status)}</span>{/if}
 								</button>
 							{/each}
 						{/if}
-						{#if nextCursor}<div class="load-more"><button class="lore-button" onclick={() => loadSection(nextCursor)} disabled={loading || saving}>{loading ? 'Loading…' : 'Load more entries'}</button></div>{/if}
+						{#if nextCursor}<div class="load-more"><Button size="sm" onclick={() => loadSection(nextCursor)} disabled={loading || saving}>{loading ? 'Loading…' : 'Load more entries'}</Button></div>{/if}
 					</div>
 				</div>
 				<aside class="lore-detail" aria-label="Entry details" aria-busy={isDetailLoading}>
 					<div class="detail-toolbar">
-						{#if recordHistory.length > 0}<button class="lore-button" onclick={goBackToRecord} disabled={hasUnsavedChanges || saving || isDetailLoading} title={`Back to ${recordHistory.at(-1)?.title}`} aria-label={`Back to ${recordHistory.at(-1)?.title}`}><ArrowLeft size={15} /> Back</button>{/if}
-						{#if focusedRecord}<button class="lore-button" onclick={browseAllRecords} disabled={hasUnsavedChanges || saving || isDetailLoading}>All entries</button>{/if}
-						<button class="lore-button back-to-entries" disabled={hasUnsavedChanges || saving} onclick={() => { showMobileDetail = false; }}><ArrowLeft size={15} /> Entries</button>
-						<div class="detail-breadcrumb">{activeSectionLabel}<ChevronRight size={12} /><span>{selectedRecord ? recordTitle(selectedRecord) : 'Select an entry'}</span></div>
-						{#if activeSection === 'llmSettings'}
-							{#if hasUnsavedChanges}<button class="lore-button subtle" onclick={resetEditor} disabled={saving}>Discard</button>{/if}
-							<button class="lore-button primary" onclick={saveLlmSettings} disabled={saving || isDetailLoading}><ServerCog size={14} />{saving ? 'Saving…' : 'Save settings'}</button>
-						{:else if isRecordSection && selectedRecord && !isReadOnlySection}
-							{#if editMode}
-								<button class="lore-button subtle" onclick={() => { resetEditor(); editMode = false; }} disabled={saving}>Discard</button>
-								<button class="lore-button primary" onclick={saveRecord} disabled={saving || isDetailLoading || !hasUnsavedChanges || !editorRecord}><Save size={14} />{saving ? 'Saving…' : 'Save changes'}</button>
-							{:else}
-								<button class="lore-button" onclick={() => { editMode = true; }} disabled={isDetailLoading || !editorRecord || hasUnsavedChanges}><Pencil size={14} /> Edit entry</button>
+						<Button variant="ghost" size="sm" icon={ArrowLeft} class="back-to-entries" disabled={hasUnsavedChanges || saving} onclick={() => { showMobileDetail = false; }}>Entries</Button>
+						{#if recordHistory.length > 0}<Button variant="ghost" size="sm" icon={ArrowLeft} onclick={goBackToRecord} disabled={hasUnsavedChanges || saving || isDetailLoading} title={`Back to ${recordHistory.at(-1)?.title}`} aria-label={`Back to ${recordHistory.at(-1)?.title}`}>Back</Button>{/if}
+						{#if focusedRecord}<Button variant="ghost" size="sm" onclick={browseAllRecords} disabled={hasUnsavedChanges || saving || isDetailLoading}>All entries</Button>{/if}
+						<p class="detail-breadcrumb"><span>{activeSectionLabel}</span><ChevronRight size={12} aria-hidden="true" /><span class="crumb-current">{selectedRecord ? recordTitle(selectedRecord) : 'No entry selected'}</span></p>
+						<div class="detail-actions">
+							{#if activeSection === 'llmSettings'}
+								{#if hasUnsavedChanges}<Button variant="ghost" size="sm" onclick={resetEditor} disabled={saving}>Discard</Button>{/if}
+								<Button variant="primary" size="sm" icon={ServerCog} onclick={saveLlmSettings} disabled={saving || isDetailLoading}>{saving ? 'Saving…' : 'Save settings'}</Button>
+							{:else if isRecordSection && selectedRecord && !isReadOnlySection}
+								{#if editMode}
+									<Button variant="ghost" size="sm" onclick={() => { resetEditor(); editMode = false; }} disabled={saving}>Discard</Button>
+									<Button variant="primary" size="sm" icon={Save} onclick={saveRecord} disabled={saving || isDetailLoading || !hasUnsavedChanges || !editorRecord}>{saving ? 'Saving…' : 'Save changes'}</Button>
+								{:else}
+									<Button size="sm" icon={Pencil} onclick={() => { editMode = true; }} disabled={isDetailLoading || !editorRecord || hasUnsavedChanges}>Edit entry</Button>
+								{/if}
 							{/if}
-						{/if}
+						</div>
 					</div>
 					<div class="detail-content">
 						{#if isDetailLoading}
-							<div class="lore-empty"><RefreshCw size={22} class="animate-spin" /><h4>Loading entry…</h4></div>
+							<p class="lore-loading" role="status"><Loader2 size={16} class="animate-spin" aria-hidden="true" />Loading entry…</p>
 						{:else if !selectedRecord}
-							<div class="lore-empty"><BookOpen size={36} strokeWidth={1} /><h4>Your world, one entry at a time</h4><p>Choose an entry to explore its story and details.</p></div>
+							<EmptyState icon={BookOpen} title="No entry selected" description="Choose an entry to see its details." />
 						{:else}
-							<div class="detail-title"><div class="entry-kind">{stringValue(selectedRecord.type || activeSectionLabel).replaceAll('_', ' ')}</div><h2>{recordTitle(selectedRecord)}</h2><div class="entry-meta">{#if selectedRecord.status}<span>{stringValue(selectedRecord.status).replaceAll('_', ' ')}</span>{/if}{#if selectedRecord.visibility}<span>{stringValue(selectedRecord.visibility).replaceAll('_', ' ')}</span>{/if}</div></div>
+							<header class="detail-title">
+								<h2>{recordTitle(selectedRecord)}</h2>
+								{#if selectedRecord.status || selectedRecord.visibility}
+									<div class="detail-pills">
+										{#if selectedRecord.status}<Pill tone={statusTone(selectedRecord.status)}>{humanize(selectedRecord.status)}</Pill>{/if}
+										{#if selectedRecord.visibility}<Pill>{visibilityLabel(selectedRecord.visibility)}</Pill>{/if}
+									</div>
+								{/if}
+							</header>
 							{#if isReviewablePatch}
-								<section class="creation-review" aria-label="Review Proposal">
-									<div><h3>{isCharacterCreationProposal ? sourceCharacterBefore ? 'Review this character update' : 'Ready to create this character?' : 'Review Proposal'}</h3><p>{isSourceCharacterCandidate ? 'Add and save character details yourself, or build details from story evidence. Review the result before saving canon.' : isCharacterCreationProposal ? 'Review the biography and traits below. Create character saves this draft to your story’s characters.' : 'Review the proposed changes before applying them to this story.'}</p></div>
-									<div class="creation-review-actions">
-										<CharacterContinuityReview metadata={asRecord(selectedRecord.metadata)} bind:notes={identityReviewNotes} />
-										{#if isSourceCharacterCandidate && !editMode}<button class="lore-button" onclick={() => { editMode = true; }} disabled={Boolean(draftingCandidateId) || reviewingProposal || saving}><Pencil size={15} /> Edit details</button>{/if}
-										{#if isSourceCharacterCandidate}<button class="lore-button" onclick={draftCandidateFromSources} disabled={Boolean(draftingCandidateId) || reviewingProposal || hasUnsavedChanges || saving || isDetailLoading}><Sparkles size={15} />{draftingCandidateId ? 'Reading sources…' : 'Build from story'}</button>{/if}
-										<button class="lore-button primary" onclick={() => reviewPatchProposal('approved')} disabled={(isSourceCharacterCandidate && !candidateReady) || Boolean(draftingCandidateId) || reviewingProposal || hasUnsavedChanges || saving || isDetailLoading}><Check size={15} />{reviewingProposal ? 'Applying…' : sourceCharacterBefore ? 'Update character' : isCharacterCreationProposal ? 'Create character' : 'Approve'}</button>
-										<button class="lore-button subtle" onclick={() => reviewPatchProposal('rejected')} disabled={Boolean(draftingCandidateId) || reviewingProposal || hasUnsavedChanges || saving || isDetailLoading}><X size={15} />{isCharacterCreationProposal ? 'Discard draft' : 'Reject'}</button>
+								<section class="lore-card" aria-label="Review Proposal">
+									<div class="lore-card-text">
+										<h3>{isCharacterCreationProposal ? sourceCharacterBefore ? 'Review this character update' : 'Ready to create this character?' : 'Review proposal'}</h3>
+										<p>{isSourceCharacterCandidate ? 'Add and save character details yourself, or build details from story evidence. Review the result before saving canon.' : isCharacterCreationProposal ? 'Review the biography and traits below. Create character saves this draft to your story’s characters.' : 'Review the proposed changes before applying them to this story.'}</p>
+									</div>
+									<CharacterContinuityReview metadata={asRecord(selectedRecord.metadata)} bind:notes={identityReviewNotes} />
+									<div class="lore-card-actions">
+										{#if isSourceCharacterCandidate && !editMode}<Button icon={Pencil} onclick={() => { editMode = true; }} disabled={Boolean(draftingCandidateId) || reviewingProposal || saving}>Edit details</Button>{/if}
+										{#if isSourceCharacterCandidate}<Button icon={Sparkles} onclick={draftCandidateFromSources} disabled={Boolean(draftingCandidateId) || reviewingProposal || hasUnsavedChanges || saving || isDetailLoading}>{draftingCandidateId ? 'Reading sources…' : 'Build from story'}</Button>{/if}
+										<Button variant="primary" icon={Check} onclick={() => reviewPatchProposal('approved')} disabled={(isSourceCharacterCandidate && !candidateReady) || Boolean(draftingCandidateId) || reviewingProposal || hasUnsavedChanges || saving || isDetailLoading}>{reviewingProposal ? 'Applying…' : sourceCharacterBefore ? 'Update character' : isCharacterCreationProposal ? 'Create character' : 'Approve'}</Button>
+										<Button variant="ghost" icon={X} onclick={() => reviewPatchProposal('rejected')} disabled={Boolean(draftingCandidateId) || reviewingProposal || hasUnsavedChanges || saving || isDetailLoading}>{isCharacterCreationProposal ? 'Discard draft' : 'Reject'}</Button>
 									</div>
 								</section>
 							{/if}
 							{#if isSourceCharacterCandidate && editMode && characterCreationPreview}
-								<section class="lore-editor entry-basics" aria-label="Character candidate details">
-									<label><span>Biography *</span><textarea rows="5" value={stringValue(asRecord(characterCreationPreview.state)?.bio)} oninput={(event) => updateCandidateDetail('bio', textValue(event))}></textarea></label>
-									<label><span>Role</span><input value={stringValue(asRecord(characterCreationPreview.state)?.rank)} oninput={(event) => updateCandidateDetail('rank', textValue(event))} /></label>
-									<label><span>Appearance</span><textarea rows="3" value={stringValue(asRecord(characterCreationPreview.state)?.appearance)} oninput={(event) => updateCandidateDetail('appearance', textValue(event))}></textarea></label>
-									<label><span>Description</span><textarea rows="3" value={stringValue(characterCreationPreview.description)} oninput={(event) => updateCandidateDetail('description', textValue(event))}></textarea></label>
-									<p>Save changes, then choose Create character. These details are authored by you; Build from story is optional.</p>
+								<section class="lore-editor" aria-label="Character candidate details">
+									<label class="ui-label lore-field"><span>Biography *</span><textarea class="ui-textarea" rows="5" value={stringValue(asRecord(characterCreationPreview.state)?.bio)} oninput={(event) => updateCandidateDetail('bio', textValue(event))}></textarea></label>
+									<label class="ui-label lore-field"><span>Role</span><input class="ui-input" value={stringValue(asRecord(characterCreationPreview.state)?.rank)} oninput={(event) => updateCandidateDetail('rank', textValue(event))} /></label>
+									<label class="ui-label lore-field"><span>Appearance</span><textarea class="ui-textarea" rows="3" value={stringValue(asRecord(characterCreationPreview.state)?.appearance)} oninput={(event) => updateCandidateDetail('appearance', textValue(event))}></textarea></label>
+									<label class="ui-label lore-field"><span>Description</span><textarea class="ui-textarea" rows="3" value={stringValue(characterCreationPreview.description)} oninput={(event) => updateCandidateDetail('description', textValue(event))}></textarea></label>
+									<p class="ui-hint">Save changes, then choose Create character. These details are authored by you; Build from story is optional.</p>
 								</section>
 							{/if}
 							{#if characterSourceFacts.length > 0}
-								<details class="source-disclosure"><summary>Source quotations · {characterSourceFacts.length} extracted details</summary><div class="source-list">
-									{#each characterSourceFacts as fact}<div><strong>{stringValue(fact.field)}</strong><p>{stringValue(fact.value)}</p><blockquote>{stringValue(fact.quote)}</blockquote><button class="lore-button subtle" onclick={() => openRecord(stringArrayValue(editorRecord?.sourceEventIds ?? editorRecord?.source_event_ids).includes(stringValue(fact.sourceId)) ? 'events' : 'transcript', stringValue(fact.sourceId))}>Open source</button></div>{/each}
-								</div></details>
+								<Disclosure summary="Source quotations" meta={`${characterSourceFacts.length} extracted details`}>
+									<div class="source-facts">
+										{#each characterSourceFacts as fact}
+											<div class="source-fact">
+												<p class="ui-label">{humanize(fact.field)}</p>
+												<p>{stringValue(fact.value)}</p>
+												<blockquote>{stringValue(fact.quote)}</blockquote>
+												<div><Button variant="ghost" size="sm" icon={ArrowUpRight} onclick={() => openRecord(stringArrayValue(editorRecord?.sourceEventIds ?? editorRecord?.source_event_ids).includes(stringValue(fact.sourceId)) ? 'events' : 'transcript', stringValue(fact.sourceId))}>Open source</Button></div>
+											</div>
+										{/each}
+									</div>
+								</Disclosure>
 							{/if}
-							{#if sourceCharacterBefore}<details class="source-disclosure"><summary>Current character · compare before applying</summary><LoreEntryPreview record={sourceCharacterBefore} /></details>{/if}
+							{#if sourceCharacterBefore}
+								<Disclosure summary="Current character" meta="Compare before applying"><LoreEntryPreview record={sourceCharacterBefore} /></Disclosure>
+							{/if}
 							{#if activeSection === 'jobs'}
-								<section class="creation-review" aria-label="Job recovery">
-									<div><h3>{stringValue(selectedRecord.type).replaceAll('_', ' ')}</h3><p>{stringValue(selectedRecord.attemptCount)} of {stringValue(selectedRecord.maxAttempts)} attempts used · {stringValue(selectedRecord.status)}</p>
-										{#if selectedRecord.lastError}<p role="alert">{stringValue(selectedRecord.lastError)}</p>{/if}
+								<section class="lore-card" aria-label="Job recovery">
+									<div class="lore-card-text">
+										<h3>Job recovery</h3>
+										<p>{stringValue(selectedRecord.attemptCount)} of {stringValue(selectedRecord.maxAttempts)} attempts used · {humanize(selectedRecord.status)}</p>
+										{#if selectedRecord.lastError}<Notice tone="danger" variant="inline">{stringValue(selectedRecord.lastError)}</Notice>{/if}
 										{#if asRecord(selectedRecord.metadata)?.lastFailure}<p>Failure: {stringValue(asRecord(asRecord(selectedRecord.metadata)?.lastFailure)?.kind).replaceAll('_', ' ')}</p>{/if}
 										{#if selectedRecord.retryAllowed === true}<p>Retry keeps completed progress and queues up to {stringValue(selectedRecord.maxAttempts)} new attempts.</p>{:else if selectedRecord.status === 'failed'}<p>{stringValue(selectedRecord.retryReason)}</p>{/if}
 									</div>
-									{#if selectedRecord.retryAllowed === true}<button class="lore-button primary" onclick={retrySelectedJob} disabled={Boolean(retryingJobId) || loading}><RefreshCw size={15} />{retryingJobId ? 'Queuing…' : 'Retry job'}</button>{/if}
+									{#if selectedRecord.retryAllowed === true}
+										<div class="lore-card-actions"><Button variant="primary" icon={RefreshCw} onclick={retrySelectedJob} disabled={Boolean(retryingJobId) || loading}>{retryingJobId ? 'Queuing…' : 'Retry job'}</Button></div>
+									{/if}
 								</section>
 							{/if}
 							{#if editorRecord && !editMode && !['llmSettings', 'apiCallLogs', 'jobs'].includes(activeSection)}<LoreEntryPreview record={characterCreationPreview ?? editorRecord} />{/if}
@@ -1401,453 +1531,364 @@
 								{/key}
 							{/if}
 							{#if editMode && editorRecord && ['character', 'location', 'item', 'concept', 'faction'].includes(stringValue(editorRecord.type))}
-								<div class="lore-editor entry-basics">
-									<label><span>Name</span><input value={stringValue(editorRecord.name)} oninput={(event) => updateEditor((record) => { record.name = textValue(event); })} /></label>
-									{#if editorRecord.type !== 'character'}<label><span>Description</span><textarea rows="6" value={stringValue(editorRecord.description)} oninput={(event) => updateEditor((record) => { record.description = nullableTextValue(textValue(event)); })}></textarea></label>{/if}
+								<div class="lore-editor">
+									<label class="ui-label lore-field"><span>Name</span><input class="ui-input" value={stringValue(editorRecord.name)} oninput={(event) => updateEditor((record) => { record.name = textValue(event); })} /></label>
+									{#if editorRecord.type !== 'character'}<label class="ui-label lore-field"><span>Description</span><textarea class="ui-textarea" rows="6" value={stringValue(editorRecord.description)} oninput={(event) => updateEditor((record) => { record.description = nullableTextValue(textValue(event)); })}></textarea></label>{/if}
 								</div>
 							{/if}
 							<div class="lore-editor">
-						{#if activeSection === 'apiCallLogs' && apiDebugSnapshot}
-							<div class="space-y-3 rounded-md border border-[var(--border-primary)] bg-[var(--bg-primary)] p-3">
-								<div class="flex items-center justify-between gap-3">
-									<div class="text-xs uppercase tracking-wide text-[var(--text-muted)]">Prompt Audit</div>
-									<div class="truncate text-xs text-[var(--text-accent)]">{stringValue(apiDebugSnapshot.kind)}</div>
-								</div>
-
-								{#if apiDebugSnapshot.contextCounts}
-									<div class="grid grid-cols-2 gap-2 text-[11px] text-[var(--text-muted)]">
-										{#each Object.entries(asRecord(apiDebugSnapshot.contextCounts) ?? {}) as [key, value]}
-											<div class="flex items-center justify-between gap-2 rounded border border-[var(--border-secondary)] px-2 py-1">
-												<span class="truncate">{key}</span>
-												<span class="tabular-nums text-[var(--text-secondary)]">{stringValue(value)}</span>
-											</div>
-										{/each}
-									</div>
-								{/if}
-
-								{#if asRecord(apiDebugSnapshot.engineCache)}
-									{@const engineCache = asRecord(apiDebugSnapshot.engineCache)}
-									{@const cacheSegments = asRecordArray(engineCache?.segments)}
-									<div class="space-y-2 rounded border border-[var(--border-secondary)] bg-[var(--bg-secondary)] p-2">
-										<div class="flex flex-wrap items-center justify-between gap-2 text-[11px] uppercase tracking-wide text-[var(--text-muted)]">
-											<span>Engine Cache</span>
-											<span>
-												{stringValue(engineCache?.hitCount)} hits /
-												{stringValue(engineCache?.missCount)} misses /
-												{stringValue(engineCache?.tokenEstimate)} tokens
-											</span>
+								{#if activeSection === 'apiCallLogs' && apiDebugSnapshot}
+									<div class="lore-block">
+										<div class="block-head">
+											<h3 class="block-title">Prompt audit</h3>
+											<span class="block-meta">{humanize(apiDebugSnapshot.kind)}</span>
 										</div>
-										{#if cacheSegments.length > 0}
-											<div class="max-h-56 space-y-1 overflow-auto">
-												{#each cacheSegments as segment}
-													<div class="rounded border border-[var(--border-secondary)] bg-[var(--bg-primary)] px-2 py-1.5 text-[11px]">
-														<div class="flex items-center justify-between gap-2">
-															<span class="truncate text-[var(--text-accent)]">{stringValue(segment.kind).replaceAll('_', ' ')}</span>
-															<span class="shrink-0 tabular-nums text-[var(--text-muted)]">{stringValue(segment.tokenEstimate)} tokens</span>
-														</div>
-														<div class="mt-1 flex flex-wrap gap-x-3 gap-y-1 text-[10px] text-[var(--text-muted)]">
-															<span class={cacheStatusClass(segment.hit)}>hit {stringValue(segment.hit)}</span>
-															<span class={cacheStatusClass(!segment.invalidated)}>invalidated {stringValue(segment.invalidated)}</span>
-															<span>hits {stringValue(segment.hitCount)}</span>
-															<span>misses {stringValue(segment.missCount)}</span>
-															<span>deps {stringValue(segment.dependencyCount)}</span>
-															<span>hash {stringValue(segment.contentHash).slice(0, 8) || 'none'}</span>
-														</div>
-														<div class="mt-1 truncate font-mono text-[10px] text-[var(--text-muted)]" title={stringValue(segment.cacheKey)}>
-															{stringValue(segment.cacheKey)}
-														</div>
-													</div>
+
+										{#if apiDebugSnapshot.contextCounts}
+											<dl class="lore-facts">
+												{#each Object.entries(asRecord(apiDebugSnapshot.contextCounts) ?? {}) as [key, value]}
+													<div><dt>{key}</dt><dd class="tabular">{stringValue(value)}</dd></div>
 												{/each}
+											</dl>
+										{/if}
+
+										{#if asRecord(apiDebugSnapshot.engineCache)}
+											{@const engineCache = asRecord(apiDebugSnapshot.engineCache)}
+											{@const cacheSegments = asRecordArray(engineCache?.segments)}
+											<div class="audit-group">
+												<p class="audit-label"><span class="ui-label">Engine cache</span><span class="block-meta">{stringValue(engineCache?.hitCount)} hits · {stringValue(engineCache?.missCount)} misses · {stringValue(engineCache?.tokenEstimate)} tokens</span></p>
+												{#if cacheSegments.length > 0}
+													<div class="audit-list">
+														{#each cacheSegments as segment}
+															<div class="audit-item">
+																<div class="audit-row"><span class="audit-name">{humanize(segment.kind)}</span><span class="block-meta tabular">{stringValue(segment.tokenEstimate)} tokens</span></div>
+																<div class="audit-facts">
+																	<span class={cacheStatusClass(segment.hit)}>Hit {stringValue(segment.hit)}</span>
+																	<span class={cacheStatusClass(!segment.invalidated)}>Invalidated {stringValue(segment.invalidated)}</span>
+																	<span>Hits {stringValue(segment.hitCount)}</span>
+																	<span>Misses {stringValue(segment.missCount)}</span>
+																	<span>Deps {stringValue(segment.dependencyCount)}</span>
+																	<span>Hash {stringValue(segment.contentHash).slice(0, 8) || 'none'}</span>
+																</div>
+																<div class="audit-key" title={stringValue(segment.cacheKey)}>{stringValue(segment.cacheKey)}</div>
+															</div>
+														{/each}
+													</div>
+												{/if}
 											</div>
 										{/if}
-									</div>
-								{/if}
 
-								{#if apiDebugSnapshot.playerText}
-									<div class="space-y-1">
-										<div class="text-[11px] uppercase tracking-wide text-[var(--text-muted)]">Player Action</div>
-										<pre class="max-h-40 overflow-auto whitespace-pre-wrap rounded border border-[var(--border-secondary)] bg-[var(--bg-secondary)] p-2 text-xs text-[var(--text-secondary)]">{stringValue(apiDebugSnapshot.playerText)}</pre>
-									</div>
-								{/if}
+										{#if apiDebugSnapshot.playerText}<CodeBlock value={stringValue(apiDebugSnapshot.playerText)} label="Player action" collapsed={false} maxHeight="10rem" />{/if}
+										{#if apiDebugSnapshot.system}<CodeBlock value={stringValue(apiDebugSnapshot.system)} label="System prompt preview" collapsed={false} maxHeight="18rem" />{/if}
+										{#if apiDebugSnapshot.prompt}<CodeBlock value={stringValue(apiDebugSnapshot.prompt)} label="Dynamic context preview" collapsed={false} />{/if}
 
-								{#if apiDebugSnapshot.system}
-									<div class="space-y-1">
-									<div class="text-[11px] uppercase tracking-wide text-[var(--text-muted)]">System Prompt Preview</div>
-										<pre class="max-h-72 overflow-auto whitespace-pre-wrap rounded border border-[var(--border-secondary)] bg-[var(--bg-secondary)] p-2 font-mono text-[11px] leading-relaxed text-[var(--text-secondary)]">{stringValue(apiDebugSnapshot.system)}</pre>
-									</div>
-								{/if}
-
-								{#if apiDebugSnapshot.prompt}
-									<div class="space-y-1">
-									<div class="text-[11px] uppercase tracking-wide text-[var(--text-muted)]">Dynamic Context Preview</div>
-										<pre class="max-h-96 overflow-auto whitespace-pre-wrap rounded border border-[var(--border-secondary)] bg-[var(--bg-secondary)] p-2 font-mono text-[11px] leading-relaxed text-[var(--text-secondary)]">{stringValue(apiDebugSnapshot.prompt)}</pre>
-									</div>
-								{/if}
-
-								{#if asRecordArray(apiDebugSnapshot.messages).length > 0}
-									<div class="space-y-1">
-									<div class="text-[11px] uppercase tracking-wide text-[var(--text-muted)]">Prior Messages Preview</div>
-										<div class="max-h-72 space-y-2 overflow-auto rounded border border-[var(--border-secondary)] bg-[var(--bg-secondary)] p-2">
-											{#each asRecordArray(apiDebugSnapshot.messages) as message}
-												<div class="text-[11px]">
-													<div class="mb-1 uppercase tracking-wide text-[var(--text-muted)]">{stringValue(message.role)}</div>
-													<pre class="whitespace-pre-wrap text-[var(--text-secondary)]">{stringValue(message.content)}</pre>
-												</div>
-											{/each}
-										</div>
-									</div>
-								{/if}
-
-								{#if asRecord(apiDebugSnapshot.retrievedMemory)}
-									{@const retrievedMemory = asRecord(apiDebugSnapshot.retrievedMemory)}
-									<div class="space-y-1">
-										<div class="text-[11px] uppercase tracking-wide text-[var(--text-muted)]">Retrieved Memory</div>
-										{#if asRecordArray(retrievedMemory?.nodes).length > 0}
-											<div class="max-h-52 overflow-auto rounded border border-[var(--border-secondary)] bg-[var(--bg-secondary)]">
-												{#each asRecordArray(retrievedMemory?.nodes) as node}
-													<div class="border-b border-[var(--border-secondary)] px-2 py-1.5 text-[11px] last:border-b-0">
-														<div class="flex items-center justify-between gap-2">
-															<span class="truncate text-[var(--text-accent)]">{stringValue(node.title)}</span>
-															<span class="shrink-0 text-[var(--text-muted)]">{stringValue(node.type)} {stringValue(node.score)}</span>
-														</div>
-														<div class="truncate text-[var(--text-muted)]">{stringValue(node.id)}</div>
-													</div>
-												{/each}
-											</div>
-										{/if}
-										{#if asRecordArray(retrievedMemory?.retrievalTrace).length > 0}
-											<div class="space-y-1">
-												<div class="text-[11px] uppercase tracking-wide text-[var(--text-muted)]">Retrieval Trace</div>
-												<div class="max-h-72 space-y-2 overflow-auto rounded border border-[var(--border-secondary)] bg-[var(--bg-secondary)] p-2">
-													{#each asRecordArray(retrievedMemory?.retrievalTrace) as trace}
-														{@const entityIds = stringArrayValue(trace.entityIds)}
-														{@const factionIds = stringArrayValue(trace.factionIds)}
-														{@const threadIds = stringArrayValue(trace.threadIds)}
-														{@const signals = stringArrayValue(trace.signals)}
-														{@const included = Boolean(trace.included)}
-														{@const sourceRefs = [
-															...stringArrayValue(trace.sourceEventIds).map((id) => `event:${id}`),
-															...stringArrayValue(trace.sourceEntryIds).map((id) => `entry:${id}`),
-															...stringArrayValue(trace.sourcePatchIds).map((id) => `patch:${id}`),
-														]}
-														<div class="rounded border border-[var(--border-secondary)] bg-[var(--bg-primary)] p-2 text-[11px]">
-															<div class="flex items-start justify-between gap-2">
-																<div class="min-w-0">
-																	<div class="truncate text-[var(--text-accent)]">#{stringValue(trace.rank)} {stringValue(trace.title)}</div>
-																	<div class="truncate text-[var(--text-muted)]">{stringValue(trace.id)}</div>
-																</div>
-																<div class="shrink-0 text-right">
-																	<div class={included ? 'text-emerald-400' : 'text-amber-300'}>{included ? 'included' : 'dropped'} / {stringValue(trace.reason)}</div>
-																	<div class="text-[var(--text-muted)]">score {stringValue(trace.score)} / {stringValue(trace.tokenEstimate)} tokens</div>
-																</div>
-															</div>
-															<div class="mt-1 flex flex-wrap gap-1">
-																<span class="rounded border border-[var(--border-secondary)] px-1.5 py-0.5 text-[var(--text-muted)]">{stringValue(trace.type)}</span>
-																<span class="rounded border border-[var(--border-secondary)] px-1.5 py-0.5 text-[var(--text-muted)]">age {stringValue(trace.ageDays)}d</span>
-																<span class="rounded border border-[var(--border-secondary)] px-1.5 py-0.5 text-[var(--text-muted)]">importance {stringValue(trace.importance)}</span>
-																{#each entityIds as id}
-																	<span class="rounded border border-cyan-700/50 px-1.5 py-0.5 text-cyan-300">entity:{id}</span>
-																{/each}
-																{#each factionIds as id}
-																	<span class="rounded border border-violet-700/50 px-1.5 py-0.5 text-violet-300">faction:{id}</span>
-																{/each}
-																{#each threadIds as id}
-																	<span class="rounded border border-amber-700/50 px-1.5 py-0.5 text-amber-200">thread:{id}</span>
-																{/each}
-															</div>
-															{#if signals.length > 0}
-																<div class="mt-1 flex flex-wrap gap-1">
-																	{#each signals as signal}
-																		<span class="rounded bg-[var(--bg-secondary)] px-1.5 py-0.5 text-[var(--text-secondary)]">{signal}</span>
-																	{/each}
-																</div>
-															{/if}
-															{#if sourceRefs.length > 0}
-																<div class="mt-1 truncate text-[var(--text-muted)]">{sourceRefs.join(' ')}</div>
-															{/if}
+										{#if asRecordArray(apiDebugSnapshot.messages).length > 0}
+											<div class="audit-group">
+												<p class="ui-label">Prior messages preview</p>
+												<div class="audit-list audit-scroll">
+													{#each asRecordArray(apiDebugSnapshot.messages) as message}
+														<div class="audit-item">
+															<span class="audit-name">{humanize(message.role)}</span>
+															<pre class="audit-text">{stringValue(message.content)}</pre>
 														</div>
 													{/each}
 												</div>
 											</div>
 										{/if}
-										<pre class="max-h-72 overflow-auto whitespace-pre-wrap rounded border border-[var(--border-secondary)] bg-[var(--bg-secondary)] p-2 font-mono text-[11px] leading-relaxed text-[var(--text-secondary)]">{stringValue(retrievedMemory?.packet)}</pre>
-									</div>
-								{/if}
 
-								{#if asRecord(apiDebugSnapshot.wikiContext)}
-									{@const wikiContext = asRecord(apiDebugSnapshot.wikiContext)}
-									<div class="space-y-1">
-										<div class="flex items-center justify-between gap-2 text-[11px] uppercase tracking-wide text-[var(--text-muted)]">
-											<span>Wiki Context</span>
-											<span>{stringValue(wikiContext?.pageCount)} pages / {stringValue(wikiContext?.seedCount)} seeds</span>
-										</div>
-										{#if Array.isArray(wikiContext?.citations) && wikiContext.citations.length > 0}
-											<div class="flex flex-wrap gap-1">
-												{#each wikiContext.citations as citation}
-													<span class="rounded border border-[var(--border-secondary)] px-1.5 py-0.5 text-[10px] text-[var(--text-muted)]">{citation}</span>
-												{/each}
+										{#if asRecord(apiDebugSnapshot.retrievedMemory)}
+											{@const retrievedMemory = asRecord(apiDebugSnapshot.retrievedMemory)}
+											<div class="audit-group">
+												<p class="ui-label">Retrieved memory</p>
+												{#if asRecordArray(retrievedMemory?.nodes).length > 0}
+													<div class="audit-list audit-scroll">
+														{#each asRecordArray(retrievedMemory?.nodes) as node}
+															<div class="audit-item">
+																<div class="audit-row"><span class="audit-name">{stringValue(node.title)}</span><span class="block-meta">{stringValue(node.type)} {stringValue(node.score)}</span></div>
+																<div class="audit-key">{stringValue(node.id)}</div>
+															</div>
+														{/each}
+													</div>
+												{/if}
+												{#if asRecordArray(retrievedMemory?.retrievalTrace).length > 0}
+													<p class="ui-label">Retrieval trace</p>
+													<div class="audit-list audit-scroll">
+														{#each asRecordArray(retrievedMemory?.retrievalTrace) as trace}
+															{@const entityIds = stringArrayValue(trace.entityIds)}
+															{@const factionIds = stringArrayValue(trace.factionIds)}
+															{@const threadIds = stringArrayValue(trace.threadIds)}
+															{@const signals = stringArrayValue(trace.signals)}
+															{@const included = Boolean(trace.included)}
+															{@const sourceRefs = [
+																...stringArrayValue(trace.sourceEventIds).map((id) => `event:${id}`),
+																...stringArrayValue(trace.sourceEntryIds).map((id) => `entry:${id}`),
+																...stringArrayValue(trace.sourcePatchIds).map((id) => `patch:${id}`),
+															]}
+															<div class="audit-item">
+																<div class="audit-row">
+																	<div class="audit-name-stack">
+																		<span class="audit-name">#{stringValue(trace.rank)} {stringValue(trace.title)}</span>
+																		<span class="audit-key">{stringValue(trace.id)}</span>
+																	</div>
+																	<div class="audit-score">
+																		<span class={included ? 'text-success' : 'text-warning'}>{included ? 'Included' : 'Dropped'} · {stringValue(trace.reason)}</span>
+																		<span class="block-meta">Score {stringValue(trace.score)} · {stringValue(trace.tokenEstimate)} tokens</span>
+																	</div>
+																</div>
+																<div class="audit-pills">
+																	<Pill>{stringValue(trace.type)}</Pill>
+																	<Pill>Age {stringValue(trace.ageDays)}d</Pill>
+																	<Pill>Importance {stringValue(trace.importance)}</Pill>
+																	{#each entityIds as id}<Pill tone="info">entity:{id}</Pill>{/each}
+																	{#each factionIds as id}<Pill>faction:{id}</Pill>{/each}
+																	{#each threadIds as id}<Pill tone="accent">thread:{id}</Pill>{/each}
+																</div>
+																{#if signals.length > 0}
+																	<div class="audit-pills">{#each signals as signal}<Pill>{signal}</Pill>{/each}</div>
+																{/if}
+																{#if sourceRefs.length > 0}<div class="audit-key">{sourceRefs.join(' ')}</div>{/if}
+															</div>
+														{/each}
+													</div>
+												{/if}
+												<CodeBlock value={stringValue(retrievedMemory?.packet)} label="Memory packet" collapsed={false} maxHeight="18rem" />
 											</div>
 										{/if}
-										<pre class="max-h-72 overflow-auto whitespace-pre-wrap rounded border border-[var(--border-secondary)] bg-[var(--bg-secondary)] p-2 font-mono text-[11px] leading-relaxed text-[var(--text-secondary)]">{stringValue(wikiContext?.markdown)}</pre>
+
+										{#if asRecord(apiDebugSnapshot.wikiContext)}
+											{@const wikiContext = asRecord(apiDebugSnapshot.wikiContext)}
+											<div class="audit-group">
+												<p class="audit-label"><span class="ui-label">Wiki context</span><span class="block-meta">{stringValue(wikiContext?.pageCount)} pages · {stringValue(wikiContext?.seedCount)} seeds</span></p>
+												{#if Array.isArray(wikiContext?.citations) && wikiContext.citations.length > 0}
+													<div class="audit-pills">{#each wikiContext.citations as citation}<Pill>{citation}</Pill>{/each}</div>
+												{/if}
+												<CodeBlock value={stringValue(wikiContext?.markdown)} label="Wiki markdown" collapsed={false} maxHeight="18rem" />
+											</div>
+										{/if}
+
+										{#if apiDebugSnapshot.output}<CodeBlock value={stringValue(apiDebugSnapshot.output)} label="Model output" collapsed={false} maxHeight="18rem" />{/if}
 									</div>
 								{/if}
 
-								{#if apiDebugSnapshot.output}
-									<div class="space-y-1">
-										<div class="text-[11px] uppercase tracking-wide text-[var(--text-muted)]">Model Output</div>
-										<pre class="max-h-72 overflow-auto whitespace-pre-wrap rounded border border-[var(--border-secondary)] bg-[var(--bg-secondary)] p-2 text-xs leading-relaxed text-[var(--text-secondary)]">{stringValue(apiDebugSnapshot.output)}</pre>
+								{#if activeSection === 'llmSettings'}
+									<div class="lore-block">
+										<h3 class="block-title">LLM Service Settings</h3>
+										{#if llmSettings.length === 0}
+											<EmptyState compact title="No LLM settings" />
+										{:else}
+											{#each llmSettings as setting, index (setting.serviceId ?? index)}
+												<div class="lore-subcard">
+													<div class="lore-grid">
+														<label class="ui-label lore-field">
+															<span>serviceId</span>
+															<input class="ui-input font-mono" value={stringValue(setting.serviceId)} readonly />
+														</label>
+														<Switch label="Enabled" checked={setting.enabled !== false} onchange={(value) => updateLlmSetting(index, 'enabled', value)} />
+													</div>
+													<div class="lore-grid">
+														<label class="ui-label lore-field">
+															<span>providerType</span>
+															<input class="ui-input" value={stringValue(setting.providerType)} oninput={(event) => updateLlmSetting(index, 'providerType', textValue(event).trim())} />
+														</label>
+														<label class="ui-label lore-field">
+															<span>model</span>
+															<input class="ui-input" value={stringValue(setting.model)} oninput={(event) => updateLlmSetting(index, 'model', nullableTextValue(textValue(event)))} />
+														</label>
+														<label class="ui-label lore-field">
+															<span>baseUrl</span>
+															<input class="ui-input" value={stringValue(setting.baseUrl)} oninput={(event) => updateLlmSetting(index, 'baseUrl', nullableTextValue(textValue(event)))} />
+														</label>
+														<label class="ui-label lore-field">
+															<span>apiKeyRef</span>
+															<input class="ui-input" value={stringValue(setting.apiKeyRef)} oninput={(event) => updateLlmSetting(index, 'apiKeyRef', nullableTextValue(textValue(event)))} />
+														</label>
+													</div>
+													<div class="lore-grid lore-grid--narrow">
+														<label class="ui-label lore-field">
+															<span>temperature</span>
+															<input class="ui-input" type="number" min="0" max="2" step="0.1" value={Number(setting.temperature ?? 1)} oninput={(event) => updateLlmSetting(index, 'temperature', numberInputValue(event, Number(setting.temperature ?? 1), 0, 2))} />
+														</label>
+														<label class="ui-label lore-field">
+															<span>maxTokens</span>
+															<input class="ui-input" type="number" min="128" max="65536" step="256" value={Number(setting.maxTokens ?? 4096)} oninput={(event) => updateLlmSetting(index, 'maxTokens', numberInputValue(event, Number(setting.maxTokens ?? 4096), 128, 65536, true))} />
+														</label>
+														<label class="ui-label lore-field">
+															<span>topP</span>
+															<input class="ui-input" type="number" min="0" max="1" step="0.05" value={stringValue(setting.topP)} oninput={(event) => updateLlmSetting(index, 'topP', nullableNumberInputValue(event, 0, 1))} />
+														</label>
+														<label class="ui-label lore-field">
+															<span>contextBudget</span>
+															<input class="ui-input" type="number" min="1" step="1024" value={stringValue(setting.contextBudget)} oninput={(event) => updateLlmSetting(index, 'contextBudget', nullableNumberInputValue(event, 1, 1_000_000, true))} />
+														</label>
+														<label class="ui-label lore-field" title="Use this only when the model registry does not describe the provider's real context window.">
+															<span>contextWindowTokens</span>
+															<input class="ui-input" type="number" min="1024" step="1024" value={stringValue(setting.contextWindowTokens)} oninput={(event) => updateLlmSetting(index, 'contextWindowTokens', nullableNumberInputValue(event, 1024, 10_000_000, true))} />
+														</label>
+													</div>
+													<label class="ui-label lore-field">
+														<span>reasoningEffort</span>
+														<input class="ui-input" value={stringValue(setting.reasoningEffort)} oninput={(event) => updateLlmSetting(index, 'reasoningEffort', nullableTextValue(textValue(event)))} />
+													</label>
+													<label class="ui-label lore-field">
+														<span>systemPromptOverride</span>
+														<textarea class="ui-code" rows="6" value={stringValue(setting.systemPromptOverride)} oninput={(event) => updateLlmSetting(index, 'systemPromptOverride', nullableTextValue(textValue(event)))}></textarea>
+													</label>
+												</div>
+											{/each}
+										{/if}
 									</div>
 								{/if}
-							</div>
-						{/if}
 
-						{#if activeSection === 'llmSettings'}
-							<div class="space-y-3">
-								<div class="text-xs uppercase tracking-wide text-[var(--text-muted)]">LLM Service Settings</div>
-								{#if llmSettings.length === 0}
-									<div class="rounded-md border border-[var(--border-primary)] bg-[var(--bg-primary)] p-3 text-xs text-[var(--text-muted)]">No LLM settings</div>
-								{:else}
-									{#each llmSettings as setting, index (setting.serviceId ?? index)}
-										<div class="space-y-3 rounded-md border border-[var(--border-primary)] bg-[var(--bg-primary)] p-3">
-											<div class="grid gap-2 sm:grid-cols-[minmax(0,1fr)_auto] sm:items-end">
-												<label class="space-y-1 text-[11px] uppercase tracking-wide text-[var(--text-muted)]">
-													<span>serviceId</span>
-													<input value={stringValue(setting.serviceId)} readonly class="w-full rounded border border-[var(--border-secondary)] bg-[var(--bg-secondary)] p-2 font-mono text-xs normal-case tracking-normal text-[var(--text-secondary)]" />
-												</label>
-												<label class="flex h-9 items-center gap-2 rounded border border-[var(--border-secondary)] bg-[var(--bg-secondary)] px-3 text-xs text-[var(--text-secondary)]">
-													<input type="checkbox" checked={setting.enabled !== false} onchange={(event) => updateLlmSetting(index, 'enabled', (event.currentTarget as HTMLInputElement).checked)} />
-													<span>Enabled</span>
-												</label>
-											</div>
-
-											<div class="grid gap-2 sm:grid-cols-2">
-												<label class="space-y-1 text-[11px] uppercase tracking-wide text-[var(--text-muted)]">
-													<span>providerType</span>
-													<input value={stringValue(setting.providerType)} oninput={(event) => updateLlmSetting(index, 'providerType', textValue(event).trim())} class="w-full rounded border border-[var(--border-secondary)] bg-[var(--bg-secondary)] p-2 text-xs normal-case tracking-normal text-[var(--text-secondary)]" />
-												</label>
-												<label class="space-y-1 text-[11px] uppercase tracking-wide text-[var(--text-muted)]">
-													<span>model</span>
-													<input value={stringValue(setting.model)} oninput={(event) => updateLlmSetting(index, 'model', nullableTextValue(textValue(event)))} class="w-full rounded border border-[var(--border-secondary)] bg-[var(--bg-secondary)] p-2 text-xs normal-case tracking-normal text-[var(--text-secondary)]" />
-												</label>
-												<label class="space-y-1 text-[11px] uppercase tracking-wide text-[var(--text-muted)]">
-													<span>baseUrl</span>
-													<input value={stringValue(setting.baseUrl)} oninput={(event) => updateLlmSetting(index, 'baseUrl', nullableTextValue(textValue(event)))} class="w-full rounded border border-[var(--border-secondary)] bg-[var(--bg-secondary)] p-2 text-xs normal-case tracking-normal text-[var(--text-secondary)]" />
-												</label>
-												<label class="space-y-1 text-[11px] uppercase tracking-wide text-[var(--text-muted)]">
-													<span>apiKeyRef</span>
-													<input value={stringValue(setting.apiKeyRef)} oninput={(event) => updateLlmSetting(index, 'apiKeyRef', nullableTextValue(textValue(event)))} class="w-full rounded border border-[var(--border-secondary)] bg-[var(--bg-secondary)] p-2 text-xs normal-case tracking-normal text-[var(--text-secondary)]" />
-												</label>
-											</div>
-
-							<div class="grid gap-2 sm:grid-cols-5">
-												<label class="space-y-1 text-[11px] uppercase tracking-wide text-[var(--text-muted)]">
-													<span>temperature</span>
-													<input type="number" min="0" max="2" step="0.1" value={Number(setting.temperature ?? 1)} oninput={(event) => updateLlmSetting(index, 'temperature', numberInputValue(event, Number(setting.temperature ?? 1), 0, 2))} class="w-full rounded border border-[var(--border-secondary)] bg-[var(--bg-secondary)] p-2 text-xs normal-case tracking-normal text-[var(--text-secondary)]" />
-												</label>
-												<label class="space-y-1 text-[11px] uppercase tracking-wide text-[var(--text-muted)]">
-													<span>maxTokens</span>
-													<input type="number" min="128" max="65536" step="256" value={Number(setting.maxTokens ?? 4096)} oninput={(event) => updateLlmSetting(index, 'maxTokens', numberInputValue(event, Number(setting.maxTokens ?? 4096), 128, 65536, true))} class="w-full rounded border border-[var(--border-secondary)] bg-[var(--bg-secondary)] p-2 text-xs normal-case tracking-normal text-[var(--text-secondary)]" />
-												</label>
-												<label class="space-y-1 text-[11px] uppercase tracking-wide text-[var(--text-muted)]">
-													<span>topP</span>
-													<input type="number" min="0" max="1" step="0.05" value={stringValue(setting.topP)} oninput={(event) => updateLlmSetting(index, 'topP', nullableNumberInputValue(event, 0, 1))} class="w-full rounded border border-[var(--border-secondary)] bg-[var(--bg-secondary)] p-2 text-xs normal-case tracking-normal text-[var(--text-secondary)]" />
-												</label>
-								<label class="space-y-1 text-[11px] uppercase tracking-wide text-[var(--text-muted)]">
-									<span>contextBudget</span>
-									<input type="number" min="1" step="1024" value={stringValue(setting.contextBudget)} oninput={(event) => updateLlmSetting(index, 'contextBudget', nullableNumberInputValue(event, 1, 1_000_000, true))} class="w-full rounded border border-[var(--border-secondary)] bg-[var(--bg-secondary)] p-2 text-xs normal-case tracking-normal text-[var(--text-secondary)]" />
-								</label>
-								<label class="space-y-1 text-[11px] uppercase tracking-wide text-[var(--text-muted)]" title="Use this only when the model registry does not describe the provider's real context window.">
-									<span>contextWindowTokens</span>
-									<input type="number" min="1024" step="1024" value={stringValue(setting.contextWindowTokens)} oninput={(event) => updateLlmSetting(index, 'contextWindowTokens', nullableNumberInputValue(event, 1024, 10_000_000, true))} class="w-full rounded border border-[var(--border-secondary)] bg-[var(--bg-secondary)] p-2 text-xs normal-case tracking-normal text-[var(--text-secondary)]" />
-								</label>
-											</div>
-
-											<label class="space-y-1 text-[11px] uppercase tracking-wide text-[var(--text-muted)]">
-												<span>reasoningEffort</span>
-												<input value={stringValue(setting.reasoningEffort)} oninput={(event) => updateLlmSetting(index, 'reasoningEffort', nullableTextValue(textValue(event)))} class="w-full rounded border border-[var(--border-secondary)] bg-[var(--bg-secondary)] p-2 text-xs normal-case tracking-normal text-[var(--text-secondary)]" />
-											</label>
-
-											<label class="space-y-1 text-[11px] uppercase tracking-wide text-[var(--text-muted)]">
-												<span>systemPromptOverride</span>
-												<textarea value={stringValue(setting.systemPromptOverride)} oninput={(event) => updateLlmSetting(index, 'systemPromptOverride', nullableTextValue(textValue(event)))} class="h-32 w-full resize-y rounded border border-[var(--border-secondary)] bg-[var(--bg-secondary)] p-2 font-mono text-[11px] normal-case tracking-normal text-[var(--text-secondary)]"></textarea>
-											</label>
-										</div>
-									{/each}
-								{/if}
-							</div>
-						{/if}
-
-						{#if activeSection === 'npcCandidates'}
-							<div class="space-y-3 rounded-md border border-[var(--border-primary)] bg-[var(--bg-primary)] p-3">
-								<div class="text-xs uppercase tracking-wide text-[var(--text-muted)]">Important NPC Candidates</div>
-								{#if selectedRecord}
-									<div class="grid gap-2 sm:grid-cols-3">
-										<div class="rounded border border-[var(--border-secondary)] bg-[var(--bg-secondary)] px-2 py-1.5">
-											<div class="text-[10px] uppercase tracking-wide text-[var(--text-muted)]">Candidate</div>
-											<div class="truncate text-xs text-[var(--text-accent)]">{npcCandidateName(selectedRecord)}</div>
-										</div>
-										<div class="rounded border border-[var(--border-secondary)] bg-[var(--bg-secondary)] px-2 py-1.5">
-											<div class="text-[10px] uppercase tracking-wide text-[var(--text-muted)]">Confidence</div>
-											<div class="text-xs tabular-nums text-[var(--text-secondary)]">{stringValue(selectedRecord.confidence)}</div>
-										</div>
-										<div class="rounded border border-[var(--border-secondary)] bg-[var(--bg-secondary)] px-2 py-1.5">
-											<div class="text-[10px] uppercase tracking-wide text-[var(--text-muted)]">Source</div>
-											<div class="truncate text-xs text-[var(--text-secondary)]">{npcCandidateSource(selectedRecord)}</div>
-										</div>
+								{#if activeSection === 'npcCandidates'}
+									<div class="lore-block">
+										<h3 class="block-title">Important NPC Candidates</h3>
+										{#if selectedRecord}
+											<dl class="lore-facts">
+												<div><dt>Candidate</dt><dd>{npcCandidateName(selectedRecord)}</dd></div>
+												<div><dt>Confidence</dt><dd class="tabular">{stringValue(selectedRecord.confidence)}</dd></div>
+												<div><dt>Source</dt><dd>{npcCandidateSource(selectedRecord)}</dd></div>
+											</dl>
+											<p class="block-text">{formatProposalDescription(selectedRecord)}</p>
+										{:else}
+											<EmptyState compact title="No pending NPC candidates" />
+										{/if}
 									</div>
-									<div class="text-xs leading-relaxed text-[var(--text-secondary)]">{formatProposalDescription(selectedRecord)}</div>
-								{:else}
-									<div class="text-xs text-[var(--text-muted)]">No pending NPC candidates</div>
 								{/if}
-							</div>
-						{/if}
 
 {#if editMode && editorRecord?.type === 'character'}
-							<div class="space-y-3 rounded-md border border-[var(--border-primary)] bg-[var(--bg-primary)] p-3">
-								<div class="flex items-center justify-between gap-3">
-									<div class="text-xs uppercase tracking-wide text-[var(--text-muted)]">Character State</div>
-									<button
-										class="rounded-md border border-[var(--border-primary)] p-2 text-[var(--text-muted)] hover:text-[var(--text-accent)] disabled:opacity-50"
-										onclick={draftCharacterUpdate}
-										disabled={draftingCharacter || hasUnsavedChanges || saving}
-										title="AI refinement"
-									>
-										<Sparkles class="h-4 w-4" />
-									</button>
-								</div>
+								<div class="lore-block">
+									<div class="block-head">
+										<h3 class="block-title">Character State</h3>
+										<Button variant="ghost" size="sm" icon={Sparkles} onclick={draftCharacterUpdate} disabled={draftingCharacter || hasUnsavedChanges || saving} title="Draft an update from recent story context">AI refinement</Button>
+									</div>
 
-								<div class="grid gap-2 sm:grid-cols-2">
-									<label class="space-y-1 text-[11px] uppercase tracking-wide text-[var(--text-muted)]">
-										<span>Bio</span>
-										<textarea value={stringValue(characterState.bio)} oninput={(event) => updateCharacterState('bio', nullableTextValue(textValue(event)))} class="h-24 w-full resize-y rounded border border-[var(--border-secondary)] bg-[var(--bg-secondary)] p-2 text-xs normal-case tracking-normal text-[var(--text-secondary)]"></textarea>
-									</label>
-									<label class="space-y-1 text-[11px] uppercase tracking-wide text-[var(--text-muted)]">
-										<span>Appearance (stable features)</span>
-										<textarea value={stringValue(characterState.appearance)} oninput={(event) => updateCharacterState('appearance', nullableTextValue(textValue(event)))} class="h-24 w-full resize-y rounded border border-[var(--border-secondary)] bg-[var(--bg-secondary)] p-2 text-xs normal-case tracking-normal text-[var(--text-secondary)]"></textarea>
-									</label>
-									<label class="space-y-1 text-[11px] uppercase tracking-wide text-[var(--text-muted)]">
-										<span>Personality</span>
-										<textarea value={stringValue(characterState.personality)} oninput={(event) => updateCharacterState('personality', nullableTextValue(textValue(event)))} class="h-24 w-full resize-y rounded border border-[var(--border-secondary)] bg-[var(--bg-secondary)] p-2 text-xs normal-case tracking-normal text-[var(--text-secondary)]"></textarea>
-									</label>
-									<label class="space-y-1 text-[11px] uppercase tracking-wide text-[var(--text-muted)]">
-										<span>Current presentation (clothing / injuries)</span>
-										<textarea value={stringValue(characterState.presentation)} oninput={(event) => updateCharacterState('presentation', nullableTextValue(textValue(event)))} class="h-24 w-full resize-y rounded border border-[var(--border-secondary)] bg-[var(--bg-secondary)] p-2 text-xs normal-case tracking-normal text-[var(--text-secondary)]"></textarea>
-									</label>
-									<label class="space-y-1 text-[11px] uppercase tracking-wide text-[var(--text-muted)]">
-										<span>Voice / speech style</span>
-										<textarea value={stringValue(characterState.speechStyle)} oninput={(event) => updateCharacterState('speechStyle', nullableTextValue(textValue(event)))} class="h-24 w-full resize-y rounded border border-[var(--border-secondary)] bg-[var(--bg-secondary)] p-2 text-xs normal-case tracking-normal text-[var(--text-secondary)]"></textarea>
-									</label>
-									<label class="space-y-1 text-[11px] uppercase tracking-wide text-[var(--text-muted)]">
-										<span>Known Facts</span>
-										<textarea value={linesValue(characterState.knownFacts)} oninput={(event) => updateCharacterState('knownFacts', lineArray(textValue(event)))} class="h-24 w-full resize-y rounded border border-[var(--border-secondary)] bg-[var(--bg-secondary)] p-2 text-xs normal-case tracking-normal text-[var(--text-secondary)]"></textarea>
-									</label>
-									<label class="space-y-1 text-[11px] uppercase tracking-wide text-[var(--text-muted)]">
-										<span>Story developments (one per line)</span>
-										<textarea value={linesValue(characterState.developments)} oninput={(event) => updateCharacterState('developments', lineArray(textValue(event)))} class="h-24 w-full resize-y rounded border border-[var(--border-secondary)] bg-[var(--bg-secondary)] p-2 text-xs normal-case tracking-normal text-[var(--text-secondary)]"></textarea>
+									<div class="lore-grid">
+										<label class="ui-label lore-field">
+											<span>Bio</span>
+											<textarea class="ui-textarea" rows="4" value={stringValue(characterState.bio)} oninput={(event) => updateCharacterState('bio', nullableTextValue(textValue(event)))}></textarea>
+										</label>
+										<label class="ui-label lore-field">
+											<span>Appearance (stable features)</span>
+											<textarea class="ui-textarea" rows="4" value={stringValue(characterState.appearance)} oninput={(event) => updateCharacterState('appearance', nullableTextValue(textValue(event)))}></textarea>
+										</label>
+										<label class="ui-label lore-field">
+											<span>Personality</span>
+											<textarea class="ui-textarea" rows="4" value={stringValue(characterState.personality)} oninput={(event) => updateCharacterState('personality', nullableTextValue(textValue(event)))}></textarea>
+										</label>
+										<label class="ui-label lore-field">
+											<span>Current presentation (clothing / injuries)</span>
+											<textarea class="ui-textarea" rows="4" value={stringValue(characterState.presentation)} oninput={(event) => updateCharacterState('presentation', nullableTextValue(textValue(event)))}></textarea>
+										</label>
+										<label class="ui-label lore-field">
+											<span>Voice / speech style</span>
+											<textarea class="ui-textarea" rows="4" value={stringValue(characterState.speechStyle)} oninput={(event) => updateCharacterState('speechStyle', nullableTextValue(textValue(event)))}></textarea>
+										</label>
+										<label class="ui-label lore-field">
+											<span>Known Facts</span>
+											<textarea class="ui-textarea" rows="4" value={linesValue(characterState.knownFacts)} oninput={(event) => updateCharacterState('knownFacts', lineArray(textValue(event)))}></textarea>
+										</label>
+										<label class="ui-label lore-field">
+											<span>Story developments (one per line)</span>
+											<textarea class="ui-textarea" rows="4" value={linesValue(characterState.developments)} oninput={(event) => updateCharacterState('developments', lineArray(textValue(event)))}></textarea>
+										</label>
+									</div>
+
+									<div class="lore-grid lore-grid--narrow">
+										<label class="ui-label lore-field">
+											<span>Rank</span>
+											<input class="ui-input" value={stringValue(characterState.rank)} oninput={(event) => updateCharacterState('rank', nullableTextValue(textValue(event)))} />
+										</label>
+										<label class="ui-label lore-field">
+											<span>Disposition</span>
+											<input class="ui-input" value={stringValue(characterState.currentDisposition)} oninput={(event) => updateCharacterState('currentDisposition', nullableTextValue(textValue(event)))} />
+										</label>
+										<label class="ui-label lore-field">
+											<span>Affinity</span>
+											<input class="ui-input" type="number" min="-100" max="100" step="1" value={Number(characterRelationship.level ?? 0)} oninput={(event) => updateCharacterRelationship('level', numberInputValue(event, Number(characterRelationship.level ?? 0), -100, 100, true))} />
+										</label>
+									</div>
+
+									<div class="lore-grid">
+										<label class="ui-label lore-field">
+											<span>Goals</span>
+											<textarea class="ui-textarea" rows="4" value={linesValue(characterState.motivations)} oninput={(event) => updateCharacterState('motivations', lineArray(textValue(event)))}></textarea>
+										</label>
+										<label class="ui-label lore-field">
+											<span>Faction Tags</span>
+											<textarea class="ui-textarea" rows="4" value={linesValue(characterState.factionTags)} oninput={(event) => updateCharacterState('factionTags', lineArray(textValue(event)))}></textarea>
+										</label>
+									</div>
+
+									<div class="lore-subblock">
+										<p class="block-subtitle">Intent and initiative</p>
+										<p class="ui-hint">Private NPC context. Keep plans separate from completed moves; leave unknown details blank.</p>
+										<div class="lore-grid">
+											{#each NPC_AGENCY_FIELDS as field}
+												<label class="ui-label lore-field">
+													<span>{field.label}</span>
+													<textarea class="ui-textarea" rows="3" maxlength="600" value={stringValue(characterState[field.key])} oninput={(event) => updateCharacterState(field.key, nullableTextValue(textValue(event)))}></textarea>
+												</label>
+											{/each}
+										</div>
+									</div>
+
+									<label class="ui-label lore-field">
+										<span>AI Refinement</span>
+										<textarea class="ui-textarea" rows="2" bind:value={characterDraftInstructions}></textarea>
 									</label>
 								</div>
+							{/if}
 
-								<div class="grid gap-2 sm:grid-cols-3">
-									<label class="space-y-1 text-[11px] uppercase tracking-wide text-[var(--text-muted)]">
-										<span>Rank</span>
-										<input value={stringValue(characterState.rank)} oninput={(event) => updateCharacterState('rank', nullableTextValue(textValue(event)))} class="w-full rounded border border-[var(--border-secondary)] bg-[var(--bg-secondary)] p-2 text-xs normal-case tracking-normal text-[var(--text-secondary)]" />
+							{#if editMode && editorRecord?.type === 'concept'}
+								<div class="lore-block">
+									<h3 class="block-title">Concept state</h3>
+									<div class="lore-grid">
+										<Switch label="Revealed to player" checked={conceptState.revealed === true} onchange={(value) => updateConceptState('revealed', value)} />
+										<label class="ui-label lore-field">
+											<span>Comprehension</span>
+											<select class="ui-select" value={stringValue(conceptState.comprehensionLevel || 'unknown')} onchange={(event) => updateConceptState('comprehensionLevel', textValue(event))}>
+												<option value="unknown">Unknown</option>
+												<option value="basic">Basic</option>
+												<option value="intermediate">Intermediate</option>
+												<option value="advanced">Advanced</option>
+											</select>
+										</label>
+									</div>
+									<label class="ui-label lore-field">
+										<span>Related entry IDs, one per line</span>
+										<textarea class="ui-textarea" rows="3" value={linesValue(conceptState.relatedEntries)} oninput={(event) => updateConceptState('relatedEntries', lineArray(textValue(event)))}></textarea>
 									</label>
-									<label class="space-y-1 text-[11px] uppercase tracking-wide text-[var(--text-muted)]">
-										<span>Disposition</span>
-										<input value={stringValue(characterState.currentDisposition)} oninput={(event) => updateCharacterState('currentDisposition', nullableTextValue(textValue(event)))} class="w-full rounded border border-[var(--border-secondary)] bg-[var(--bg-secondary)] p-2 text-xs normal-case tracking-normal text-[var(--text-secondary)]" />
-									</label>
-									<label class="space-y-1 text-[11px] uppercase tracking-wide text-[var(--text-muted)]">
-										<span>Affinity</span>
-										<input type="number" min="-100" max="100" step="1" value={Number(characterRelationship.level ?? 0)} oninput={(event) => updateCharacterRelationship('level', numberInputValue(event, Number(characterRelationship.level ?? 0), -100, 100, true))} class="w-full rounded border border-[var(--border-secondary)] bg-[var(--bg-secondary)] p-2 text-xs normal-case tracking-normal text-[var(--text-secondary)]" />
-									</label>
+									{#if conceptRelatedIds.length > 0}
+										<div class="related-links">
+											{#each conceptRelatedIds as entryId}
+												<button type="button" class="chip" onclick={() => openEntityReference(entryId)} title="Open linked lore entry"><ArrowUpRight size={14} aria-hidden="true" />{entryId}</button>
+											{/each}
+										</div>
+									{/if}
 								</div>
+							{/if}
 
-								<div class="grid gap-2 sm:grid-cols-2">
-									<label class="space-y-1 text-[11px] uppercase tracking-wide text-[var(--text-muted)]">
-										<span>Goals</span>
-										<textarea value={linesValue(characterState.motivations)} oninput={(event) => updateCharacterState('motivations', lineArray(textValue(event)))} class="h-24 w-full resize-y rounded border border-[var(--border-secondary)] bg-[var(--bg-secondary)] p-2 text-xs normal-case tracking-normal text-[var(--text-secondary)]"></textarea>
-									</label>
-									<label class="space-y-1 text-[11px] uppercase tracking-wide text-[var(--text-muted)]">
-										<span>Faction Tags</span>
-										<textarea value={linesValue(characterState.factionTags)} oninput={(event) => updateCharacterState('factionTags', lineArray(textValue(event)))} class="h-24 w-full resize-y rounded border border-[var(--border-secondary)] bg-[var(--bg-secondary)] p-2 text-xs normal-case tracking-normal text-[var(--text-secondary)]"></textarea>
-									</label>
-								</div>
+							<Disclosure summary={isReviewSection() ? 'Proposed changes & record' : 'Raw record'} meta="JSON" open={isReviewSection()}>
+								{#if editMode}<p class="ui-hint raw-hint">Advanced editing. Changes here are saved with this entry.</p>{/if}
+								<textarea
+									aria-label="Raw record JSON"
+									bind:value={editorText}
+									spellcheck="false"
+									readonly={isReadOnlySection || (!editMode && activeSection !== 'llmSettings')}
+									class="ui-code raw-json"
+								></textarea>
+							</Disclosure>
+							</div>
 
-								<div class="space-y-2">
-									<div class="text-xs uppercase tracking-wide text-[var(--text-muted)]">Intent and initiative</div>
-									<p class="text-xs text-[var(--text-muted)]">Private NPC context. Keep plans separate from completed moves; leave unknown details blank.</p>
-									<div class="grid gap-2 sm:grid-cols-2">
-										{#each NPC_AGENCY_FIELDS as field}
-											<label class="space-y-1 text-[11px] uppercase tracking-wide text-[var(--text-muted)]">
-												<span>{field.label}</span>
-												<textarea maxlength="600" value={stringValue(characterState[field.key])} oninput={(event) => updateCharacterState(field.key, nullableTextValue(textValue(event)))} class="h-20 w-full resize-y rounded border border-[var(--border-secondary)] bg-[var(--bg-secondary)] p-2 text-xs normal-case tracking-normal text-[var(--text-secondary)]"></textarea>
-											</label>
+							{#if sourceLinks.length > 0}
+								<Disclosure summary="Sources" meta={String(sourceLinks.length)}>
+									<div class="source-links">
+										{#each sourceLinks as link}
+											<button type="button" class="source-link" disabled={hasUnsavedChanges || saving} onclick={() => openRecord(link.section, link.id).catch((error) => { status = error instanceof Error ? error.message : String(error); })} title="Open source record"><span class="source-kind">{humanize(link.section)}</span><span class="source-text">{preview(link.label)}</span><ChevronRight size={14} aria-hidden="true" /></button>
 										{/each}
 									</div>
-								</div>
-
-								<label class="space-y-1 text-[11px] uppercase tracking-wide text-[var(--text-muted)]">
-									<span>AI Refinement</span>
-									<textarea bind:value={characterDraftInstructions} class="h-16 w-full resize-y rounded border border-[var(--border-secondary)] bg-[var(--bg-secondary)] p-2 text-xs normal-case tracking-normal text-[var(--text-secondary)]"></textarea>
-								</label>
-							</div>
-						{/if}
-
-						{#if editMode && editorRecord?.type === 'concept'}
-							<div class="space-y-3 rounded-md border border-[var(--border-primary)] bg-[var(--bg-primary)] p-3">
-								<div class="text-xs uppercase tracking-wide text-[var(--text-muted)]">Concept State</div>
-								<div class="grid gap-2 sm:grid-cols-2">
-									<label class="flex items-center gap-2 text-xs text-[var(--text-secondary)]">
-										<input type="checkbox" checked={conceptState.revealed === true} onchange={(event) => updateConceptState('revealed', (event.currentTarget as HTMLInputElement).checked)} />
-										Revealed to player
-									</label>
-									<label class="space-y-1 text-[11px] uppercase tracking-wide text-[var(--text-muted)]">
-										<span>Comprehension</span>
-										<select value={stringValue(conceptState.comprehensionLevel || 'unknown')} onchange={(event) => updateConceptState('comprehensionLevel', textValue(event))} class="w-full rounded border border-[var(--border-secondary)] bg-[var(--bg-secondary)] p-2 text-xs normal-case tracking-normal text-[var(--text-secondary)]">
-											<option value="unknown">Unknown</option>
-											<option value="basic">Basic</option>
-											<option value="intermediate">Intermediate</option>
-											<option value="advanced">Advanced</option>
-										</select>
-									</label>
-								</div>
-								<label class="space-y-1 text-[11px] uppercase tracking-wide text-[var(--text-muted)]">
-									<span>Related Entry IDs — one per line</span>
-									<textarea value={linesValue(conceptState.relatedEntries)} oninput={(event) => updateConceptState('relatedEntries', lineArray(textValue(event)))} class="h-20 w-full resize-y rounded border border-[var(--border-secondary)] bg-[var(--bg-secondary)] p-2 text-xs normal-case tracking-normal text-[var(--text-secondary)]"></textarea>
-								</label>
-								{#if conceptRelatedIds.length > 0}
-									<div class="flex flex-wrap gap-1.5">
-										{#each conceptRelatedIds as entryId}
-											<button class="rounded-full border border-[var(--color-gold-600)]/50 bg-[var(--text-accent)]/8 px-2 py-1 text-[11px] text-[var(--text-accent)] hover:bg-[var(--text-accent)]/16" onclick={() => openEntityReference(entryId)} title="Open linked lore entry">↗ {entryId}</button>
-										{/each}
-									</div>
-								{/if}
-							</div>
-						{/if}
-
-						<details class="raw-record" open={isReviewSection()}>
-							<summary><Braces size={15} />{isReviewSection() ? 'Proposed changes & record' : 'Raw record'}<span>JSON</span></summary>
-							{#if editMode}<p class="raw-hint">Advanced editing. Changes here are saved with this entry.</p>{/if}
-						<textarea
-							aria-label="Raw record JSON"
-							bind:value={editorText}
-							spellcheck="false"
-							readonly={isReadOnlySection || (!editMode && activeSection !== 'llmSettings')}
-							class="h-[34vh] w-full resize-y rounded-md border border-[var(--border-primary)] bg-[var(--bg-primary)] p-3 font-mono text-xs leading-relaxed text-[var(--text-secondary)] outline-none focus:border-[var(--color-gold-600)] sm:h-[44vh]"
-						></textarea>
-						</details>
-						</div>
-
-						{#if sourceLinks.length > 0}
-							<details class="entry-sources">
-								<summary>Sources <span>{sourceLinks.length}</span></summary>
-								<div class="source-list">
-									{#each sourceLinks as link}
-										<button disabled={hasUnsavedChanges || saving} onclick={() => openRecord(link.section, link.id).catch((error) => { status = error instanceof Error ? error.message : String(error); })} title="Open source record"><span>{link.section}</span>{preview(link.label)}<ChevronRight size={14} /></button>
-									{/each}
-								</div>
-							</details>
-						{/if}
+								</Disclosure>
+							{/if}
 						{/if}
 					</div>
 				</aside>
@@ -1856,103 +1897,254 @@
 	</div>
 </div>
 
-{#if showGmToolkit}
-	<div class="fixed inset-0 z-[80] flex items-end justify-center p-0 sm:items-center sm:p-5" role="dialog" aria-modal="true" aria-label="GM Toolkit">
-		<button class="absolute inset-0 bg-black/70 backdrop-blur-sm" onclick={() => { showGmToolkit = false; }} aria-label="Close GM Toolkit"></button>
-		<div class="relative z-10 flex max-h-[92dvh] w-full max-w-4xl flex-col overflow-hidden rounded-t-2xl border border-[var(--border-primary)] bg-[var(--bg-secondary)] shadow-2xl sm:rounded-2xl">
-			<div class="flex items-start justify-between gap-3 border-b border-[var(--border-primary)] bg-[var(--bg-tertiary)] px-4 py-3">
-				<div>
-					<div class="font-display text-sm tracking-wide text-[var(--text-accent)]">GM Toolkit</div>
-					<div class="mt-0.5 text-xs text-[var(--text-muted)]">The AI GM registers named characters and supported factions after each turn. Inspect canon or prepare an extra character here.</div>
+<Sheet open={showGmToolkit} onClose={() => { showGmToolkit = false; }} title="GM Toolkit" subtitle="The AI GM registers named characters and supported factions after each turn. Inspect canon or prepare an extra character here." size="lg">
+	<div class="toolkit">
+		<section class="toolkit-section" aria-label="Explore the world">
+			<div class="toolkit-head">
+				<h3 class="toolkit-title">Explore the world</h3>
+				<p class="ui-hint">Every result includes source IDs, warnings, and unresolved facts. These tools never write canon.</p>
+			</div>
+			<Field label="Tool">
+				{#snippet children(field)}
+					<select class="ui-select" id={field.id} bind:value={gmTool} onchange={() => { gmToolResult = null; }}>
+						<option value="actor">Actor brief</option>
+						<option value="scene">Scene check</option>
+						<option value="relationships">Relationship web</option>
+						<option value="threads">Thread board</option>
+					</select>
+				{/snippet}
+			</Field>
+			<Field label={gmTool === 'actor' ? 'Actor name' : gmTool === 'scene' ? 'Scene location' : gmTool === 'relationships' ? 'Actor names, comma separated' : 'Thread search (optional)'}>
+				{#snippet children(field)}
+					<input class="ui-input" id={field.id} bind:value={gmTarget} onkeydown={(event) => event.key === 'Enter' && runGmTool()} placeholder={gmTool === 'actor' ? 'Mira' : gmTool === 'scene' ? 'Harbor Court' : gmTool === 'relationships' ? 'Mira, Harbor Lord' : 'marriage, missing ledger'} />
+				{/snippet}
+			</Field>
+			{#if gmTool === 'scene'}
+				<div class="toolkit-grid">
+					<Field label="Actors, comma separated">
+						{#snippet children(field)}<input class="ui-input" id={field.id} bind:value={gmActors} placeholder="Mira, Harbor Lord" />{/snippet}
+					</Field>
+					<Field label="Available minutes">
+						{#snippet children(field)}<input class="ui-input" id={field.id} bind:value={gmAvailableMinutes} type="number" min="0" step="1" placeholder="30" />{/snippet}
+					</Field>
 				</div>
-				<button class="rounded-md border border-[var(--border-primary)] p-2 text-[var(--text-muted)] hover:text-[var(--text-primary)]" onclick={() => { showGmToolkit = false; }} aria-label="Close GM Toolkit">
-					<X class="h-4 w-4" />
-				</button>
+			{/if}
+			<div class="toolkit-actions">
+				<Button icon={Search} loading={gmToolBusy} onclick={runGmTool} disabled={gmToolBusy || (gmTool === 'actor' && !gmTarget.trim()) || (gmTool === 'relationships' && !gmTarget.trim() && !gmActors.trim())}>{gmToolBusy ? 'Inspecting canon' : 'Run tool'}</Button>
 			</div>
+			{#if gmToolResult}<CodeBlock value={gmToolResult} label="Evidence receipt" />{/if}
+		</section>
 
-			<div class="grid min-h-0 flex-1 overflow-y-auto lg:grid-cols-2">
-				<section class="min-w-0 space-y-3 border-b border-[var(--border-primary)] p-4 lg:border-b-0 lg:border-r">
-					<div>
-						<div class="text-xs uppercase tracking-[0.14em] text-[var(--text-accent)]">Explore the world</div>
-						<div class="mt-1 text-xs leading-relaxed text-[var(--text-muted)]">Every result includes source IDs, warnings, and unresolved facts. These tools never write canon.</div>
-					</div>
-
-					<label class="block space-y-1 text-[11px] uppercase tracking-wide text-[var(--text-muted)]">
-						<span>Tool</span>
-						<select bind:value={gmTool} onchange={() => { gmToolResult = null; }} class="w-full rounded-md border border-[var(--border-primary)] bg-[var(--bg-primary)] p-2 text-xs normal-case tracking-normal text-[var(--text-primary)]">
-							<option value="actor">Actor Brief</option>
-							<option value="scene">Scene Check</option>
-							<option value="relationships">Relationship Web</option>
-							<option value="threads">Thread Board</option>
-						</select>
-					</label>
-
-					<label class="block space-y-1 text-[11px] uppercase tracking-wide text-[var(--text-muted)]">
-						<span>{gmTool === 'actor' ? 'Actor name' : gmTool === 'scene' ? 'Scene location' : gmTool === 'relationships' ? 'Actor names, comma separated' : 'Thread search (optional)'}</span>
-						<input bind:value={gmTarget} onkeydown={(event) => event.key === 'Enter' && runGmTool()} class="w-full rounded-md border border-[var(--border-primary)] bg-[var(--bg-primary)] p-2 text-xs normal-case tracking-normal text-[var(--text-primary)]" placeholder={gmTool === 'actor' ? 'Mira' : gmTool === 'scene' ? 'Harbor Court' : gmTool === 'relationships' ? 'Mira, Harbor Lord' : 'marriage, missing ledger'} />
-					</label>
-
-					{#if gmTool === 'scene'}
-						<div class="grid gap-2 sm:grid-cols-2">
-							<label class="block space-y-1 text-[11px] uppercase tracking-wide text-[var(--text-muted)]">
-								<span>Actors, comma separated</span>
-								<input bind:value={gmActors} class="w-full rounded-md border border-[var(--border-primary)] bg-[var(--bg-primary)] p-2 text-xs normal-case tracking-normal text-[var(--text-primary)]" placeholder="Mira, Harbor Lord" />
-							</label>
-							<label class="block space-y-1 text-[11px] uppercase tracking-wide text-[var(--text-muted)]">
-								<span>Available minutes</span>
-								<input bind:value={gmAvailableMinutes} type="number" min="0" step="1" class="w-full rounded-md border border-[var(--border-primary)] bg-[var(--bg-primary)] p-2 text-xs normal-case tracking-normal text-[var(--text-primary)]" placeholder="30" />
-							</label>
-						</div>
-					{/if}
-
-					<button
-						class="inline-flex w-full items-center justify-center gap-2 rounded-md border border-[var(--color-gold-600)] bg-[var(--text-accent)]/12 px-3 py-2 text-xs text-[var(--text-accent)] hover:bg-[var(--text-accent)]/20 disabled:opacity-40"
-						onclick={runGmTool}
-						disabled={gmToolBusy || (gmTool === 'actor' && !gmTarget.trim()) || (gmTool === 'relationships' && !gmTarget.trim() && !gmActors.trim())}
-					>
-						{#if gmToolBusy}<RefreshCw class="h-4 w-4 animate-spin" />{:else}<Search class="h-4 w-4" />{/if}
-						{gmToolBusy ? 'Inspecting canon' : 'Run tool'}
-					</button>
-
-					{#if gmToolResult}
-						<div class="rounded-md border border-[var(--border-primary)] bg-[var(--bg-primary)] p-3">
-							<div class="mb-2 text-[10px] uppercase tracking-wide text-[var(--text-muted)]">Evidence receipt</div>
-							<pre class="max-h-72 min-w-0 max-w-full overflow-auto whitespace-pre-wrap break-all font-mono text-[11px] leading-relaxed text-[var(--text-secondary)]">{JSON.stringify(gmToolResult, null, 2)}</pre>
-						</div>
-					{/if}
-				</section>
-
-				<section class="min-w-0 space-y-3 p-4">
-					<div>
-					<div class="text-xs uppercase tracking-[0.14em] text-[var(--text-accent)]">Create a character</div>
-						<div class="mt-1 text-xs text-[var(--text-secondary)]">Enter a name and create directly, or ask for an optional story-based preview.</div>
-						<div class="mt-1 text-xs leading-relaxed text-[var(--text-muted)]">Direct creation saves the details you enter without a model call. Preview character uses story context to suggest more details for your review.</div>
-					</div>
-
-					<div class="grid gap-2 sm:grid-cols-2">
-						<label class="space-y-1 text-[11px] uppercase tracking-wide text-[var(--text-muted)]"><span>Name *</span><input bind:value={newCharacterName} class="w-full rounded-md border border-[var(--border-primary)] bg-[var(--bg-primary)] p-2 text-xs normal-case tracking-normal text-[var(--text-primary)]" placeholder="Tala Venn" /></label>
-						<label class="space-y-1 text-[11px] uppercase tracking-wide text-[var(--text-muted)]"><span>Role (preview required)</span><input bind:value={newCharacterRole} class="w-full rounded-md border border-[var(--border-primary)] bg-[var(--bg-primary)] p-2 text-xs normal-case tracking-normal text-[var(--text-primary)]" placeholder="Harbor courier" /></label>
-					</div>
-					<label class="block space-y-1 text-[11px] uppercase tracking-wide text-[var(--text-muted)]"><span>Backstory seed (preview required)</span><textarea bind:value={newCharacterBackstory} class="h-20 w-full resize-y rounded-md border border-[var(--border-primary)] bg-[var(--bg-primary)] p-2 text-xs normal-case tracking-normal text-[var(--text-primary)]" placeholder="What shaped them before this story?"></textarea></label>
-					<label class="block space-y-1 text-[11px] uppercase tracking-wide text-[var(--text-muted)]"><span>Narrative purpose (preview required)</span><textarea bind:value={newCharacterPurpose} class="h-20 w-full resize-y rounded-md border border-[var(--border-primary)] bg-[var(--bg-primary)] p-2 text-xs normal-case tracking-normal text-[var(--text-primary)]" placeholder="What pressure, choice, or connection should they bring into this campaign?"></textarea></label>
-					<div class="grid gap-2 sm:grid-cols-2">
-						<label class="space-y-1 text-[11px] uppercase tracking-wide text-[var(--text-muted)]"><span>Desire</span><input bind:value={newCharacterDesire} class="w-full rounded-md border border-[var(--border-primary)] bg-[var(--bg-primary)] p-2 text-xs normal-case tracking-normal text-[var(--text-primary)]" /></label>
-						<label class="space-y-1 text-[11px] uppercase tracking-wide text-[var(--text-muted)]"><span>Fear</span><input bind:value={newCharacterFear} class="w-full rounded-md border border-[var(--border-primary)] bg-[var(--bg-primary)] p-2 text-xs normal-case tracking-normal text-[var(--text-primary)]" /></label>
-						<label class="space-y-1 text-[11px] uppercase tracking-wide text-[var(--text-muted)]"><span>Faction hint</span><input bind:value={newCharacterFaction} class="w-full rounded-md border border-[var(--border-primary)] bg-[var(--bg-primary)] p-2 text-xs normal-case tracking-normal text-[var(--text-primary)]" /></label>
-						<label class="space-y-1 text-[11px] uppercase tracking-wide text-[var(--text-muted)]"><span>Location hint</span><input bind:value={newCharacterLocation} class="w-full rounded-md border border-[var(--border-primary)] bg-[var(--bg-primary)] p-2 text-xs normal-case tracking-normal text-[var(--text-primary)]" /></label>
-					</div>
-					<button class="inline-flex w-full items-center justify-center gap-2 rounded-md border border-emerald-500/50 bg-emerald-500/10 px-3 py-2 text-xs text-emerald-200 hover:bg-emerald-500/15 disabled:opacity-40" onclick={createCharacterDirect} disabled={creatingCharacterDraft || !newCharacterName.trim() || !selectedStory?.shelfId}><Plus class="h-4 w-4" />{creatingCharacterDraft ? 'Saving character…' : 'Create character'}</button>
-					<button
-						class="inline-flex w-full items-center justify-center gap-2 rounded-md border border-emerald-500/50 bg-emerald-500/10 px-3 py-2 text-xs text-emerald-200 hover:bg-emerald-500/15 disabled:opacity-40"
-						onclick={createCharacterDraft}
-						disabled={creatingCharacterDraft || !newCharacterName.trim() || !newCharacterRole.trim() || !newCharacterBackstory.trim() || !newCharacterPurpose.trim()}
-					>
-						{#if creatingCharacterDraft}<RefreshCw class="h-4 w-4 animate-spin" />{:else}<Plus class="h-4 w-4" />{/if}
-						{creatingCharacterDraft ? 'Preparing character preview…' : 'Preview character'}
-					</button>
-					{#if status}<p class="rounded-md border border-[var(--border-primary)] bg-[var(--bg-primary)] p-3 text-xs leading-relaxed text-[var(--text-accent)]" role="status">{status}</p>{/if}
-				</section>
+		<section class="toolkit-section" aria-label="Create a character">
+			<div class="toolkit-head">
+				<h3 class="toolkit-title">Create a character</h3>
+				<p class="toolkit-lead">Enter a name and create directly, or ask for an optional story-based preview.</p>
+				<p class="ui-hint">Direct creation saves the details you enter without a model call. Preview character uses story context to suggest more details for your review.</p>
 			</div>
-		</div>
+			<div class="toolkit-grid">
+				<Field label="Name" required>
+					{#snippet children(field)}<input class="ui-input" id={field.id} bind:value={newCharacterName} placeholder="Tala Venn" data-autofocus={gmToolkitFocus === 'create' ? '' : undefined} />{/snippet}
+				</Field>
+				<Field label="Role (preview required)">
+					{#snippet children(field)}<input class="ui-input" id={field.id} bind:value={newCharacterRole} placeholder="Harbor courier" />{/snippet}
+				</Field>
+			</div>
+			<Field label="Backstory seed (preview required)">
+				{#snippet children(field)}<textarea class="ui-textarea" id={field.id} rows="3" bind:value={newCharacterBackstory} placeholder="What shaped them before this story?"></textarea>{/snippet}
+			</Field>
+			<Field label="Narrative purpose (preview required)">
+				{#snippet children(field)}<textarea class="ui-textarea" id={field.id} rows="3" bind:value={newCharacterPurpose} placeholder="What pressure, choice, or connection should they bring into this campaign?"></textarea>{/snippet}
+			</Field>
+			<div class="toolkit-grid">
+				<Field label="Desire">
+					{#snippet children(field)}<input class="ui-input" id={field.id} bind:value={newCharacterDesire} />{/snippet}
+				</Field>
+				<Field label="Fear">
+					{#snippet children(field)}<input class="ui-input" id={field.id} bind:value={newCharacterFear} />{/snippet}
+				</Field>
+				<Field label="Faction hint">
+					{#snippet children(field)}<input class="ui-input" id={field.id} bind:value={newCharacterFaction} />{/snippet}
+				</Field>
+				<Field label="Location hint">
+					{#snippet children(field)}<input class="ui-input" id={field.id} bind:value={newCharacterLocation} />{/snippet}
+				</Field>
+			</div>
+			<div class="toolkit-actions">
+				<Button variant="primary" icon={UserPlus} onclick={createCharacterDirect} disabled={creatingCharacterDraft || !newCharacterName.trim() || !selectedStory?.shelfId}>{creatingCharacterDraft ? 'Saving character…' : 'Create character'}</Button>
+				<Button icon={Sparkles} onclick={createCharacterDraft} disabled={creatingCharacterDraft || !newCharacterName.trim() || !newCharacterRole.trim() || !newCharacterBackstory.trim() || !newCharacterPurpose.trim()}>{creatingCharacterDraft ? 'Preparing character preview…' : 'Preview character'}</Button>
+			</div>
+			{#if status}<Notice>{status}</Notice>{/if}
+		</section>
 	</div>
-{/if}
+</Sheet>
+
+<style>
+	.lore-workspace { display: flex; flex-direction: column; container: lore / inline-size; height: 100%; min-height: 0; min-width: 0; background: var(--bg-primary); color: var(--text-primary); }
+	.lore-workspace :global(.ui-btn[aria-pressed='true']) { background: var(--tint-2); color: var(--text-primary); }
+
+	/* Global scope: page header with the story picker */
+	.lore-header { flex-shrink: 0; padding: var(--space-6) var(--gutter) 0; }
+	.lore-header-actions { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: var(--space-2); min-width: 0; }
+	.lore-header-actions :global(.story-picker) { max-width: 16rem; }
+	.lore-header-actions :global(.story-picker .ui-btn-label) { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+	.create-story { display: flex; flex-wrap: wrap; align-items: flex-start; gap: var(--space-3); max-width: 40rem; }
+	.create-story > :global(.field) { flex: 1 1 16rem; }
+	.create-story-actions { display: flex; gap: var(--space-2); padding-top: 22px; }
+
+	/* Toolbar: category picker (under 1100px), search, New, and in story scope the tools */
+	.lore-toolbar { display: flex; flex-shrink: 0; flex-wrap: wrap; align-items: center; gap: var(--space-2); padding: var(--space-4) var(--gutter) var(--space-3); }
+	.lore-category { flex: 0 1 13rem; min-width: 9rem; }
+	.lore-job-filter { display: flex; flex: 0 1 16rem; align-items: center; gap: var(--space-2); min-width: 0; }
+	.lore-search { flex: 1 1 14rem; min-width: 0; max-width: 28rem; margin: 0; padding: 0; border: 0; }
+	.toolbar-actions { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); margin-left: auto; }
+	.lore-notices { display: grid; flex-shrink: 0; gap: var(--space-2); padding: 0 var(--gutter) var(--space-3); }
+
+	/* Panes: three at 1100px of container width, two from 640px, stacked below */
+	.lore-body { display: grid; flex: 1 1 auto; grid-template-columns: minmax(0, 1fr); min-height: 0; }
+	.lore-navigation { display: none; min-height: 0; overflow-y: auto; padding: var(--space-1) var(--space-3) var(--space-8) var(--gutter); }
+	.nav-group { display: grid; gap: 2px; }
+	.nav-group + .nav-group { margin-top: var(--space-5); }
+	.nav-group-label { display: flex; align-items: center; gap: 4px; min-height: 24px; margin: 0 0 2px; padding: 0 10px; color: var(--text-muted); font: var(--weight-medium) var(--fs-12) / var(--lh-ui) var(--font-ui); letter-spacing: 0; text-align: left; }
+	.nav-group-toggle { width: 100%; border-radius: var(--r-sm); }
+	.nav-group-toggle:hover { color: var(--text-primary); }
+	.nav-group-toggle :global(svg) { flex-shrink: 0; margin-left: -4px; transition: transform var(--dur-2) var(--ease-out); }
+	.nav-group-toggle[aria-expanded='true'] :global(svg) { transform: rotate(90deg); }
+	.nav-group-note { margin: 4px 0 0; padding: 0 10px; color: var(--text-muted); font-size: var(--fs-12); line-height: var(--lh-ui); }
+
+	.lore-content { display: flex; flex-direction: column; min-width: 0; min-height: 0; }
+	.lore-panes { display: grid; flex: 1 1 auto; grid-template-columns: minmax(15rem, 34%) minmax(0, 1fr); min-height: 0; }
+	.lore-list-pane { display: flex; flex-direction: column; min-width: 0; min-height: 0; }
+	.lore-list-header { display: grid; gap: var(--space-2); padding: var(--space-1) var(--space-4) var(--space-3) var(--gutter); }
+	.list-heading { display: flex; align-items: center; gap: var(--space-2); min-width: 0; min-height: 30px; }
+	.list-title { margin: 0; overflow: hidden; color: var(--text-primary); font: var(--weight-strong) var(--fs-14) / var(--lh-tight) var(--font-ui); letter-spacing: 0; text-overflow: ellipsis; white-space: nowrap; }
+	.list-heading :global(.list-spinner) { flex-shrink: 0; color: var(--text-muted); }
+	.list-heading-end { margin-left: auto; }
+	.list-actions { display: flex; flex-wrap: wrap; gap: var(--space-1) var(--space-2); }
+	.list-note { margin: 0; color: var(--text-muted); font-size: var(--fs-12); line-height: var(--lh-ui); }
+	.lore-entry-list { flex: 1 1 auto; min-height: 0; overflow: auto; padding: 0 var(--space-3) var(--space-8) calc(var(--gutter) - 12px); }
+	.search-results { display: grid; gap: 2px; margin-bottom: var(--space-4); }
+	.search-results-label { padding: 0 12px 4px; }
+	.lore-entry { display: grid; gap: 4px; width: 100%; min-width: 0; padding: 10px 12px; border-radius: var(--r-md); color: var(--text-primary); text-align: left; transition: background-color var(--dur-1) var(--ease-out); }
+	.lore-entry + .lore-entry { margin-top: 2px; }
+	.lore-entry:hover:not(:disabled) { background: var(--tint-1); }
+	.lore-entry.selected { background: var(--bg-tertiary); }
+	.lore-entry:disabled { opacity: 0.55; }
+	.entry-kind { color: var(--text-muted); font-size: var(--fs-12); line-height: var(--lh-ui); }
+	.entry-title { display: flex; align-items: center; gap: var(--space-2); min-width: 0; font: var(--weight-medium) var(--fs-14) / var(--lh-tight) var(--font-ui); }
+	.entry-name { min-width: 0; overflow-wrap: anywhere; }
+	.entry-excerpt { display: -webkit-box; overflow: hidden; color: var(--text-muted); font-size: var(--fs-13); line-height: var(--lh-ui); overflow-wrap: anywhere; -webkit-line-clamp: 2; line-clamp: 2; -webkit-box-orient: vertical; }
+	.lore-loading { display: flex; align-items: center; gap: var(--space-2); padding: var(--space-6) 12px; color: var(--text-muted); font-size: var(--fs-13); }
+	.load-more { display: flex; justify-content: center; padding: var(--space-4) 0; }
+	.lore-table { min-width: 760px; }
+	.table-head, .table-row { display: grid; width: 100%; text-align: left; }
+	.table-head { color: var(--text-muted); font: var(--weight-medium) var(--fs-12) / var(--lh-ui) var(--font-ui); box-shadow: inset 0 -1px 0 var(--border-secondary); }
+	.table-row { border-radius: var(--r-sm); color: var(--text-secondary); font-size: var(--fs-13); }
+	.table-row:hover:not(:disabled) { background: var(--tint-1); }
+	.table-head span, .table-row span { overflow: hidden; padding: 8px 10px; text-overflow: ellipsis; white-space: nowrap; }
+
+	/* Detail pane */
+	.lore-detail { min-width: 0; min-height: 0; overflow-y: auto; border-radius: var(--r-lg) 0 0 0; background: var(--bg-secondary); }
+	.detail-toolbar { position: sticky; top: 0; z-index: 1; display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); min-height: 52px; padding: var(--space-2) var(--space-6); background: var(--bg-secondary); }
+	.detail-toolbar :global(.back-to-entries) { display: none; }
+	.detail-breadcrumb { display: flex; flex: 1 1 8rem; align-items: center; gap: 6px; min-width: 0; margin: 0; color: var(--text-muted); font-size: var(--fs-12); }
+	.detail-breadcrumb span { flex-shrink: 0; }
+	.detail-breadcrumb .crumb-current { flex-shrink: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+	.detail-actions { display: flex; flex-wrap: wrap; gap: var(--space-2); margin-left: auto; }
+	.detail-content { display: grid; align-content: start; gap: var(--space-6); max-width: 52rem; margin: 0 auto; padding: var(--space-4) clamp(20px, 3cqi, 40px) var(--space-12); }
+	.detail-content > :global(*) { min-width: 0; }
+	.detail-title { display: grid; gap: var(--space-2); }
+	.detail-title h2 { margin: 0; font: var(--weight-medium) 1.5rem / var(--lh-tight) var(--font-display); letter-spacing: -0.01em; overflow-wrap: anywhere; }
+	.detail-pills { display: flex; flex-wrap: wrap; gap: 6px; }
+
+	.lore-card { display: grid; gap: var(--space-4); min-width: 0; padding: var(--space-5); border-radius: var(--r-lg); background: var(--bg-tertiary); }
+	.lore-card-text { display: grid; gap: 6px; min-width: 0; }
+	.lore-card h3 { margin: 0; color: var(--text-primary); font: var(--weight-strong) var(--fs-14) / var(--lh-tight) var(--font-ui); letter-spacing: 0; }
+	.lore-card p { margin: 0; color: var(--text-secondary); font-size: var(--fs-13); line-height: var(--lh-ui); }
+	.lore-card-actions { display: flex; flex-wrap: wrap; gap: var(--space-2); }
+
+	/* Editors: literal <span> labels inside .ui-label; controls carry the shared field recipes */
+	.lore-editor { display: grid; gap: var(--space-6); min-width: 0; }
+	.lore-field { display: grid; gap: 6px; min-width: 0; }
+	.lore-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(13rem, 1fr)); gap: var(--space-4); align-items: start; }
+	.lore-grid--narrow { grid-template-columns: repeat(auto-fit, minmax(8.5rem, 1fr)); }
+	.lore-block { display: grid; gap: var(--space-4); min-width: 0; }
+	.block-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--space-2); }
+	.block-title { margin: 0; color: var(--text-primary); font: var(--weight-strong) var(--fs-14) / var(--lh-tight) var(--font-ui); letter-spacing: 0; }
+	.block-subtitle { margin: 0; color: var(--text-primary); font: var(--weight-medium) var(--fs-13) / var(--lh-tight) var(--font-ui); }
+	.block-meta { color: var(--text-muted); font-size: var(--fs-12); }
+	.block-text { margin: 0; color: var(--text-secondary); font-size: var(--fs-13); line-height: var(--lh-ui); }
+	.lore-subblock { display: grid; gap: var(--space-2); }
+	.lore-subcard { display: grid; gap: var(--space-4); padding: var(--space-4); border-radius: var(--r-lg); background: var(--bg-tertiary); }
+	.lore-facts { display: flex; flex-wrap: wrap; gap: var(--space-3) var(--space-8); margin: 0; }
+	.lore-facts dt { color: var(--text-muted); font-size: var(--fs-12); line-height: var(--lh-ui); }
+	.lore-facts dd { margin: 0; color: var(--text-primary); font-size: var(--fs-14); overflow-wrap: anywhere; }
+	.tabular { font-variant-numeric: tabular-nums; }
+	.related-links { display: flex; flex-wrap: wrap; gap: 6px; }
+	.raw-json { height: 34vh; min-height: 10rem; }
+	.raw-hint { margin: 0 0 var(--space-2); }
+
+	/* API call audit */
+	.audit-group { display: grid; gap: var(--space-2); min-width: 0; }
+	.audit-label { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: var(--space-2); margin: 0; }
+	.audit-list { display: grid; gap: 2px; min-width: 0; }
+	.audit-scroll { max-height: 18rem; overflow: auto; }
+	.audit-item { display: grid; gap: 4px; min-width: 0; padding: 8px 10px; border-radius: var(--r-md); background: var(--bg-tertiary); font-size: var(--fs-12); }
+	.audit-row { display: flex; align-items: flex-start; justify-content: space-between; gap: var(--space-2); min-width: 0; }
+	.audit-name-stack { display: grid; min-width: 0; }
+	.audit-name { min-width: 0; overflow: hidden; color: var(--text-primary); font-weight: var(--weight-medium); text-overflow: ellipsis; white-space: nowrap; }
+	.audit-score { display: grid; flex-shrink: 0; justify-items: end; text-align: right; }
+	.audit-facts { display: flex; flex-wrap: wrap; gap: 2px 12px; color: var(--text-muted); }
+	.audit-key { overflow: hidden; color: var(--text-muted); font-family: var(--font-mono); text-overflow: ellipsis; white-space: nowrap; }
+	.audit-pills { display: flex; flex-wrap: wrap; gap: 4px; }
+	.audit-text { margin: 0; color: var(--text-secondary); font-family: var(--font-mono); white-space: pre-wrap; overflow-wrap: anywhere; }
+
+	/* Evidence and sources */
+	.source-facts { display: grid; gap: var(--space-4); }
+	.source-fact { display: grid; gap: 4px; min-width: 0; }
+	.source-fact p { margin: 0; color: var(--text-secondary); font-size: var(--fs-13); line-height: var(--lh-ui); }
+	.source-fact blockquote { margin: 0; padding-left: var(--space-3); box-shadow: inset 2px 0 0 var(--border-primary); color: var(--text-reader); font: var(--weight-regular) var(--fs-14) / 1.6 var(--font-story); }
+	.source-links { display: grid; gap: 2px; }
+	.source-link { display: flex; align-items: center; gap: var(--space-3); min-width: 0; min-height: 40px; padding: 6px 10px; border-radius: var(--r-md); color: var(--text-secondary); font-size: var(--fs-13); line-height: var(--lh-ui); text-align: left; }
+	.source-link:hover:not(:disabled) { background: var(--tint-1); color: var(--text-primary); }
+	.source-link :global(svg) { flex-shrink: 0; margin-left: auto; color: var(--text-muted); }
+	.source-kind { flex-shrink: 0; min-width: 5.5rem; color: var(--text-muted); font-size: var(--fs-12); }
+	.source-text { min-width: 0; overflow-wrap: anywhere; }
+
+	/* GM Toolkit sheet */
+	.toolkit { display: grid; gap: var(--space-8); }
+	.toolkit-section { display: grid; gap: var(--space-3); min-width: 0; }
+	.toolkit-section + .toolkit-section { padding-top: var(--space-6); box-shadow: inset 0 1px 0 var(--border-secondary); }
+	.toolkit-head { display: grid; gap: 4px; }
+	.toolkit-title { margin: 0; color: var(--text-primary); font: var(--weight-strong) var(--fs-14) / var(--lh-tight) var(--font-ui); letter-spacing: 0; }
+	.toolkit-lead { margin: 0; color: var(--text-secondary); font-size: var(--fs-13); line-height: var(--lh-ui); }
+	.toolkit-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(12rem, 1fr)); gap: var(--space-3); }
+	.toolkit-actions { display: flex; flex-wrap: wrap; gap: var(--space-2); }
+
+	@container lore (min-width: 1100px) {
+		.lore-body { grid-template-columns: 13.5rem minmax(0, 1fr); }
+		.lore-navigation { display: block; }
+		.lore-category { display: none; }
+		.lore-list-header { padding-left: var(--space-3); }
+		.lore-entry-list { padding-left: 0; }
+	}
+	@container lore (max-width: 639px) {
+		.lore-header-actions :global(.story-picker) { max-width: 9.5rem; }
+		/* GM Toolkit and Advanced keep their names as aria-labels and drop to icons */
+		.lore-workspace :global(.lore-tool-btn) { width: var(--control-h); padding: 0; }
+		.lore-workspace :global(.lore-tool-btn .ui-btn-label) { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+		.create-story-actions { padding-top: 0; }
+		.lore-category { flex: 1 1 7rem; min-width: 7rem; }
+		.lore-search { flex-basis: 100%; max-width: none; order: -1; }
+		.lore-panes { grid-template-columns: minmax(0, 1fr); }
+		.lore-list-header { padding-right: var(--gutter); }
+		.lore-entry-list { padding-right: calc(var(--gutter) - 12px); }
+		.lore-detail { display: none; border-radius: 0; }
+		.detail-open .lore-detail { display: block; }
+		.detail-open .lore-list-pane { display: none; }
+		.detail-toolbar { padding-inline: var(--space-3); }
+		.detail-toolbar :global(.back-to-entries) { display: inline-flex; }
+		.detail-breadcrumb { display: none; }
+		.detail-content { padding: var(--space-3) var(--space-4) var(--space-10); }
+	}
+	@media (prefers-reduced-motion: reduce) { .lore-entry { transition: none; } }
+</style>
