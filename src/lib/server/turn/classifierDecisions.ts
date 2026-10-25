@@ -6,26 +6,17 @@
  * recipients) and whether each extracted change is established by the narration. Every question
  * abstains below its confidence bar, and any decision failure leaves the Classifier's answer as it was.
  */
-import { resolveServiceGeneration } from '$lib/server/engine/llmSettings';
 import { characterAliases, type CharacterContextRecord } from '$lib/utils/characterState';
-import { askJevChoices, confidentJevChoice, isJevModel } from './jev';
+import { askJevChoices, confidentJevChoice } from './jev';
+import type { DecisionService } from './decisionService';
 import { normalizeStateExtractionText, parseStateExtractionResult, type ParsedStateExtraction } from './orchestrator';
 import { turnUpdateOperationCount } from './patchValidator';
-import type { ServerGenerationOptions } from './provider';
 
-export interface ClassifierDecisionService { profile: ServerGenerationOptions['profile']; model: string }
 type Row = Record<string, unknown>;
 const record = (value: unknown): Row => value && typeof value === 'object' && !Array.isArray(value) ? value as Row : {};
 const MAX_QUESTIONS = 12;
 const MAX_SENTENCES = 6;
 const MAX_RECIPIENTS = 7;
-
-/** The Decisions role, when it is on and set to a supported decision model. */
-export async function resolveClassifierDecisionService(): Promise<ClassifierDecisionService | null> {
-	const service = await resolveServiceGeneration('actorDecision');
-	const model = service.generation.model;
-	return service.setting?.enabled && service.profile && model && isJevModel(model) ? { profile: service.profile, model } : null;
-}
 
 export function narrationSentences(narration: string): string[] {
 	return narration.split(/\n+|(?<=[.!?…]["”’)]?)\s+/).map(sentence => sentence.trim()).filter(sentence => sentence.length >= 12 && sentence.length <= 500);
@@ -49,7 +40,7 @@ function sentenceCriteria(sentences: string[], none: string) {
  * Returns the parsed extraction when the result validates, or null to keep the existing repair path.
  */
 export async function decideExtractionJudgments(input: {
-	service: ClassifierDecisionService; text: string; narration: string; characters: CharacterContextRecord[];
+	service: DecisionService; text: string; narration: string; characters: CharacterContextRecord[];
 	storyId: string; signal?: AbortSignal;
 }): Promise<{ parsed: ParsedStateExtraction; decided: string[] } | null> {
 	let raw: unknown;
@@ -147,7 +138,7 @@ const verdicts = (collection: string) => collection === 'agreements' ? {
  * changes to deceased or departed are checked as their own field.
  */
 export async function verifyExtractedChanges(input: {
-	service: ClassifierDecisionService; parsed: ParsedStateExtraction; playerText: string; narration: string;
+	service: DecisionService; parsed: ParsedStateExtraction; playerText: string; narration: string;
 	storyId: string; signal?: AbortSignal;
 }): Promise<{ parsed: ParsedStateExtraction; dropped: string[] }> {
 	const update = input.parsed.update;

@@ -43,7 +43,8 @@ export type { BackendJobFailureCause, BackendJobFailureClass } from './failureCl
 import { applyValidatedTurnUpdate, turnUpdateOperationCount, type ApplyTurnUpdateResult } from '$lib/server/turn/patchValidator';
 import { gameplayEffectSummarySchema, summarizeGameplayEffect, type GameplayEffectSummary } from '$lib/contracts/gameplayEffects';
 import type { WorldStateUpdate } from '$lib/services/ai/tools/schemas';
-import { decideExtractionJudgments, resolveClassifierDecisionService, verifyExtractedChanges, type ClassifierDecisionService } from '$lib/server/turn/classifierDecisions';
+import { decideExtractionJudgments, verifyExtractedChanges } from '$lib/server/turn/classifierDecisions';
+import { resolveDecisionService, type DecisionService } from '$lib/server/turn/decisionService';
 import { buildStateExtractionPrompt, isPlayerCorrectionEntry, type AgreementContextRecord, type GameplayItemRecord, type LocationIdentityRecord } from '$lib/server/turn/promptPacket';
 import {
 	buildStateExtractionResponseSchema,
@@ -3756,9 +3757,9 @@ export async function extractTurnState(job: BackendJobRow, recorder?: TimingReco
 	const classifierLocations = await loadClassifierLocations(job.storyId);
 	const classifierFactions = await loadClassifierFactions(job.storyId);
 	const classifierItems = await loadGameplayItems(job.storyId);
-	let decisionService: Promise<ClassifierDecisionService | null> | null = null;
+	let decisionService: Promise<DecisionService | null> | null = null;
 	// Resolved once, only when needed; an unavailable Decisions role leaves the Classifier path unchanged.
-	const classifierDecisionService = () => decisionService ??= resolveClassifierDecisionService().catch(() => null);
+	const classifierDecisionService = () => decisionService ??= resolveDecisionService().catch(() => null);
 	const [campaignStory] = await getDb().select({ metadata: stories.metadata }).from(stories).where(eq(stories.id, job.storyId)).limit(1);
 	const extractionPlan = buildDeferredStateExtractionPrompt({
 		campaignMetadata: campaignStory?.metadata,

@@ -1,3 +1,4 @@
+import { CHECK_TIER_LABELS, ODDS_MARKER_PATTERN, type CheckTier } from '$lib/utils/dice';
 import { renderTimeSkipNotice } from './timeSkip';
 import {projectAdjudicationBrief} from '$lib/server/factions/projectLifecycle';
 import { factionResourceAvailability, intentionBrief } from '$lib/server/factions/intentions';
@@ -2020,7 +2021,9 @@ export function buildGameplayStatePacket(characters: CharacterContextRecord[], i
 export function stateExtractionNarration(narration: string): string {
 	return toWellFormedText(narration).replace(/\{\{dice:([^|}]*)\|([^|}]*)\|([^|}]*)\|([^|}]*)\|(pass|fail)\|([^|}]*)\|([^|}]*?)(?:\|crit-(success|failure))?\}\}/g,
 		(_match, notation: string, natural: string, total: string, dc: string, outcome: string, ability: string, description: string, critical?: string) =>
-			`[Roll: ${ability.trim()} check${description.trim() ? ` (${description.trim()})` : ''}: ${notation} = ${total} (natural ${natural}) vs DC ${dc}, ${outcome === 'pass' ? 'success' : 'failure'}${critical ? `, critical ${critical}` : ''}]`).trim();
+			`[Roll: ${ability.trim()} check${description.trim() ? ` (${description.trim()})` : ''}: ${notation} = ${total} (natural ${natural}) vs DC ${dc}, ${outcome === 'pass' ? 'success' : 'failure'}${critical ? `, critical ${critical}` : ''}]`)
+		.replace(new RegExp(ODDS_MARKER_PATTERN.source, 'g'), (_match, ability: string, description: string, tier: CheckTier) =>
+			`[Check: ${ability.trim() || 'check'}${description.trim() ? ` (${description.trim()})` : ''}: ${CHECK_TIER_LABELS[tier].toLowerCase()}]`).trim();
 }
 
 export function buildStateExtractionPrompt(

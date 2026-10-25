@@ -1,3 +1,5 @@
+import { CHECK_TIER_LABELS, CHECK_TIERS, ODDS_MARKER_PATTERN, type CheckTier } from './dice';
+
 export type DialogueSpeakerInput =
 	| string
 	| {
@@ -276,6 +278,36 @@ function renderDiceCard(marker: string): string {
 	</div>`;
 }
 
+const ODDS_OUTCOME_CLASS: Readonly<Record<CheckTier, string>> = Object.freeze({
+	success: 'dice-pass', success_cost: 'dice-pass', failure: 'dice-fail', failure_complication: 'dice-crit-failure',
+});
+
+/**
+ * Render a {{odds:...}} marker (a check weighed by the Decisions model, or its d20 fallback) as a card.
+ * Format: {{odds:ability|description|tier|success,cost,failure,complication percentages|source}}
+ */
+function renderOddsCard(marker: string): string {
+	const match = marker.match(ODDS_MARKER_PATTERN);
+	if (!match) return `<p>${renderTextWithBreaks(marker)}</p>`;
+	const [, ability, description, tier, percentages, source] = match;
+	const outcome = tier as CheckTier;
+	const values = percentages ? percentages.split(',').map(Number) : [];
+	const odds = values.length === CHECK_TIERS.length
+		? CHECK_TIERS.map((item, index) => `${escapeHtml(CHECK_TIER_LABELS[item])} ${values[index]}%`).join(' · ')
+		: '';
+	const detail = odds || (source.startsWith('d20:') ? escapeHtml(source.slice(4)) : '');
+	const label = ability ? `${escapeHtml(ability)} check` : 'Check';
+	return `<div class="dice-card ${ODDS_OUTCOME_CLASS[outcome]}">
+		<div class="dice-card-header">
+			${DICE_ICON}
+			<span class="dice-card-label">${label}</span>
+		</div>
+		${detail ? `<div class="dice-card-body"><span class="dice-card-detail">${detail}</span></div>` : ''}
+		<div class="dice-card-outcome">${escapeHtml(CHECK_TIER_LABELS[outcome])}</div>
+		${description ? `<div class="dice-card-desc">${escapeHtml(description)}</div>` : ''}
+	</div>`;
+}
+
 /**
  * Format narrative text as bare paragraphs for .prose-mtherios: dialogue spans, *emphasis*,
  * whole-paragraph asides and legacy dice cards. Every text run is escaped before markup is added.
@@ -291,6 +323,9 @@ export function formatNarrative(text: string, speakers: readonly DialogueSpeaker
 
 			if (trimmed.startsWith('{{dice:')) {
 				return renderDiceCard(trimmed);
+			}
+			if (trimmed.startsWith('{{odds:')) {
+				return renderOddsCard(trimmed);
 			}
 
 			const aside = asideText(trimmed);

@@ -71,7 +71,9 @@ import { ensureFreshStoryVault, resolveWikiTarget } from '$lib/server/wiki/story
 import { getMtheriosAppConfig } from '$lib/server/app/config';
 import { getActorDecisionView } from '$lib/server/engine/gmTools';
 import { countTokens, truncateToTokenBudget } from '$lib/utils/tokens';
-import { encodeDiceMarker, parseRollMarker, rollCheck, type RollCheckResult } from '$lib/utils/dice';
+import { encodeDiceMarker, parseCheckMarker, parseRollMarker, rollCheck, type RollCheckResult } from '$lib/utils/dice';
+import { checkActorRecord, resolveNarrationCheck, type CheckActor } from './decisionCheck';
+import { resolveDecisionService, type DecisionService } from './decisionService';
 import { resolveAbilityCheckNotation } from '$lib/utils/playerSheet';
 import { applyNarrativePromptOverride } from '$lib/services/ai/context/gmAuthority';
 import { sliceWellFormedText, toWellFormedText } from './wellFormedText';
@@ -134,6 +136,35 @@ export function resolveNarrationRoll(text: string, playerSheet?: unknown): {
 	} catch {
 		return null;
 	}
+}
+
+/** The protagonist as check evidence: name, the visible part of their record, and the sheet modifier for an ability. */
+export function checkActorForTurn(ctx: Pick<TurnContext, 'entities'>, ability: string): CheckActor {
+	const entity = selectProtagonistEntity(ctx.entities);
+	const sheet = playerSheetForTurn(ctx);
+	const notation = sheet ? resolveAbilityCheckNotation('1d20', ability, sheet) : '1d20';
+	const modifier = /^1d20([+-]\d+)$/i.exec(notation.replace(/\s+/g, ''))?.[1];
+	const state = asRecord(entity?.state);
+	const record = typeof entity?.description === 'string' && entity.description.trim() ? entity.description : typeof state.bio === 'string' ? state.bio : '';
+	return { name: entity?.name ?? 'the player character', record: checkActorRecord(record), modifier: modifier ? Number(modifier) : null };
+}
+
+/**
+ * The narration's first check: a {{check:…}} weighed by the Decisions model (or a d20 fallback), or a
+ * legacy {{roll:…}} d20 against a stated DC. Null when the narration asks for neither.
+ */
+export async function resolveTurnCheck(narration: string, input: { ctx: Pick<TurnContext, 'entities'>; playerText: string; storyId: string; signal?: AbortSignal;
+	resolveService?: () => Promise<DecisionService | null> }): Promise<{ preText: string; diceMarker: string; rollSummary: string; metadata: Record<string, unknown> } | null> {
+	if (parseCheckMarker(narration).marker) {
+		const service = await (input.resolveService ?? resolveDecisionService)().catch(() => null);
+		const check = await resolveNarrationCheck(narration, { service, actor: ability => checkActorForTurn(input.ctx, ability),
+			playerText: input.playerText, storyId: input.storyId, signal: input.signal });
+		if (check) return { preText: check.preText, diceMarker: check.marker, rollSummary: check.summary,
+			metadata: { check: check.ability, difficulty: check.difficulty, tier: check.tier, source: check.source, odds: check.odds, model: check.model } };
+	}
+	const roll = resolveNarrationRoll(narration, playerSheetForTurn(input.ctx));
+	return roll ? { preText: roll.preText, diceMarker: roll.diceMarker, rollSummary: roll.rollSummary,
+		metadata: { dice: roll.result.notation, dc: roll.result.dc, success: roll.result.success } } : null;
 }
 
 export function buildResolvedRollNarration(
@@ -2446,7 +2477,7 @@ const EXPLICIT_NO_DURABLE_STATE_PATTERN = /\b(no durable|no lasting|nothing last
 
 export function shouldExtractDurableState(playerText: string, narration: string): boolean {
 	const text = `${playerText}\n${narration}`;
-	if (DURABLE_STATE_SIGNAL_PATTERN.test(text) || GAMEPLAY_SIGNAL_PATTERN.test(text) || text.includes('{{dice:')) return true;
+	if (DURABLE_STATE_SIGNAL_PATTERN.test(text) || GAMEPLAY_SIGNAL_PATTERN.test(text) || text.includes('{{dice:') || text.includes('{{odds:')) return true;
 	return !EXPLICIT_NO_DURABLE_STATE_PATTERN.test(text);
 }
 
@@ -4450,7 +4481,7 @@ export async function processServerTurn(input: unknown, options: ProcessServerTu
 			warnings.push(`Narration logging was unavailable; narration will still be saved: ${logError instanceof Error ? logError.message : String(logError)}`);
 		}
 
-		const roll = oocMode ? null : resolveNarrationRoll(narration, playerSheetForTurn(ctxWithTimeline));
+		const roll = oocMode ? null : await resolveTurnCheck(narration, { ctx: ctxWithTimeline, playerText: request.playerText, storyId: request.storyId, signal: options.signal });
 		if (roll) {
 			inlineMemoryAccepted = false;
 			inlineMemoryError = 'roll_continuation_requires_final_source';
@@ -4458,7 +4489,7 @@ export async function processServerTurn(input: unknown, options: ProcessServerTu
 			narration = buildResolvedRollNarration(roll);
 			const continuationMessages = [...prompt.messages, { role: 'assistant' as const,
 				content: truncateTailToTokenBudget(roll.preText, Math.min(2_000, Math.floor(getProviderCapabilities(narrativeProfile, narrativeGeneration.model).maxContextTokens / 6))) }];
-			const continuationPrompt = `${roll.rollSummary}\n\nContinue immediately after the roll result. Do not repeat the turn header or include another roll marker.`;
+			const continuationPrompt = `${roll.rollSummary}\n\nContinue immediately after the result. Do not repeat the turn header or include another check or roll marker.`;
 			const continuationCapacity = getProviderCapabilities(narrativeProfile, narrativeGeneration.model).maxContextTokens;
 			const continuationFixed = countTokens([narrativeSystem, ...continuationMessages.map(message => message.content), continuationPrompt].join('\n\n'));
 			const continuationBudget = narrationContextBudget({ capacityTokens: continuationCapacity, maxTokens: narrativeGeneration.maxTokens,
@@ -4516,7 +4547,7 @@ export async function processServerTurn(input: unknown, options: ProcessServerTu
 						profile: narrativeProfile,
 						result: continuation,
 						status: 'success',
-						metadata: { dice: roll.result.notation, dc: roll.result.dc, success: roll.result.success },
+						metadata: roll.metadata,
 					});
 				} catch (logError) {
 					warnings.push(`Roll continuation logging was unavailable: ${logError instanceof Error ? logError.message : String(logError)}`);
@@ -4541,7 +4572,7 @@ export async function processServerTurn(input: unknown, options: ProcessServerTu
 							result: failedContinuation,
 							status: 'error',
 							error: continuationError,
-							metadata: { dice: roll.result.notation, dc: roll.result.dc, success: roll.result.success, recovered: true },
+							metadata: { ...roll.metadata, recovered: true },
 						});
 					} catch (logError) {
 						warnings.push(`Roll continuation failure logging was unavailable: ${logError instanceof Error ? logError.message : String(logError)}`);
