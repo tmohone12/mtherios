@@ -8,8 +8,10 @@ import {
 	runBackendPlotBrainPlan,
 	runBackendWorldChronicle,
 	runBackendWorldSimTick,
+	isTerminalReachabilityError,
 	TerminalRequestError,
 } from './backendMemory';
+import { isRetryableEngineCommandFailure } from './serverStories';
 import type { Story } from '$lib/types';
 
 const turnRequest = {
@@ -78,7 +80,7 @@ describe('backend memory turn client', () => {
 	});
 
 	it('surfaces failed engine commands as terminal request errors', async () => {
-		vi.spyOn(globalThis, 'fetch').mockResolvedValue(jsonResponse({
+		vi.spyOn(globalThis, 'fetch').mockImplementation(async () => jsonResponse({
 			commandId: 'turn_1',
 			clientCommandId: 'turn_1',
 			storyId: 'story_alpha',
@@ -96,6 +98,18 @@ describe('backend memory turn client', () => {
 			message: 'Model service unavailable.',
 			code: 'ENGINE_COMMAND_FAILED',
 		} satisfies Partial<TerminalRequestError>);
+		// The server answered and rejected the command: that is not an unreachable server.
+		const failed = await previewBackendTurn(turnRequest).catch(error => error);
+		expect(isTerminalReachabilityError(failed)).toBe(false);
+	});
+
+	it('reports a proxy 502 while the app restarts as unreachable, in plain words', async () => {
+		vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response('502 Bad Gateway', { status: 502, headers: { 'Content-Type': 'text/plain' } }));
+		const error = await previewBackendTurn(turnRequest).catch(caught => caught);
+		expect(error).toMatchObject({ name: 'TerminalRequestError', status: 502 });
+		expect(error.message).toContain('may be restarting');
+		expect(isTerminalReachabilityError(error)).toBe(true);
+		expect(isRetryableEngineCommandFailure(error)).toBe(true);
 	});
 
 	it('routes sync pulls through the shared engine command gateway', async () => {

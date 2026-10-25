@@ -5,6 +5,7 @@ import { isJevModel } from './jev';
 import { PROVIDERS } from '$lib/services/ai/sdk/providers/config';
 import { anthropicModelRules } from '$lib/services/ai/sdk/claudeModelRules';
 import type { TurnRequest } from '$lib/contracts/memory';
+import { isModelServiceTier, type ModelServiceTier } from '$lib/contracts/modelTasks';
 import type { ProviderType } from '$lib/types';
 import { getModelContextWindowInfo } from '$lib/services/ai/context/modelWindows';
 import {
@@ -46,11 +47,26 @@ export interface ServerGenerationRequest {
 	contextWindowTokens: number;
 	/** Verified conservative price, when the transport can provide one (e.g. image catalog). */
 	reservedCostUsd?: number;
+	/**
+	 * Set on the standard resend of a flex request the busy flex pool refused, within the same
+	 * transport call. It is the same logical request: budget hooks give it the refused dispatch's
+	 * request slot (that dispatch consumed nothing), and receipt writers mark that dispatch refused.
+	 */
+	flexResend?: true;
 }
+
+/** Completes one reserved dispatch with its result. */
+export type ServerProviderRequestCompletion = (result: ServerGenerationResult) => Promise<void>;
 
 export interface ServerProviderRequestHooks {
 	signal?: AbortSignal;
-	beforeRequest: (options: ServerGenerationOptions, request: ServerGenerationRequest) => Promise<(result: ServerGenerationResult) => Promise<void>>;
+	/** The scoped run's deadline (epoch ms): a flex request's longer timeout never runs past it. */
+	deadlineAt?: () => number;
+	/**
+	 * Reserves one dispatch and returns its completion. On a flex resend (`request.flexResend`),
+	 * `replaces` is the completion of the refused flex dispatch whose slot the resend takes over.
+	 */
+	beforeRequest: (options: ServerGenerationOptions, request: ServerGenerationRequest, replaces?: ServerProviderRequestCompletion) => Promise<ServerProviderRequestCompletion>;
 }
 const providerRequestScope = requestScope<ServerProviderRequestHooks>();
 /** Carries one run's durable budget through existing specialist/provider transports. */
@@ -71,7 +87,14 @@ export interface ServerGenerationOptions {
 	/** Narration may use the provider's output allowance instead of an app cap. */
 	providerOutputLimit?: boolean;
 	reasoningEffort?: string | null;
+	/**
+	 * OpenRouter service tier, sent only to OpenRouter; omitted runs at standard. A flex request gets
+	 * twice the timeout (never past deadlineAt) and, when the flex pool is busy, is resent once at standard.
+	 */
+	serviceTier?: ModelServiceTier;
 	timeoutMs?: number;
+	/** Epoch ms by which every attempt must end (a caller's run deadline); a longer flex timeout never passes it. */
+	deadlineAt?: number;
 	maxRetries?: number;
 	system: string;
 	systemDynamic?: string;
@@ -88,9 +111,16 @@ export interface ServerGenerationOptions {
 	responseFormat?: 'json_object';
 	responseSchema?: ResponseSchemaOptions;
 	tools?: NativeToolDefinition[];
+	/**
+	 * 'none' sends the tool list without allowing a call, so a tool-free pass renders the same cached
+	 * prefix as the tool pass before it. Providers that cannot honour it receive no tools.
+	 */
+	toolChoice?: 'none';
 	/** Allow independent native tool calls in one provider response. */
 	parallelToolCalls?: boolean;
 	cache?: PromptCacheOptions;
+	/** Lifetime of this request's cache markers on Anthropic models; other providers keep their default. */
+	cacheTtl?: '5m' | '1h';
 	onTextDelta?: (chunk: string) => void | Promise<void>;
 	signal?: AbortSignal;
 	/** Awaited before HTTP dispatch; durable runtimes reserve budgets here. No credentials. */
@@ -136,6 +166,10 @@ export interface ServerGenerationAttempt {
 	finishReason: string | null;
 	usage: ServerGenerationUsage;
 	error: string | null;
+	/** The OpenRouter tier this attempt asked for; absent when it asked for standard. */
+	requestedServiceTier?: ModelServiceTier;
+	/** The tier the response reports serving (its top-level service_tier), when it reports one. */
+	servedServiceTier?: string;
 }
 
 export interface ServerGenerationResponseHeaders {
@@ -160,6 +194,8 @@ export interface ServerGenerationResult {
 	usage: ServerGenerationUsage;
 	/** Provider usage is per attempt, never silently summed over retries. */
 	attempts?: ServerGenerationAttempt[];
+	/** The tier the provider reports serving the returned text, when it reports one. */
+	servedServiceTier?: string;
 	/** This text was already accounted for by the named operation. */
 	accounting?: { kind: 'reuse'; sourceOperation: string; sourceRunId?: string; attemptIds: string[] };
 }
@@ -265,6 +301,33 @@ function supportsOpenRouterStyleCaching(profile: ProviderProfile): boolean {
 function supportsOpenAiPromptCacheFields(profile: ProviderProfile): boolean {
 	return getProviderCapabilities(profile).cacheMode === 'openai_implicit';
 }
+
+/** Claude requests, native or through OpenRouter, accept a per-marker cache TTL. */
+function targetsAnthropicModel(profile: ProviderProfile, model: string): boolean {
+	return isAnthropicProvider(profile) || (profile.providerType === 'openrouter' && /^~?anthropic\//i.test(model));
+}
+
+/**
+ * Where a tool list sent with tool_choice "none" earns a cached prefix: Claude, whose tools and system
+ * cache survives a tool_choice change. Elsewhere a tool-free pass keeps sending no tools; on
+ * gemini-4-argon through OpenRouter the shared prefix read nothing (live, 2026-10-23), since a
+ * different tool setting does not share Gemini's implicit cache.
+ */
+function honoursToolChoiceNone(profile: ProviderProfile, model: string): boolean {
+	return targetsAnthropicModel(profile, model);
+}
+
+/**
+ * The tool definitions this request actually sends. Context and budget accounting count these,
+ * not the requested list: a tool_choice "none" pass drops its tools where the provider may ignore it.
+ */
+export function renderedTools(options: Pick<ServerGenerationOptions, 'profile' | 'model' | 'tools' | 'toolChoice'>): NativeToolDefinition[] {
+	if (!options.tools?.length) return [];
+	return options.toolChoice !== 'none' || honoursToolChoiceNone(options.profile, fallbackModelFor(options.profile, options.model)) ? options.tools : [];
+}
+
+type CacheControl = { type: 'ephemeral'; ttl?: '1h' };
+const EPHEMERAL: CacheControl = { type: 'ephemeral' };
 
 function requiresApiKey(profile: ProviderProfile): boolean {
 	const provider = PROVIDERS[profile.providerType as ProviderType];
@@ -373,10 +436,15 @@ function wellFormedMessages(messages: ServerGenerationMessage[]): ServerGenerati
 	}));
 }
 
-function openAiNativeMessages(messages: ServerGenerationMessage[], cacheIndex = -1): Array<Record<string, unknown>> {
+/**
+ * With `blocks`, user and assistant text is always a content-part array, so a message renders the
+ * same bytes whether or not it carries this request's cache marker. Without it (no prefix cache;
+ * some local servers reject arrays) only the marked message is an array.
+ */
+function openAiNativeMessages(messages: ServerGenerationMessage[], cacheIndex = -1, cacheControl = EPHEMERAL, blocks = false): Array<Record<string, unknown>> {
 	return messages.map((message, index) => {
-		const content = index === cacheIndex && message.content
-			? [{ type: 'text', text: message.content, cache_control: { type: 'ephemeral' } }] : message.content;
+		const content = message.content && (index === cacheIndex || (blocks && message.role !== 'tool'))
+			? [{ type: 'text', text: message.content, ...(index === cacheIndex ? { cache_control: cacheControl } : {}) }] : message.content;
 		if (message.role === 'tool') {
 			if (!message.toolCallId) throw new Error('Native tool result requires a tool call ID.');
 			return { role: 'tool', content, tool_call_id: message.toolCallId };
@@ -391,10 +459,11 @@ function openAiNativeMessages(messages: ServerGenerationMessage[], cacheIndex = 
 	});
 }
 
-function anthropicNativeMessages(messages: ServerGenerationMessage[], cacheIndex = -1): Array<Record<string, unknown>> {
-	if (!messages.some(message => message.role === 'tool' || (message.role === 'assistant' && (message.toolCalls?.length || message.providerContinuation)))) {
+/** With `blocks` (cache-ordered requests) every message uses content blocks, as tool history already does. */
+function anthropicNativeMessages(messages: ServerGenerationMessage[], cacheIndex = -1, cacheControl = EPHEMERAL, blocks = false): Array<Record<string, unknown>> {
+	if (!blocks && !messages.some(message => message.role === 'tool' || (message.role === 'assistant' && (message.toolCalls?.length || message.providerContinuation)))) {
 		return messages.map((message, index) => ({ role: message.role, content: index === cacheIndex
-			? [{ type: 'text', text: message.content, cache_control: { type: 'ephemeral' } }] : message.content }));
+			? [{ type: 'text', text: message.content, cache_control: cacheControl }] : message.content }));
 	}
 	const output: Array<{ role: 'user' | 'assistant'; content: Array<Record<string, unknown>> }> = [];
 	for (const [index, message] of messages.entries()) {
@@ -410,7 +479,7 @@ function anthropicNativeMessages(messages: ServerGenerationMessage[], cacheIndex
 		if (message.role === 'tool' && !message.toolCallId) throw new Error('Native tool result requires a tool call ID.');
 		if (index === cacheIndex && content.length) {
 			const last = content.findLastIndex(block => block.type !== 'thinking' && block.type !== 'redacted_thinking');
-			if (last >= 0) content[last] = { ...content[last], cache_control: { type: 'ephemeral' } };
+			if (last >= 0) content[last] = { ...content[last], cache_control: cacheControl };
 		}
 		const previous = output.at(-1);
 		if (previous?.role === role) previous.content.push(...content);
@@ -419,29 +488,29 @@ function anthropicNativeMessages(messages: ServerGenerationMessage[], cacheIndex
 	return output;
 }
 
-function cachedSystemBlocks(system: string, systemDynamic: string, boundary?: number, boundaries?: number[]): Array<Record<string, unknown>> {
+function cachedSystemBlocks(system: string, systemDynamic: string, boundary?: number, boundaries?: number[], cacheControl = EPHEMERAL): Array<Record<string, unknown>> {
 	const ends = [...new Set((boundaries ?? [boundary ?? 0]).filter(offset => Number.isInteger(offset) && offset > 0 && offset < system.length))]
 		.sort((a, b) => a - b).slice(0, 2).concat(system.length);
 	let start = 0;
 	return [
 		...ends.map(end => { const text = system.slice(start, end); start = end;
-			return { type: 'text', text, cache_control: { type: 'ephemeral' } }; }),
+			return { type: 'text', text, cache_control: cacheControl }; }),
 		...(systemDynamic ? [{ type: 'text', text: systemDynamic }] : []),
 	];
 }
 
-function buildAnthropicSystem(system: string, systemDynamic?: string, boundary?: number, boundaries?: number[], cacheStableSystem = false): string | Array<Record<string, unknown>> {
+function buildAnthropicSystem(system: string, systemDynamic?: string, boundary?: number, boundaries?: number[], cacheStableSystem = false, cacheControl = EPHEMERAL): string | Array<Record<string, unknown>> {
 	if (system.length > 0 && (systemDynamic || cacheStableSystem)) {
-		return cachedSystemBlocks(system, systemDynamic ?? '', boundary, boundaries);
+		return cachedSystemBlocks(system, systemDynamic ?? '', boundary, boundaries, cacheControl);
 	}
 	return combinedSystem(system, systemDynamic);
 }
 
-function buildOpenAiSystemMessage(profile: ProviderProfile, system: string, systemDynamic?: string, boundary?: number, cacheStableSystem = false, boundaries?: number[]): { role: 'system'; content: unknown } {
+function buildOpenAiSystemMessage(profile: ProviderProfile, system: string, systemDynamic?: string, boundary?: number, cacheStableSystem = false, boundaries?: number[], cacheControl = EPHEMERAL): { role: 'system'; content: unknown } {
 	if (system.length > 0 && (systemDynamic || cacheStableSystem) && supportsOpenRouterStyleCaching(profile)) {
 		return {
 			role: 'system',
-			content: cachedSystemBlocks(system, systemDynamic ?? '', boundary, boundaries),
+			content: cachedSystemBlocks(system, systemDynamic ?? '', boundary, boundaries, cacheControl),
 		};
 	}
 	return { role: 'system', content: combinedSystem(system, systemDynamic) };
@@ -595,8 +664,8 @@ async function readStreamingText(
 	useAnthropic: boolean,
 	onTextDelta: (chunk: string) => void | Promise<void>,
 	startTime: number,
-	onProgress?: (state: { text: string; usage: ServerGenerationUsage; finishReason: string | null; providerRequestId: string | null }) => void,
-): Promise<{ text: string; usage: ServerGenerationUsage; finishReason: string | null; timeToFirstTokenMs: number | null; providerRequestId: string | null }> {
+	onProgress?: (state: { text: string; usage: ServerGenerationUsage; finishReason: string | null; providerRequestId: string | null; serviceTier: string | null }) => void,
+): Promise<{ text: string; usage: ServerGenerationUsage; finishReason: string | null; timeToFirstTokenMs: number | null; providerRequestId: string | null; serviceTier: string | null }> {
 	if (!response.body) throw new Error('Provider streaming response had no body.');
 	const reader = response.body.getReader();
 	const decoder = new TextDecoder();
@@ -607,6 +676,7 @@ async function readStreamingText(
 	let finishReason: string | null = null;
 	let timeToFirstTokenMs: number | null = null;
 	let providerRequestId: string | null = null;
+	let serviceTier: string | null = null;
 
 	const consumeData = async (dataText: string) => {
 		if (!dataText || dataText === '[DONE]') return;
@@ -634,15 +704,16 @@ async function readStreamingText(
 			const delta = firstChoice.delta && typeof firstChoice.delta === 'object' ? firstChoice.delta as Record<string, unknown> : {};
 			if (typeof delta.content === 'string') chunk = delta.content;
 			finishReason = optionalString(firstChoice.finish_reason) ?? finishReason;
+			serviceTier = optionalString(record.service_tier) ?? serviceTier;
 			if (record.usage) usage = usageFromResponse(record, false);
 		}
 		if (chunk) {
 			timeToFirstTokenMs ??= Math.max(0, Date.now() - startTime);
 			text += chunk;
-			onProgress?.({ text, usage, finishReason, providerRequestId });
+			onProgress?.({ text, usage, finishReason, providerRequestId, serviceTier });
 			await onTextDelta(chunk);
 		}
-		onProgress?.({ text, usage, finishReason, providerRequestId });
+		onProgress?.({ text, usage, finishReason, providerRequestId, serviceTier });
 	};
 
 	const consumeEvent = async (eventText: string) => {
@@ -670,7 +741,7 @@ async function readStreamingText(
 	}
 	buffer += decoder.decode();
 	if (buffer.trim()) await consumeEvent(buffer);
-	return { text, usage, finishReason, timeToFirstTokenMs, providerRequestId };
+	return { text, usage, finishReason, timeToFirstTokenMs, providerRequestId, serviceTier };
 }
 
 function generationTimeoutMs(value: unknown): number {
@@ -690,6 +761,34 @@ function isTransientStatus(status: number | undefined): boolean {
 function isTimeoutError(error: unknown): boolean {
 	if (error && typeof error === 'object' && 'name' in error && (error as { name?: unknown }).name === 'AbortError') return true;
 	return error instanceof Error && /timed out/i.test(error.message);
+}
+
+/**
+ * A flex request refused because the flex pool is busy: OpenRouter surfaces the flex provider's
+ * capacity error as if that provider were called directly. Such a request is resent at standard.
+ * A rate limit on the key or account is not a busy pool: a response with Retry-After, or a
+ * rate-limit message OpenRouter raised itself (not one it relays from "upstream"), keeps the
+ * normal cooldown, since an immediate resend would only meet the same limit.
+ */
+export function isFlexCapacityFailure(status: number, body: string, retryAfter: string | null = null): boolean {
+	if (retryAfter?.trim() || (/rate[ _-]?limit/i.test(body) && !/upstream/i.test(body))) return false;
+	return status === 429 || status === 503 || status === 529 || /capacity|resource[ _]?exhausted|overloaded/i.test(body);
+}
+
+/** OpenRouter's service_tier field; other providers never receive one. */
+function serviceTierFor(options: Pick<ServerGenerationOptions, 'profile' | 'serviceTier'>): ModelServiceTier | undefined {
+	return options.profile.providerType === 'openrouter' && isModelServiceTier(options.serviceTier) ? options.serviceTier : undefined;
+}
+
+/**
+ * Flex can queue, so it waits twice as long. The caller's deadline (options.deadlineAt) bounds
+ * every attempt; a scoped run's deadline bounds only the flex extension, so a standard request
+ * keeps the timeout it always had.
+ */
+function attemptTimeoutMs(timeoutMs: number, serviceTier: ModelServiceTier | undefined, deadlineAt: number | undefined, scopedDeadlineAt?: number): number {
+	const remaining = (deadline: number | undefined) => typeof deadline === 'number' && Number.isFinite(deadline) ? Math.max(1, Math.trunc(deadline - Date.now())) : Infinity;
+	const wanted = serviceTier === 'flex' ? Math.max(timeoutMs, Math.min(timeoutMs * 2, remaining(scopedDeadlineAt))) : timeoutMs;
+	return Math.min(wanted, remaining(deadlineAt));
 }
 
 function makeGenerationAbortSignal(timeoutMs: number, externalSignal?: AbortSignal): { signal: AbortSignal; cleanup: () => void } {
@@ -776,14 +875,24 @@ export async function generateServerTextWithMetrics(options: ServerGenerationOpt
 	}
 	// A fourth (rolling) breakpoint covers unchanged dialogue before the action.
 	// Never mark the fresh context or the player action as reusable history.
+	const cacheOrdered = contextAfterDialogue && (useAnthropic || supportsOpenRouterStyleCaching(options.profile));
 	let cacheDialogueIndex = -1;
-	if (contextAfterDialogue && (useAnthropic || supportsOpenRouterStyleCaching(options.profile))) {
+	if (cacheOrdered) {
 		for (let index = dynamicMessageIndex - 1; index >= 0; index--) {
 			if (messages[index].content && messages[index].role !== 'tool') { cacheDialogueIndex = index; break; }
 		}
 	}
+	// Every marker shares one TTL, so the longer-before-shorter ordering rule always holds.
+	const cacheControl: CacheControl = options.cacheTtl === '1h' && targetsAnthropicModel(options.profile, model)
+		? { type: 'ephemeral', ttl: '1h' } : EPHEMERAL;
+	// Uniform content blocks only for Claude: there a string and a single text block cache alike, so it costs
+	// nothing; gemini-4-argon through OpenRouter stopped reading its implicit cache with every message as blocks.
+	const blockMessages = cacheOrdered && targetsAnthropicModel(options.profile, model);
+	const toolsForbidden = options.toolChoice === 'none';
+	const tools = renderedTools({ ...options, model });
 	const timeoutMs = generationTimeoutMs(options.timeoutMs);
 	const maxRetries = generationRetryLimit(options.maxRetries);
+	let serviceTier = serviceTierFor(options);
 	const scopedHooks = options.agentBudgetManaged ? undefined : currentServerProviderHooks();
 	const scopedSignal = currentServerProviderHooks()?.signal;
 	const requestSignal = scopedSignal && options.signal ? AbortSignal.any([scopedSignal, options.signal]) : scopedSignal ?? options.signal;
@@ -792,10 +901,10 @@ export async function generateServerTextWithMetrics(options: ServerGenerationOpt
 		? `${baseUrl || 'https://api.anthropic.com'}/v1/messages`
 		: `${baseUrl}/chat/completions`;
 	const inputChars = promptChars({ ...options, systemDynamic, prompt, messages });
-	const shouldStream = Boolean(options.onTextDelta) && options.responseFormat !== 'json_object' && !options.responseSchema && !options.tools?.length;
+	const shouldStream = Boolean(options.onTextDelta) && options.responseFormat !== 'json_object' && !options.responseSchema && (!tools.length || toolsForbidden);
 	const dialogue = [...messages, ...(options.appendPrompt === false ? [] : [{ role: 'user' as const, content: prompt }])];
 
-	const body = useAnthropic
+	const standardBody: Record<string, unknown> = useAnthropic
 		? {
 			model,
 			max_tokens: maxTokens,
@@ -806,17 +915,18 @@ export async function generateServerTextWithMetrics(options: ServerGenerationOpt
 				// Reasoning off: these models think anyway and some reject disabling it, so ask for the least.
 				: claudeRules.thinksByDefault ? { output_config: { effort: 'low' } } : {}),
 			...(shouldStream ? { stream: true } : {}),
-			system: buildAnthropicSystem(system, systemDynamic, options.systemCacheBoundary, options.systemCacheBoundaries, contextAfterDialogue || Boolean(options.cache)),
-			messages: anthropicNativeMessages(dialogue, cacheDialogueIndex),
-			...(options.tools?.length ? { tools: options.tools.map(tool => ({ name: tool.name, description: tool.description, input_schema: anthropicInputSchema(tool.parameters) })) } : {}),
+			system: buildAnthropicSystem(system, systemDynamic, options.systemCacheBoundary, options.systemCacheBoundaries, contextAfterDialogue || Boolean(options.cache), cacheControl),
+			messages: anthropicNativeMessages(dialogue, cacheDialogueIndex, cacheControl, blockMessages),
+			...(tools.length ? { tools: tools.map(tool => ({ name: tool.name, description: tool.description, input_schema: anthropicInputSchema(tool.parameters) })),
+				...(toolsForbidden ? { tool_choice: { type: 'none' } } : {}) } : {}),
 		}
 		: {
 			model,
 			temperature,
 			...(options.providerOutputLimit ? {} : { max_tokens: maxTokens }),
 			messages: [
-				buildOpenAiSystemMessage(options.profile, system, systemDynamic, options.systemCacheBoundary, contextAfterDialogue || Boolean(options.cache), options.systemCacheBoundaries),
-				...openAiNativeMessages(dialogue, cacheDialogueIndex),
+				buildOpenAiSystemMessage(options.profile, system, systemDynamic, options.systemCacheBoundary, contextAfterDialogue || Boolean(options.cache), options.systemCacheBoundaries, cacheControl),
+				...openAiNativeMessages(dialogue, cacheDialogueIndex, cacheControl, blockMessages),
 			],
 			...buildOpenAiPromptCacheFields(options.profile, options.cache),
 			...(options.profile.providerType === 'openrouter' && options.cache?.key
@@ -827,13 +937,16 @@ export async function generateServerTextWithMetrics(options: ServerGenerationOpt
 			...(options.profile.providerType === 'nanogpt' && !shouldStream ? { include_usage: true } : {}),
 			...(shouldStream ? { stream: true, stream_options: { include_usage: true } } : {}),
 			...buildOpenAiResponseFormat(options),
-			...(options.tools?.length ? { tools: options.tools.map(tool => ({ type: 'function', function: { name: tool.name, description: tool.description, parameters: tool.parameters } })), parallel_tool_calls: options.parallelToolCalls === true } : {}),
+			...(tools.length ? { tools: tools.map(tool => ({ type: 'function', function: { name: tool.name, description: tool.description, parameters: tool.parameters } })), parallel_tool_calls: options.parallelToolCalls === true,
+				...(toolsForbidden ? { tool_choice: 'none' } : {}) } : {}),
 		};
+	// The tier rides on the standard request, so a busy flex request is resent as exactly that request.
+	let body = serviceTier ? { ...standardBody, service_tier: serviceTier } : standardBody;
 
 	// Count the final serialized request, including schema, observations and framing.
 	// Every generation passes here, including roll continuations and JSON repair.
-	const serializedBody = JSON.stringify(body);
-	const requestTokens = countTokens(serializedBody);
+	let serializedBody = JSON.stringify(body);
+	let requestTokens = countTokens(serializedBody);
 	const contextWindow = getProviderCapabilities(options.profile, model).maxContextTokens;
 	// Anthropic requires max_tokens. Compatible APIs can choose their own output
 	// allowance; an old saved maxTokens value must not cap or reject that request.
@@ -850,37 +963,50 @@ export async function generateServerTextWithMetrics(options: ServerGenerationOpt
 			: openAiHeaders(options.profile);
 	const cooldownKey = providerCooldownKey(options.profile, endpoint);
 	const attempts: ServerGenerationAttempt[] = [];
-	for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
+	// A busy flex pool buys one extra attempt, at standard, beyond maxRetries.
+	let extraAttempts = 0;
+	// Set by a busy flex refusal: the next dispatch is its standard resend, replacing that dispatch.
+	let flexResend = false;
+	let refusedDispatch: ServerProviderRequestCompletion | undefined;
+	for (let attempt = 0; attempt <= maxRetries + extraAttempts; attempt += 1) {
 		const errorResult = () => ({ model, endpoint, durationMs: Date.now() - startTime, promptChars: inputChars, retryCount: attempt, attempts: [...attempts] });
 		if (requestSignal?.aborted) throw new ServerGenerationError('Server LLM request cancelled.', errorResult());
 		const coolingUntil = providerCooldowns.get(cooldownKey) ?? 0;
 		if (coolingUntil > Date.now()) throw new ServerGenerationError('Provider cooling down after a rate limit; retry later.', {
 			...errorResult(), statusCode: 429, retryAfterMs: coolingUntil - Date.now(),
 		});
-		const abort = makeGenerationAbortSignal(timeoutMs, requestSignal);
+		const attemptTimeout = attemptTimeoutMs(timeoutMs, serviceTier, options.deadlineAt, scopedHooks?.deadlineAt?.());
+		const abort = makeGenerationAbortSignal(attemptTimeout, requestSignal);
 		let receipt: ServerGenerationAttempt | undefined;
 		let responseReceived = false;
 		let receiptCompleted = false;
+		let flexBusy = false;
+		let scopedComplete: ServerProviderRequestCompletion | undefined;
 		const finishAttempt = async (status: 'success' | 'error', error?: unknown) => {
 			if (!receipt || receiptCompleted) return;
 			receiptCompleted = true;
 			receipt.status = status;
-			receipt.error = error == null ? null : generationErrorMessage(error, timeoutMs);
+			receipt.error = error == null ? null : generationErrorMessage(error, attemptTimeout);
 			receipt.durationMs = Math.max(0, Date.now() - Date.parse(receipt.startedAt));
 			attempts.push(structuredClone(receipt));
 			try { await options.onAttempt?.(structuredClone(receipt)); } catch (error) {
-				throw new ServerGenerationError(`Provider attempt receipt could not be persisted: ${generationErrorMessage(error, timeoutMs)}`, { ...errorResult(), usage: receipt.usage, responseChars: receipt.responseChars ?? undefined, finishReason: receipt.finishReason });
+				throw new ServerGenerationError(`Provider attempt receipt could not be persisted: ${generationErrorMessage(error, attemptTimeout)}`, { ...errorResult(), usage: receipt.usage, responseChars: receipt.responseChars ?? undefined, finishReason: receipt.finishReason });
 			}
 		};
 		try {
-			const request = { body, serializedBody, inputTokens: requestTokens, reservedOutputTokens: reservedOutput, contextWindowTokens: contextWindow };
-			const scopedComplete = scopedHooks ? await scopedHooks.beforeRequest(options, request) : undefined;
+			const request: ServerGenerationRequest = { body, serializedBody, inputTokens: requestTokens, reservedOutputTokens: reservedOutput, contextWindowTokens: contextWindow,
+				...(flexResend ? { flexResend: true as const } : {}) };
+			// Budget hooks see the tier this attempt actually sends.
+			const dispatchOptions = serviceTier === options.serviceTier ? options : { ...options, serviceTier };
+			const replaces = flexResend ? refusedDispatch : undefined;
+			flexResend = false; refusedDispatch = undefined;
+			scopedComplete = scopedHooks ? await scopedHooks.beforeRequest(dispatchOptions, request, replaces) : undefined;
 			if (options.onBeforeRequest) await options.onBeforeRequest(request);
 			if (abort.signal.aborted) throw abort.signal.reason ?? new Error('Server LLM request cancelled.');
 			receipt = { attemptId: `provider_attempt_${randomUUID()}`, providerRequestId: null, billingRequestId: null, completionId: null,
 				requestHash: createHash('sha256').update(serializedBody).digest('hex'), attempt, startedAt: new Date().toISOString(),
 				model, endpoint: (() => { const clean = new URL(endpoint); clean.username = ''; clean.password = ''; clean.search = ''; clean.hash = ''; return clean.toString(); })(), status: 'error', statusCode: null, durationMs: 0, promptChars: inputChars,
-				responseChars: null, finishReason: null, usage: emptyServerGenerationUsage(), error: null };
+				responseChars: null, finishReason: null, usage: emptyServerGenerationUsage(), error: null, ...(serviceTier ? { requestedServiceTier: serviceTier } : {}) };
 			const response = await fetch(endpoint, { method: 'POST', headers, body: serializedBody, signal: abort.signal });
 			responseReceived = true;
 			receipt.statusCode = response.status;
@@ -889,7 +1015,7 @@ export async function generateServerTextWithMetrics(options: ServerGenerationOpt
 			try {
 				await options.onResponseHeaders?.({attemptId:receipt.attemptId,requestHash:receipt.requestHash,billingRequestId:receipt.billingRequestId,statusCode:response.status});
 			} catch (error) {
-				throw new ServerGenerationError(`Provider response headers could not be persisted: ${generationErrorMessage(error, timeoutMs)}`, errorResult());
+				throw new ServerGenerationError(`Provider response headers could not be persisted: ${generationErrorMessage(error, attemptTimeout)}`, errorResult());
 			}
 			if (!response.ok) {
 				const text = await response.text().catch(() => '');
@@ -899,7 +1025,9 @@ export async function generateServerTextWithMetrics(options: ServerGenerationOpt
 					receipt.completionId = optionalString(asRecord(data).id);
 					receipt.providerRequestId = receipt.billingRequestId ?? receipt.completionId ?? receipt.providerRequestId;
 				} catch { /* The provider may return plain text and no usage. */ }
-				const retryDelay = (response.status === 429 || response.headers.has('Retry-After'))
+				flexBusy = serviceTier === 'flex' && isFlexCapacityFailure(response.status, text, response.headers.get('Retry-After'));
+				// A busy flex pool is not a rate limit on this key: its standard resend goes out at once.
+				const retryDelay = !flexBusy && (response.status === 429 || response.headers.has('Retry-After'))
 					? retryAfterMs(response.headers.get('Retry-After'), response.status) : 0;
 				if (retryDelay) providerCooldowns.set(cooldownKey, Date.now() + retryDelay);
 				throw new ServerGenerationError(`Server LLM request failed (${response.status}): ${text || response.statusText}`, {
@@ -912,6 +1040,7 @@ export async function generateServerTextWithMetrics(options: ServerGenerationOpt
 					receipt!.responseChars = state.text.length;
 					receipt!.completionId = state.providerRequestId ?? receipt!.completionId;
 					receipt!.providerRequestId = receipt!.billingRequestId ?? receipt!.completionId ?? receipt!.providerRequestId;
+					if (state.serviceTier) receipt!.servedServiceTier = state.serviceTier;
 				}) : null;
 			const data = streamed ? null : await response.json();
 			// Preserve returned accounting before parsing/validating tool arguments.
@@ -919,6 +1048,8 @@ export async function generateServerTextWithMetrics(options: ServerGenerationOpt
 			receipt.finishReason = streamed ? streamed.finishReason : finishReasonFromResponse(data, useAnthropic);
 			receipt.completionId = (streamed ? streamed.providerRequestId : optionalString(asRecord(data).id)) ?? receipt.completionId;
 			receipt.providerRequestId = receipt.billingRequestId ?? receipt.completionId ?? receipt.providerRequestId;
+			const servedServiceTier = streamed ? streamed.serviceTier : useAnthropic ? null : optionalString(asRecord(data).service_tier);
+			if (servedServiceTier) receipt.servedServiceTier = servedServiceTier;
 			const text = streamed ? streamed.text.trim() : useAnthropic
 				? (data.content ?? []).map((block: { text?: string }) => block.text ?? '').join('').trim()
 				: String(data.choices?.[0]?.message?.content ?? '').trim();
@@ -935,13 +1066,26 @@ export async function generateServerTextWithMetrics(options: ServerGenerationOpt
 				text, message: { role: 'assistant', content: text, ...(toolCalls.length ? { toolCalls } : {}), ...(Object.keys(providerContinuation).length ? { providerContinuation } : {}) },
 				...(toolCalls.length ? { toolCalls } : {}), ...errorResult(), finishReason: receipt.finishReason,
 				timeToFirstTokenMs: streamed?.timeToFirstTokenMs ?? null, responseChars: text.length, usage: receipt.usage,
+				...(receipt.servedServiceTier ? { servedServiceTier: receipt.servedServiceTier } : {}),
 			};
 			if (abort.signal.aborted) throw abort.signal.reason ?? new Error('Server LLM request cancelled.');
 			await scopedComplete?.(result);
 			return result;
 		} catch (error) {
 			await finishAttempt('error', error);
-			const wrapped = new ServerGenerationError(generationErrorMessage(error, timeoutMs), {
+			if (flexBusy && !requestSignal?.aborted) {
+				// Flex capacity is busy: resend the same request once at standard, so a busy pool never fails a turn.
+				// The resend takes over the refused dispatch's budget slot instead of counting as another request.
+				serviceTier = undefined;
+				body = standardBody;
+				serializedBody = JSON.stringify(body);
+				requestTokens = countTokens(serializedBody);
+				extraAttempts += 1;
+				flexResend = true;
+				refusedDispatch = scopedComplete;
+				continue;
+			}
+			const wrapped = new ServerGenerationError(generationErrorMessage(error, attemptTimeout), {
 				...(error instanceof ServerGenerationError ? error.result : {}), ...errorResult(),
 				...(receipt ? { usage: receipt.usage, responseChars: receipt.responseChars ?? undefined, finishReason: receipt.finishReason } : {}),
 			});
@@ -951,7 +1095,7 @@ export async function generateServerTextWithMetrics(options: ServerGenerationOpt
 				? isTransientStatus(error.result.statusCode) && !error.result.retryAfterMs
 				: false;
 			const networkFailure = Boolean(receipt && !responseReceived && !isTimeoutError(error));
-			if (attempt < maxRetries && !requestSignal?.aborted && !abort.signal.aborted && (transient || networkFailure)) continue;
+			if (attempt < maxRetries + extraAttempts && !requestSignal?.aborted && !abort.signal.aborted && (transient || networkFailure)) continue;
 			throw wrapped;
 		} finally { abort.cleanup(); }
 	}

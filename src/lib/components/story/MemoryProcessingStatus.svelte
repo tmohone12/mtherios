@@ -1,7 +1,9 @@
 <script lang="ts">
 	import { sendEngineCommand } from '$lib/services/serverStories';
 	import { RefreshCw } from 'lucide-svelte';
+	import { Button, IconButton, Notice, StatusDot } from '$lib/components/ui';
 	let { storyId }: { storyId: string } = $props();
+	const uid = $props.id();
 	let counts = $state<{ complete: number; failed: number; waiting: number; running: number } | null>(null);
 	let stages = $state<Record<string, { status: 'current' | 'updating' | 'attention' | 'unknown'; jobCount: number; completedCount: number; activeCount: number; failedCount: number; latestUpdatedAt: string | null }> | null>(null);
 	let coverage = $state<{
@@ -120,71 +122,74 @@
 		}
 	}
 
+	function stageDot(status: 'current' | 'updating' | 'attention' | 'unknown'): 'ok' | 'busy' | 'warn' | 'off' {
+		return status === 'current' ? 'ok' : status === 'updating' ? 'busy' : status === 'attention' ? 'warn' : 'off';
+	}
+
 	function stageLabel(status: 'current' | 'updating' | 'attention' | 'unknown'): string {
 		return status === 'current' ? 'Current' : status === 'updating' ? 'Updating' : status === 'attention' ? 'Needs attention' : 'Not run yet';
 	}
 </script>
 
-<section class="memory-processing" aria-label="Memory and Context turn memory">
-	<div class="heading"><strong>Memory &amp; Context · Turn memory</strong><button aria-label="Refresh memory processing" disabled={loading} onclick={() => refresh++}><RefreshCw size={14} class={loading ? 'animate-spin' : ''} /></button></div>
-	<div aria-live="polite">
+<section class="memory-processing" aria-labelledby="{uid}-title">
+	<div class="memory-head">
+		<h3 id="{uid}-title" class="memory-title">Memory processing</h3>
+		<IconButton label="Refresh memory processing" icon={RefreshCw} size="sm" disabled={loading} onclick={() => refresh++} />
+	</div>
+	<div class="memory-body" aria-live="polite">
 		{#if counts}
 			{#if stages}
-				<div class="stage-grid" aria-label="Memory stage freshness">
+				<ul class="stage-list" aria-label="Memory stage freshness">
 					{#each [['checkpoint', 'Checkpoint'], ['consolidation', 'Chapter / arc / saga'], ['optionalIndex', 'Optional vector / wiki index']] as [key, label]}
 						{@const stage = stages[key]}
-						<div class:attention={stage.status === 'attention'} class:updating={stage.status === 'updating'} class="stage-card">
-							<strong>{label}</strong><span>{stageLabel(stage.status)}</span>
-							<small>{stage.jobCount === 0 ? 'No job recorded' : `${stage.completedCount} complete · ${stage.activeCount} active · ${stage.failedCount} failed`}</small>
-						</div>
+						<li class="stage-row">
+							<StatusDot state={stageDot(stage.status)} label={stageLabel(stage.status)} />
+							<span class="stage-name">{label}</span>
+							<span class="stage-status" class:is-attention={stage.status === 'attention'}>{stageLabel(stage.status)}</span>
+							<span class="stage-counts">{stage.jobCount === 0 ? 'No job recorded' : `${stage.completedCount} complete · ${stage.activeCount} active · ${stage.failedCount} failed`}</span>
+						</li>
 					{/each}
-				</div>
+				</ul>
 			{/if}
 			{#if coverage}
-				<p class:attention={coverage.status !== 'current'} class="coverage-badge" role="status">
-					{coverage.status === 'current' ? 'Memory current' : coverage.status === 'updating' ? 'Updating' : 'Needs attention'}
-					<span>{coverage.completeSources.toLocaleString()}/{coverage.eligibleSources.toLocaleString()} eligible turn sources covered · contiguous through position {coverage.lastContiguousPosition ?? 'none'}</span>
-					<span>{coverage.recentUnresolvedSources} of the latest 5 turns awaiting memory processing</span>
-				</p>
+				<Notice tone={coverage.status === 'current' ? 'success' : coverage.status === 'updating' ? 'info' : 'warning'} title={coverage.status === 'current' ? 'Memory current' : coverage.status === 'updating' ? 'Updating' : 'Needs attention'}>
+					<span class="coverage-line">{coverage.completeSources.toLocaleString()}/{coverage.eligibleSources.toLocaleString()} eligible turn sources covered · contiguous through position {coverage.lastContiguousPosition ?? 'none'}</span>
+					<span class="coverage-line">{coverage.recentUnresolvedSources} of the latest 5 turns awaiting memory processing</span>
+				</Notice>
 				{#if coverage.status !== 'current'}
-					<p class="attention">Oldest unresolved source: {coverage.oldestUnresolvedReason ?? 'unknown'}{coverage.oldestUnresolvedPosition === null ? '' : ` at position ${coverage.oldestUnresolvedPosition}`}. Review the source-linked job in World explorer → Advanced → Jobs.</p>
+					<p class="ui-hint">Oldest unresolved source: {coverage.oldestUnresolvedReason ?? 'unknown'}{coverage.oldestUnresolvedPosition === null ? '' : ` at position ${coverage.oldestUnresolvedPosition}`}. Review the source-linked job in Lore → Advanced → Jobs.</p>
 				{/if}
 				{#if coverage.missingSources > 0 || coverage.outdatedSources > 0}
-					<button class="recover-button" disabled={recovering} onclick={() => recoverMissingSource('recent')}>{recovering ? 'Queueing recovery…' : 'Recover 3 recent turns'}</button>
-					<button class="recover-button" disabled={recovering} onclick={() => recoverMissingSource('oldest')}>Recover oldest missing source</button>
+					<div class="recover-actions">
+						<Button variant="secondary" size="sm" loading={recovering} onclick={() => recoverMissingSource('recent')}>{recovering ? 'Queueing recovery…' : 'Recover 3 recent turns'}</Button>
+						<Button variant="ghost" size="sm" disabled={recovering} onclick={() => recoverMissingSource('oldest')}>Recover oldest missing source</Button>
+					</div>
 				{/if}
 			{/if}
-			{#if providerCooldownMs > 0}<p class="attention">Provider cooling down · retry in about {Math.ceil(providerCooldownMs / 1000)} seconds</p>{/if}
-			<p>{counts.complete.toLocaleString()} turn extractions complete · {counts.waiting} waiting · {counts.running} running</p>
+			{#if providerCooldownMs > 0}<Notice tone="warning">Provider cooling down · retry in about {Math.ceil(providerCooldownMs / 1000)} seconds</Notice>{/if}
+			<p class="ui-meta"><span>{counts.complete.toLocaleString()} turn extractions complete</span><span>{counts.waiting} waiting</span><span>{counts.running} running</span></p>
 			{#if counts.failed > 0}
-				<p class="attention">Failed turn extractions: {counts.failed}. Some lasting facts may be missing from memory.</p>
-				<p>The original transcript remains available for recall. Review failed items in World explorer → Advanced → Jobs.</p>
+				<Notice tone="danger" title="Failed turn extractions: {counts.failed}">Some lasting facts may be missing from memory. The original transcript remains available for recall. Review failed items in Lore → Advanced → Jobs.</Notice>
 			{:else if !coverage}
-				<p>No failed turn extractions. Coverage is still being assessed.</p>
+				<p class="ui-hint">No failed turn extractions. Coverage is still being assessed.</p>
 			{/if}
-		{:else if !error}<p>Checking memory processing…</p>{/if}
-		{#if error}<p class="attention">{error}</p>{/if}
-		{#if recoveryMessage}<p role="status">{recoveryMessage}</p>{/if}
+		{:else if !error}<p class="ui-hint">Checking memory processing…</p>{/if}
+		{#if error}<Notice tone="warning">{error}</Notice>{/if}
+		{#if recoveryMessage}<p class="ui-hint" role="status">{recoveryMessage}</p>{/if}
 	</div>
 </section>
 
 <style>
-	.memory-processing { padding: 1rem; border: 1px solid var(--border-primary); border-radius: .75rem; background: var(--bg-secondary); }
-	.heading { display: flex; align-items: center; justify-content: space-between; gap: .75rem; font-size: .8rem; color: var(--text-primary); }
-	button { display: grid; place-items: center; min-width: 2rem; min-height: 2rem; border-radius: .4rem; color: var(--text-secondary); }
-	button:hover { background: var(--bg-tertiary); }
-	button:focus-visible { outline: 2px solid var(--text-accent); }
-	.recover-button { display: inline-flex; margin-top: .65rem; padding: .4rem .6rem; border: 1px solid var(--border-primary); color: var(--text-accent); }
-	.recover-button:disabled { opacity: .55; }
-	p { margin-top: .5rem; font-size: .75rem; line-height: 1.5; color: var(--text-muted); }
-	p.attention { color: var(--text-accent); }
-	.coverage-badge span { display: block; color: var(--text-muted); }
-	.stage-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: .45rem; margin-top: .65rem; }
-	.stage-card { display: grid; gap: .15rem; min-width: 0; padding: .5rem; border: 1px solid var(--border-primary); border-radius: .45rem; color: var(--text-muted); }
-	.stage-card strong { color: var(--text-primary); font-size: .7rem; overflow-wrap: anywhere; }
-	.stage-card span { color: var(--text-accent); font-size: .7rem; }
-	.stage-card.updating span { color: var(--text-secondary); }
-	.stage-card.attention span { color: var(--text-accent); }
-	.stage-card small { font-size: .65rem; line-height: 1.35; }
-	@media (max-width: 560px) { .stage-grid { grid-template-columns: 1fr; } }
+	.memory-processing { display: grid; gap: var(--space-3); min-width: 0; }
+	.memory-head { display: flex; align-items: center; justify-content: space-between; gap: var(--space-3); min-height: 28px; }
+	.memory-title { color: var(--text-primary); font: var(--weight-strong) var(--fs-14) / var(--lh-tight) var(--font-ui); letter-spacing: 0; }
+	.memory-body { display: grid; gap: var(--space-3); min-width: 0; }
+	.stage-list { display: grid; gap: var(--space-2); }
+	.stage-row { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: center; column-gap: var(--space-2); row-gap: 2px; }
+	.stage-name { min-width: 0; color: var(--text-primary); font-size: var(--fs-13); overflow-wrap: anywhere; }
+	.stage-status { color: var(--text-secondary); font-size: var(--fs-12); }
+	.stage-status.is-attention { color: var(--warning); }
+	.stage-counts { grid-column: 2 / -1; color: var(--text-muted); font-size: var(--fs-12); }
+	.coverage-line { display: block; color: var(--text-secondary); }
+	.recover-actions { display: flex; flex-wrap: wrap; gap: var(--space-2); }
 </style>

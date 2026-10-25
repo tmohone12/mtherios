@@ -1,6 +1,6 @@
 import { beforeEach, expect, it, vi } from 'vitest';
 const mocks = vi.hoisted(() => ({ generate: vi.fn(), log: vi.fn(), modelVersion: '', reasoning: 'low', secret: 'test',
-	clearStore: () => {} }));
+	clearStore: () => {}, resolved: null as unknown }));
 vi.mock('./summaryCheckpoints', async importOriginal => {
 	const actual = await importOriginal<typeof import('./summaryCheckpoints')>();
 	const { memorySummaryCheckpointStore } = await import('./summaryCheckpoints.testSupport');
@@ -11,6 +11,7 @@ vi.mock('./summaryCheckpoints', async importOriginal => {
 // back to the Classifier or GameMaster role implicitly.
 vi.mock('$lib/server/engine/llmSettings', () => ({
 	resolveServiceGeneration: vi.fn(async () => {
+		if (mocks.resolved) return mocks.resolved;
 		const service = (model: string) => ({
 			profile: { providerType: 'nanogpt', baseUrl: 'https://example.invalid', apiKey: mocks.secret },
 			generation: { model: model + mocks.modelVersion, reasoningEffort: mocks.reasoning, temperature: 0.3 },
@@ -23,7 +24,20 @@ vi.mock('$lib/server/engine/generationAccounting', () => ({ recordGenerationApiC
 vi.mock('$lib/server/turn/provider', () => ({ generateServerTextWithMetrics: mocks.generate,
 	parseJsonFromGeneratedText: (text: string) => { try { return JSON.parse(text); } catch { return null; } } }));
 import { generateChronologicalMemory, generateReadableNarrative, generateSagaMemory } from './summaryGeneration';
-beforeEach(() => { vi.clearAllMocks(); mocks.generate.mockReset(); mocks.log.mockReset(); mocks.clearStore(); mocks.modelVersion = ''; mocks.reasoning = 'low'; mocks.secret = 'test'; });
+beforeEach(() => { vi.clearAllMocks(); mocks.generate.mockReset(); mocks.log.mockReset(); mocks.clearStore(); mocks.modelVersion = ''; mocks.reasoning = 'low'; mocks.secret = 'test'; mocks.resolved = null; });
+
+it('keeps a standard backup of the same model behind a flex Summaries model', async () => {
+	const profile = { providerType: 'openrouter', baseUrl: 'https://openrouter.ai/api/v1', apiKey: 'test' };
+	const generation = { model: 'google/gemini-3.8-flash', reasoningEffort: 'low', temperature: 0.3 };
+	mocks.resolved = { profile, generation: { ...generation, serviceTier: 'flex' }, provenance: { limits: { maxRequests: 8 } },
+		fallbacks: [{ profileId: 'standard', profile, generation }, { profileId: 'flex-copy', profile, generation: { ...generation, serviceTier: 'flex' } }] };
+	mocks.generate.mockRejectedValueOnce(new Error('Server LLM request failed (500): flex endpoint error'))
+		.mockResolvedValueOnce({ model: 'google/gemini-3.8-flash', text: JSON.stringify({ title: 'Crossing', narrative: 'The party crossed the river, negotiated passage, and reached the far bank with their agreement and companions intact.', accounts: [{ sourceId: '1', summary: 'The party crossed the river.' }] }) });
+	const result = await generateChronologicalMemory({ storyId: 'test', kind: 'arc', sources: [{ id: 'chapter-1', text: 'The party crossed the river.' }] });
+	expect(result.accounts[0].sourceId).toBe('chapter-1');
+	// The flex attempt, then its standard backup; the duplicate flex backup is skipped.
+	expect(mocks.generate.mock.calls.map(([call]) => call.serviceTier ?? 'standard')).toEqual(['flex', 'standard']);
+});
 
 it.each(['chronological', 'readable'])('skips duplicate fallback endpoints and avoids nested retries for %s summaries', async kind => {
 	mocks.generate.mockRejectedValueOnce(new Error('timeout')).mockResolvedValueOnce({ model: 'classifier', text: JSON.stringify({ title: 'Crossing', narrative: 'The party crossed the river, negotiated passage, and reached the far bank with their agreement and companions intact.', accounts: [{ sourceId: '1', summary: 'The party crossed the river.' }] }) });

@@ -223,6 +223,24 @@ describe('Assistant shared Pi scheduling', () => {
       [{ call_id: 'ask', result: { answer: { label: 'Yes' } } }])[0].content).toContain('"label":"Yes"');
   });
 
+  it('answers at standard when the flex pool refuses its last allowed request, marking the refused receipt', async () => {
+    messages.push({ id: 'user', content: 'Describe the bridge.', conversation_id: 'conversation', role: 'user' });
+    run = { id: 'saved', status: 'running', user_message_id: 'user', lease_until: new Date(0).toISOString(), result: { runtimeVersion: 'pi-v1', usageRows: [], requestReceipts: [], runtime: {
+      messages: [{ role: 'user', content: 'Describe the bridge.' }], budget: { ...createAgentRuntimeBudget(), modelRequests: 7 },
+    } } };
+    mocks.provider.mockImplementation(async (options: ServerGenerationOptions) => {
+      const request = { body: {}, serializedBody: '{}', inputTokens: 100, reservedOutputTokens: 1024, contextWindowTokens: 128000 };
+      // The transport's flex dispatch is refused and resent once at standard, inside this one call.
+      await options.onBeforeRequest?.({ ...request, body: { service_tier: 'flex' }, serializedBody: '{"service_tier":"flex"}' });
+      await options.onBeforeRequest?.({ ...request, flexResend: true });
+      return decision('The bridge is an old stone arch over the river.');
+    });
+    const result = await resumeAssistantRun({ ...scope, runId: 'saved' });
+    expect(result.run?.status).toBe('completed');
+    expect(run!.result.runtime.budget).toMatchObject({ modelRequests: 8, reservedTokens: 0 });
+    expect(run!.result.requestReceipts.map((receipt: Record<string, unknown>) => [receipt.index, receipt.status])).toEqual([[8, 'refused'], [8, 'completed']]);
+  });
+
   it('stops a restarted exhausted run before dispatch and rejects an unverified edit claim', async () => {
     messages.push({ id: 'user', content: 'Update bridge.', conversation_id: 'conversation', role: 'user' });
     run = { id: 'saved', status: 'running', user_message_id: 'user', lease_until: new Date(0).toISOString(), result: { runtimeVersion: 'pi-v1', usageRows: [], runtime: {

@@ -139,6 +139,18 @@ async function runDevServer(options, env) {
 	}
 }
 
+/**
+ * A reverse proxy in front of the app (Tailscale Serve, nginx) reuses idle backend connections for
+ * up to 90 s. Node closes an idle keep-alive socket after 5 s by default; when the proxy reuses one
+ * at that moment it gets a closed connection and, for a POST, answers 502 instead of retrying. Keep
+ * idle sockets open longer than any common proxy idle timeout, with the header timeout above it.
+ */
+export function configureProxyKeepAlive(server) {
+	server.keepAliveTimeout = 125_000;
+	server.headersTimeout = 130_000;
+	return server;
+}
+
 async function runBuiltServer(options, env) {
 	const handlerPath = path.join(options.cwd, 'build', 'handler.js');
 	if (!fssync.existsSync(handlerPath)) {
@@ -167,6 +179,7 @@ async function runBuiltServer(options, env) {
 		});
 	});
 
+	configureProxyKeepAlive(server);
 	await new Promise((resolve, reject) => {
 		server.once('error', reject);
 		server.listen(options.port, options.host, resolve);

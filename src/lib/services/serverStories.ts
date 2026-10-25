@@ -160,6 +160,8 @@ const RETRYABLE_ENGINE_COMMAND_MESSAGES = [
 	'terminal request failed: 502',
 	'terminal request failed: 503',
 	'terminal request failed: 504',
+	// backendMemory's wording for a proxy's 502/503/504 while the app restarts.
+	'the story server did not answer (http 50',
 ];
 
 export function isRetryableEngineCommandFailure(error: unknown): boolean {

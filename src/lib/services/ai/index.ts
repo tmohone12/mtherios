@@ -1,9 +1,11 @@
 /**
  * Browser AI assistants — Mtherios
  *
- * Optional helpers that run in the browser with the user's saved provider
- * settings. Story turns, extraction, chapters, arcs, sagas and world processing
- * are server jobs; nothing here writes campaign state on its own.
+ * Optional helpers the browser asks for: player suggestions and story setup
+ * assist. They run on the server (ai.helper.generate) with the server's model,
+ * key and saved prompt; this browser holds no provider key. Story turns,
+ * extraction, chapters, arcs, sagas and world processing are server jobs;
+ * nothing here writes campaign state on its own.
  */
 
 import { SuggestionsService } from './generation/SuggestionsService';

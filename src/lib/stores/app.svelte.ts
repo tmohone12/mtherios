@@ -6,11 +6,27 @@
 import { deleteSetting, getSetting, setSetting } from '$lib/services/database';
 import { refreshStoryCatalog } from '$lib/services/serverStories';
 
-export type WorkspacePanel = 'content' | 'library' | 'database' | 'engine' | 'terminal';
+export type WorkspacePanel = 'content' | 'library' | 'database' | 'engine';
+/** Retired panel ids that old bookmarks and the PWA still use; each resolves to a current panel. */
+export type WorkspacePanelAlias = 'terminal';
 export type StoryTab = 'play' | 'lore' | 'chapters';
+/** Where Lore should land when it opens; WorldExplorer reads it, then clears it. */
+export type LoreTarget = { storyId?: string; section?: string; recordId?: string; query?: string };
+/** The Settings tab (and Models role) to show when the modal opens. */
+export type SettingsTarget = { tab?: string; role?: string };
 const historyKey = 'mythengineViewIndex';
-const workspacePanels: WorkspacePanel[] = ['content', 'library', 'database', 'engine', 'terminal'];
+const workspacePanels: WorkspacePanel[] = ['content', 'library', 'database', 'engine'];
+const panelAliases: Record<WorkspacePanelAlias, WorkspacePanel> = { terminal: 'engine' };
 const storyTabs: StoryTab[] = ['play', 'lore', 'chapters'];
+
+/** Display names for the workspace panels (rail, tab bar and document titles). */
+export const workspaceLabels: Record<WorkspacePanel, string> = { library: 'Library', database: 'Lore', content: 'Documents', engine: 'System' };
+
+function resolvePanel(value: string | null | undefined): WorkspacePanel | null {
+	if (!value) return null;
+	const panel = (panelAliases as Record<string, WorkspacePanel>)[value] ?? value;
+	return workspacePanels.includes(panel as WorkspacePanel) ? panel as WorkspacePanel : null;
+}
 
 class AppStore {
 	onboardingComplete = $state(false);
@@ -21,6 +37,10 @@ class AppStore {
 	loading = $state(true);
 	workspacePanel = $state<WorkspacePanel>('library');
 	storyTab = $state<StoryTab>('play');
+	/** One SettingsModal, mounted in AppShell. Opening or closing it adds no history entry. */
+	settingsOpen = $state(false);
+	settingsTarget = $state<SettingsTarget | null>(null);
+	loreTarget = $state<LoreTarget | null>(null);
 	private navigationGuards = new Set<() => boolean>();
 	private historyIndex = 0;
 	private acceptedUrl = '';
@@ -39,12 +59,12 @@ class AppStore {
 
 	private readLocation() {
 		const params = new URL(window.location.href).searchParams;
-		const panel = params.get('workspace') as WorkspacePanel;
+		const panel = resolvePanel(params.get('workspace'));
 		const tab = params.get('tab') as StoryTab;
 		const storyId = params.get('story');
 		return {
 			storyId: storyId ? this.knownStoryIds.get(storyId) ?? null : null,
-			panel: workspacePanels.includes(panel) ? panel : params.has('source') ? 'content' as const : 'library' as const,
+			panel: panel ?? (params.has('source') ? 'content' as const : 'library' as const),
 			tab: storyTabs.includes(tab) ? tab : 'play' as const,
 		};
 	}
@@ -210,8 +230,38 @@ class AppStore {
 		return true;
 	}
 
-	selectWorkspace(panel: WorkspacePanel) {
-		if (!workspacePanels.includes(panel)) return false;
+	/** Records another id (a server story id) for a story the app already knows, so links and Lore targets resolve. */
+	rememberStoryId(alias: string, storyId: string) {
+		if (alias && storyId) this.knownStoryIds.set(alias, storyId);
+	}
+
+	openSettings(tab?: string, role?: string) {
+		this.settingsTarget = tab || role ? { tab, role } : null;
+		this.settingsOpen = true;
+	}
+
+	closeSettings() {
+		this.settingsOpen = false;
+		this.settingsTarget = null;
+	}
+
+	/**
+	 * Opens Lore at a target. Inside the open story (matched by its id or server id) it switches to the
+	 * story's Lore tab; otherwise it opens the global Lore workspace. A refusing guard clears the target.
+	 */
+	openLore(target: LoreTarget = {}): boolean {
+		this.loreTarget = { ...target };
+		const storyId = target.storyId ? this.knownStoryIds.get(target.storyId) ?? target.storyId : null;
+		const opened = this.currentStoryId && storyId === this.currentStoryId
+			? this.selectStoryTab('lore')
+			: this.selectWorkspace('database');
+		if (!opened) this.loreTarget = null;
+		return opened;
+	}
+
+	selectWorkspace(requested: WorkspacePanel | WorkspacePanelAlias) {
+		const panel = resolvePanel(requested);
+		if (!panel) return false;
 		if (!this.currentStoryId && panel === this.workspacePanel && !this.showWizard) return true;
 		if (!this.canNavigate()) return false;
 		this.workspacePanel = panel;

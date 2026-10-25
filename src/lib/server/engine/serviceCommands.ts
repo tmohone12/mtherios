@@ -1088,11 +1088,24 @@ export async function runReindexStoryJobCommand(input: unknown): Promise<JsonRec
 		maxAttempts: 3,
 	});
 	const job = request.runNow ? await runBackendJobNow(jobId, `manual_reindex_${Date.now()}`) : null;
+	let embeddingJobId: string | null = null;
+	let embeddingJob: Awaited<ReturnType<typeof runBackendJobNow>> | null = null;
+	if (request.memoryNodes) {
+		embeddingJobId = await enqueueBackendJob({
+			storyId: request.storyId,
+			type: 'backfill_memory_embeddings',
+			dedupeKey: `manual-embed-${request.storyId}-${Date.now()}`,
+			payload: { reason: 'manual_reindex_api' },
+			maxAttempts: 3,
+		});
+		if (request.runNow) embeddingJob = await runBackendJobNow(embeddingJobId, `manual_reindex_embed_${Date.now()}`);
+	}
 	return {
-		ok: job ? job.completed : true,
+		ok: (job ? job.completed : true) && (embeddingJob ? embeddingJob.completed : true),
 		storyId: request.storyId,
 		jobId,
 		job,
+		...(embeddingJobId ? { embeddingJobId, embeddingJob } : {}),
 	};
 }
 

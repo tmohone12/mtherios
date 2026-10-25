@@ -95,12 +95,36 @@ export async function syncWikiIndex(vectorSize, points, config = qdrantConfig(),
 	return withQdrantCollectionLock(config, () => syncWikiIndexUnlocked(vectorSize, points, config, batchSize));
 }
 
+async function collectionExists(config) {
+	const current = await requestQdrant(`/collections/${encodeURIComponent(config.collection)}`, { method: 'GET', allow404: true, config });
+	return Boolean(current?.result);
+}
+
+/**
+ * Preparing (chunking and embedding) touches no Qdrant state and can run for most of an hour
+ * in-process, so it happens before the collection lock; the lock covers only the sync, which
+ * other indexers of the same collection (the canonical records) wait on. A collection that a
+ * story-vault replacement removed meanwhile is never recreated from the stale preparation.
+ */
 export async function prepareAndSyncWikiIndex(prepare, config = qdrantConfig(), batchSize = 64) {
+	const existedBefore = await collectionExists(config);
+	const prepared = await prepare();
 	return withQdrantCollectionLock(config, async () => {
-		const prepared = await prepare();
+		if (existedBefore && !(await collectionExists(config))) {
+			return { upserted: 0, removed: 0, skipped: 'collection_removed' };
+		}
 		if (!prepared.vectorSize) return syncWikiPointsUnlocked(prepared.points ?? [], config, batchSize);
 		return syncWikiIndexUnlocked(prepared.vectorSize, prepared.points ?? [], config, batchSize);
 	});
+}
+
+const QDRANT_RETRY_DELAYS_MS = [500, 1000, 2000, 4000];
+
+/** A dropped connection, a request timeout (408), overload (429) or a server error (5xx) is retried; every request here is idempotent. */
+function isTransientQdrantFailure(error) {
+	if (error instanceof TypeError) return true; // fetch failed: connection reset or refused
+	const status = error?.qdrantStatus;
+	return status === 408 || status === 429 || (typeof status === 'number' && status >= 500);
 }
 
 async function listWikiPoints(config) {
@@ -160,16 +184,25 @@ export async function searchPoints(vector, config = qdrantConfig(), { limit = 8,
 
 async function requestQdrant(path, { method = 'GET', body = null, allow404 = false, config = qdrantConfig() } = {}) {
 	const url = `${config.url.replace(/\/$/, '')}${path}`;
-	const response = await fetch(url, {
-		method,
-		headers: body ? { 'Content-Type': 'application/json' } : undefined,
-		body: body ? JSON.stringify(body) : undefined,
-	});
-
-	const text = await response.text();
-	if (response.status === 404 && allow404) return null;
-	if (!response.ok) {
-		throw new Error(`Qdrant ${method} ${path} failed (${response.status}): ${text.slice(0, 500)}`);
+	const serialized = body ? JSON.stringify(body) : undefined;
+	for (let attempt = 0; ; attempt += 1) {
+		try {
+			const response = await fetch(url, {
+				method,
+				headers: serialized ? { 'Content-Type': 'application/json' } : undefined,
+				body: serialized,
+			});
+			const text = await response.text();
+			if (response.status === 404 && allow404) return null;
+			if (!response.ok) {
+				const error = new Error(`Qdrant ${method} ${path} failed (${response.status}): ${text.slice(0, 500)}`);
+				error.qdrantStatus = response.status;
+				throw error;
+			}
+			return text ? JSON.parse(text) : null;
+		} catch (error) {
+			if (attempt >= QDRANT_RETRY_DELAYS_MS.length || !isTransientQdrantFailure(error)) throw error;
+			await new Promise((resolve) => setTimeout(resolve, QDRANT_RETRY_DELAYS_MS[attempt]));
+		}
 	}
-	return text ? JSON.parse(text) : null;
 }

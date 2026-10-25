@@ -12,6 +12,10 @@
 		<meta name="apple-mobile-web-app-capable" content="yes" />
 		<meta name="apple-mobile-web-app-title" content="MythEngine" />
 		<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+		<script>
+			// Pre-paint theme: dark by default; light only when ui/appearance.ts saved it.
+			try { const t = localStorage.getItem('mythengine.theme'); if (t === 'light') document.documentElement.dataset.theme = 'light'; } catch {}
+		</script>
 		%sveltekit.head%
 	</head>
 	<body data-sveltekit-preload-data="hover">

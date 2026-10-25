@@ -11,6 +11,7 @@ import {
 	type TurnPreviewResponse,
 } from '$lib/contracts/memory';
 import { engineCommandResponseSchema } from '$lib/contracts/engine';
+import { secretListItemSchema, secretListResultSchema, type SecretLeak, type SecretListItem, type SecretListResult } from '$lib/contracts/secretLeaks';
 import {
 	worldChronicleListResultSchema,
 	type WorldChronicleCreativity,
@@ -44,7 +45,9 @@ export class TerminalRequestError extends Error {
 
 export function isTerminalReachabilityError(error: unknown): boolean {
 	if (error instanceof TerminalRequestError) {
-		return error.code === 'BACKEND_NOT_CONFIGURED' || error.status === 502 || error.status === 504;
+		// A command the server ran and rejected is not an unreachable server, whatever its status.
+		if (error.code === 'ENGINE_COMMAND_FAILED') return false;
+		return error.code === 'BACKEND_NOT_CONFIGURED' || error.status === 502 || error.status === 503 || error.status === 504;
 	}
 	return error instanceof TypeError;
 }
@@ -58,7 +61,12 @@ async function postJson(url: string, payload: unknown): Promise<unknown> {
 	if (!response.ok) {
 		const body = await response.json().catch(() => ({})) as { error?: unknown; code?: unknown };
 		throw new TerminalRequestError(
-			typeof body.error === 'string' ? body.error : `Terminal request failed: ${response.status}`,
+			typeof body.error === 'string'
+				? body.error
+				: response.status === 502 || response.status === 503 || response.status === 504
+					// A proxy in front of the app (Tailscale Serve, nginx) answers this while the app is restarting or down.
+					? `The story server did not answer (HTTP ${response.status}); it may be restarting. Try again in a moment.`
+					: `Terminal request failed: ${response.status}`,
 			response.status,
 			typeof body.code === 'string' ? body.code : null,
 		);
@@ -179,6 +187,23 @@ export async function runBackendWorldChronicle(serverStoryId: string, options: {
 		alreadyComplete: raw.alreadyComplete === true,
 		error: failed ? (typeof raw.error === 'string' && raw.error ? raw.error : typeof job.error === 'string' && job.error ? job.error : 'The World Chronicle job failed.') : null,
 	};
+}
+
+/** `world.secret.list`: the story's secrets with their leak conditions, holders and reveal state. */
+export async function listBackendSecrets(serverStoryId: string, limit = 200): Promise<SecretListResult> {
+	return secretListResultSchema.parse(await postEngineCommand(serverStoryId, 'world.secret.list', { limit, includeRevealed: true }));
+}
+
+/** `world.secret.save`: sets (or clears with null) one secret's leak conditions; revision-checked. */
+export async function saveBackendSecretLeak(serverStoryId: string, input: { factId: string; expectedVersion: number; leak: SecretLeak | null }): Promise<SecretListItem> {
+	const raw = await postEngineCommand(serverStoryId, 'world.secret.save', input) as Record<string, unknown>;
+	return secretListItemSchema.parse(raw.secret);
+}
+
+/** `world.secret.reveal`: the author reveals a secret now. */
+export async function revealBackendSecret(serverStoryId: string, input: { factId: string; expectedVersion: number }): Promise<SecretListItem> {
+	const raw = await postEngineCommand(serverStoryId, 'world.secret.reveal', input) as Record<string, unknown>;
+	return secretListItemSchema.parse(raw.secret);
 }
 
 export async function listBackendWorldChronicle(serverStoryId: string, limit = 60): Promise<WorldChronicleListResult> {

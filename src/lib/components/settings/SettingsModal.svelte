@@ -1,42 +1,51 @@
 <script lang="ts">
-	import { X, Check, ExternalLink, Eye, EyeOff, Globe, Server, Sparkles, Cpu, Zap, SlidersHorizontal, Wrench, Palette, ScrollText, ChevronDown, ImageIcon, Brain, RefreshCw, Search, FileText } from 'lucide-svelte';
-	import JevProviderPanel from './JevProviderPanel.svelte';
+	import { X, Cpu, Wrench, Palette, ScrollText, ImageIcon, Brain, FileText } from 'lucide-svelte';
 	import AgentSettingsPanel from './AgentSettingsPanel.svelte';
-	import ServiceConfigPanel from './ServiceConfigPanel.svelte';
-	import ModelRolesPanel from './ModelRolesPanel.svelte';
+	import ModelsPanel from './models/ModelsPanel.svelte';
 	import PromptsPanel from './PromptsPanel.svelte';
 	import PromptInspector from './PromptInspector.svelte';
 	import ContextWindow from '../story/ContextWindow.svelte';
 	import MemoryProcessingStatus from '../story/MemoryProcessingStatus.svelte';
 	import { story } from '$lib/stores/story.svelte';
 	import { app } from '$lib/stores/app.svelte';
-	import { settings, SERVICE_DEFINITIONS, SERVICE_PROFILES } from '$lib/stores/settings.svelte';
-	import { PROVIDERS, getProviderList } from '$lib/services/ai/sdk/providers/config';
-	import { anthropicHeaders, fetchAnthropicModels, fetchOpenAICompatibleModels } from '$lib/services/ai/sdk/modelLists';
+	import { settings } from '$lib/stores/settings.svelte';
+	import type { ModelRoleId, ModelTaskProvenance } from '$lib/contracts/modelTasks';
+	import { providerName } from '$lib/services/ai/sdk/providers/connections';
+	import { getModelSettings } from '$lib/services/modelSettingsClient';
 	import {
 		CONTEXT_BUDGET_STEPS,
 		contextBudgetSliderIndexToValue,
 		contextBudgetValueToSliderIndex,
 		formatTokenBudgetCompact,
 	} from '$lib/services/memorySettings';
-	import { defaultTerminalApiKeyRef, fetchSavedAnthropicModels, refreshTerminalLlmSettings, patchTerminalLlmSettings } from '$lib/services/terminalSettings';
-	import type { ProviderType, APIProfile, UISettings } from '$lib/types';
-	import { uuid } from '$lib/utils/uuid';
+	import { refreshTerminalLlmSettings, patchTerminalLlmSettings } from '$lib/services/terminalSettings';
+	import type { UISettings } from '$lib/types';
+	import { Pill, Segmented, Switch } from '$lib/components/ui';
 	import { fade } from 'svelte/transition';
+	import { untrack } from 'svelte';
+
+	/** The Theme picker stays hidden until the light theme passes the Stage 4 design guard. */
+	const THEME_CHOICES_READY = false;
 
 	interface Props {
 		open: boolean;
 		onClose: () => void;
+		/** Tab to show when the modal opens (app.openSettings(tab, role)). */
+		initialTab?: string;
+		/** Models role to scroll to when initialTab is 'models'. */
+		initialRole?: string;
+		/** Where focus goes on close when the element focused at open has left the page (a closed menu's item). */
+		returnFocus?: HTMLElement | null;
 	}
 
-	let { open, onClose }: Props = $props();
+	let { open, onClose, initialTab, initialRole, returnFocus = null }: Props = $props();
 	let terminalSettingsError = $state('');
 	$effect(() => {
 		if (open) void refreshTerminalLlmSettings().then(() => terminalSettingsError = '').catch(error => terminalSettingsError = String(error));
 	});
 
 	// Tab navigation
-	type Tab = 'agents' | 'providers' | 'services' | 'prompts' | 'memory' | 'images' | 'interface' | 'inspector';
+	type Tab = 'models' | 'agents' | 'prompts' | 'memory' | 'images' | 'interface' | 'inspector';
 	type NumericUiSettingKey = Extract<keyof UISettings,
 		| 'maxMessages'
 		| 'maxHistoryEntries'
@@ -63,358 +72,94 @@
 		zeroLabel?: string;
 	}
 
-	let activeTab = $state<Tab>('providers');
+	let activeTab = $state<Tab>('models');
 	let settingsBody = $state<HTMLDivElement>();
-
-	// Provider editing
-	let editingProvider = $state<ProviderType | null>(null);
+	/** The Models row to scroll to when another tab links into Models. */
+	let focusRole = $state<ModelRoleId | undefined>();
+	// A provider key typed in Models but not saved yet blocks leaving settings: browser
+	// navigation, another tab and closing all keep the Models tab (which holds the key) open.
+	let modelsDirty = $state(false);
+	let modelsNotice = $state('');
+	const KEEP_KEY_NOTICE = 'Save or clear the key you typed before leaving settings.';
 	$effect(() => {
-		if (open && editingProvider) return app.registerNavigationGuard(() => {
-			testStatus = 'error';
-			testMessage = 'Save or close this provider editor before leaving settings.';
+		if (open && modelsDirty) return app.registerNavigationGuard(() => {
+			modelsNotice = KEEP_KEY_NOTICE;
 			return false;
 		});
+		modelsNotice = '';
 	});
-	let apiKey = $state('');
-	let terminalApiKeyRef = $state('');
-	let customUrl = $state('');
-	let model = $state('');
-	let showApiKey = $state(false);
-	let testStatus = $state<'idle' | 'testing' | 'success' | 'error'>('idle');
-	let testMessage = $state('');
-	// Live model list fetched from /models for the provider being edited.
-	// Populated by testConnection on success, persisted by saveProfile.
-	let fetchedModelsForProfile = $state<string[]>([]);
-	let modelSearch = $state('');
-	let editModelSearch = $state('');
-	let fetchingModels = $state(false);
-	let fetchingEditorModels = $state(false);
-	let modelRequest = 0;
-	let activeModelRequest = 0;
-	let modelFetchMessage = $state('');
-	let contextBudgetSliderIndex = $state(0);
+	// A link into Models scrolls to its row once; a later reopen starts at the top.
+	$effect(() => {
+		if (!open) focusRole = undefined;
+	});
 
-	$effect(() => {
-		if (!open) {
-			modelRequest += 1;
-			activeModelRequest += 1;
-			fetchingModels = false;
-			fetchingEditorModels = false;
-			testStatus = 'idle';
-		}
-	});
-	$effect(() => {
-		void settings.activeProfile?.id;
-		modelFetchMessage = '';
-	});
+	/** False (with the notice shown on the key's form) while the Models tab holds a typed key. */
+	function mayLeaveModels(): boolean {
+		if (activeTab !== 'models' || !modelsDirty) return true;
+		modelsNotice = KEEP_KEY_NOTICE;
+		return false;
+	}
+
+	function requestClose() {
+		if (mayLeaveModels()) onClose();
+	}
+	let contextBudgetSliderIndex = $state(0);
+	let budgetError = $state('');
+	let budgetRequest = 0;
+	/** The slider position before release, when it differs from the saved budget. */
+	const pendingBudget = $derived(contextBudgetSliderIndex !== contextBudgetValueToSliderIndex(settings.contextBudget)
+		? contextBudgetSliderIndexToValue(contextBudgetSliderIndex) : null);
 
 	$effect(() => {
 		contextBudgetSliderIndex = contextBudgetValueToSliderIndex(settings.contextBudget);
 	});
 
-	/**
-	 * Live model IDs: Anthropic's own /v1/models, otherwise the OpenAI-compatible /models.
-	 * Anthropic refuses to list models without a key, so a key saved on the server (never in
-	 * the browser) is used there, through its saved key reference.
-	 */
-	async function fetchProviderModels(providerType: ProviderType, baseUrl: string, key: string, savedKeyRef?: string | null): Promise<string[]> {
-		if (providerType === 'anthropic') {
-			if (!key && savedKeyRef) return fetchSavedAnthropicModels(savedKeyRef, baseUrl || null);
-			if (!key) throw new Error('Enter an Anthropic API key or setup token to fetch its models.');
-			return fetchAnthropicModels(baseUrl, key);
-		}
-		if (!baseUrl) throw new Error('This provider does not expose an OpenAI-compatible /models endpoint.');
-		return fetchOpenAICompatibleModels(baseUrl, key);
-	}
+	// Images tab: the image job's model, read from the server each time the tab opens.
+	let imageModel = $state<ModelTaskProvenance | null>(null);
+	let imageModelError = $state('');
+	let imageModelRequest = 0;
+	const IMAGE_STATUS: Record<ModelTaskProvenance['status'], { word: string; pill: string }> = {
+		ready: { word: 'Ready', pill: 'ui-pill--ok' },
+		disabled: { word: 'Off', pill: 'ui-pill--off' },
+		needs_configuration: { word: 'Needs setup', pill: 'ui-pill--warn' },
+		retired: { word: 'Retired', pill: 'ui-pill--off' },
+	};
 
-	// Merged chip list: fetched (live, canonical) wins, fallback fills gaps.
-	function modelOptionsFor(profile: APIProfile | null | undefined, fallback: string[]): string[] {
-		const hidden = new Set(profile?.hiddenModels ?? []);
-		const ordered = [
-			...(profile?.favoriteModels ?? []),
-			...(profile?.fetchedModels ?? []),
-			...(profile?.customModels ?? []),
-			...fallback,
-		];
-		return Array.from(new Set(ordered)).filter(id => id && !hidden.has(id));
-	}
-
-	function filterModels(models: string[], query: string): string[] {
-		const q = query.trim().toLowerCase();
-		if (!q) return models;
-		return models.filter(id => id.toLowerCase().includes(q));
-	}
-
-	const modelChips = $derived.by(() =>
-		modelOptionsFor(settings.activeProfile, settings.activeProvider?.fallbackModels ?? [])
-	);
-
-	const filteredModelChips = $derived.by(() => filterModels(modelChips, modelSearch));
-
-	/** Merged list for the provider being edited — uses the locally-fetched list if present. */
-	function editModelChips(fallback: string[]): string[] {
-		const existing = editingProvider ? getProfileByProvider(editingProvider) : undefined;
-		const profile = existing
-			? { ...existing, fetchedModels: fetchedModelsForProfile }
-			: {
-				id: '',
-				name: '',
-				providerType: editingProvider ?? 'openai-compatible',
-				apiKey: '',
-				customModels: [],
-				fetchedModels: fetchedModelsForProfile,
-				reasoningModels: [],
-				hiddenModels: [],
-				favoriteModels: [],
-				createdAt: 0,
-			} satisfies APIProfile;
-		return modelOptionsFor(profile, fallback);
-	}
-
-	function filteredEditModels(fallback: string[]): string[] {
-		return filterModels(editModelChips(fallback), editModelSearch);
-	}
-
-	// Helpers
-	function getProfileByProvider(providerType: ProviderType): APIProfile | undefined {
-		return settings.profiles.find(p => p.providerType === providerType);
-	}
-
-	function isProviderConfigured(providerType: ProviderType): boolean {
-		const profile = getProfileByProvider(providerType);
-		const provider = PROVIDERS[providerType];
-		if (!profile || !provider) return false;
-		return !provider.requiresApiKey || !!profile.apiKey || profile.id.startsWith('terminal:');
-	}
-
-	function keyLabelFor(profile: APIProfile): string {
-		const provider = PROVIDERS[profile.providerType as ProviderType];
-		if (provider && !provider.requiresApiKey) return 'Application Default Credentials';
-		if (profile.apiKey.startsWith('sk-ant-oat-')) return 'Setup Token (OAuth)';
-		return profile.id.startsWith('terminal:') && !profile.apiKey ? 'Managed on server' : profile.apiKey ? '••••' + profile.apiKey.slice(-4) : 'Not stored';
-	}
-
-	function selectProvider(id: ProviderType) {
-		modelRequest += 1;
-		fetchingEditorModels = false;
-		editingProvider = id;
-		const existing = getProfileByProvider(id);
-		apiKey = existing?.apiKey ?? '';
-		terminalApiKeyRef = existing?.terminalApiKeyRef ?? defaultTerminalApiKeyRef(id);
-		model = existing ? (settings.narrativeSettings.model || '') : '';
-		customUrl = existing?.baseUrl ?? '';
-		showApiKey = false;
-		testStatus = 'idle';
-		testMessage = '';
-		editModelSearch = '';
-		// Preserve the profile's previously-fetched models so editing without
-		// re-testing doesn't blow them away on save.
-		fetchedModelsForProfile = existing?.fetchedModels ? [...existing.fetchedModels] : [];
-	}
-
-	async function fetchModelsForActiveProfile() {
-		const profile = settings.activeProfile;
-		const provider = settings.activeProvider;
-		if (!profile || !provider) return;
-		const request = ++activeModelRequest;
-		const key = profile.apiKey;
-		const baseUrl = profile.baseUrl || provider.baseUrl;
-		const isCurrent = () => request === activeModelRequest && settings.activeProfile?.id === profile.id && settings.activeProfile?.apiKey === key && (settings.activeProfile?.baseUrl || settings.activeProvider?.baseUrl) === baseUrl;
-		fetchingModels = true;
-		modelFetchMessage = '';
+	async function loadImageModel() {
+		const request = ++imageModelRequest;
+		imageModelError = '';
 		try {
-			const ids = await fetchProviderModels(profile.providerType as ProviderType, baseUrl, key, profile.terminalApiKeyRef);
-			if (!isCurrent()) return;
-			profile.fetchedModels = ids;
-			await settings.saveProfiles();
-			if (isCurrent()) modelFetchMessage = `Fetched ${ids.length} model${ids.length === 1 ? '' : 's'}.`;
-		} catch (e) {
-			if (isCurrent()) modelFetchMessage = e instanceof Error ? e.message : 'Failed to fetch models.';
-		} finally {
-			if (request === activeModelRequest) fetchingModels = false;
-		}
-	}
-
-	async function fetchModelsForEditing() {
-		if (!editingProvider) return;
-		const request = ++modelRequest;
-		const providerId = editingProvider, key = apiKey, url = customUrl;
-		const isCurrent = () => request === modelRequest && editingProvider === providerId && apiKey === key && customUrl === url;
-		fetchingEditorModels = true;
-		testStatus = 'testing';
-		testMessage = '';
-		try {
-			const provider = PROVIDERS[editingProvider];
-			const baseUrl = customUrl || provider.baseUrl;
-			const ids = await fetchProviderModels(providerId, baseUrl, key, getProfileByProvider(providerId)?.terminalApiKeyRef);
-			if (!isCurrent()) return;
-			fetchedModelsForProfile = ids;
-			testStatus = 'success';
-			testMessage = `Fetched ${ids.length} model${ids.length === 1 ? '' : 's'}.`;
-		} catch (e) {
-			if (!isCurrent()) return;
-			testStatus = 'error';
-			testMessage = e instanceof Error ? e.message : 'Failed to fetch models.';
-		} finally {
-			if (request === modelRequest) {
-				fetchingEditorModels = false;
-				if (!isCurrent()) testStatus = 'idle';
-			}
-		}
-	}
-
-	async function saveProfile() {
-		if (!editingProvider) return;
-		const providerType = editingProvider;
-		const providerConfig = PROVIDERS[providerType];
-		const existing = getProfileByProvider(providerType);
-		const normalizedKeyRef = terminalApiKeyRef.trim() || null;
-		if (normalizedKeyRef?.replace(/^env:/, '').startsWith('sk-')) {
-			testStatus = 'error'; testMessage = 'Put the secret in API Key. The server key name must look like env:NANOGPT_API_KEY.'; return;
-		}
-
-		if (existing) {
-			existing.apiKey = apiKey;
-			existing.terminalApiKeyRef = normalizedKeyRef;
-			if (customUrl) existing.baseUrl = customUrl;
-			else delete existing.baseUrl;
-			if (fetchedModelsForProfile.length > 0) existing.fetchedModels = [...fetchedModelsForProfile];
-			await settings.saveProfiles();
-			await settings.setActiveProfile(existing.id);
-		} else {
-			const profile: APIProfile = {
-				id: uuid(),
-				name: providerConfig?.name ?? providerType,
-				providerType,
-				apiKey,
-				terminalApiKeyRef: normalizedKeyRef,
-				...(customUrl ? { baseUrl: customUrl } : {}),
-				customModels: [],
-				fetchedModels: [...fetchedModelsForProfile],
-				reasoningModels: [],
-				hiddenModels: [],
-				favoriteModels: [],
-				createdAt: Date.now(),
-			};
-			await settings.addProfile(profile);
-			await settings.setActiveProfile(profile.id);
-		}
-
-		if (model) {
-			settings.narrativeSettings.model = model;
-			await settings.saveNarrativeSettings();
-		}
-		try {
-			await settings.setServiceConfig('narrative', { profileId: settings.activeProfileId ?? '', model: settings.narrativeSettings.model });
-			await patchTerminalLlmSettings([{ serviceId: 'narrative', providerType, baseUrl: customUrl || providerConfig?.baseUrl || null, model: settings.narrativeSettings.model || null, apiKeyRef: normalizedKeyRef || defaultTerminalApiKeyRef(providerType) }], apiKey.trim() ? [{ ref: normalizedKeyRef || defaultTerminalApiKeyRef(providerType), value: apiKey.trim() }] : []);
-			await refreshTerminalLlmSettings();
-			testStatus = 'success';
-			testMessage = 'Saved the provider and updated the server model settings.';
+			const view = await getModelSettings();
+			if (request !== imageModelRequest) return;
+			imageModel = view.tasks.find(task => task.definition.id === 'imageGeneration')?.provenance ?? null;
 		} catch (error) {
-			testStatus = 'error';
-			testMessage = `Saved in this browser, but the server could not be updated: ${error instanceof Error ? error.message : String(error)}`;
+			if (request === imageModelRequest) imageModelError = error instanceof Error ? error.message : String(error);
 		}
 	}
 
-	async function testConnection() {
-		if (!editingProvider) return;
-		const request = ++modelRequest;
-		const providerId = editingProvider, key = apiKey, url = customUrl, selectedModel = model;
-		const isCurrent = () => request === modelRequest && editingProvider === providerId && apiKey === key && customUrl === url && model === selectedModel;
-		testStatus = 'testing';
-		testMessage = '';
-		try {
-			const provider = PROVIDERS[editingProvider];
-			const testModel = model || provider.fallbackModels[0];
-			const baseUrl = customUrl || provider.baseUrl;
-			const isZaiShape = editingProvider === 'z-ai';
+	$effect(() => {
+		if (open && activeTab === 'images') void loadImageModel();
+	});
 
-			if (editingProvider === 'anthropic') {
-				// Listing models checks the key without choosing a model or spending tokens.
-				const ids = await fetchProviderModels('anthropic', baseUrl, apiKey, getProfileByProvider('anthropic')?.terminalApiKeyRef);
-				if (!isCurrent()) return;
-				fetchedModelsForProfile = ids;
-				testStatus = 'success';
-				testMessage = ids.length > 0
-					? `Connected — fetched ${ids.length} model${ids.length === 1 ? '' : 's'}`
-					: 'Connected, but no models returned';
-			} else if (editingProvider === 'anthropic-proxy') {
-				// The bridge proxy keeps its one-token message check.
-				const res = await fetch(`${baseUrl || '/api/anthropic'}/v1/messages`, {
-					method: 'POST',
-					headers: anthropicHeaders(apiKey),
-					body: JSON.stringify({
-						model: testModel,
-						messages: [{ role: 'user', content: 'Hi' }],
-						max_tokens: 1,
-					}),
-				});
-				if (res.ok) { if (!isCurrent()) return; testStatus = 'success'; testMessage = 'Connected!'; }
-				else { const err = await res.text(); if (!isCurrent()) return; testStatus = 'error'; testMessage = `HTTP ${res.status}: ${err.slice(0, 150)}`; }
-			} else if (isZaiShape) {
-				// Z.AI's public OpenAPI surface exposes chat completions, not /models.
-				const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-				if (apiKey) headers['Authorization'] = `Bearer ${apiKey}`;
-				const res = await fetch(`${baseUrl.replace(/\/+$/, '')}/chat/completions`, {
-					method: 'POST',
-					headers,
-					body: JSON.stringify({
-						model: testModel,
-						messages: [{ role: 'user', content: 'Hi' }],
-						max_tokens: 1,
-						stream: false,
-					}),
-				});
-				if (res.ok) { if (!isCurrent()) return; testStatus = 'success'; testMessage = 'Connected!'; }
-				else { const err = await res.text(); if (!isCurrent()) return; testStatus = 'error'; testMessage = `HTTP ${res.status}: ${err.slice(0, 150)}`; }
-			} else {
-				// OpenAI-compatible: hit /models, parse the list, persist it.
-				try {
-					const ids = await fetchOpenAICompatibleModels(baseUrl, apiKey);
-					if (!isCurrent()) return;
-					fetchedModelsForProfile = ids;
-					testStatus = 'success';
-					testMessage = ids.length > 0
-						? `Connected — fetched ${ids.length} model${ids.length === 1 ? '' : 's'}`
-						: 'Connected, but no models returned';
-				} catch (e) {
-					if (!isCurrent()) return;
-					testStatus = 'error';
-					testMessage = e instanceof Error ? e.message : 'Connection failed';
-				}
-			}
-		} catch (e) {
-			if (!isCurrent()) return;
-			testStatus = 'error';
-			testMessage = e instanceof Error ? e.message : 'Connection failed';
-		} finally {
-			if (request === modelRequest && !isCurrent()) testStatus = 'idle';
-		}
+	function selectTab(tab: Tab, role?: ModelRoleId) {
+		if (tab !== 'models' && !mayLeaveModels()) return;
+		focusRole = role;
+		activeTab = tab;
+		settingsBody?.scrollTo({ top: 0 });
 	}
 
-	// Generation settings (bound and saved)
-	async function syncNarrativeRuntimeSetting(field: 'model' | 'temperature' | 'maxTokens' | 'reasoningEffort') {
-		try {
-			await patchTerminalLlmSettings([{ serviceId: 'narrative', [field]: settings.narrativeSettings[field] }]);
-			await refreshTerminalLlmSettings();
-		} catch (error) {
-			console.warn('[Settings] Terminal sync for narrative settings failed:', error);
-		}
+	function navigate(tab: string, role?: ModelRoleId) {
+		const target = tabs.find(item => item.id === tab);
+		if (target) selectTab(target.id, role);
 	}
 
-	async function saveNarrativeSettingsAndSync(field: 'model' | 'temperature' | 'maxTokens' | 'reasoningEffort' = 'model') {
-		await settings.saveNarrativeSettings();
-		await syncNarrativeRuntimeSetting(field);
-	}
-
-	async function saveTemp(val: number) {
-		settings.narrativeSettings.temperature = val;
-		await saveNarrativeSettingsAndSync('temperature');
-	}
-	async function saveMaxTokens(val: number) {
-		settings.narrativeSettings.maxTokens = val;
-		await saveNarrativeSettingsAndSync('maxTokens');
-	}
+	// Opened through app.openSettings(tab, role): show that tab (and Models row) each time it opens.
+	$effect(() => {
+		if (!open || !initialTab) return;
+		const tab = initialTab;
+		const role = initialRole as ModelRoleId | undefined;
+		untrack(() => navigate(tab, role));
+	});
 
 	function clampDial(value: number, min: number, max: number): number {
 		if (!Number.isFinite(value)) return min;
@@ -456,12 +201,24 @@
 		await settings.saveUISettings();
 	}
 
+	/**
+	 * The scene budget is sent with turns from this device (IndexedDB) and saved on the server
+	 * for narrative and classifier through the legacy facade, which merges only contextBudget.
+	 * A rejected save shows its error and restores the server's value on screen and here.
+	 */
 	async function saveContextBudgetValue(value: number) {
+		const request = ++budgetRequest;
+		budgetError = '';
 		settings.contextBudget = clampDial(value, 0, 200000);
 		await settings.saveContextBudget();
-		await patchTerminalLlmSettings(['narrative', 'classifier'].map(serviceId => ({ serviceId, contextBudget: settings.contextBudget || null }))).catch((error) => {
-			console.warn('[Settings] Terminal context budget sync failed:', error);
-		});
+		try {
+			await patchTerminalLlmSettings(['narrative', 'classifier'].map(serviceId => ({ serviceId, contextBudget: settings.contextBudget || null })));
+		} catch (error) {
+			if (request !== budgetRequest) return;
+			budgetError = `The scene budget was not saved on the server: ${error instanceof Error ? error.message : String(error)}`;
+			await refreshTerminalLlmSettings().catch(() => undefined);
+			await settings.saveContextBudget();
+		}
 	}
 
 	function saveContextBudgetFromSlider(index: number) {
@@ -469,22 +226,51 @@
 		return saveContextBudgetValue(contextBudgetSliderIndexToValue(index));
 	}
 
-	const providerIcons: Record<string, typeof Zap> = {
-		openrouter: Globe, nanogpt: Zap, anthropic: Sparkles, openai: Cpu,
-	};
-	const topProviders: ProviderType[] = ['anthropic', 'openrouter', 'nanogpt', 'openai'];
-	const otherProviders = getProviderList().filter(p => !topProviders.includes(p.value));
+	// Images tab: a saved 'agentic' value behaves like 'inline'.
+	const IMAGE_MODES = [
+		{ value: 'none', label: 'Off', hint: 'Only on request' },
+		{ value: 'inline', label: 'After each turn', hint: 'Automatic scene image' },
+	];
+	const imageModeValue = $derived(settings.uiSettings.imageGenerationMode === 'agentic' ? 'inline' : settings.uiSettings.imageGenerationMode);
 
-	const tabs: Array<{ id: Tab; group: string; label: string; shortLabel: string; description: string; icon: typeof Globe }> = [
-		{ id: 'providers', group: 'AI & tools', label: 'Providers & Models', shortLabel: 'Providers', description: 'Connect your providers and choose the voice behind your stories.', icon: Globe },
-		{ id: 'agents', group: 'AI & tools', label: 'Agent Tools', shortLabel: 'Tools', description: 'Choose how the GM and Assistant work, with separate project defaults and game overrides.', icon: Wrench },
-		{ id: 'services', group: 'AI & tools', label: 'AI Services', shortLabel: 'Services', description: 'Choose the models that help write, remember, and build your world.', icon: Cpu },
+	function chooseImageMode(mode: string) {
+		settings.uiSettings.imageGenerationMode = mode as UISettings['imageGenerationMode'];
+		void settings.saveUISettings();
+	}
+
+	// Interface tab: theme (hidden until THEME_CHOICES_READY) and reader text size save at once;
+	// AppearanceSync in +layout applies both to <html>.
+	const THEME_OPTIONS = [
+		{ value: 'mtherios', label: 'Dark' },
+		{ value: 'light', label: 'Light' },
+		{ value: 'system', label: 'Match device' },
+	];
+	const READER_SIZES = [
+		{ value: 'small', label: 'Small' },
+		{ value: 'medium', label: 'Medium' },
+		{ value: 'large', label: 'Large' },
+	];
+	let interfaceError = $state('');
+
+	async function saveInterface(change: () => Promise<void>) {
+		interfaceError = '';
+		try {
+			await change();
+		} catch (error) {
+			interfaceError = `Not saved: ${error instanceof Error ? error.message : String(error)}`;
+		}
+	}
+
+	const tabs: Array<{ id: Tab; group: string; label: string; shortLabel: string; description: string; icon: typeof Cpu }> = [
+		{ id: 'models', group: 'AI & tools', label: 'Models', shortLabel: 'Models', description: 'Which model does each job, and is it working? Provider keys stay on the server.', icon: Cpu },
+		{ id: 'agents', group: 'AI & tools', label: 'Agent tools', shortLabel: 'Tools', description: 'Choose how the GM and Assistant work, with separate project defaults and game overrides.', icon: Wrench },
 		{ id: 'prompts', group: 'Story experience', label: 'Prompts', shortLabel: 'Prompts', description: 'Shape the instructions behind your narrator and creative tools.', icon: FileText },
 		{ id: 'memory', group: 'Story experience', label: 'Memory', shortLabel: 'Memory', description: 'Give each scene the right balance of recent events and lasting history.', icon: Brain },
-		{ id: 'images', group: 'Story experience', label: 'Image Generation', shortLabel: 'Images', description: 'Set an art direction for the people and places in your story.', icon: ImageIcon },
-		{ id: 'interface', group: 'Story experience', label: 'Interface', shortLabel: 'Interface', description: 'Make room for the way you like to read and write.', icon: Palette },
-		{ id: 'inspector', group: 'Advanced', label: 'Inspector', shortLabel: 'Inspector', description: 'Review this browser\'s own model calls: suggestions and story setup help. Turn requests are on each turn\'s receipt.', icon: ScrollText },
+		{ id: 'images', group: 'Story experience', label: 'Image generation', shortLabel: 'Images', description: 'Choose when scenes are illustrated. The image model is in Models; art direction is in Agent tools.', icon: ImageIcon },
+		{ id: 'interface', group: 'Story experience', label: 'Interface', shortLabel: 'Interface', description: 'How story text reads on this device.', icon: Palette },
+		{ id: 'inspector', group: 'Advanced', label: 'Inspector', shortLabel: 'Inspector', description: 'Suggestion and story-setup requests from this browser. They run on the server with the server\'s model; turn requests are on each turn\'s receipt.', icon: ScrollText },
 	];
+	const activeTabInfo = $derived(tabs.find(tab => tab.id === activeTab));
 
 	function focusDialog(node: HTMLElement) {
 		const previousFocus = document.activeElement;
@@ -493,7 +279,7 @@
 			if (event.key === 'Escape') {
 				event.preventDefault();
 				event.stopPropagation();
-				onClose();
+				requestClose();
 			} else if (event.key === 'Tab') {
 				const controls = [...node.querySelectorAll<HTMLElement>('button:not(:disabled), a[href], input:not(:disabled), select:not(:disabled), textarea:not(:disabled), summary, [tabindex="0"]')].filter(control => control.offsetParent !== null);
 				const target = event.shiftKey ? controls.at(-1) : controls[0];
@@ -507,7 +293,8 @@
 		return { destroy() {
 			cancelAnimationFrame(frame);
 			node.removeEventListener('keydown', handleKeydown);
-			if (previousFocus instanceof HTMLElement) previousFocus.focus();
+			const target = previousFocus instanceof HTMLElement && previousFocus.isConnected ? previousFocus : returnFocus;
+			if (target?.isConnected) target.focus();
 		} };
 	}
 
@@ -515,27 +302,30 @@
 	// message/history scans, local chapter/lore/NPC-memory limits, summarizer context) are gone;
 	// their stored values are left in saved settings and ignored.
 	const liveContextDials: MemoryDial[] = [
-		{ key: 'recentDialogueTurns', label: 'Recent Dialogue', description: 'Keep up to this many complete player-and-GM turns from the current chapter. A scene checkpoint may shorten this to 10 turns; a 24,000-token safety cap prevents oversized requests.', min: 1, max: 40, step: 1, suffix: 'turns' },
+		{ key: 'recentDialogueTurns', label: 'Recent dialogue', description: 'Keep up to this many complete player-and-GM turns from the current chapter. A scene checkpoint may shorten this to 10 turns; a 24,000-token safety cap prevents oversized requests.', min: 1, max: 40, step: 1, suffix: 'turns' },
 	];
 
 	const retrievalDials: MemoryDial[] = [
-		{ key: 'backendMemoryTokenBudget', label: 'Memory Packet', description: 'Target size for the source-linked memory the server retrieves for each turn.', min: 160, max: 2400, step: 20, suffix: 'tokens' },
+		{ key: 'backendMemoryTokenBudget', label: 'Memory packet', description: 'Target size for the source-linked memory the server retrieves for each turn.', min: 160, max: 2400, step: 20, suffix: 'tokens' },
 	];
 </script>
 
+{#snippet dialHead(label: string, value: string, scope: string)}
+	<div class="dial-head">
+		<span class="dial-label">{label}{#if scope}<span class="dial-scope"> · {scope}</span>{/if}</span>
+		<span class="dial-value">{value}</span>
+	</div>
+{/snippet}
+
 {#if open}
 <div class="settings-overlay" transition:fade={{ duration: 150 }}>
-	<button class="settings-backdrop" onclick={onClose} aria-label="Close settings" tabindex="-1"></button>
+	<button class="settings-backdrop" onclick={requestClose} aria-label="Close settings" tabindex="-1"></button>
 
-	<!-- Modal: wider, taller -->
 	<div class="settings-modal-shell" class:settings-wide={activeTab === 'prompts'} role="dialog" aria-modal="true" aria-label="Settings" tabindex="-1" use:focusDialog>
 
-		<!-- Sidebar -->
+		<!-- Sidebar: section list; a 4 + 3 icon grid on phones -->
 		<aside class="settings-sidebar">
-			<div class="settings-brand">
-				<span class="settings-eyebrow">Your workspace</span>
-				<h2>Settings</h2>
-			</div>
+			<h2 class="settings-title">Settings</h2>
 			<nav class="settings-navigation" aria-label="Settings sections">
 				{#each tabs as tab, index}
 					{#if index === 0 || tabs[index - 1].group !== tab.group}<span class="settings-nav-group">{tab.group}</span>{/if}
@@ -545,347 +335,37 @@
 						aria-current={activeTab === tab.id ? 'page' : undefined}
 						aria-label={tab.label}
 						title={tab.label}
-						onclick={() => { activeTab = tab.id; settingsBody?.scrollTo({ top: 0 }); }}
+						onclick={() => selectTab(tab.id)}
 					>
-						<tab.icon class="h-4 w-4 shrink-0" />
+						<tab.icon class="settings-nav-icon h-4 w-4 shrink-0" />
 						<span class="settings-nav-label">{tab.label}</span>
 						<span class="settings-nav-short">{tab.shortLabel}</span>
 					</button>
 				{/each}
 			</nav>
-			<div class="settings-sidebar-note"><span></span> Make it your own.</div>
 		</aside>
 
-		<!-- Content area -->
 		<div class="settings-main">
-			<!-- Header -->
 			<header class="settings-header">
-				<div>
-					<span class="settings-eyebrow">Settings / {tabs.find(t => t.id === activeTab)?.group}</span>
-					<h3 id="settings-section-title">{tabs.find(t => t.id === activeTab)?.label ?? 'Settings'}</h3>
-					<p>{tabs.find(t => t.id === activeTab)?.description}</p>
+				<div class="settings-heading">
+					<h3 id="settings-section-title">{activeTabInfo?.label ?? 'Settings'}</h3>
+					{#if activeTabInfo?.description}<p>{activeTabInfo.description}</p>{/if}
 				</div>
-				<button class="settings-close" data-settings-close onclick={onClose} aria-label="Close settings">
+				<button class="ui-icon-btn ui-icon-btn--ghost settings-close" data-settings-close onclick={requestClose} aria-label="Close settings" title="Close settings">
 					<X class="h-5 w-5" />
 				</button>
 			</header>
 
-			<!-- Scrollable content -->
 			<div class="settings-body" bind:this={settingsBody} aria-labelledby="settings-section-title">
 				{#if terminalSettingsError}<p role="alert" class="settings-error">Server settings could not refresh: {terminalSettingsError}</p>{/if}
 
-				<!-- ═══ TAB: PROVIDERS & MODELS ═══ -->
-				{#if activeTab === 'providers'}
-				<div class="space-y-6">
+				<!-- ═══ TAB: MODELS ═══ -->
+				{#if activeTab === 'models'}
+				<ModelsPanel onNavigate={navigate} onDirtyChange={dirty => modelsDirty = dirty} {focusRole} navigationNotice={modelsNotice} />
 
-					<!-- Active provider + model display -->
-					{#if settings.activeProfile}
-						<div class="active-provider rounded-xl border border-[var(--color-gold-600)]/20 bg-[rgba(212,168,83,0.04)] p-4">
-							<div class="flex items-center justify-between mb-3">
-								<span class="font-display text-xs uppercase tracking-wider text-[var(--text-accent)]">Active Provider</span>
-								<span class="provider-status">Active profile</span>
-							</div>
-							<div class="text-sm text-[var(--text-primary)] font-semibold">{settings.activeProfile.name}</div>
-							<div class="mt-1 font-mono text-xs text-[var(--text-muted)]">
-								Model: {settings.narrativeSettings.model || 'provider default'}
-							</div>
-							<div class="mt-1 font-mono text-xs text-[var(--text-muted)]">
-								Key: {keyLabelFor(settings.activeProfile)}
-							</div>
-						</div>
-					{/if}
-
-					<!-- Narrative model override -->
-					<div class="space-y-2">
-						<label for="narrative-model-input" class="font-display text-sm tracking-wide text-[var(--text-primary)]">GameMaster Model</label>
-						<div class="model-actions flex gap-2">
-							<input
-								id="narrative-model-input"
-								type="text"
-								bind:value={settings.narrativeSettings.model}
-								placeholder={settings.activeProvider?.fallbackModels?.[0] ?? 'model-name'}
-								class="flex-1 rounded-lg border border-[var(--border-primary)] bg-[var(--bg-tertiary)] px-3 py-2 font-mono text-sm text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-[var(--color-gold-600)] focus:outline-none"
-							/>
-							<button
-								class="flex items-center gap-1.5 rounded-lg border border-[var(--border-primary)] px-3 py-2 text-xs text-[var(--text-primary)] hover:border-[var(--color-gold-600)] disabled:opacity-50"
-								onclick={fetchModelsForActiveProfile}
-								disabled={fetchingModels || !settings.activeProfile}
-								title="Fetch models from the active provider"
-							>
-								<RefreshCw class="h-3.5 w-3.5 {fetchingModels ? 'animate-spin' : ''}" />
-								Get Models
-							</button>
-							<button
-								class="rounded-lg bg-[var(--color-gold-400)]/20 px-3 py-2 text-xs font-semibold text-[var(--text-accent)] hover:bg-[var(--color-gold-400)]/30"
-								onclick={() => saveNarrativeSettingsAndSync()}
-							>Save</button>
-						</div>
-						{#if modelChips.length > 0}
-							<div class="relative">
-								<Search class="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[var(--text-muted)]" />
-								<input
-									type="search"
-									bind:value={modelSearch}
-									placeholder={`Search ${modelChips.length} model${modelChips.length === 1 ? '' : 's'}`}
-									class="w-full rounded-lg border border-[var(--border-primary)] bg-[var(--bg-tertiary)] py-1.5 pl-8 pr-3 font-mono text-xs text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-[var(--color-gold-600)] focus:outline-none"
-								/>
-							</div>
-							<div class="max-h-44 overflow-y-auto rounded-lg border border-[var(--border-primary)] bg-[var(--bg-primary)]/40 p-2">
-								{#if filteredModelChips.length > 0}
-									<div class="flex flex-wrap gap-1">
-										{#each filteredModelChips as fm}
-											<button
-												class="max-w-full truncate rounded border border-[var(--border-primary)] px-2 py-0.5 font-mono text-[10px] text-[var(--text-muted)] hover:border-[var(--color-gold-600)] hover:text-[var(--text-primary)]
-												{settings.narrativeSettings.model === fm ? 'border-[var(--color-gold-600)] text-[var(--text-accent)]' : ''}"
-												onclick={() => { settings.narrativeSettings.model = fm; saveNarrativeSettingsAndSync(); }}
-												title={fm}
-											>{fm}</button>
-										{/each}
-									</div>
-								{:else}
-									<p class="px-1 py-2 text-xs text-[var(--text-muted)]">No models match that search.</p>
-								{/if}
-							</div>
-						{/if}
-						{#if modelFetchMessage}
-							<p class="text-[10px] {modelFetchMessage.startsWith('Fetched') ? 'text-emerald-400' : 'text-rose-400'}">{modelFetchMessage}</p>
-						{/if}
-					</div>
-
-					<!-- Generation params -->
-					<p class="text-xs text-[var(--text-muted)]">These settings are saved on the story server. API keys stay on the server unless you explicitly replace one.</p>
-					<button class="min-h-11 text-xs text-[var(--text-accent)]" onclick={() => refreshTerminalLlmSettings().then(() => terminalSettingsError = '').catch(error => terminalSettingsError = String(error))}>Refresh from server</button>
-					<div class="space-y-1.5">
-						<label for="narrative-reasoning" class="text-xs text-[var(--text-muted)]">Reasoning (server setting)</label>
-						<select id="narrative-reasoning" bind:value={settings.narrativeSettings.reasoningEffort} onchange={() => saveNarrativeSettingsAndSync('reasoningEffort')} class="w-full rounded-lg bg-[var(--bg-tertiary)] p-2 text-sm">
-							{#each ['off', 'low', 'medium', 'high'] as effort}<option value={effort}>{effort}</option>{/each}
-						</select>
-					</div>
-					<div class="grid grid-cols-2 gap-4">
-						<div class="space-y-1.5">
-							<label for="narrative-temperature" class="text-xs text-[var(--text-muted)]">Temperature</label>
-							<input id="narrative-temperature" type="range" min="0" max="2" step="0.1"
-								bind:value={settings.narrativeSettings.temperature}
-								onchange={() => saveNarrativeSettingsAndSync('temperature')}
-								class="w-full accent-[var(--color-gold-400)]" />
-							<div class="text-center font-mono text-xs text-[var(--text-primary)]">{settings.narrativeSettings.temperature?.toFixed(1) ?? '1.0'}</div>
-						</div>
-						<div class="space-y-1.5">
-							<label for="narrative-max-tokens" class="text-xs text-[var(--text-muted)]">Max Tokens</label>
-							<input id="narrative-max-tokens" type="number" min="256" max="65536" step="256"
-								bind:value={settings.narrativeSettings.maxTokens}
-								onchange={() => saveNarrativeSettingsAndSync('maxTokens')}
-								class="w-full rounded-lg border border-[var(--border-primary)] bg-[var(--bg-tertiary)] px-3 py-1.5 font-mono text-sm text-[var(--text-primary)] focus:outline-none" />
-						</div>
-					</div>
-
-					<JevProviderPanel />
-
-					<!-- Provider list -->
-					<div>
-						<div class="mb-3 font-display text-xs uppercase tracking-wider text-[var(--text-muted)]">Providers</div>
-						<div class="grid grid-cols-2 gap-2">
-							{#each topProviders as pid}
-								{@const prov = PROVIDERS[pid]}
-								{@const Icon = providerIcons[pid] ?? Server}
-								{@const isConfigured = isProviderConfigured(pid)}
-								{@const isActive = settings.activeProfile?.providerType === pid}
-								<button class="relative flex items-center gap-3 rounded-xl border p-3 text-left transition-all
-									{isActive
-										? 'border-[var(--color-gold-600)]/40 bg-[rgba(212,168,83,0.08)]'
-										: isConfigured
-											? 'border-emerald-500/20 bg-emerald-500/5'
-											: 'border-[var(--border-primary)] hover:border-[var(--color-gold-600)]'}"
-									onclick={() => selectProvider(pid)}>
-									<Icon class="h-5 w-5 shrink-0 {isActive ? 'text-[var(--text-accent)]' : 'text-[var(--text-muted)]'}" />
-									<div class="flex-1 min-w-0">
-										<div class="text-sm font-semibold text-[var(--text-primary)] truncate">{prov.name}</div>
-										<div class="text-[10px] text-[var(--text-muted)]">{isConfigured ? (isActive ? 'Active' : 'Configured') : 'Not set up'}</div>
-									</div>
-									{#if isConfigured}<Check class="h-3.5 w-3.5 shrink-0 text-emerald-400" />{/if}
-								</button>
-							{/each}
-						</div>
-
-						{#if otherProviders.length > 0}
-							<details class="mt-3">
-								<summary class="cursor-pointer text-xs text-[var(--text-muted)] hover:text-[var(--text-primary)]">
-									More providers ({otherProviders.length})
-								</summary>
-								<div class="mt-2 space-y-1">
-									{#each otherProviders as prov}
-										{@const isConfigured = isProviderConfigured(prov.value)}
-										<button class="flex w-full items-center gap-2 rounded-lg border border-[var(--border-primary)] px-3 py-2 text-left text-sm hover:border-[var(--color-gold-600)]"
-											onclick={() => selectProvider(prov.value)}>
-											<Server class="h-3.5 w-3.5 text-[var(--text-muted)]" />
-											<span class="flex-1 text-[var(--text-primary)]">{prov.label}</span>
-											{#if isConfigured}<Check class="h-3 w-3 text-emerald-400" />{/if}
-										</button>
-									{/each}
-								</div>
-							</details>
-						{/if}
-					</div>
-
-					<!-- Provider edit form (inline, expands below) -->
-					{#if editingProvider}
-						{@const prov = PROVIDERS[editingProvider]}
-						{@const editOptions = editModelChips(prov.fallbackModels)}
-						{@const visibleEditModels = filteredEditModels(prov.fallbackModels)}
-						<div class="rounded-xl border border-[var(--border-primary)] bg-[var(--bg-tertiary)] p-4 space-y-4">
-							<div class="flex items-center justify-between">
-								<h4 class="font-display text-sm font-semibold text-[var(--text-primary)]">{prov.name}</h4>
-								<button class="text-xs text-[var(--text-muted)] hover:text-[var(--text-primary)]" onclick={() => editingProvider = null}>Close</button>
-							</div>
-
-							<!-- API Key -->
-							{#if prov.requiresApiKey}
-								<div class="space-y-1.5">
-									<div class="flex items-center justify-between">
-										<label for="provider-api-key-{editingProvider}" class="text-xs text-[var(--text-muted)]">
-											{editingProvider === 'anthropic' ? 'API Key or Setup Token' : editingProvider === 'anthropic-proxy' ? 'Bridge Token' : 'API Key'}
-										</label>
-										{#if editingProvider === 'anthropic'}
-											<span class="text-[9px] text-purple-400">Supports sk-ant-oat-* setup tokens</span>
-										{:else if editingProvider === 'anthropic-proxy'}
-											<span class="text-[9px] text-purple-400">cc-bridge BRIDGE_TOKEN</span>
-										{/if}
-									</div>
-									<div class="relative">
-										<input
-											id="provider-api-key-{editingProvider}"
-											type={showApiKey ? 'text' : 'password'}
-											bind:value={apiKey}
-											placeholder={editingProvider === 'anthropic' ? 'sk-ant-... or sk-ant-oat-...' : editingProvider === 'anthropic-proxy' ? 'Bridge token from cc-bridge service' : 'sk-...'}
-											class="w-full rounded-lg border border-[var(--border-primary)] bg-[var(--bg-primary)] px-3 py-2 pr-8 font-mono text-sm text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-[var(--color-gold-600)] focus:outline-none"
-										/>
-										<button class="absolute right-2 top-1/2 -translate-y-1/2 text-[var(--text-muted)]" aria-label={showApiKey ? 'Hide API key' : 'Show API key'}
-											onclick={() => showApiKey = !showApiKey}>
-											{#if showApiKey}<EyeOff class="h-3.5 w-3.5" />{:else}<Eye class="h-3.5 w-3.5" />{/if}
-										</button>
-									</div>
-								</div>
-							{/if}
-
-							<div class="space-y-1.5">
-								<label for="terminal-key-ref-{editingProvider}" class="text-xs text-[var(--text-muted)]">Server key name</label>
-								<input
-									id="terminal-key-ref-{editingProvider}"
-									type="text"
-									bind:value={terminalApiKeyRef}
-									placeholder={defaultTerminalApiKeyRef(editingProvider)}
-									class="w-full rounded-lg border border-[var(--border-primary)] bg-[var(--bg-primary)] px-3 py-2 font-mono text-sm text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-[var(--color-gold-600)] focus:outline-none"
-								/>
-								<p class="text-[10px] leading-relaxed text-[var(--text-muted)]">
-									Saved to terminal settings as an env/config reference. The raw key stays in browser settings or ignored local config, not Postgres.
-								</p>
-							</div>
-
-							<!-- Custom URL -->
-							{#if editingProvider === 'openai-compatible' || editingProvider === 'ollama' || editingProvider === 'lmstudio' || editingProvider === 'anthropic-proxy'}
-								<div class="space-y-1.5">
-									<label for="provider-base-url-{editingProvider}" class="text-xs text-[var(--text-muted)]">Base URL</label>
-									<input id="provider-base-url-{editingProvider}" type="text" bind:value={customUrl}
-										placeholder={prov.baseUrl || 'https://your-api.com/v1'}
-										class="w-full rounded-lg border border-[var(--border-primary)] bg-[var(--bg-primary)] px-3 py-2 font-mono text-sm text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none" />
-								</div>
-							{/if}
-
-							<!-- Model quick select -->
-							<div class="space-y-1.5">
-								<label for="provider-default-model-{editingProvider}" class="text-xs text-[var(--text-muted)]">Default Model</label>
-								<input id="provider-default-model-{editingProvider}" type="text" bind:value={model}
-									placeholder={editOptions[0] ?? 'model-name'}
-									class="w-full rounded-lg border border-[var(--border-primary)] bg-[var(--bg-primary)] px-3 py-2 font-mono text-sm text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none" />
-								<div class="flex gap-2">
-									<div class="relative flex-1">
-										<Search class="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[var(--text-muted)]" />
-										<input
-											type="search"
-											bind:value={editModelSearch}
-											placeholder={`Search ${editOptions.length} model${editOptions.length === 1 ? '' : 's'}`}
-											class="w-full rounded-lg border border-[var(--border-primary)] bg-[var(--bg-primary)] py-1.5 pl-8 pr-3 font-mono text-xs text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-[var(--color-gold-600)] focus:outline-none"
-										/>
-									</div>
-									<button
-										class="flex items-center gap-1.5 rounded-lg border border-[var(--border-primary)] px-3 py-1.5 text-xs text-[var(--text-primary)] hover:border-[var(--color-gold-600)] disabled:opacity-50"
-										onclick={fetchModelsForEditing}
-										disabled={testStatus === 'testing' || (prov.requiresApiKey && !apiKey)}
-										title="Fetch models from this provider"
-									>
-										<RefreshCw class="h-3.5 w-3.5 {fetchingEditorModels ? 'animate-spin' : ''}" />
-										Get
-									</button>
-								</div>
-								{#if editOptions.length > 1}
-									<div class="max-h-44 overflow-y-auto rounded-lg border border-[var(--border-primary)] bg-[var(--bg-primary)]/60 p-2">
-										{#if visibleEditModels.length > 0}
-											<div class="flex flex-wrap gap-1">
-												{#each visibleEditModels as fm}
-													<button
-														class="max-w-full truncate rounded border border-[var(--border-primary)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--text-muted)] hover:border-[var(--color-gold-600)] hover:text-[var(--text-primary)]
-															{model === fm ? 'border-[var(--color-gold-600)] text-[var(--text-accent)]' : ''}"
-														onclick={() => model = fm}
-														title={fm}
-													>{fm}</button>
-												{/each}
-											</div>
-										{:else}
-											<p class="px-1 py-2 text-xs text-[var(--text-muted)]">No models match that search.</p>
-										{/if}
-									</div>
-								{/if}
-								{#if fetchedModelsForProfile.length > 0}
-									<p class="text-[10px] text-[var(--text-muted)] italic">Live list — {fetchedModelsForProfile.length} models from {customUrl || prov.baseUrl}/models</p>
-								{/if}
-							</div>
-
-							<!-- Actions -->
-							<div class="flex gap-2">
-								<button class="flex-1 rounded-lg border border-[var(--border-primary)] px-3 py-2 text-xs text-[var(--text-primary)] hover:border-[var(--color-gold-600)]"
-									onclick={testConnection} disabled={testStatus === 'testing' || (prov.requiresApiKey && !apiKey)}>
-									{#if testStatus === 'testing'}Testing...
-									{:else if testStatus === 'success'}Connected
-									{:else if testStatus === 'error'}Failed — Retry
-									{:else}Test{/if}
-								</button>
-								<button class="flex-1 rounded-lg bg-[var(--color-gold-400)]/20 px-3 py-2 text-xs font-semibold text-[var(--text-accent)] hover:bg-[var(--color-gold-400)]/30"
-								onclick={saveProfile} disabled={prov.requiresApiKey && !apiKey && !getProfileByProvider(editingProvider)?.id.startsWith('terminal:')}>
-									Save Provider
-								</button>
-							</div>
-
-							{#if testMessage}
-								<div class="rounded-lg p-2 text-xs {testStatus === 'success' ? 'bg-emerald-500/10 text-emerald-400' : 'bg-red-500/10 text-red-400'}">
-									{testMessage}
-								</div>
-							{/if}
-						</div>
-					{/if}
-
-					<!-- Context Window -->
-					<div class="rounded-xl border border-[var(--border-primary)] bg-[var(--bg-tertiary)] p-4">
-						<ContextWindow />
-					</div>
-					<div class="space-y-3 border-t border-[var(--border-primary)] pt-4">
-						<h4 class="font-display text-xs uppercase tracking-wider text-[var(--text-accent)]">Story server</h4>
-						<div class="flex items-start gap-3 rounded-lg border border-[var(--border-primary)] bg-[var(--bg-tertiary)] p-3">
-							<span class="mt-0.5 rounded-full border border-emerald-500/40 bg-emerald-500/10 px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wider text-emerald-300">On</span>
-							<span class="min-w-0">
-								<span class="block text-xs font-medium text-[var(--text-primary)]">Turns run on the server</span>
-								<span class="mt-1 block text-[10px] leading-relaxed text-[var(--text-muted)]">Narration, memory extraction and summaries run on the story server. A story saved only in this browser is imported before play.</span>
-							</span>
-						</div>
-					</div>
-				</div>
-
-				<!-- ═══ TAB: AI SERVICES ═══ -->
+				<!-- ═══ TAB: AGENT TOOLS ═══ -->
 				{:else if activeTab === 'agents'}
 				<AgentSettingsPanel />
-			{:else if activeTab === 'services'}
-				<ModelRolesPanel />
-				<p class="text-xs text-[var(--text-muted)]">Advanced per-task settings below edit the same server settings; a task left on its role keeps inheriting it.</p>
-				<ServiceConfigPanel onBack={() => activeTab = 'providers'} />
 
 				<!-- ═══ TAB: PROMPTS ═══ -->
 				{:else if activeTab === 'prompts'}
@@ -893,66 +373,112 @@
 
 				<!-- ═══ TAB: MEMORY ═══ -->
 				{:else if activeTab === 'memory'}
-				<div class="space-y-4">
+				<div class="settings-stack">
 					{#if story.currentStory?.serverStoryId}
 						<MemoryProcessingStatus storyId={story.currentStory.serverStoryId} />
 					{/if}
-					<section class="rounded-xl border border-[var(--border-primary)] bg-[var(--bg-tertiary)] p-4">
-						<div class="mb-4 flex items-start justify-between gap-3">
-							<div>
-								<h4 class="font-display text-xs uppercase tracking-wider text-[var(--text-accent)]">Live Context</h4>
-								<p class="mt-1 text-[11px] leading-relaxed text-[var(--text-muted)]">Separate allowances for scene memory and recent dialogue. The server checks the whole request and reserves room for the reply.</p>
+					<section class="models-section" aria-labelledby="memory-live-title">
+						<div class="section-top">
+							<div class="models-section-head">
+								<h4 id="memory-live-title">Live context</h4>
+								<p>Separate allowances for scene memory and recent dialogue. The server checks the whole request and reserves room for the reply.</p>
 							</div>
-							<span class="rounded-full border border-[var(--border-primary)] px-2 py-0.5 font-mono text-[10px] text-[var(--text-muted)]">
-								{settings.contextBudget === 0 ? 'Auto' : `${settings.contextBudget.toLocaleString()} tokens`}
-							</span>
+							<Pill>{settings.contextBudget === 0 ? 'Auto' : `${settings.contextBudget.toLocaleString()} tokens`}</Pill>
 						</div>
 
-						<div class="space-y-5">
-							<div class="space-y-2">
-								<div class="flex items-center justify-between gap-3">
-									<span class="text-xs font-medium text-[var(--text-primary)]">Scene and Memory Budget</span>
-									<span class="font-mono text-[11px] text-[var(--text-muted)]">{settings.contextBudget === 0 ? 'Auto' : settings.contextBudget.toLocaleString()}</span>
-								</div>
-								<div class="grid grid-cols-[minmax(0,1fr)_6rem] items-center gap-3">
+						<div class="dial">
+							{@render dialHead('Scene and memory budget', pendingBudget !== null ? `→ ${formatTokenBudgetCompact(pendingBudget)}` : settings.contextBudget === 0 ? 'Auto' : settings.contextBudget.toLocaleString(), '')}
+							<div class="dial-controls">
+								<!-- Dragging only moves the slider; the release saves once. -->
+								<input
+									type="range"
+									bind:value={contextBudgetSliderIndex}
+									aria-label="Scene and memory budget slider"
+									aria-valuetext={formatTokenBudgetCompact(contextBudgetSliderIndexToValue(contextBudgetSliderIndex))}
+									use:syncRangeValue={contextBudgetSliderIndex}
+									min="0"
+									max={CONTEXT_BUDGET_STEPS.length - 1}
+									step="1"
+									onchange={(e) => saveContextBudgetFromSlider(Number((e.target as HTMLInputElement).value))}
+									class="w-full"
+								/>
+								<input
+									type="number"
+									value={settings.contextBudget}
+									aria-label="Scene and memory budget in tokens"
+									min="0"
+									max="200000"
+									step="1000"
+									onchange={(e) => saveContextBudgetValue(Number((e.target as HTMLInputElement).value))}
+									class="ui-input dial-number"
+								/>
+							</div>
+							<div class="dial-ticks" aria-hidden="true">
+								<span>{formatTokenBudgetCompact(CONTEXT_BUDGET_STEPS[0])}</span>
+								<span class="text-center">{formatTokenBudgetCompact(CONTEXT_BUDGET_STEPS[5])}</span>
+								<span class="text-center">{formatTokenBudgetCompact(CONTEXT_BUDGET_STEPS[8])}</span>
+								<span class="text-right">{formatTokenBudgetCompact(CONTEXT_BUDGET_STEPS[CONTEXT_BUDGET_STEPS.length - 1])}</span>
+							</div>
+							<p class="ui-hint">All arc memories are always included, separately from this scene budget. 0 uses the available model capacity. Recent dialogue has its own allowance below; the whole request must fit the model's context window.</p>
+							{#if budgetError}<p role="alert" class="ui-error">{budgetError}</p>{/if}
+						</div>
+
+						{#each liveContextDials as dial (dial.key)}
+							<div class="dial">
+								{@render dialHead(dial.label, formatDialValue(dial), 'this device')}
+								<div class="dial-controls">
 									<input
 										type="range"
-										bind:value={contextBudgetSliderIndex}
-										aria-label="Scene and memory budget slider"
-										use:syncRangeValue={contextBudgetSliderIndex}
-										min="0"
-										max={CONTEXT_BUDGET_STEPS.length - 1}
-										step="1"
-										oninput={(e) => saveContextBudgetFromSlider(Number((e.target as HTMLInputElement).value))}
-										class="w-full accent-[var(--color-gold-400)]"
+										aria-label={`${dial.label} slider`} value={String(settingValue(dial.key))}
+										use:syncRangeValue={settingValue(dial.key)}
+										min={dial.min}
+										max={dial.max}
+										step={dial.step}
+										oninput={(e) => saveUiNumber(dial.key, Number((e.target as HTMLInputElement).value), dial.min, dial.max)}
+										class="w-full"
 									/>
 									<input
 										type="number"
-										value={settings.contextBudget}
-										aria-label="Scene and memory budget in tokens"
-										min="0"
-										max="200000"
-										step="1000"
-										onchange={(e) => saveContextBudgetValue(Number((e.target as HTMLInputElement).value))}
-										class="w-full rounded-lg border border-[var(--border-primary)] bg-[var(--bg-primary)] px-2 py-1.5 text-right font-mono text-xs text-[var(--text-primary)] focus:border-[var(--color-gold-600)] focus:outline-none"
+										aria-label={dial.label} bind:value={settings.uiSettings[dial.key]}
+										min={dial.min}
+										max={dial.max}
+										step={dial.step}
+										onchange={(e) => saveUiNumber(dial.key, Number((e.target as HTMLInputElement).value), dial.min, dial.max)}
+										class="ui-input dial-number"
 									/>
 								</div>
-								<div class="grid grid-cols-4 text-[9px] text-[var(--text-muted)]">
-									<span>{formatTokenBudgetCompact(CONTEXT_BUDGET_STEPS[0])}</span>
-									<span class="text-center">{formatTokenBudgetCompact(CONTEXT_BUDGET_STEPS[5])}</span>
-									<span class="text-center">{formatTokenBudgetCompact(CONTEXT_BUDGET_STEPS[8])}</span>
-									<span class="text-right">{formatTokenBudgetCompact(CONTEXT_BUDGET_STEPS[CONTEXT_BUDGET_STEPS.length - 1])}</span>
-								</div>
-								<p class="text-[10px] leading-relaxed text-[var(--text-muted)]">All arc memories are always included, separately from this scene budget. 0 uses the available model capacity. Recent dialogue has its own allowance below; the whole request must fit the model's context window.</p>
+								<p class="ui-hint">{dial.description} Sent with turns you submit from this device.</p>
 							</div>
+						{/each}
+					</section>
 
-							{#each liveContextDials as dial (dial.key)}
-								<div class="space-y-2">
-									<div class="flex items-center justify-between gap-3">
-										<span class="text-xs font-medium text-[var(--text-primary)]">{dial.label}</span>
-										<span class="font-mono text-[11px] text-[var(--text-muted)]">{formatDialValue(dial)}</span>
-									</div>
-									<div class="grid grid-cols-[minmax(0,1fr)_6rem] items-center gap-3">
+					<!-- The last recorded request; its card styling matches these sections. -->
+					{#if story.currentStory}
+						<ContextWindow />
+					{/if}
+
+					<section class="models-section" aria-labelledby="memory-retrieval-title">
+						<div class="models-section-head">
+							<h4 id="memory-retrieval-title">Retrieval</h4>
+							<p>How much searchable memory is pulled for the current action.</p>
+						</div>
+
+						{#each retrievalDials as dial (dial.key)}
+							<div class="dial">
+								{@render dialHead(dial.label, formatDialValue(dial), 'this device')}
+								<div class="dial-controls">
+									{#if dial.key === 'backendMemoryTokenBudget'}
+										<input
+											type="range"
+											aria-label={`${dial.label} slider`} value={String(backendMemorySliderPosition())}
+											use:syncRangeValue={backendMemorySliderPosition()}
+											min="0"
+											max="100"
+											step="1"
+											oninput={(e) => saveUiNumber(dial.key, backendMemoryTokensFromSlider(Number((e.target as HTMLInputElement).value)), dial.min, dial.max)}
+											class="w-full"
+										/>
+									{:else}
 										<input
 											type="range"
 											aria-label={`${dial.label} slider`} value={String(settingValue(dial.key))}
@@ -961,153 +487,101 @@
 											max={dial.max}
 											step={dial.step}
 											oninput={(e) => saveUiNumber(dial.key, Number((e.target as HTMLInputElement).value), dial.min, dial.max)}
-											class="w-full accent-[var(--color-gold-400)]"
+											class="w-full"
 										/>
-										<input
-											type="number"
-											aria-label={dial.label} bind:value={settings.uiSettings[dial.key]}
-											min={dial.min}
-											max={dial.max}
-											step={dial.step}
-											onchange={(e) => saveUiNumber(dial.key, Number((e.target as HTMLInputElement).value), dial.min, dial.max)}
-											class="w-full rounded-lg border border-[var(--border-primary)] bg-[var(--bg-primary)] px-2 py-1.5 text-right font-mono text-xs text-[var(--text-primary)] focus:border-[var(--color-gold-600)] focus:outline-none"
-										/>
-									</div>
-									<p class="text-[10px] leading-relaxed text-[var(--text-muted)]">{dial.description}</p>
+									{/if}
+									<input
+										type="number"
+										aria-label={dial.label} value={settingValue(dial.key)}
+										min={dial.min}
+										max={dial.max}
+										step={dial.step}
+										onchange={(e) => saveUiNumber(dial.key, Number((e.target as HTMLInputElement).value), dial.min, dial.max)}
+										class="ui-input dial-number"
+									/>
 								</div>
-							{/each}
-						</div>
-					</section>
-
-					<section class="rounded-xl border border-[var(--border-primary)] bg-[var(--bg-tertiary)] p-4">
-						<div class="mb-4 flex items-start justify-between gap-3">
-							<div>
-								<h4 class="font-display text-xs uppercase tracking-wider text-[var(--text-accent)]">Retrieval</h4>
-								<p class="mt-1 text-[11px] leading-relaxed text-[var(--text-muted)]">How much searchable memory is pulled for the current action.</p>
+								<p class="ui-hint">{dial.description} Sent with turns you submit from this device.</p>
 							</div>
-						</div>
-
-						<div class="space-y-5">
-							{#each retrievalDials as dial (dial.key)}
-								<div class="space-y-2">
-									<div class="flex items-center justify-between gap-3">
-										<span class="text-xs font-medium text-[var(--text-primary)]">{dial.label}</span>
-										<span class="font-mono text-[11px] text-[var(--text-muted)]">{formatDialValue(dial)}</span>
-									</div>
-									<div class="grid grid-cols-[minmax(0,1fr)_6rem] items-center gap-3">
-										{#if dial.key === 'backendMemoryTokenBudget'}
-											<input
-												type="range"
-												aria-label={`${dial.label} slider`} value={String(backendMemorySliderPosition())}
-												use:syncRangeValue={backendMemorySliderPosition()}
-												min="0"
-												max="100"
-												step="1"
-												oninput={(e) => saveUiNumber(dial.key, backendMemoryTokensFromSlider(Number((e.target as HTMLInputElement).value)), dial.min, dial.max)}
-												class="w-full accent-[var(--color-gold-400)]"
-											/>
-										{:else}
-											<input
-												type="range"
-												aria-label={`${dial.label} slider`} value={String(settingValue(dial.key))}
-												use:syncRangeValue={settingValue(dial.key)}
-												min={dial.min}
-												max={dial.max}
-												step={dial.step}
-												oninput={(e) => saveUiNumber(dial.key, Number((e.target as HTMLInputElement).value), dial.min, dial.max)}
-												class="w-full accent-[var(--color-gold-400)]"
-											/>
-										{/if}
-										<input
-											type="number"
-											aria-label={dial.label} value={settingValue(dial.key)}
-											min={dial.min}
-											max={dial.max}
-											step={dial.step}
-											onchange={(e) => saveUiNumber(dial.key, Number((e.target as HTMLInputElement).value), dial.min, dial.max)}
-											class="w-full rounded-lg border border-[var(--border-primary)] bg-[var(--bg-primary)] px-2 py-1.5 text-right font-mono text-xs text-[var(--text-primary)] focus:border-[var(--color-gold-600)] focus:outline-none"
-										/>
-									</div>
-									<p class="text-[10px] leading-relaxed text-[var(--text-muted)]">{dial.description}</p>
-								</div>
-							{/each}
-						</div>
+						{/each}
 					</section>
 
-					<section class="rounded-xl border border-[var(--border-primary)] bg-[var(--bg-tertiary)] p-4">
-						<div>
-							<h4 class="font-display text-xs uppercase tracking-wider text-[var(--text-accent)]">Summary Jobs</h4>
-							<p class="mt-1 text-[11px] leading-relaxed text-[var(--text-muted)]">The server summarizes each 20 completed story turns into a chapter, keeping your action and its narration together, and each 10 consecutive chapters into an arc. Summarization starts as soon as the window is complete; the World drawer can write a waiting arc immediately.</p>
+					<section class="models-section" aria-labelledby="memory-summary-title">
+						<div class="models-section-head">
+							<h4 id="memory-summary-title">Summary jobs</h4>
+							<p>The server summarizes each 20 completed story turns into a chapter, keeping your action and its narration together, and each 10 consecutive chapters into an arc. Summarization starts as soon as the window is complete; the World drawer can write a waiting arc immediately.</p>
 						</div>
 					</section>
 				</div>
 
 				<!-- ═══ TAB: IMAGE GENERATION ═══ -->
 				{:else if activeTab === 'images'}
-				<div class="space-y-5">
-					<div class="rounded-xl border border-[var(--border-primary)] bg-[var(--bg-tertiary)] p-4 text-sm text-[var(--text-secondary)]">
-						Scene images and character portraits use the Image Generation service configured under
-						<button class="font-semibold text-[var(--text-accent)] underline" onclick={() => activeTab = 'services'}>AI Services</button>.
-						Character appearance and scene details come from the saved game.
-					</div>
-					<!-- Image Generation Mode -->
-					<div class="space-y-2 border-t border-[var(--border-primary)] pt-4">
-						<span class="font-display text-sm tracking-wide text-[var(--text-primary)]">Generation Mode</span>
-						<p class="text-xs text-[var(--text-muted)] leading-relaxed">
-							Illustrate each new passage automatically after the turn completes. Images the Game Master requests itself follow Settings → Agent Tools.
-						</p>
-						<div class="grid grid-cols-2 gap-2">
-							{#each [
-								{ value: 'none', label: 'Off', desc: 'Only on request' },
-								{ value: 'inline', label: 'After each turn', desc: 'Automatic scene image' },
-							] as mode}
-								<!-- A saved 'agentic' value behaves like 'inline'. -->
-								<button class="rounded-lg border border-[var(--border-primary)] px-3 py-3 text-left transition-colors
-									{(settings.uiSettings.imageGenerationMode === 'agentic' ? 'inline' : settings.uiSettings.imageGenerationMode) === mode.value
-										? 'border-[var(--color-gold-600)] text-[var(--text-accent)] bg-[rgba(212,168,83,0.08)]'
-										: 'text-[var(--text-muted)] hover:border-[var(--color-gold-600)] hover:text-[var(--text-primary)]'}"
-									onclick={() => { settings.uiSettings.imageGenerationMode = mode.value as any; settings.saveUISettings(); }}>
-									<div class="font-display text-sm tracking-wide">{mode.label}</div>
-									<div class="mt-0.5 text-[10px] opacity-70">{mode.desc}</div>
-								</button>
-							{/each}
+				<div class="settings-stack">
+					<!-- Read-only: the image job's model comes from the server and is changed in Models. -->
+					<section class="models-section" aria-labelledby="images-model-title">
+						<div class="models-section-head">
+							<h4 id="images-model-title">Image model</h4>
+							<p>Scene images and character portraits use this job. Character appearance and scene details come from the saved game.</p>
 						</div>
-					</div>
+						<div class="image-model">
+							<span class="min-w-0 break-words">
+								{#if imageModel?.model}
+									<span class="text-fg">{providerName(imageModel.providerType ?? '')} · <span class="font-mono text-xs">{imageModel.model}</span></span>
+								{:else if imageModel}
+									<span class="text-fg">None chosen</span>
+								{:else if imageModelError}
+									<span class="text-fg-muted">Could not load</span>
+								{:else}
+									<span class="text-fg-muted">Loading…</span>
+								{/if}
+							</span>
+							{#if imageModel}<span class="ui-pill {IMAGE_STATUS[imageModel.status].pill}">{IMAGE_STATUS[imageModel.status].word}</span>{/if}
+							<button type="button" class="ui-link text-xs" onclick={() => selectTab('models', 'image')}>Change in Models</button>
+						</div>
+						{#if imageModel?.status === 'needs_configuration' && imageModel.reason}<p class="text-xs text-warning">{imageModel.reason}</p>{/if}
+						{#if imageModelError}<p role="alert" class="ui-error">{imageModelError}</p>{/if}
+						<p class="ui-hint">Project art direction: <button type="button" class="ui-link" onclick={() => selectTab('agents')}>Agent tools → Project image style</button></p>
+					</section>
 
+					<section class="models-section" aria-labelledby="images-mode-title">
+						<div class="models-section-head">
+							<h4 id="images-mode-title">Generation mode <span class="section-scope">· this device</span></h4>
+							<p>Illustrate each new passage automatically after the turn completes. Images the Game Master requests itself follow Settings → Agent tools.</p>
+						</div>
+						<Segmented label="Generation mode" options={IMAGE_MODES} value={imageModeValue} onchange={chooseImageMode} />
+						<p class="ui-hint">{IMAGE_MODES.find(mode => mode.value === imageModeValue)?.hint ?? ''}</p>
+					</section>
 				</div>
 
 				<!-- ═══ TAB: INTERFACE ═══ -->
 				{:else if activeTab === 'interface'}
-				<div class="space-y-5">
-					<div class="space-y-2">
-						<span class="font-display text-sm tracking-wide text-[var(--text-primary)]">Font Size</span>
-						<div class="grid grid-cols-3 gap-2">
-							{#each ['small', 'medium', 'large'] as size}
-								<button class="rounded-lg border border-[var(--border-primary)] px-4 py-3 font-display text-sm capitalize tracking-wide transition-colors
-									{settings.uiSettings.fontSize === size
-										? 'border-[var(--color-gold-600)] text-[var(--text-accent)] bg-[rgba(212,168,83,0.08)]'
-										: 'text-[var(--text-muted)] hover:border-[var(--color-gold-600)] hover:text-[var(--text-primary)]'}"
-									onclick={() => settings.setFontSize(size as any)}>
-									{size}
-								</button>
-							{/each}
+				<div class="settings-stack">
+					<section class="models-section" aria-labelledby="interface-reading-title">
+						<div class="models-section-head">
+							<h4 id="interface-reading-title">Reading</h4>
 						</div>
-					</div>
-					<div class="space-y-3">
-						<label class="flex items-center justify-between">
-							<span class="text-sm text-[var(--text-primary)]">Auto-scroll to new content</span>
-							<input type="checkbox" class="h-4 w-4 accent-[var(--color-gold-400)]"
-								checked={settings.uiSettings.autoScroll}
-								onchange={(e) => { settings.uiSettings.autoScroll = (e.target as HTMLInputElement).checked; settings.saveUISettings(); }} />
-						</label>
-						<label class="flex items-center justify-between">
-							<span class="text-sm text-[var(--text-primary)]">Disable suggestions</span>
-							<input type="checkbox" class="h-4 w-4 accent-[var(--color-gold-400)]"
-								checked={settings.uiSettings.disableSuggestions}
-								onchange={(e) => { settings.uiSettings.disableSuggestions = (e.target as HTMLInputElement).checked; settings.saveUISettings(); }} />
-						</label>
-					</div>
-
+						{#if THEME_CHOICES_READY}
+							<div class="setting-row">
+								<div class="setting-text">
+									<span class="setting-label">Theme</span>
+									<span class="ui-hint">Match device follows your system's light or dark setting.</span>
+								</div>
+								<Segmented label="Theme" options={THEME_OPTIONS} value={settings.uiSettings.theme} onchange={value => { void saveInterface(() => settings.setTheme(value)); }} />
+							</div>
+						{/if}
+						<div class="setting-row">
+							<div class="setting-text">
+								<span class="setting-label">Reader text size</span>
+								<span class="ui-hint">The size of story text in the reader.</span>
+							</div>
+							<Segmented label="Reader text size" options={READER_SIZES} value={settings.uiSettings.fontSize}
+								onchange={value => { void saveInterface(() => settings.setFontSize(value as UISettings['fontSize'])); }} />
+						</div>
+						<Switch class="setting-switch" label="Auto-scroll to new content" bind:checked={settings.uiSettings.autoScroll}
+							onchange={() => { void saveInterface(() => settings.saveUISettings()); }} />
+						<Switch class="setting-switch" label="Hide suggestions on this device" description="Player suggestions must also be on in Models → Advanced → Tasks."
+							bind:checked={settings.uiSettings.disableSuggestions} onchange={() => { void saveInterface(() => settings.saveUISettings()); }} />
+						{#if interfaceError}<p role="alert" class="ui-error">{interfaceError}</p>{/if}
+					</section>
 				</div>
 
 				<!-- ═══ TAB: INSPECTOR ═══ -->
@@ -1125,13 +599,14 @@
 	.settings-overlay {
 		position: fixed;
 		inset: 0;
-		z-index: 50;
+		z-index: var(--z-sheet);
 		display: flex;
 		align-items: center;
 		justify-content: center;
 		padding: 28px;
 	}
-	.settings-backdrop { position: absolute; inset: 0; background: rgb(6 9 7 / 76%); backdrop-filter: blur(10px); }
+	.settings-backdrop { position: absolute; inset: 0; background: var(--bg-scrim); }
+	/* The one height rule for the shell (app.css's duplicate is deleted in Stage 4; this one wins meanwhile). */
 	.settings-modal-shell {
 		position: relative;
 		display: grid;
@@ -1141,79 +616,97 @@
 		height: min(90dvh, 880px);
 		max-height: calc(100dvh - 56px);
 		min-height: 0;
+		padding-top: env(safe-area-inset-top, 0px);
+		padding-bottom: env(safe-area-inset-bottom, 0px);
 		overflow: hidden;
-		border: 1px solid var(--border-primary);
-		border-radius: 20px;
+		border-radius: var(--r-lg);
 		background: var(--bg-secondary);
-		box-shadow: 0 32px 100px rgb(0 0 0 / 45%);
+		box-shadow: var(--elevation-overlay);
 	}
 	.settings-modal-shell.settings-wide { max-width: 1440px; }
-	.settings-sidebar { display: flex; flex-direction: column; min-width: 0; min-height: 0; overflow-y: auto; background: var(--bg-primary); border-right: 1px solid var(--border-primary); }
-	.settings-brand { padding: 34px 26px 26px; }
-	.settings-eyebrow { display: block; color: var(--text-muted); font: 10px/1.5 var(--font-ui); font-weight: 600; text-transform: uppercase; letter-spacing: .17em; }
-	.settings-brand h2 { margin-top: 7px; font: 30px/1.2 var(--font-display); color: var(--text-primary); }
-	.settings-navigation { display: flex; flex-direction: column; gap: 5px; padding: 0 13px; }
-	.settings-nav-group { padding: 18px 12px 6px; color: var(--text-muted); font-size: 10px; font-weight: 600; letter-spacing: .1em; text-transform: uppercase; }
+	.settings-sidebar { display: flex; flex-direction: column; min-width: 0; min-height: 0; overflow-y: auto; background: var(--bg-primary); }
+	.settings-title { padding: 28px 22px 18px; color: var(--text-primary); font-size: var(--fs-22); line-height: var(--lh-tight); }
+	.settings-navigation { display: flex; flex-direction: column; gap: 2px; padding: 0 12px 20px; }
+	.settings-nav-group { padding: 16px 10px 4px; color: var(--text-muted); font: var(--weight-medium) var(--fs-12) / var(--lh-ui) var(--font-ui); }
 	.settings-nav-group:first-child { padding-top: 0; }
-	.settings-nav-item { display: flex; align-items: center; gap: 11px; min-height: 46px; padding: 12px; border: 1px solid transparent; border-radius: 9px; color: var(--text-muted); text-align: left; font-size: 12px; transition: color 150ms, background 150ms, border-color 150ms; }
+	.settings-nav-item {
+		display: flex;
+		align-items: center;
+		gap: 10px;
+		min-height: 36px;
+		padding: 0 10px;
+		border-radius: var(--r-md);
+		color: var(--text-secondary);
+		font: var(--weight-medium) var(--fs-13) / var(--lh-tight) var(--font-ui);
+		text-align: left;
+		transition: background-color var(--dur-1) var(--ease-out), color var(--dur-1) var(--ease-out);
+	}
+	.settings-nav-item :global(.settings-nav-icon) { color: var(--text-muted); }
 	.settings-nav-item:hover { background: var(--bg-tertiary); color: var(--text-primary); }
-	.settings-nav-item.active { border-color: color-mix(in srgb, var(--text-accent) 20%, transparent); color: var(--text-accent); background: color-mix(in srgb, var(--text-accent) 9%, transparent); }
+	.settings-nav-item.active { background: var(--bg-tertiary); color: var(--text-primary); }
+	.settings-nav-item.active :global(.settings-nav-icon) { color: var(--text-accent); }
 	.settings-nav-short { display: none; }
-	.settings-sidebar-note { display: flex; align-items: center; gap: 8px; margin-top: auto; padding: 28px 26px; font-size: 11px; color: var(--text-muted); }
-	.settings-sidebar-note span { height: 5px; width: 5px; border-radius: 50%; background: #96ab91; }
 	.settings-main { display: flex; flex-direction: column; min-width: 0; min-height: 0; }
-	.settings-header { display: flex; justify-content: space-between; align-items: flex-start; gap: 20px; padding: 30px 36px 25px; border-bottom: 1px solid var(--border-primary); }
-	.settings-header h3 { margin-top: 9px; font: 30px/1.15 var(--font-display); color: var(--text-primary); letter-spacing: -.025em; }
-	.settings-header p { max-width: 550px; margin-top: 10px; color: var(--text-muted); font-size: 12px; line-height: 1.7; }
-	.settings-close { display: flex; align-items: center; justify-content: center; flex-shrink: 0; width: 38px; height: 38px; border: 1px solid var(--border-primary); border-radius: 10px; color: var(--text-muted); }
-	.settings-close:hover { background: var(--bg-tertiary); color: var(--text-primary); }
-	.settings-close:focus-visible, .settings-nav-item:focus-visible { outline: 2px solid var(--text-accent); outline-offset: 2px; }
-	.settings-error { margin-bottom: 20px; padding: 14px 16px; border: 1px solid color-mix(in srgb, var(--text-accent) 40%, transparent); border-radius: 8px; color: var(--text-primary); background: var(--bg-primary); font-size: 12px; overflow-wrap: anywhere; }
-	.settings-body { min-height: 0; min-width: 0; flex: 1; overflow: auto; overscroll-behavior: contain; padding: 30px 36px 42px; scrollbar-gutter: stable; }
+	.settings-header { display: flex; justify-content: space-between; align-items: flex-start; gap: 20px; padding: 28px 36px 22px; box-shadow: inset 0 -1px 0 var(--border-secondary); }
+	.settings-heading { min-width: 0; }
+	.settings-header h3 { color: var(--text-primary); font-size: var(--fs-22); line-height: var(--lh-tight); }
+	.settings-header p { max-width: 60ch; margin-top: 6px; color: var(--text-muted); font-size: var(--fs-13); line-height: var(--lh-ui); }
+	.settings-close { margin: -4px -8px 0 0; }
+	.settings-body { min-height: 0; min-width: 0; flex: 1; overflow: auto; overscroll-behavior: contain; padding: 28px 36px 40px; scrollbar-gutter: stable; }
 	.settings-body > :global(div) { max-width: 900px; margin-inline: auto; }
 	.settings-wide .settings-body > :global(div) { max-width: none; }
-	.settings-body :global(input:not([type='checkbox']):not([type='range'])),
-	.settings-body :global(select),
-	.settings-body :global(textarea) { min-width: 0; min-height: 42px; border-radius: 8px; font-size: 12px; line-height: 1.65; transition: border-color 150ms, box-shadow 150ms; }
-	.settings-body :global(textarea) { resize: vertical; }
-	.settings-body :global(input:focus-visible),
-	.settings-body :global(select:focus-visible),
-	.settings-body :global(textarea:focus-visible) { outline: 2px solid color-mix(in srgb, var(--text-accent) 45%, transparent); outline-offset: 2px; }
-	.settings-body :global(button.font-display), .settings-body :global(label.font-display) { font-family: var(--font-ui); letter-spacing: .01em; }
-	.settings-body :global(label) { line-height: 1.65; }
-	.settings-body :global(section) { padding: 24px; border-radius: 12px; }
-	.settings-body :global(section h4) { font: 21px/1.3 var(--font-display); text-transform: none; letter-spacing: 0; color: var(--text-primary); }
-	.settings-body :global(section p) { font-size: 11px; line-height: 1.7; }
 	.settings-body :global(input[type='range']) { min-height: 24px; }
-	.settings-body :global(label:has(> input[type='checkbox'])) { gap: 16px; padding: 16px 0; border-bottom: 1px solid var(--border-primary); }
-	.active-provider { padding: 22px; background: linear-gradient(115deg, color-mix(in srgb, var(--text-accent) 8%, transparent), transparent); }
-	.provider-status { border: 1px solid rgb(150 171 145 / 25%); border-radius: 20px; padding: 3px 9px; background: rgb(150 171 145 / 9%); color: #a9bea4; font-size: 10px; }
-	.model-actions { flex-wrap: wrap; }
-	.model-actions input { flex-basis: 200px; }
+	/* Card titles for the Models sections and the tabs that share their .models-section card. */
+	.settings-body :global(.models-section h4) { color: var(--text-primary); font: var(--weight-medium) var(--fs-18) / 1.3 var(--font-display); letter-spacing: -0.01em; }
+	.settings-body :global(.models-section-head p) { font-size: var(--fs-12); line-height: 1.6; }
+
+	.settings-stack { display: grid; gap: var(--space-5); }
+	.section-top { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; }
+	.section-scope { color: var(--text-muted); font: var(--weight-regular) var(--fs-13) / var(--lh-ui) var(--font-ui); letter-spacing: 0; }
+	.dial { display: grid; gap: 8px; }
+	.dial + .dial { margin-top: 6px; }
+	.dial-head { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; }
+	.dial-label { color: var(--text-primary); font: var(--weight-medium) var(--fs-13) / var(--lh-ui) var(--font-ui); }
+	.dial-scope { color: var(--text-muted); font-weight: var(--weight-regular); }
+	.dial-value { flex-shrink: 0; color: var(--text-muted); font: var(--weight-regular) var(--fs-12) / var(--lh-ui) var(--font-mono); font-variant-numeric: tabular-nums; }
+	.dial-controls { display: grid; grid-template-columns: minmax(0, 1fr) 6rem; align-items: center; gap: 12px; }
+	.dial-number { padding: 0 8px; font-family: var(--font-mono); font-size: var(--fs-13); text-align: right; font-variant-numeric: tabular-nums; }
+	.dial-ticks { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); color: var(--text-muted); font-size: var(--fs-12); font-variant-numeric: tabular-nums; }
+	.image-model { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; min-width: 0; color: var(--text-secondary); font-size: var(--fs-14); }
+	.setting-row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px 16px; min-width: 0; }
+	.setting-text { display: grid; gap: 2px; min-width: 0; }
+	.setting-label { color: var(--text-primary); font-size: var(--fs-14); line-height: var(--lh-ui); }
+	.settings-stack :global(.setting-switch) { padding-top: 12px; box-shadow: inset 0 1px 0 var(--border-secondary); }
+
 	@media (max-width: 900px) {
 		.settings-overlay { padding: 18px; }
-		.settings-modal-shell { grid-template-columns: 195px minmax(0, 1fr); max-height: calc(100dvh - 36px); }
+		.settings-modal-shell { grid-template-columns: 196px minmax(0, 1fr); max-height: calc(100dvh - 36px); }
 		.settings-header, .settings-body { padding: 24px; }
-		.settings-brand { padding-inline: 23px; }
-		.settings-nav-item { font-size: 11px; gap: 8px; }
+		.settings-title { padding-inline: 20px; }
 	}
 	@media (max-width: 700px) {
 		.settings-overlay { padding: 0; }
-		.settings-modal-shell { display: flex; flex-direction: column; height: 100dvh; max-height: 100dvh; border: 0; border-radius: 0; }
-		.settings-sidebar { flex-shrink: 0; border-right: 0; border-bottom: 1px solid var(--border-primary); }
-		.settings-brand, .settings-sidebar-note, .settings-nav-label, .settings-nav-group { display: none; }
-		.settings-navigation { flex-direction: row; gap: 5px; padding: 12px 16px; overflow-x: auto; }
-		.settings-nav-item { flex-shrink: 0; min-height: 42px; font-size: 11px; padding: 10px 12px; }
+		.settings-modal-shell {
+			display: flex;
+			flex-direction: column;
+			height: 100dvh;
+			max-height: 100dvh;
+			border-radius: 0;
+			box-shadow: none;
+		}
+		.settings-sidebar { flex-shrink: 0; box-shadow: inset 0 -1px 0 var(--border-secondary); }
+		.settings-title, .settings-nav-label, .settings-nav-group { display: none; }
+		/* All seven sections stay visible as a 4 + 3 grid; no hidden horizontal scroll. */
+		.settings-navigation { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 6px; overflow: visible; padding: 10px 16px; }
+		.settings-nav-item { flex-direction: column; justify-content: center; gap: 4px; min-width: 0; min-height: 52px; padding: 6px 4px; font-size: var(--fs-12); text-align: center; }
 		.settings-nav-short { display: inline; }
 		.settings-main { flex: 1; }
-		.settings-header { padding: 23px 20px 20px; }
-		.settings-header h3 { font-size: 26px; }
-		.settings-header p { font-size: 11px; margin-top: 8px; }
-		.settings-header .settings-eyebrow { font-size: 9px; }
-		.settings-body { padding: 22px 18px 32px; }
-		.settings-body :global(section) { padding: 18px; }
-		.settings-body :global(input:not([type='checkbox']):not([type='range'])),
-		.settings-body :global(select), .settings-body :global(textarea) { font-size: 16px; }
-		.settings-close { width: 42px; height: 42px; }
+		.settings-header { padding: 20px 16px 16px; }
+		.settings-header h3 { font-size: var(--fs-18); }
+		.settings-header p { margin-top: 4px; }
+		.settings-body { padding: 20px 16px 32px; }
+		.settings-body :global(.models-section) { padding: 18px; }
+		.settings-close { width: var(--tap); height: var(--tap); }
+		.dial-controls { grid-template-columns: minmax(0, 1fr) 5.5rem; }
 	}
 </style>

@@ -11,12 +11,13 @@ describe('LibraryPanel archive-first deletion safety', () => {
 		const handler = ast.statements.find((node) => ts.isFunctionDeclaration(node) && node.name?.text === 'handleExport')!;
 		const code = ts.transpileModule(handler.getText(ast), { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText;
 		const download = vi.fn().mockRejectedValue(new Error('Unsupported export version: 99'));
-		const alert = vi.fn();
-		const handleExport = new Function('downloadStoryAsJson', 'alert', `${code}; return handleExport;`)(download, alert);
+		// The page reports failures through its notify(tone, message) Notice instead of alert().
+		const notify = vi.fn();
+		const handleExport = new Function('downloadStoryAsJson', 'notify', `${code}; return handleExport;`)(download, notify);
 		const event = { stopPropagation: vi.fn() };
 		await expect(handleExport(event, 'source_story')).resolves.toBeUndefined();
 		expect(download).toHaveBeenCalledExactlyOnceWith('source_story');
-		expect(alert).toHaveBeenCalledExactlyOnceWith('Export failed: Unsupported export version: 99');
+		expect(notify).toHaveBeenCalledExactlyOnceWith('danger', 'Export failed: Unsupported export version: 99');
 		expect(event.stopPropagation).toHaveBeenCalledOnce();
 	});
 
@@ -28,6 +29,11 @@ describe('LibraryPanel archive-first deletion safety', () => {
 		// The only permitted purge call is the explicit trash "Delete forever" path.
 		const primaryDelete = source.slice(0, source.indexOf('handlePurgeForever'));
 		expect(primaryDelete).not.toMatch(/mode:\s*'purge'/);
+		// The story card's two-step 'Move to trash' is the primary delete, and it archives.
+		const card = readFileSync(resolve('src/lib/components/library/StoryCard.svelte'), 'utf8');
+		expect(card).toContain('confirmLabel="Move to trash"');
+		expect(card).not.toMatch(/purge/i);
+		expect(source).toContain('ontrash={() => handleDelete(story.id)}');
 	});
 
 	it('renders a Trash view backed by includeArchived listings with restore', () => {
@@ -41,7 +47,8 @@ describe('LibraryPanel archive-first deletion safety', () => {
 	});
 
 	it('does not require optional Ollama for runtime health', () => {
-		const source = readFileSync(resolve('src/lib/components/library/LibraryPanel.svelte'), 'utf8');
+		// The Library runtime footer moved to the System page; its projection lives in systemHealth.ts.
+		const source = readFileSync(resolve('src/lib/services/systemHealth.ts'), 'utf8');
 
 		expect(source).toContain("config.wikiEmbedProvider === 'ollama'");
 		expect(source).toContain("config.memoryEmbeddingProvider === 'ollama'");

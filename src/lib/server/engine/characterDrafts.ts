@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { serviceTierOption } from '$lib/contracts/modelTasks';
 import { CHARACTER_IDENTITY_FIELDS, foldAuthoredTextIntoDevelopments, readCharacterDevelopments } from '$lib/contracts/automaticCharacterUpdate';
 import { boundCharacterIdentity } from './characterContinuity';
 import { and, asc, desc, eq, ilike, inArray, or, sql } from 'drizzle-orm';
@@ -11,7 +12,7 @@ import { summarizeMtheriosMemoryForContext } from '$lib/services/ai/context/mthe
 import { characterStateView } from '$lib/utils/characterState';
 import { sceneEvidenceExcerpt } from '$lib/utils/sceneEvidence';
 import { filterNarrativeContextEntries } from '$lib/server/turn/context';
-import { recordApiCallLog } from './apiCallLogs';
+import { recordGenerationApiCalls } from './generationAccounting';
 import { resolveServiceGeneration } from './llmSettings';
 import {
 	ServerGenerationError,
@@ -158,31 +159,27 @@ async function logCharacterUpdateCall(input: {
 	error?: unknown;
 	metadata?: JsonRecord;
 }): Promise<void> {
-	const usage = 'usage' in input.result ? input.result.usage : undefined;
-	await recordApiCallLog({
-		storyId: input.storyId,
-		serviceId: CHARACTER_UPDATE_SERVICE_ID,
-		operation: input.operation,
-		providerType: input.service.resolved.profile.providerType,
-		providerName: input.service.resolved.profile.name ?? null,
-		profileId: input.service.resolved.profile.id ?? null,
-		model: input.result.model,
-		endpoint: input.result.endpoint,
-		status: input.status,
-		durationMs: input.result.durationMs,
-		requestTokens: usage?.requestTokens ?? null,
-		responseTokens: usage?.responseTokens ?? null,
-		totalTokens: usage?.totalTokens ?? null,
-		promptChars: input.result.promptChars,
-		responseChars: 'responseChars' in input.result ? input.result.responseChars ?? null : null,
-		error: input.error instanceof Error ? input.error.message : input.error ? String(input.error) : null,
-		metadata: {
-			requestedServiceId: CHARACTER_UPDATE_SERVICE_ID,
-			effectiveServiceId: input.service.serviceId,
-			fallback: input.service.serviceId !== CHARACTER_UPDATE_SERVICE_ID,
-			...(input.metadata ?? {}),
-		},
-	});
+	// One row per dispatched attempt, as the other callers log: a flex request the busy pool refused keeps its own
+	// row, and each row records its requested and served service tier. A failed log write never fails the update.
+	try {
+		await recordGenerationApiCalls({
+			storyId: input.storyId,
+			serviceId: CHARACTER_UPDATE_SERVICE_ID,
+			operation: input.operation,
+			profile: input.service.resolved.profile,
+			result: input.result,
+			status: input.status,
+			error: input.error,
+			metadata: {
+				requestedServiceId: CHARACTER_UPDATE_SERVICE_ID,
+				effectiveServiceId: input.service.serviceId,
+				fallback: input.service.serviceId !== CHARACTER_UPDATE_SERVICE_ID,
+				...(input.metadata ?? {}),
+			},
+		});
+	} catch (logError) {
+		console.warn('[character-update] provider call log could not be saved:', logError);
+	}
 }
 
 async function generateCharacterUpdateText(input: {
@@ -202,6 +199,7 @@ async function generateCharacterUpdateText(input: {
 			temperature: Math.min(resolved.generation.temperature ?? 0.2, 0.4),
 			maxTokens: Math.max(512, Math.min(resolved.generation.maxTokens ?? input.maxTokens, input.maxTokens)),
 			reasoningEffort: input.operation === 'chapter.character_update' ? resolved.generation.reasoningEffort ?? 'off' : 'off',
+			...serviceTierOption(resolved.generation),
 			timeoutMs: 90000,
 			system: input.systemPrompt?.trim() || resolved.systemPromptOverride?.trim() || CHARACTER_UPDATE_SYSTEM_PROMPT,
 			prompt: input.prompt,

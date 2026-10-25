@@ -31,6 +31,9 @@ const containerName = `mtherios-turn-replay-${runId}`;
 const docker = (...args) => execFileSync('docker', args, { encoding: 'utf8', windowsHide: true, timeout: 60_000 }).trim();
 const scratch = await mkdtemp(resolve(tmpdir(), 'mtherios-turn-replay-'));
 const originalFetch = globalThis.fetch;
+// The Pi narration repeats the investigation's tools with tool_choice 'none' for its cached
+// prefix; only a callable tool list is a planner request.
+const plannerRequest = body => Boolean(body.tools?.length) && body.tool_choice !== 'none';
 let containerId, vite, client;
 const results = [];
 const replaySources = ['scripts/eval-turns.mjs', 'scripts/eval-pi-agent-loop.mjs', 'scripts/eval-faction-settlement.mjs', 'evals/replay/court-intrigue.mjs',
@@ -607,10 +610,10 @@ try {
 				if (url !== 'http://replay.invalid/v1/chat/completions') throw new Error(`Agent replay forbids external request: ${url}`);
 				const body = JSON.parse(init.body);
 				agentProviderRequests.push({ turnIndex,
-					role: body.tools?.length ? 'planner' : body.model === 'replay-dialogue' ? 'dialogue' : body.response_format ? 'classifier' : 'narrator',
+					role: plannerRequest(body) ? 'planner' : body.model === 'replay-dialogue' ? 'dialogue' : body.response_format ? 'classifier' : 'narrator',
 					promptChars: JSON.stringify(body.messages ?? []).length, promptTokens: 100, completionTokens: 40 });
 				let message;
-				if (body.tools?.length) {
+				if (plannerRequest(body)) {
 					plannerPackets.push({ turnIndex, body });
 					const calls = plannerRound++ === 0 ? (turnIndex === 0
 						? [{ name: 'read', args: { command: 'campaign.status' } },
@@ -834,7 +837,7 @@ try {
 			const url = input instanceof Request ? input.url : String(input);
 			if (url !== 'http://replay.invalid/v1/chat/completions') throw new Error(`Causal replay forbids external request: ${url}`);
 			const body = JSON.parse(init.body);
-			const role = body.tools?.length ? 'planner' : body.model === 'replay-dialogue' ? 'dialogue' : body.response_format ? 'classifier' : 'narrator';
+			const role = plannerRequest(body) ? 'planner' : body.model === 'replay-dialogue' ? 'dialogue' : body.response_format ? 'classifier' : 'narrator';
 			agentProviderRequests.push({ turnIndex: 3, role, promptChars: JSON.stringify(body.messages ?? []).length,
 				promptTokens: 100, completionTokens: 40 });
 			let message;
@@ -898,7 +901,7 @@ try {
 			const url = input instanceof Request ? input.url : String(input);
 			if (url !== 'http://replay.invalid/v1/chat/completions') throw new Error(`Follow-up replay forbids external request: ${url}`);
 			const body = JSON.parse(init.body);
-			const role = body.tools?.length ? 'planner' : body.model === 'replay-dialogue' ? 'dialogue' : body.response_format ? 'classifier' : 'narrator';
+			const role = plannerRequest(body) ? 'planner' : body.model === 'replay-dialogue' ? 'dialogue' : body.response_format ? 'classifier' : 'narrator';
 			agentProviderRequests.push({ turnIndex: 4, role, promptChars: JSON.stringify(body.messages ?? []).length,
 				promptTokens: 100, completionTokens: 40 });
 			const message = { role: 'assistant', content: role === 'planner' ? '{"kind":"final","text":"done"}'
@@ -1177,10 +1180,10 @@ try {
 			}
 			if (url !== 'http://replay.invalid/v1/chat/completions') throw new Error(`Jev handoff replay forbids external request: ${url}`);
 			const body = JSON.parse(init.body);
-			if (!body.tools?.length && !body.response_format && body.model !== 'replay-dialogue')
+			if (!plannerRequest(body) && !body.response_format && body.model !== 'replay-dialogue')
 				jevNarratorRequests.push(body);
 			let message;
-			if (body.tools?.length) {
+			if (plannerRequest(body)) {
 				message = playerInteractionTrial
 					? interactionPlannerRound++ === 0
 						? { role: 'assistant', content: null, tool_calls: [{ id: 'player_choice', type: 'function',
@@ -1570,7 +1573,7 @@ try {
 			}
 			if (url !== 'http://replay.invalid/v1/chat/completions') throw new Error(`Failed Jev replay forbids external request: ${url}`);
 			const body = JSON.parse(init.body);
-			const message = body.tools?.length
+			const message = plannerRequest(body)
 				? failedJevRound++ === 0
 					? { role: 'assistant', content: null, tool_calls: [{ id: 'jev_failure_call', type: 'function',
 						function: { name: 'askJev', arguments: JSON.stringify({ actorId: failedJevData.ids.mara,

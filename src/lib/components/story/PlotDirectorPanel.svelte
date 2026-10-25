@@ -1,30 +1,16 @@
-
 <script lang="ts">
  import { storedStrategicFrameForStory } from '$lib/services/ai/context/strategicFramePromptCard';
  import { strategicWorldFrameSchema } from '$lib/services/ai/sdk/schemas/strategicWorldBrain';
  import type { StrategicWorldFrame } from '$lib/types';
  import { story } from '$lib/stores/story.svelte';
  import ReliefProjectManager from './ReliefProjectManager.svelte';
- import ThreadManager from './ThreadManager.svelte';
  import PlotDirectorEditor from './PlotDirectorEditor.svelte';
- import { onMount, untrack } from 'svelte';
- import { RefreshCw, ChevronRight } from 'lucide-svelte';
+ import { untrack } from 'svelte';
+ import { Lock, RefreshCw } from 'lucide-svelte';
+ import { Button, Disclosure, EmptyState, IconButton, Notice, Pill, Section } from '$lib/components/ui';
  import { createFactionInspectionLoader, emptyFactionInspection, factionReviewMessages, persistentProjectInspection } from '$lib/services/factionInspection';
  type Row = Record<string, any>;
  let inspection = $state(emptyFactionInspection());
- let inspectionOpen = $state(false);
- let inspectionDetails: HTMLDetailsElement;
- let inspectionSummary: HTMLElement;
- function closeInspection(event: KeyboardEvent) {
-  if (event.key === 'Escape' && inspectionDetails?.open && event.target instanceof Node && inspectionDetails.contains(event.target)) { event.preventDefault(); event.stopPropagation(); inspectionDetails.open = false; inspectionOpen = false; inspectionSummary?.focus(); }
- }
- function outsideInspection(event: PointerEvent) {
-  if (inspectionDetails?.open && event.target instanceof Node && !inspectionDetails.contains(event.target)) { inspectionDetails.open = false; inspectionOpen = false; }
- }
- onMount(() => {
-  document.addEventListener('keydown', closeInspection, true);
-  return () => document.removeEventListener('keydown', closeInspection, true);
- });
  const data = $derived(inspection.data);
  const busy = $derived(inspection.busy);
  const error = $derived(inspection.error);
@@ -46,86 +32,75 @@
  $effect(() => { const id = storyId; untrack(() => { loader.reset(); if (id) void loader.load(id); }); return () => { loader.reset(); }; });
 </script>
 
-<svelte:window onpointerdown={outsideInspection} />
+<Section title="Intentions &amp; consequences" level={3} description="Plans can change. An intention is an attempt; an event records what happened.">
+ {#snippet actions()}<span class="ui-meta"><span>5-turn review</span></span>{/snippet}
+ <div class="director">
+  <Disclosure>
+   {#snippet summary()}<span class="inspection-title"><strong>GM / developer inspection</strong><span class="inspection-note"><Lock size={12} aria-hidden="true" />Contains private plans</span></span>{/snippet}
+   <div class="inspection">
+    <div class="toolbar"><span class="ui-meta"><span>Turn {data?.currentTurn ?? '—'}</span><span>{data?.worldTime ?? 'World time unset'}</span></span><IconButton label="Refresh faction inspection" icon={RefreshCw} size="sm" disabled={busy} onclick={() => load()} /></div>
+    {#if error}<Notice tone="danger">{error}</Notice>{/if}
+    {#if data?.turnJobsEnabled === false}<p class="ui-hint">Automatic faction and forecast reviews are off because turn jobs are disabled. A manual review can still run.</p>{/if}
+    {#each reviewMessages as message}<p class="ui-hint" role="status">{message}</p>{/each}
+    {#if data?.inferencePolicy === 'local-only-testing'}<Notice tone="warning">Local-only testing is active. Normal cloud GM play and automatic planner calls are paused. A one-time model test does not enable ongoing play.</Notice>{/if}
+    {#if lastDecision}<p class="ui-hint">Latest decision: <strong class="strong">{lastDecision.status}</strong> · Next review ≥ turn {lastDecision.nextReviewTurn}. Unchanged evidence keeps the current plan.</p>{:else}<p class="ui-hint">No faction decision yet. Quiet is a valid state.</p>{/if}
 
-<section class="faction-workflow" aria-label="Faction intentions and forecasts">
- <div class="heading"><div><p class="eyebrow">Living world</p><h3>Intentions &amp; consequences</h3></div><span class="cadence">5-turn review</span></div>
- <p class="intro">Plans can change. An intention is an attempt; an event records what happened.</p>
- <details class="inspection" bind:open={inspectionOpen} bind:this={inspectionDetails}>
-  <summary bind:this={inspectionSummary}><ChevronRight size={16} /><span class="inspection-title"><strong>GM / developer inspection</strong><small>Contains private plans</small></span><span class="inspection-state">{inspectionOpen ? 'Open' : 'Inspect'}</span></summary>
-  <div class="toolbar"><span>Turn {data?.currentTurn ?? '—'} · {data?.worldTime ?? 'World time unset'}</span><button onclick={() => load()} disabled={busy} aria-label="Refresh faction inspection"><RefreshCw size={13} class={busy ? 'spin' : ''} /></button></div>
-  {#if error}<p class="error" role="alert">{error}</p>{/if}
-  {#if data?.turnJobsEnabled === false}<p class="review-state">Automatic faction and forecast reviews are off because turn jobs are disabled. A manual review can still run.</p>{/if}
-  {#each reviewMessages as message}<p class="review-state" role="status">{message}</p>{/each}
-  {#if data?.inferencePolicy === 'local-only-testing'}<p class="review-state">Local-only testing is active. Normal cloud GM play and automatic planner calls are paused. A one-time model test does not enable ongoing play.</p>{/if}
-  {#if lastDecision}<p class="review-state">Latest decision: <strong>{lastDecision.status}</strong> · Next review ≥ turn {lastDecision.nextReviewTurn}. Unchanged evidence keeps the current plan.</p>{:else}<p class="empty">No faction decision yet. Quiet is a valid state.</p>{/if}
-  <h4>Intentions &amp; recent decisions <span>Attempts, not events</span></h4>
-  {#each attempts as attempt (attempt.id)}
-   <article class:held={attempt.status !== 'intended'}>
-    <div class="row"><strong>{attempt.factionName}</strong><span class="status">{attempt.status}</span></div>
-    <p>{attempt.intention?.action ?? attempt.reason ?? 'Held pending grounded evidence.'}</p>
-    <details class="evidence"><summary>Decision &amp; basis</summary>
-     {#if attempt.intention}<p><b>Motive:</b> {attempt.intention.motive}</p><p><b>Manner:</b> {attempt.intention.manner}</p><p><b>Limits:</b> {attempt.intention.limits.join(' · ')}</p><p><b>Evidence:</b> {attempt.intention.basis.join(', ')}</p>{/if}
-     {#if attempt.decision}<p>{attempt.decision.model} · decision confidence {Math.round(attempt.decision.confidence * 100)}%. This is not success probability.</p>{/if}
-     <p>Reviewed on turn {attempt.turn} · {attempt.worldTime ?? 'No elapsed-world-time inference'}</p>
-    </details>
-   </article>
-  {/each}
-  <ReliefProjectManager {storyId} {data} parentBusy={busy} onrefresh={() => load()} />
-  {#if projects.length}<h4>Persistent projects <span>Execution and confirmation</span></h4>{/if}
-  {#each projects as project (project.id)}
-   <article class:held={['blocked','replan','adjudication'].includes(project.phase)}>
-    <div class="row"><strong>{project.objective}</strong><span class="status">{project.label}</span></div>
-    <p>{project.nextStep}</p>
-    <p>Grain reserved: {project.reserved ?? 'Unknown'}. Arrival due: {project.dueWorldTime ?? 'Not committed'}.</p>
-    {#if project.confirmationSourceId}<details class="evidence"><summary>Outcome receipt</summary><p>{project.confirmationSourceId}</p></details>{/if}
-   </article>
-  {/each}
-  <h4>Established events <span>Canonical receipts</span></h4>
-  {#each events as event (event.id)}<article class="event"><div class="row"><strong>{event.title}</strong><span class="status">{event.visibility}</span></div><p>{event.body}</p></article>{/each}
-  {#if !events.length}<p class="empty">No established consequences.</p>{/if}
-  <h4>Conditional forecasts <span>Have not happened</span></h4>
-  {#each forecasts as forecast (forecast.id)}<article class="forecast"><p><b>If</b> {forecast.if}, {forecast.development}</p><p><b>Unless</b> {forecast.unless}</p><details class="evidence"><summary>Conditions &amp; sources</summary><p>Earliest: {forecast.earliest ?? 'Unknown'}</p><p>{forecast.uncertainty}</p><p>Invalidate when: {forecast.invalidateWhen}</p><p>Evidence: {forecast.evidence.join(', ')}</p></details></article>{/each}
-  {#if !forecasts.length}<p class="empty">No earned forecast. {workflow.gardener?.status === 'held' ? `Gardener held: ${workflow.gardener.reason}` : 'Quiet can last.'}</p>{/if}
-  {#if workflow.negotiation}<details class="evidence"><summary>Negotiation ledger · {workflow.negotiation.phase}</summary><p>Reservations, delivery and expiry follow canonical world time. A voiced offer does not settle delivery.</p><p>Revision {workflow.negotiation.revision} · {workflow.negotiation.receipts.at(-1)?.outcome ?? 'Awaiting first response'}</p></details>{/if}
-  <button class="review" onclick={() => load(true)} disabled={busy}>{busy ? 'Reviewing…' : 'Review changed context'}</button>
-  <details class="manual"><summary>Authored threads &amp; manual content</summary><ThreadManager /><PlotDirectorEditor applied={authored} {pending} pendingFresh={false} /></details>
- </details>
-</section>
+    <h4 class="group-title">Intentions &amp; recent decisions <span>Attempts, not events</span></h4>
+    {#each attempts as attempt (attempt.id)}
+     <article class="item" class:is-held={attempt.status !== 'intended'}>
+      <div class="item-head"><strong>{attempt.factionName}</strong><Pill tone={attempt.status === 'intended' ? 'neutral' : 'warning'}>{attempt.status}</Pill></div>
+      <p>{attempt.intention?.action ?? attempt.reason ?? 'Held pending grounded evidence.'}</p>
+      <Disclosure summary="Decision &amp; basis" quiet>
+       <div class="evidence">
+        {#if attempt.intention}<p><b>Motive:</b> {attempt.intention.motive}</p><p><b>Manner:</b> {attempt.intention.manner}</p><p><b>Limits:</b> {attempt.intention.limits.join(' · ')}</p><p><b>Evidence:</b> {attempt.intention.basis.join(', ')}</p>{/if}
+        {#if attempt.decision}<p>{attempt.decision.model} · decision confidence {Math.round(attempt.decision.confidence * 100)}%. This is not success probability.</p>{/if}
+        <p>Reviewed on turn {attempt.turn} · {attempt.worldTime ?? 'No elapsed-world-time inference'}</p>
+       </div>
+      </Disclosure>
+     </article>
+    {/each}
+    <ReliefProjectManager {storyId} {data} parentBusy={busy} onrefresh={() => load()} />
+    {#if projects.length}<h4 class="group-title">Persistent projects <span>Execution and confirmation</span></h4>{/if}
+    {#each projects as project (project.id)}
+     <article class="item" class:is-held={['blocked','replan','adjudication'].includes(project.phase)}>
+      <div class="item-head"><strong>{project.objective}</strong><Pill tone={['blocked','replan','adjudication'].includes(project.phase) ? 'warning' : 'neutral'}>{project.label}</Pill></div>
+      <p>{project.nextStep}</p>
+      <p>Grain reserved: {project.reserved ?? 'Unknown'}. Arrival due: {project.dueWorldTime ?? 'Not committed'}.</p>
+      {#if project.confirmationSourceId}<Disclosure summary="Outcome receipt" quiet><p class="evidence">{project.confirmationSourceId}</p></Disclosure>{/if}
+     </article>
+    {/each}
+    <h4 class="group-title">Established events <span>Canonical receipts</span></h4>
+    {#each events as event (event.id)}<article class="item"><div class="item-head"><strong>{event.title}</strong><Pill tone="success">{event.visibility}</Pill></div><p>{event.body}</p></article>{/each}
+    {#if !events.length}<EmptyState compact title="No established consequences." />{/if}
+    <h4 class="group-title">Conditional forecasts <span>Have not happened</span></h4>
+    {#each forecasts as forecast (forecast.id)}<article class="item is-forecast"><p><b>If</b> {forecast.if}, {forecast.development}</p><p><b>Unless</b> {forecast.unless}</p><Disclosure summary="Conditions &amp; sources" quiet><div class="evidence"><p>Earliest: {forecast.earliest ?? 'Unknown'}</p><p>{forecast.uncertainty}</p><p>Invalidate when: {forecast.invalidateWhen}</p><p>Evidence: {forecast.evidence.join(', ')}</p></div></Disclosure></article>{/each}
+    {#if !forecasts.length}<p class="ui-hint">No earned forecast. {workflow.gardener?.status === 'held' ? `Gardener held: ${workflow.gardener.reason}` : 'Quiet can last.'}</p>{/if}
+    {#if workflow.negotiation}<Disclosure summary="Negotiation ledger · {workflow.negotiation.phase}" quiet><div class="evidence"><p>Reservations, delivery and expiry follow canonical world time. A voiced offer does not settle delivery.</p><p>Revision {workflow.negotiation.revision} · {workflow.negotiation.receipts.at(-1)?.outcome ?? 'Awaiting first response'}</p></div></Disclosure>{/if}
+    <div><Button variant="secondary" size="sm" icon={RefreshCw} loading={busy} onclick={() => load(true)}>{busy ? 'Reviewing…' : 'Review changed context'}</Button></div>
+   </div>
+  </Disclosure>
+  <Disclosure summary="Edit Director guidance">
+   <PlotDirectorEditor applied={authored} {pending} pendingFresh={false} />
+  </Disclosure>
+ </div>
+</Section>
 
 <style>
- .faction-workflow { border:1px solid var(--border-secondary); border-radius:12px; padding:18px; background:var(--bg-secondary); }
- .heading,.row,.toolbar { display:flex; align-items:center; justify-content:space-between; gap:12px; }
- .eyebrow { margin:0 0 5px; font-size:9px; text-transform:uppercase; letter-spacing:.15em; color:var(--text-accent); }
- h3 { margin:0; font-family:var(--font-display); font-size:21px; font-weight:400; letter-spacing:-.02em; }
- .intro,.review-state { font-size:12px; line-height:1.65; color:var(--text-secondary); }
- .cadence,.status { font-size:9px; white-space:nowrap; border:1px solid var(--border-secondary); border-radius:5px; padding:4px 6px; color:var(--text-muted); }
- summary { cursor:pointer; font-size:11px; color:var(--text-secondary); }
- .inspection > summary { display:flex; align-items:center; gap:10px; min-height:48px; margin-top:14px; padding:10px 12px; list-style:none; border:1px solid var(--border-secondary); border-radius:9px; background:var(--bg-primary); transition:background .15s,border-color .15s; }
- .inspection > summary::-webkit-details-marker { display:none; }
- .inspection > summary strong { font-size:12px; font-weight:500; }
- .inspection > summary:hover { background:var(--bg-tertiary); }
- .inspection > summary:focus-visible { outline:2px solid var(--text-accent); outline-offset:3px; }
- .inspection[open] > summary { border-color:color-mix(in srgb,var(--text-accent) 35%,var(--border-primary)); background:color-mix(in srgb,var(--text-accent) 7%,var(--bg-primary)); }
- .inspection > summary :global(svg) { flex-shrink:0; transition:transform .15s; }
- .inspection[open] > summary :global(svg) { transform:rotate(90deg); }
- .faction-workflow { min-width:0; } article,p { overflow-wrap:anywhere; } .heading { flex-wrap:wrap; } .evidence > summary,.manual > summary { min-height:44px; display:flex; align-items:center; }
- @media (prefers-reduced-motion:reduce) { .inspection > summary,.inspection > summary :global(svg) { transition:none; } }
- .inspection-title { display:grid; gap:3px; min-width:0; }
- .inspection-title small { font-size:10px; color:var(--text-muted); }
- .inspection-state { margin-left:auto; font-size:10px; color:var(--text-accent); border:1px solid var(--border-secondary); border-radius:5px; padding:4px 7px; }
- .toolbar { margin-top:16px; font-size:10px; color:var(--text-muted); }
- .toolbar button { padding:6px; border-radius:5px; border:1px solid var(--border-secondary); }
- h4 { display:flex; justify-content:space-between; margin:22px 0 9px; font-size:12px; font-weight:500; }
- h4 span { font-size:9px; font-weight:400; color:var(--text-muted); }
- article { margin:7px 0; padding:12px; border:1px solid var(--border-secondary); border-left:2px solid var(--text-accent); border-radius:7px; background:var(--bg-primary); }
- article.held { border-left-color:#bea772; } article.event { border-left-color:#a8e6a1; } article.forecast { border-left-color:#a9a6cd; }
- article strong { font-size:12px; font-weight:500; } article p,.evidence p { font-size:11px; line-height:1.65; margin:8px 0; }
- .evidence { margin-top:9px; color:var(--text-muted); } .evidence summary { font-size:10px; }
- .empty { font-size:11px; color:var(--text-muted); line-height:1.6; } .error { color:#e8a29c; font-size:11px; }
- .review { margin-top:16px; padding:9px 12px; border-radius:6px; border:1px solid var(--border-primary); font-size:11px; color:var(--text-accent); }
- button:disabled { opacity:.5; } .manual { margin-top:18px; border-top:1px solid var(--border-secondary); padding-top:12px; }
- :global(.spin) { animation:spin 1s linear infinite; } @keyframes spin { to { transform:rotate(360deg); } }
- @media (max-width:420px) { .inspection > summary { gap:8px; padding:10px; } .inspection-title { flex:1; } .inspection-state { padding:4px; } .cadence { display:none; } }
- @media (prefers-reduced-motion:reduce) { :global(.spin) { animation:none; } }
+ .director { display: grid; gap: var(--space-2); min-width: 0; }
+ .inspection-title { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px var(--space-2); min-width: 0; }
+ .inspection-title strong { color: var(--text-primary); font-weight: var(--weight-medium); }
+ .inspection-note { display: inline-flex; align-items: center; gap: 4px; color: var(--warning); font-size: var(--fs-12); font-weight: var(--weight-regular); }
+ .inspection { display: grid; gap: var(--space-3); min-width: 0; padding-top: var(--space-2); }
+ .toolbar { display: flex; align-items: center; justify-content: space-between; gap: var(--space-3); }
+ .strong { color: var(--text-primary); font-weight: var(--weight-medium); }
+ .group-title { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: var(--space-2); margin-top: var(--space-3); color: var(--text-primary); font: var(--weight-strong) var(--fs-13) / var(--lh-tight) var(--font-ui); }
+ .group-title span { color: var(--text-muted); font-size: var(--fs-12); font-weight: var(--weight-regular); }
+ .item { display: grid; gap: var(--space-1); min-width: 0; padding-left: var(--space-3); box-shadow: inset 2px 0 0 var(--accent-line); overflow-wrap: anywhere; }
+ .item.is-held { box-shadow: inset 2px 0 0 var(--warning); }
+ .item.is-forecast { box-shadow: inset 2px 0 0 var(--info); }
+ .item-head { display: flex; align-items: center; justify-content: space-between; gap: var(--space-2); }
+ .item-head strong { min-width: 0; color: var(--text-primary); font-size: var(--fs-13); font-weight: var(--weight-medium); }
+ .item p, .evidence p { color: var(--text-secondary); font-size: var(--fs-13); line-height: var(--lh-ui); }
+ .item b, .evidence b { color: var(--text-primary); font-weight: var(--weight-medium); }
+ .evidence { display: grid; gap: var(--space-1); }
 </style>

@@ -36,7 +36,7 @@ export const CONTEXT_PRIORITY_BLOCK = [
 ].join('\n');
 export const FEUDAL_PROMPT_PACK_ID = 'feudal-dark-gritty-asoiaf';
 export const NARRATIVE_TURN_HEADER_INSTRUCTION = 'Start each complete turn with exactly one header line: [ 🕰️ Time HH:MM | 🗓️ Day, Month DD, Year | 📍 Location - Specific Area | [Weather] Weather, Temp ]. Use best-known canon and infer unknown time consistently. A server-appended post-roll continuation belongs to that turn and does not repeat the header.';
-const DICE_ROLL_INSTRUCTION = 'D&D-style d20 checks: for meaningful uncertainty with consequential success and failure, end before the outcome at {{roll:1d20:15:CHA:Intimidate the guard}}. DC is digits only: 10 easy/15 moderate/20 hard/25 very hard. For a recognized ability or skill, write bare 1d20; the server applies the player sheet modifier. The server rolls and resumes narration in the same turn. Never roll trivial, impossible, or settled actions.';
+export const DICE_ROLL_INSTRUCTION = 'Skill checks: for meaningful uncertainty, end before the outcome at {{check:ABILITY:DIFFICULTY:attempt}}, e.g. {{check:DEX:hard:Leap the gap}}. DIFFICULTY is easy, moderate, hard or very hard, judged from this scene; no default. The server weighs the character\'s skill, draws success, success at a cost, failure or failure with a complication, and resumes narration in the same turn. Never check trivial, impossible, or settled actions.';
 
 function asRecord(value: unknown): Record<string, unknown> {
 	return value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {};

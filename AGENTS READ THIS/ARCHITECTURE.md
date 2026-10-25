@@ -15,6 +15,7 @@ Use this index when choosing where to investigate. [Root AGENTS.md](../AGENTS.md
 | Repeated/ignored plot pressure, faction decisions, World Chronicle happenings | [Director and factions](../ARCHITECTURE.md#plot-director-and-autonomous-factions) | Pending/applied frame, lifecycle, source events, eligible actors; for the chronicle, event status, job receipt and clock change |
 | Wiki search, portable saves, historical imports | [Vaults and portability](../ARCHITECTURE.md#vaults-imports-and-portability) | Canon versus projection, embedding configuration, bundle identity mapping |
 | UI cache, offline/PWA, mobile keyboard | [Browser boundaries](../ARCHITECTURE.md#browser-and-offline-boundaries) | Server value, client projection, rendered behavior/device evidence |
+| Navigation, theme or tokens, shared components, World panel Player/GM split, System or Documents pages | [UI layer](../ARCHITECTURE.md#ui-layer) | Owning store or component, the token or `ui/` primitive to reuse, design-guard result, rendered behavior at phone and desktop widths |
 | Benchmarks, qualification, activation | [Evaluation and release](../ARCHITECTURE.md#development-evaluation-and-release-evidence) | Mode side effects, tested artifact, actual acceptance gates |
 
 ## Read documentation according to its role

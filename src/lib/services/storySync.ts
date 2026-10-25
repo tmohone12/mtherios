@@ -65,7 +65,7 @@ import type {
 // Types
 // ============================================================================
 
-/** Settings keys bundled with the export so the receiving device can connect. */
+/** Browser settings bundled with a local export. apiProfiles carry no provider keys. */
 interface ExportedSettings {
 	apiProfiles?: string;
 	activeProfileId?: string;
@@ -97,13 +97,30 @@ export interface StoryExportData {
 	storyThreads?: StoryThread[];
 	worldDatabase?: unknown;
 	backendCanon?: unknown;
-	/** API profiles & service configs — lets the other device connect without re-setup. */
+	/** Keyless API profiles & service configs from the exporting browser; keys stay on the server. */
 	settings?: ExportedSettings;
 }
 
 // ============================================================================
 // Export
 // ============================================================================
+
+/**
+ * The stored apiProfiles JSON with every profile's apiKey set to ''. Other fields are kept.
+ * Null when it does not parse as a list, so a malformed value is left out of the export.
+ */
+export function withoutProviderKeys(apiProfiles: string): string | null {
+	let parsed: unknown;
+	try {
+		parsed = JSON.parse(apiProfiles);
+	} catch {
+		return null;
+	}
+	if (!Array.isArray(parsed)) return null;
+	return JSON.stringify(parsed.map((profile) => profile && typeof profile === 'object' && !Array.isArray(profile)
+		? { ...profile, apiKey: '' }
+		: profile));
+}
 
 export async function exportStory(storyId: string): Promise<StoryExportData> {
 	const story = await getStory(storyId);
@@ -148,7 +165,8 @@ export async function exportStory(storyId: string): Promise<StoryExportData> {
 		getStoryThreads(storyId),
 	]);
 
-	// Bundle API settings so the receiving device can connect
+	// Bundle the browser's model settings for an older client. Provider keys stay on the
+	// server, so every exported profile's apiKey is blanked.
 	const [apiProfiles, activeProfileId, narrativeModel, serviceConfigs] = await Promise.all([
 		getSetting('apiProfiles'),
 		getSetting('activeProfileId'),
@@ -156,7 +174,8 @@ export async function exportStory(storyId: string): Promise<StoryExportData> {
 		getSetting('serviceConfigs'),
 	]);
 	const settings: ExportedSettings = {};
-	if (apiProfiles) settings.apiProfiles = apiProfiles;
+	const keylessProfiles = apiProfiles ? withoutProviderKeys(apiProfiles) : null;
+	if (keylessProfiles) settings.apiProfiles = keylessProfiles;
 	if (activeProfileId) settings.activeProfileId = activeProfileId;
 	if (narrativeModel) settings.narrativeModel = narrativeModel;
 	if (serviceConfigs) settings.serviceConfigs = serviceConfigs;

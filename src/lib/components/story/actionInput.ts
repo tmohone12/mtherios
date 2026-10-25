@@ -13,6 +13,44 @@ export function turnActionTypeForInput(rawInput: string, selectedActionType: Act
 	return isNarrativeControlInput(rawInput) ? 'ooc' : selectedActionType;
 }
 
+/** The composer status line: shown only while a turn is in progress. Completed runs have no line; failed and stopped runs show as notices. */
+export type TurnStatusKind = 'restoring' | 'starting' | 'running' | 'awaiting_input' | 'committing';
+
+export function turnStatusKind(input: { restoring: boolean; starting: boolean; runStatus: string | null | undefined }): TurnStatusKind | null {
+	if (input.restoring) return 'restoring';
+	if (input.runStatus === 'running' || input.runStatus === 'awaiting_input' || input.runStatus === 'committing') return input.runStatus;
+	return input.starting ? 'starting' : null;
+}
+
+/** One persisted run activity event as a short line for the status line and Run activity. */
+export function agentActivityLabel(event: { event_type: string; data: Record<string, unknown> }): string {
+	const tool = typeof event.data.tool === 'string' ? event.data.tool : 'tool';
+	if (event.event_type === 'tool.reserved') return `Running ${tool}`;
+	if (event.event_type === 'tool.completed') return `Finished ${tool}`;
+	if (event.event_type === 'provider.requested') return `Model request ${event.data.index ?? ''} · ${event.data.model ?? 'configured model'}`;
+	if (event.event_type === 'context.compacted') return `Context compacted · ${event.data.omittedCount ?? (Array.isArray(event.data.omitted) ? event.data.omitted.length : 0)} older results omitted`;
+	if (event.event_type === 'runtime.checkpoint') return `Saved ${event.data.stage ?? 'agent'} progress`;
+	if (event.event_type === 'runtime.handoff') return 'Investigation finished · reserved budget for narration';
+	return event.event_type.replaceAll('.', ' ');
+}
+
+export type ComposerNoticeTone = 'danger' | 'warning' | 'info';
+
+const NOTICE_TONE_ORDER: Record<ComposerNoticeTone, number> = { danger: 0, warning: 1, info: 2 };
+
+/**
+ * The composer's one notice stack: danger, then warning, then info, keeping the given order
+ * within a tone. At most `limit` show until the reader asks for the rest.
+ */
+export function stackComposerNotices<Notice extends { tone: ComposerNoticeTone }>(notices: readonly Notice[], limit = 2, expanded = false): { visible: Notice[]; hidden: number } {
+	const ordered = notices
+		.map((notice, index) => ({ notice, index }))
+		.sort((a, b) => NOTICE_TONE_ORDER[a.notice.tone] - NOTICE_TONE_ORDER[b.notice.tone] || a.index - b.index)
+		.map(item => item.notice);
+	const visible = expanded ? ordered : ordered.slice(0, Math.max(0, limit));
+	return { visible, hidden: ordered.length - visible.length };
+}
+
 export function encodeActionDraft(draft: ActionDraft): string {
 	return JSON.stringify(draft);
 }

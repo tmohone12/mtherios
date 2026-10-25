@@ -1,4 +1,5 @@
 import { and, desc, eq, inArray } from 'drizzle-orm';
+import { serviceTierOption } from '$lib/contracts/modelTasks';
 import { getDb } from '$lib/server/db/client';
 import { arcs, chapters, entities, facts, factions, memoryNodes, stories, storyEntries, storyEvents } from '$lib/server/db/schema';
 import type { SmallBrainRunRequest, SmallBrainRunResponse } from '$lib/contracts/engine';
@@ -512,6 +513,7 @@ export async function runSmallBrain(request: SmallBrainRunRequest): Promise<Smal
 			model: generation.generation.model,
 			temperature: generation.generation.temperature ?? 0.1,
 			maxTokens: generation.generation.maxTokens ?? 900,
+			...serviceTierOption(generation.generation),
 			system: generation.systemPromptOverride?.trim() || DEFAULT_SYSTEM,
 			prompt,
 			responseFormat: 'json_object',

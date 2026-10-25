@@ -36,6 +36,9 @@ export async function recordGenerationApiCalls(options: GenerationLogOptions): P
 		const last = index === receipts.length - 1;
 		const status = attempt?.status === 'error' || (last && options.status === 'error') ? 'error' : 'success';
 		const error = attempt?.error ?? (last && options.error != null ? options.error instanceof Error ? options.error.message : String(options.error) : null);
+		// OpenRouter service tier: what this request asked for and what the response says served it.
+		const requestedServiceTier = attempt?.requestedServiceTier ?? null;
+		const servedServiceTier = (attempt ? attempt.servedServiceTier : (result as GenerationReceipt).servedServiceTier) ?? null;
 		const saved = await recordApiCallLog({
 			storyId: options.storyId ?? null, serviceId: options.serviceId, operation: options.operation,
 			providerType: options.profile.providerType, providerName: options.profile.name ?? null, profileId: options.profile.id ?? null,
@@ -53,6 +56,7 @@ export async function recordGenerationApiCalls(options: GenerationLogOptions): P
 				reasoningTokens: usage?.reasoningTokens ?? null, finishReason: result.finishReason ?? null,
 				providerCostUsd: usage?.providerCostUsd ?? null, estimatedCostUsd: usage?.estimatedCostUsd ?? null,
 				costSource: usage?.providerCostUsd == null ? 'unavailable' : 'provider_reported',
+				...(requestedServiceTier || servedServiceTier ? { requestedServiceTier, servedServiceTier } : {}),
 			},
 		}, attempt ? { id: attempt.attemptId } : undefined);
 		if (saved === null) throw new Error('Provider accounting receipt could not be saved; no provider retry was requested.');

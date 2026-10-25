@@ -1,6 +1,12 @@
 // @ts-nocheck
 import fs from 'node:fs';
 import path from 'node:path';
+import { defaultEmbeddingDimensions, defaultEmbeddingModel } from './wiki-core/lib/embeddings.mjs';
+import {
+	DEFAULT_LOCAL_TRANSFORMERS_DIMENSIONS,
+	DEFAULT_LOCAL_TRANSFORMERS_MODEL,
+	LOCAL_TRANSFORMERS_PROVIDER,
+} from './wiki-core/lib/localTransformersEmbedding.mjs';
 
 const DEFAULT_DATABASE_URL = 'postgres://mythengine:mythengine@127.0.0.1:5433/mythengine';
 
@@ -127,7 +133,10 @@ export function resolveRuntimeOptions(argv = [], { cwd: workingDirectory = proce
 	const localKevEnabled = booleanOption(flags['local-kev'], env.MTHERIOS_LOCAL_KEV, fileConfig.localKevEnabled, false);
 	const localEmbeddingsEnabled = booleanOption(flags['local-embeddings'], env.MTHERIOS_LOCAL_EMBEDDINGS, fileConfig.localEmbeddingsEnabled, false);
 	const wikiEmbedProvider = String(flags['wiki-embed-provider'] ?? env.WIKI_EMBED_PROVIDER ?? fileConfig.wikiEmbedProvider ?? 'openrouter');
-	const wikiEmbedModel = String(flags['wiki-embed-model'] ?? env.WIKI_EMBED_MODEL ?? fileConfig.wikiEmbedModel ?? 'openai/text-embedding-3-small');
+	const wikiEmbedModel = String(flags['wiki-embed-model'] ?? env.WIKI_EMBED_MODEL ?? fileConfig.wikiEmbedModel ?? defaultEmbeddingModel(wikiEmbedProvider));
+	const wikiEmbedDimensions = Math.max(1, Number(flags['wiki-embed-dimensions'] ?? env.WIKI_EMBED_DIMENSIONS ?? fileConfig.wikiEmbedDimensions ?? defaultEmbeddingDimensions(wikiEmbedProvider)));
+	// Downloaded local embedding models (Transformers.js/ONNX) live under the data root by default.
+	const modelCacheDir = path.resolve(dataRoot, flags['model-cache-dir'] ?? env.MYTHENGINE_MODEL_CACHE_DIR ?? fileConfig.modelCacheDir ?? './models');
 	const wikiEmbedBaseUrl = String(flags['wiki-embed-base-url'] ?? env.WIKI_EMBED_BASE_URL ?? fileConfig.wikiEmbedBaseUrl ?? 'https://openrouter.ai/api/v1');
 	const wikiEmbedApiKey = String(flags['wiki-embed-api-key'] ?? env.WIKI_EMBED_API_KEY ?? fileConfig.wikiEmbedApiKey ?? env.OPENROUTER_API_KEY ?? fileConfig.llmApiKeys?.OPENROUTER_API_KEY ?? '');
 	const wikiAutoIndexStoryVaults = booleanOption(flags['wiki-auto-index'], env.MTHERIOS_WIKI_AUTO_INDEX, fileConfig.wikiAutoIndexStoryVaults, false);
@@ -142,12 +151,15 @@ export function resolveRuntimeOptions(argv = [], { cwd: workingDirectory = proce
 	const postChapterBuffer = 0;
 	const chaptersPerArc = 10;
 	const memoryEmbeddingProvider = String(flags['memory-embedding-provider'] ?? env.MEMORY_EMBEDDING_PROVIDER ?? fileConfig.memoryEmbeddingProvider ?? '');
-	const memoryEmbeddingModel = String(flags['memory-embedding-model'] ?? env.MEMORY_EMBEDDING_MODEL ?? fileConfig.memoryEmbeddingModel ?? '');
+	const memoryEmbeddingModel = String(flags['memory-embedding-model'] ?? env.MEMORY_EMBEDDING_MODEL ?? fileConfig.memoryEmbeddingModel
+		?? (memoryEmbeddingProvider === LOCAL_TRANSFORMERS_PROVIDER ? DEFAULT_LOCAL_TRANSFORMERS_MODEL : ''));
 	const memoryEmbeddingBaseUrl = String(flags['memory-embedding-base-url'] ?? env.MEMORY_EMBEDDING_BASE_URL ?? fileConfig.memoryEmbeddingBaseUrl ?? '');
 	const memoryEmbeddingApiKey = String(flags['memory-embedding-api-key'] ?? env.MEMORY_EMBEDDING_API_KEY ?? fileConfig.memoryEmbeddingApiKey ?? (memoryEmbeddingProvider === 'openrouter' ? env.OPENROUTER_API_KEY ?? fileConfig.llmApiKeys?.OPENROUTER_API_KEY : '') ?? '');
 	const memoryEmbeddingUrl = String(flags['memory-embedding-url'] ?? env.MEMORY_EMBEDDING_URL ?? fileConfig.memoryEmbeddingUrl ?? '');
-	const memoryEmbeddingBatch = Math.max(1, Number(flags['memory-embedding-batch'] ?? env.MEMORY_EMBEDDING_BATCH ?? fileConfig.memoryEmbeddingBatch ?? 8));
-	const memoryEmbeddingDimensions = Math.max(1, Number(flags['memory-embedding-dimensions'] ?? env.MEMORY_EMBEDDING_DIMENSIONS ?? fileConfig.memoryEmbeddingDimensions ?? 1536));
+	const memoryEmbeddingBatch = Math.max(1, Number(flags['memory-embedding-batch'] ?? env.MEMORY_EMBEDDING_BATCH ?? fileConfig.memoryEmbeddingBatch
+		?? (memoryEmbeddingProvider === LOCAL_TRANSFORMERS_PROVIDER ? 32 : 8)));
+	const memoryEmbeddingDimensions = Math.max(1, Number(flags['memory-embedding-dimensions'] ?? env.MEMORY_EMBEDDING_DIMENSIONS ?? fileConfig.memoryEmbeddingDimensions
+		?? (memoryEmbeddingProvider === LOCAL_TRANSFORMERS_PROVIDER ? DEFAULT_LOCAL_TRANSFORMERS_DIMENSIONS : 1536)));
 
 	const options = {
 		isolatedTestCopy: fileConfig.isolatedTestCopy === true,
@@ -169,6 +181,8 @@ export function resolveRuntimeOptions(argv = [], { cwd: workingDirectory = proce
 		wikiEmbedModel,
 		wikiEmbedBaseUrl,
 		wikiEmbedApiKey,
+		wikiEmbedDimensions,
+		modelCacheDir,
 		wikiAutoIndexStoryVaults,
 		databaseUrl,
 		turnJobs,
@@ -292,6 +306,8 @@ export function buildRuntimeEnv(options, inputEnv = process.env) {
 		WIKI_EMBED_MODEL: options.wikiEmbedModel,
 		WIKI_EMBED_BASE_URL: options.wikiEmbedBaseUrl,
 		WIKI_EMBED_API_KEY: options.wikiEmbedApiKey,
+		WIKI_EMBED_DIMENSIONS: String(options.wikiEmbedDimensions),
+		MYTHENGINE_MODEL_CACHE_DIR: options.modelCacheDir,
 	};
 	for (const [key, value] of Object.entries(result)) {
 		if (key.startsWith('MTHERIOS_')) result[key.replace('MTHERIOS_', 'MYTHENGINE_')] = value;

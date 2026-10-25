@@ -30,8 +30,9 @@ export function terminalSyncDisplay(input: TerminalSyncDisplayInput): TerminalSy
 	return { label: input.syncStatus?.replace('-', ' ') || 'synced', tone: 'synced' };
 }
 
-export function terminalSyncToneClass(tone: TerminalSyncTone): string {
-	if (tone === 'repair') return 'text-rose-400';
-	if (tone === 'pending' || tone === 'offline') return 'text-amber-400';
-	return 'text-teal-400';
+/** StatusDot state for a sync tone: repair is an error; queued work or a missing runtime needs attention. */
+export function terminalSyncDotState(tone: TerminalSyncTone): 'ok' | 'warn' | 'error' {
+	if (tone === 'repair') return 'error';
+	if (tone === 'pending' || tone === 'offline') return 'warn';
+	return 'ok';
 }

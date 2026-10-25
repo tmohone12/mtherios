@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { and, asc, eq, inArray, isNull, lte, sql } from 'drizzle-orm';
+import { and, asc, eq, inArray, isNull, lt, lte, sql } from 'drizzle-orm';
 import { getDb } from '$lib/server/db/client';
 import { backendJobs, stories, storyEntries } from '$lib/server/db/schema';
 import { classifyBackendJobFailure, describeBackendJobError, manualRetryBlockCause } from './failureClassification';
@@ -10,6 +10,7 @@ export const backendJobTypes = [
 	'assistant_batch_child',
 	'create_memory_nodes_from_events',
 	'embed_memory_nodes',
+	'backfill_memory_embeddings',
 	'summarize_chapter',
 	'chapter_threads',
 	'chapter_characters',
@@ -50,6 +51,8 @@ export const worldJobTypes = [
 export const backgroundJobTypes = [
 	'index_canonical_records',
 	'sync_story_vault',
+	// Whole-story embedding (reindex, model change, import): can take many minutes; a turn never waits for it.
+	'backfill_memory_embeddings',
 ] as const satisfies readonly BackendJobType[];
 
 /**
@@ -89,6 +92,7 @@ export const manuallyRetryableBackendJobTypes = [
 	'create_memory_nodes_from_events',
 	'rebuild_retrieval_projection',
 	'embed_memory_nodes',
+	'backfill_memory_embeddings',
 	'extract_turn_state',
 	// Chapter follow-ups commit their effects with a receipt on their own job row
 	// (threads) or are keyed by stable proposal/event receipts, so a retry never
@@ -321,6 +325,61 @@ export async function nextBackendJobDueAt(scope: { storyId?: string; projectId?:
 		.from(backendJobs)
 		.where(and(...filters));
 	return row?.dueAt == null ? null : Number(row.dueAt);
+}
+
+/**
+ * Every story or project that has a queued or retrying job (due now or later): what a fresh
+ * process must kick once at startup, since nothing else would run work queued before it started.
+ */
+/** Lane workers are named `turn_jobs_<pid>`; a lane whose process is gone will never finish or release its jobs. */
+export function deadLaneWorkers(lockedBy: Array<string | null>, isAlive: (pid: number) => boolean): string[] {
+	return [...new Set(lockedBy.filter((worker): worker is string => typeof worker === 'string'))].filter((worker) => {
+		const match = /^turn_jobs_(\d+)$/.exec(worker);
+		return match ? !isAlive(Number(match[1])) : false;
+	});
+}
+
+export function processAlive(pid: number): boolean {
+	if (!Number.isInteger(pid) || pid <= 0) return false;
+	try {
+		process.kill(pid, 0);
+		return true;
+	} catch (error) {
+		// EPERM: the process exists but belongs to another user; anything else means it is gone.
+		return (error as NodeJS.ErrnoException).code === 'EPERM';
+	}
+}
+
+/**
+ * Jobs a previous app process was running when it stopped go back to the queue at startup (the
+ * attempt it never finished is given back), so a restart needs neither the 30-minute stale-lock
+ * wait nor a manual requeue. Manual workers (`manual_*`, `worker_*`) are not pid-named and stay
+ * with the stale-lock recovery.
+ */
+export async function requeueJobsOfDeadLanes(isAlive: (pid: number) => boolean = processAlive): Promise<number> {
+	const db = getDb();
+	const rows = await db.selectDistinct({ lockedBy: backendJobs.lockedBy }).from(backendJobs)
+		.where(and(eq(backendJobs.status, 'running'), sql`${backendJobs.lockedBy} like 'turn_jobs_%'`));
+	const dead = deadLaneWorkers(rows.map((row) => row.lockedBy), isAlive);
+	if (!dead.length) return 0;
+	const now = new Date().toISOString();
+	const updated = await db.update(backendJobs).set({
+		status: 'queued', lockedAt: null, lockedBy: null, runAfter: now, updatedAt: now,
+		attemptCount: sql`greatest(0, ${backendJobs.attemptCount} - 1)`,
+	}).where(and(eq(backendJobs.status, 'running'), inArray(backendJobs.lockedBy, dead))).returning({ id: backendJobs.id });
+	return updated.length;
+}
+
+export async function listBackendJobScopesQueued(): Promise<Array<{ storyId: string | null; projectId: string }>> {
+	const rows = await getDb()
+		.selectDistinct({ storyId: backendJobs.storyId, projectId: backendJobs.projectId })
+		.from(backendJobs)
+		.where(and(
+			inArray(backendJobs.status, ['queued', 'retry']),
+			sql`coalesce(${backendJobs.payload}->>'execution','') <> 'api'`,
+			lt(backendJobs.attemptCount, backendJobs.maxAttempts),
+		));
+	return rows;
 }
 
 export async function enqueueStoryVaultSyncJob(input: {
@@ -713,7 +772,7 @@ export async function enqueueImportProjectionJobs(input: {
 		}),
 		enqueueBackendJob({
 			storyId: input.storyId,
-			type: 'embed_memory_nodes',
+			type: 'backfill_memory_embeddings',
 			dedupeKey: `import-embed-${input.serverVersion}`,
 			payload: { counts: input.counts, serverVersion: input.serverVersion },
 		}),

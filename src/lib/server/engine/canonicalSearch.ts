@@ -303,19 +303,42 @@ function legacySearchIndexRecordId(storyId: string, type: string, recordId: stri
 	return normalizedSearchIndexRecordId(storyId, type, recordId, collection).slice(0, SEARCH_INDEX_ID_LIMIT);
 }
 
+const QDRANT_RETRY_DELAYS_MS = [500, 1000, 2000, 4000];
+
+class QdrantRequestError extends Error {
+	constructor(message: string, readonly status: number) {
+		super(message);
+		this.name = 'QdrantRequestError';
+	}
+}
+
+/** A dropped connection, a request timeout (408), overload (429) or a server error (5xx); every request here is idempotent. */
+function isTransientQdrantFailure(error: unknown): boolean {
+	if (error instanceof TypeError) return true; // fetch failed: connection reset or refused
+	if (!(error instanceof QdrantRequestError)) return false;
+	return error.status === 408 || error.status === 429 || error.status >= 500;
+}
+
 async function qdrantRequest(path: string, init: RequestInit & { allow404?: boolean } = {}) {
 	const config = getMtheriosAppConfig();
-	const response = await fetch(`${config.qdrantUrl.replace(/\/$/, '')}${path}`, {
-		...init,
-		headers: {
-			...(init.body ? { 'Content-Type': 'application/json' } : {}),
-			...(init.headers ?? {}),
-		},
-	});
-	const text = await response.text();
-	if (response.status === 404 && init.allow404) return null;
-	if (!response.ok) throw new Error(`Qdrant request failed (${response.status}): ${text.slice(0, 500)}`);
-	return text ? JSON.parse(text) as JsonRecord : null;
+	for (let attempt = 0; ; attempt += 1) {
+		try {
+			const response = await fetch(`${config.qdrantUrl.replace(/\/$/, '')}${path}`, {
+				...init,
+				headers: {
+					...(init.body ? { 'Content-Type': 'application/json' } : {}),
+					...(init.headers ?? {}),
+				},
+			});
+			const text = await response.text();
+			if (response.status === 404 && init.allow404) return null;
+			if (!response.ok) throw new QdrantRequestError(`Qdrant request failed (${response.status}): ${text.slice(0, 500)}`, response.status);
+			return text ? JSON.parse(text) as JsonRecord : null;
+		} catch (error) {
+			if (attempt >= QDRANT_RETRY_DELAYS_MS.length || !isTransientQdrantFailure(error)) throw error;
+			await new Promise((resolve) => setTimeout(resolve, QDRANT_RETRY_DELAYS_MS[attempt]));
+		}
+	}
 }
 
 async function ensureCanonicalSearchCollectionUnlocked(
@@ -743,7 +766,8 @@ async function indexCanonicalRecordsUnlocked(
 			processed += 1;
 			try {
 				const vector = validateMemoryEmbeddingVector(
-					await embedMemoryText(canonicalSearchEmbeddingText(text), config),
+					// Indexing yields to a turn's query on the local model.
+					await embedMemoryText(canonicalSearchEmbeddingText(text), config, undefined, 'background'),
 					config.dimensions,
 				);
 				await upsertPoint(collection, {

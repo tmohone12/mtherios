@@ -1,5 +1,6 @@
 <script lang="ts">
   import type { BackendResearchTool } from '$lib/services/backendAgentRuns';
+  import { Disclosure } from '$lib/components/ui';
 
   let { research, projectId, gameId }: { research: BackendResearchTool['result']; projectId?: string | null; gameId?: string | null } = $props();
 
@@ -9,28 +10,44 @@
     if (gameId) params.set('game', gameId);
     return `/?${params}`;
   }
+
+  const count = $derived(research.statements.length);
 </script>
 
-<section class="rounded-xl border border-[var(--border-primary)] bg-[var(--bg-tertiary)] px-4 py-3 text-xs text-[var(--text-secondary)]" aria-label="Game Master research sources">
-  <details>
-    <summary class="cursor-pointer font-medium text-[var(--text-primary)]">Research sources · {research.statements.length} current</summary>
-    <p class="mt-2">{research.question}</p>
-    {#if research.statements.length}
-      <ul class="mt-2 space-y-2">
+<!-- What the Game Master looked up; raw source IDs and revisions sit one more click away. -->
+<Disclosure quiet summary={`Looked up: ${research.question}`} meta={count ? `${count} ${count === 1 ? 'source' : 'sources'}` : undefined}>
+  <div class="research">
+    {#if count}
+      <ul class="research-statements">
         {#each research.statements as source (source.kind + source.sourceId + source.revision)}
-          {@const url = contentUrl(source.sourceId, source.revision)}
-          <li>
-            <p class="whitespace-pre-wrap text-[var(--text-primary)]">“{source.statement}”</p>
-            {#if url}<a href={url} data-sveltekit-reload class="underline">{source.sourceId}</a>{:else}<span>{source.sourceId}</span>{/if}
-            <span> · {source.kind} · revision {source.revision}</span>
-          </li>
+          <li><blockquote>“{source.statement}”</blockquote></li>
         {/each}
       </ul>
+      <Disclosure quiet summary="Source details">
+        <ul class="research-sources">
+          {#each research.statements as source (source.kind + source.sourceId + source.revision)}
+            {@const url = contentUrl(source.sourceId, source.revision)}
+            <li>
+              {#if url}<a href={url} data-sveltekit-reload class="ui-link">{source.sourceId}</a>{:else}<span>{source.sourceId}</span>{/if}
+              <span> · {source.kind} · revision {source.revision}</span>
+            </li>
+          {/each}
+        </ul>
+      </Disclosure>
     {:else if research.status === 'insufficient_evidence'}
-      <p class="mt-2">No supported answer was found.</p>
+      <p>No supported answer was found.</p>
     {:else}
-      <p class="mt-2">The cited sources are no longer available at their recorded revisions.</p>
+      <p>The cited sources are no longer available at their recorded revisions.</p>
     {/if}
-    {#if research.sourceUnavailable}<p class="mt-2">Some earlier citations were removed because their source changed or is no longer public.</p>{/if}
-  </details>
-</section>
+    {#if research.sourceUnavailable}<p class="research-note">Some earlier citations were removed because their source changed or is no longer public.</p>{/if}
+  </div>
+</Disclosure>
+
+<style>
+  .research { display: grid; gap: var(--space-2); min-width: 0; color: var(--text-secondary); font: var(--weight-regular) var(--fs-13) / var(--lh-ui) var(--font-ui); overflow-wrap: anywhere; }
+  .research p { margin: 0; }
+  .research-statements, .research-sources { display: grid; gap: var(--space-2); margin: 0; padding: 0; list-style: none; }
+  .research-statements blockquote { margin: 0; padding-left: var(--space-3); box-shadow: inset 2px 0 0 var(--border-primary); color: var(--text-primary); font-family: var(--font-story); white-space: pre-wrap; }
+  .research-sources { gap: var(--space-1); font-size: var(--fs-12); }
+  .research-note { color: var(--text-muted); font-size: var(--fs-12); }
+</style>

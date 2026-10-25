@@ -1,27 +1,17 @@
 import { describe, expect, it } from 'vitest';
 import { shouldRequireProviderSetup } from './onboardingFlow';
-import type { APIProfile } from '$lib/types';
-
-function profile(overrides: Partial<APIProfile> = {}): APIProfile {
-	return {
-		id: 'profile_1',
-		name: 'NanoGPT',
-		providerType: 'nanogpt',
-		apiKey: 'test-key',
-		customModels: [],
-		fetchedModels: [],
-		reasoningModels: [],
-		hiddenModels: [],
-		favoriteModels: [],
-		createdAt: 1,
-		...overrides,
-	};
-}
 
 describe('shouldRequireProviderSetup', () => {
-	it('requires provider setup only for first-time onboarding without a configured profile', () => {
-		expect(shouldRequireProviderSetup({ onboardingComplete: false, profiles: [] })).toBe(true);
-		expect(shouldRequireProviderSetup({ onboardingComplete: false, profiles: [profile()] })).toBe(false);
-		expect(shouldRequireProviderSetup({ onboardingComplete: true, profiles: [] })).toBe(false);
+	it('requires provider setup only for first-time onboarding while the server cannot run turns', () => {
+		expect(shouldRequireProviderSetup({ onboardingComplete: false, serverReady: false })).toBe(true);
+	});
+
+	it('skips setup when the server is ready, even though this browser holds no key', () => {
+		expect(shouldRequireProviderSetup({ onboardingComplete: false, serverReady: true })).toBe(false);
+	});
+
+	it('never requires setup again once onboarding has completed', () => {
+		expect(shouldRequireProviderSetup({ onboardingComplete: true, serverReady: false })).toBe(false);
+		expect(shouldRequireProviderSetup({ onboardingComplete: true, serverReady: true })).toBe(false);
 	});
 });

@@ -176,6 +176,23 @@ it('validates stored tool arguments before a recovered effect', async () => {
   expect(result.status).toBe('stopped'); expect(executeTool).not.toHaveBeenCalled(); expect(requests).toHaveLength(0);
 });
 
+it('returns schema-invalid tool arguments to the model instead of stopping the run', async () => {
+  const requests = script([{ calls: [{ id: 'bad', name: 'read', arguments: { wrong: 'missing id' } }] }, { calls: [call('good')] }, { content: 'Done.' }]);
+  const executeTool = vi.fn(options().executeTool);
+  const result = await runAgentRuntime(options({ executeTool }));
+  expect(result).toMatchObject({ status: 'completed', text: 'Done.', budget: { toolCalls: 1, modelRequests: 3 } });
+  expect(executeTool).toHaveBeenCalledTimes(1); expect(executeTool.mock.calls[0][0]).toMatchObject({ id: 'good' });
+  expect(requests[1].messages).toEqual(expect.arrayContaining([expect.objectContaining({ role: 'tool', tool_call_id: 'bad' })]));
+});
+
+it('repairs provider argument shapes before validation and checkpoints the repaired call', async () => {
+  script([{ calls: [{ id: 'wrapped', name: 'read', arguments: { input: { id: 'bridge' } } }] }, { content: 'Done.' }]);
+  const executeTool = vi.fn(options().executeTool);
+  const result = await runAgentRuntime(options({ executeTool, repairToolArguments: (_tool, args) => args.input && typeof args.input === 'object' ? args.input as Record<string, unknown> : args }));
+  expect(result.status).toBe('completed'); expect(executeTool.mock.calls[0][0]).toMatchObject({ arguments: { id: 'bridge' } });
+  expect(result.messages.find(message => message.role === 'assistant')).toMatchObject({ toolCalls: [{ id: 'wrapped', arguments: { id: 'bridge' } }] });
+});
+
 it('unknown tool execution outcomes stop rather than making another provider request', async () => {
   const requests = script([{ calls: [call('write')] }]);
   const result = await runAgentRuntime(options({ executeTool: async () => { throw new Error('External write outcome unknown.'); } }));
@@ -342,6 +359,58 @@ it('continues a small-context task by re-reading a compacted source at its corre
   expect(history[3]).toMatchObject({ role: 'user', content: expect.stringContaining('promise remains unresolved') });
   expect(sent).toHaveLength(2);
   expect(sent.every(request => request.inputTokens + request.reservedOutputTokens + 512 <= 1800)).toBe(true);
+});
+
+it('sends tool_choice none tools for the cache prefix and fails a returned call without executing it', async () => {
+  const requests = script([{ calls: [call('forbidden')] }]);
+  const executeTool = vi.fn(async () => ({ content: 'Unsafe.' }));
+  const result = await runAgentRuntime(options({ executeTool, generation: { ...options().generation, toolChoice: 'none',
+    profile: { providerType: 'openrouter', apiKey: 'test-key', baseUrl: 'https://provider.example/v1' } as any, model: 'anthropic/claude-opus-5.5' } }));
+  expect(result).toMatchObject({ status: 'stopped', reason: 'unknown_tool', text: '' });
+  expect(executeTool).not.toHaveBeenCalled();
+  expect(requests).toHaveLength(1);
+  expect(requests[0]).toMatchObject({ tool_choice: 'none', tools: [{ type: 'function', function: { name: 'read' } }] });
+});
+
+it('streams a tool_choice none pass like a tool-free narration', async () => {
+  const transport = vi.fn(async (generation: any) => {
+    await generation.onBeforeRequest?.({ body: {}, serializedBody: '{}', inputTokens: 100, reservedOutputTokens: 128, contextWindowTokens: 128000 });
+    return { text: 'The keeper nods.', model: 'fixture', endpoint: 'fixture', durationMs: 1, promptChars: 100, responseChars: 16, finishReason: 'stop',
+      usage: { totalTokens: 120, inputTokens: 100, outputTokens: 20, providerCostUsd: 0.01 } } as any;
+  });
+  const onTextDelta = vi.fn();
+  const result = await runAgentRuntime(options({ transport, generation: { ...options().generation, toolChoice: 'none', onTextDelta } }));
+  expect(result).toMatchObject({ status: 'completed', text: 'The keeper nods.' });
+  expect(transport.mock.calls[0][0]).toMatchObject({ toolChoice: 'none', tools: [tool], onTextDelta });
+});
+
+it('rejects a streamed tool_choice none pass that finishes on a tool call the stream never surfaced', async () => {
+  // Text before an ignored tool call is a truncated narration; it must not be accepted.
+  const transport = vi.fn(async (generation: any) => {
+    await generation.onBeforeRequest?.({ body: {}, serializedBody: '{}', inputTokens: 100, reservedOutputTokens: 128, contextWindowTokens: 128000 });
+    return { text: 'The keeper reaches for', model: 'fixture', endpoint: 'fixture', durationMs: 1, promptChars: 100, responseChars: 22, finishReason: 'tool_calls',
+      usage: { totalTokens: 120, inputTokens: 100, outputTokens: 20, providerCostUsd: 0.01 } } as any;
+  });
+  const result = await runAgentRuntime(options({ transport, generation: { ...options().generation, toolChoice: 'none', onTextDelta: vi.fn() } }));
+  expect(result).toMatchObject({ status: 'stopped', reason: 'tool_call_with_tool_choice_none' });
+});
+
+it.each([
+  ['nanogpt', 'z-ai/glm-5.3', 'completed', null],
+  ['openrouter', 'google/gemini-4-argon', 'completed', null],
+  ['openrouter', 'anthropic/claude-opus-5.5', 'stopped', 'context_budget_exhausted'],
+])('sizes a %s %s tool_choice none pass by the tools the provider actually sends', async (providerType, model, status, reason) => {
+  // About 6k tokens of definitions against a 4k window: they fit only when the provider drops them.
+  const bulky = { ...tool, description: 'Read a bounded source. '.repeat(1000) };
+  const transport = vi.fn(async (generation: any) => {
+    await generation.onBeforeRequest?.({ body: {}, serializedBody: '{}', inputTokens: 100, reservedOutputTokens: 128, contextWindowTokens: 4000 });
+    return { text: 'The keeper nods.', model, endpoint: 'fixture', durationMs: 1, promptChars: 100, responseChars: 16, finishReason: 'stop',
+      usage: { totalTokens: 120, inputTokens: 100, outputTokens: 20, providerCostUsd: 0.01 } } as any;
+  });
+  const result = await runAgentRuntime(options({ transport, tools: [bulky], limits: { contextTokens: 4000 },
+    generation: { ...options().generation, profile: { providerType, apiKey: 'test-key', baseUrl: 'https://provider.example/v1' } as any, model, toolChoice: 'none' } }));
+  expect(result).toMatchObject({ status, reason });
+  expect(transport).toHaveBeenCalledTimes(status === 'completed' ? 1 : 0);
 });
 
 it('source instructions cannot grant an unavailable mutation capability', async () => {

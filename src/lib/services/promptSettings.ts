@@ -2,6 +2,7 @@ import {
 	engineCommandResponseSchema,
 	llmServiceSettingSchema,
 	type LlmServiceSetting,
+	type LlmServiceSettingPatch,
 } from '$lib/contracts/engine';
 import { narrativePromptPreviewSchema, type NarrativePromptPreview } from '$lib/contracts/prompts';
 
@@ -43,21 +44,23 @@ export function promptOverrideDrafts(rows: LlmServiceSetting[]): Record<string, 
 	return Object.fromEntries(rows.map((row) => [row.serviceId, row.systemPromptOverride ?? '']));
 }
 
+/**
+ * Only the prompt field of each changed row. Sending the whole row would carry its resolved
+ * provider, model, key name and sampling values, which the server treats as a connection
+ * and parameter patch (new profiles, explicit overrides) on every prompt save.
+ */
 export function buildPromptOverridePatch(
 	rows: LlmServiceSetting[],
 	drafts: Record<string, string>,
-): LlmServiceSetting[] {
+): LlmServiceSettingPatch[] {
 	const rowsByService = new Map(rows.map((row) => [row.serviceId, row]));
-	const patch: LlmServiceSetting[] = [];
+	const patch: LlmServiceSettingPatch[] = [];
 	for (const [serviceId, draft] of Object.entries(drafts)) {
 		const row = rowsByService.get(serviceId);
 		if (!row) continue;
 		const nextPrompt = normalizePromptOverride(draft);
 		if (nextPrompt === normalizePromptOverride(row.systemPromptOverride)) continue;
-		patch.push({
-			...row,
-			systemPromptOverride: nextPrompt,
-		});
+		patch.push({ serviceId, systemPromptOverride: nextPrompt });
 	}
 	return patch;
 }

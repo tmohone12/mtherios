@@ -1,19 +1,23 @@
 <script lang="ts">
-	import { Send, Wand2, MessageSquare, Brain, Sparkles, PenLine, BookOpen, Square, Loader2, X, ChevronDown, WifiOff, Upload } from 'lucide-svelte';
+	import { Send, Hand, MessageSquare, Brain, PenLine, Eye, Drama, Dices, Square, Loader2, ChevronDown, ScanSearch } from 'lucide-svelte';
 	import { onMount } from 'svelte';
 	import { story } from '$lib/stores/story.svelte';
 	import { settings } from '$lib/stores/settings.svelte';
+	import { storyUi } from '$lib/stores/storyUi.svelte';
 	import { fetchBackendEntriesAround, isTerminalReachabilityError, previewBackendTurn } from '$lib/services/backendMemory';
-	import { cancelBackendAgentRun, completedBackendAgentTurn, currentBackendAgentRun, getBackendAgentRun, openBackendAgentRunStream, readBackendAgentSource, readBackendDiceRoll, respondBackendAgentRun, startBackendAgentRun, visibleRollPortrait, type BackendAgentActivity, type BackendAgentRun, type BackendAgentInteraction, type BackendAgentSource } from '$lib/services/backendAgentRuns';
+	import { cancelBackendAgentRun, completedBackendAgentTurn, currentBackendAgentRun, getBackendAgentRun, openBackendAgentRunStream, readBackendDiceRoll, respondBackendAgentRun, startBackendAgentRun, visibleRollPortrait, type BackendAgentRun, type BackendAgentInteraction } from '$lib/services/backendAgentRuns';
 	import type { TurnPreviewResponse } from '$lib/contracts/memory';
 	import { buildBackendClientContext as buildBackendClientContextHint } from '$lib/services/backendClientContext';
 	import { parseRollCommand, rollDice, formatRollText } from '$lib/utils/dice';
 	import { imageUsageCostLabel } from '$lib/utils/imageUsage';
 	import { deleteSetting, getSetting, setSetting } from '$lib/services/database';
+	import { Button, Disclosure, IconButton, Menu, MenuItem, Notice, Sheet, autoGrow, media, type IconComponent } from '$lib/components/ui';
 	import { shouldUseTerminalEngineTurn } from './engineTurnRouting';
 	import DiceRollCard from './DiceRollCard.svelte';
 	import ResearchEvidenceCard from './ResearchEvidenceCard.svelte';
-	import { buildActionContent, decodeActionDraft, encodeActionDraft, failedDraftRestoreTarget, startServerTurn, turnActionTypeForInput, type ActionType } from './actionInput';
+	import RunActivity from './RunActivity.svelte';
+	import SceneImage, { imageJobState } from './SceneImage.svelte';
+	import { agentActivityLabel, buildActionContent, decodeActionDraft, encodeActionDraft, failedDraftRestoreTarget, stackComposerNotices, startServerTurn, turnActionTypeForInput, turnStatusKind, type ActionType, type ComposerNoticeTone } from './actionInput';
 
 	type InjectedInput = string | { text: string; actionType?: ActionType };
 
@@ -41,12 +45,14 @@
 	let hydratedAgentRunId = '';
 	/** A run started or answered here; its completion runs the post-turn suggestions and images. */
 	let followedAgentRunId = '';
-	/** The move behind a run started here, returned to the composer if the run ends without a turn. */
-	let pendingSubmission: { runId: string; storyId: string; revision: number; text: string; actionType: ActionType } | null = null;
-	let inspectedAgentSource = $state<{ source: BackendAgentSource; text: string } | null>(null);
+	/** The move behind a run started here, returned to the composer if the run ends without a turn; the status line quotes it (display only). */
+	let pendingSubmission = $state.raw<{ runId: string; storyId: string; revision: number; text: string; actionType: ActionType } | null>(null);
 	let modeSheetOpen = $state(false);
-	let modeSheetDialog = $state<HTMLElement | null>(null);
-	let modeSheetTrigger = $state<HTMLButtonElement | null>(null);
+	/** The phone composer rests as one row while empty and unfocused; the blur is deferred so a tap lands before the row collapses. */
+	let fieldFocused = $state(false);
+	let fieldBlurTimer: ReturnType<typeof setTimeout> | undefined;
+	let noticesExpanded = $state(false);
+	let dismissedRunNoticeId = $state('');
 	let online = $state(true);
 	let importingStory = $state(false);
 	let importError = $state<string | null>(null);
@@ -169,7 +175,6 @@
 		const localStoryId = draftStoryId;
 		const version = ++agentLoadVersion;
 		agentRun = null;
-		inspectedAgentSource = null;
 		if (!serverStoryId || !localStoryId) return;
 		agentRestoring = true;
 		void (async () => {
@@ -210,24 +215,65 @@
 	));
 	const sendBlocked = $derived(!online || localOnlyStory || importingStory || story.hydratingWorld || storyServerUnavailable || agentRestoring || agentBusy || (agentRun !== null && ['running', 'awaiting_input', 'committing'].includes(agentRun.status)));
 	const activeAgentRun = $derived(agentRun !== null && ['running', 'awaiting_input', 'committing'].includes(agentRun.status));
-	const startingAgentRun = $derived(startingTurn && !activeAgentRun);
 	const pendingInteraction = $derived(agentRun?.interactions.find(interaction => interaction.status === 'pending'));
-	const turnStatusTitle = $derived(agentRestoring ? 'Restoring your turn' : startingAgentRun ? 'Starting your turn' : agentRun ? {
+	/** The status line shows only while a turn is in progress; finished turns live in the transcript. */
+	const statusKind = $derived(turnStatusKind({ restoring: agentRestoring, starting: startingTurn, runStatus: agentRun?.status }));
+	const latestActivity = $derived(agentRun?.activity.at(-1));
+	const turnStatusTitle = $derived(statusKind ? {
+		restoring: 'Restoring your turn',
+		starting: 'Starting your turn',
 		running: 'The Game Master is at work',
 		awaiting_input: pendingInteraction?.kind === 'roll' ? 'Your roll is needed' : 'Your choice is needed',
 		committing: 'Saving your next passage',
-		completed: 'Ready for your next move',
-		failed: 'This turn needs attention',
-		cancelled: 'Turn stopped',
-	}[agentRun.status] : '');
-	const turnStatusHint = $derived(agentRestoring ? 'Checking saved progress before you continue.' : startingAgentRun ? 'Connecting your move to the saved story.' : agentRun ? {
-		running: 'You can keep drafting while the world responds.',
+	}[statusKind] : '');
+	const turnStatusHint = $derived(statusKind ? {
+		restoring: 'Checking saved progress before you continue.',
+		starting: story.gmActivities.at(-1)?.label ?? 'Connecting your move to the saved story.',
+		running: latestActivity ? agentActivityLabel(latestActivity) : 'You can keep drafting while the world responds.',
 		awaiting_input: 'Answer below to continue this saved turn.',
 		committing: 'The outcome is being added to your story.',
-		completed: 'The previous turn is complete.',
-		failed: 'Review the message below before trying again.',
-		cancelled: 'You can prepare another move below.',
-	}[agentRun.status] : '');
+	}[statusKind] : '');
+	/** The move this run is answering, quoted in the status line. */
+	const sentMove = $derived(activeAgentRun && agentRun && pendingSubmission?.runId === agentRun.id ? pendingSubmission.text.trim() : '');
+	const resting = $derived(media.phone && !fieldFocused && !inputValue);
+	const keyboardHint = $derived(fieldFocused && !inputValue && !media.coarse && !media.phone);
+
+	type ComposerNotice = { key: string; tone: ComposerNoticeTone; title?: string; text: string; importAction?: boolean; run?: BackendAgentRun; dismiss?: () => void };
+	/** Every composer message in one stack: danger, then warning, then info, two at a time. */
+	const composerNotices = $derived.by(() => {
+		const notices: ComposerNotice[] = [];
+		const endedRun = agentRun && (agentRun.status === 'failed' || agentRun.status === 'cancelled') ? agentRun : null;
+		const endedRunText = endedRun ? endedRun.error ?? `Turn ${endedRun.status}.` : null;
+		const showEndedRun = endedRun !== null && dismissedRunNoticeId !== endedRun.id && !startingTurn;
+		const dismissEndedRun = () => {
+			if (!endedRun) return;
+			dismissedRunNoticeId = endedRun.id;
+			if (turnError === endedRunText) turnError = null;
+		};
+		if (showEndedRun && endedRun.status === 'failed') {
+			notices.push({ key: `run-${endedRun.id}`, tone: 'danger', title: 'This turn needs attention', text: endedRun.error ?? 'Review the message and try again.', run: endedRun, dismiss: dismissEndedRun });
+		}
+		if (turnError && turnError !== endedRunText) notices.push({ key: 'turn-error', tone: 'danger', text: turnError, dismiss: () => { turnError = null; } });
+		if (localOnlyStory) {
+			notices.push({ key: 'local-only', tone: 'warning', text: 'This story is saved only in this browser. You can read and export it here; import it to the story server to keep playing. Your draft stays in the box.', importAction: true });
+			if (importError) notices.push({ key: 'import-error', tone: 'danger', text: `Import failed: ${importError}`, dismiss: () => { importError = null; } });
+		} else if (story.hydratingWorld) {
+			notices.push({ key: 'hydrating', tone: 'info', text: 'Loading memory and world state…' });
+		} else if (story.worldHydrationError) {
+			notices.push(storyServerUnavailable
+				? { key: 'server-down', tone: 'danger', text: "The story server isn't running. Start Mtherios on this computer to continue this story." }
+				: { key: 'hydration', tone: 'warning', text: 'Memory load had trouble; context may be thin.' });
+		}
+		if (previewError) notices.push({ key: 'preview-error', tone: 'warning', text: `Context preview failed: ${previewError}`, dismiss: () => { previewError = null; } });
+		if (!online) notices.push({ key: 'offline', tone: 'warning', text: 'Offline — your draft is saved; reconnect to send.' });
+		if (showEndedRun && endedRun.status === 'cancelled') {
+			notices.push({ key: `run-${endedRun.id}`, tone: 'info', title: 'Turn stopped', text: endedRun.error ?? 'You can prepare another move below.', run: endedRun, dismiss: dismissEndedRun });
+		}
+		return notices;
+	});
+	const noticeStack = $derived(stackComposerNotices(composerNotices, 2, noticesExpanded));
+	/** Questions, rolls and in-run cards of a run that has not finished. */
+	const showInteractions = $derived(Boolean(agentRun && agentRun.status !== 'completed' && (agentRun.interactions.length || agentRun.rolls.length || agentRun.images.length || agentRun.research.length)));
 
 	async function acceptAgentRun(snapshot: BackendAgentRun, localStoryId: string): Promise<void> {
 		if (draftStoryId !== localStoryId || story.currentStory?.serverStoryId !== snapshot.gameId) return;
@@ -270,6 +316,14 @@
 		return () => clearTimeout(timer);
 	});
 
+	// The newest passage's Turn details shows the run that wrote it.
+	$effect(() => {
+		const finished = agentRun;
+		if (finished?.status === 'completed') storyUi.lastRun = $state.snapshot(finished);
+	});
+
+	$effect(() => () => clearTimeout(fieldBlurTimer));
+
 	const agentStreamRunId = $derived(agentRun && ['running', 'awaiting_input', 'committing'].includes(agentRun.status) ? agentRun.id : '');
 	const agentStreamGameId = $derived(agentRun && ['running', 'awaiting_input', 'committing'].includes(agentRun.status) ? agentRun.gameId : '');
 	$effect(() => {
@@ -292,17 +346,6 @@
 		return () => stream.close();
 	});
 
-	function agentActivityLabel(event: BackendAgentActivity) {
-		const tool = typeof event.data.tool === 'string' ? event.data.tool : 'tool';
-		if (event.event_type === 'tool.reserved') return `Running ${tool}`;
-		if (event.event_type === 'tool.completed') return `Finished ${tool}`;
-		if (event.event_type === 'provider.requested') return `Model request ${event.data.index ?? ''} · ${event.data.model ?? 'configured model'}`;
-		if (event.event_type === 'context.compacted') return `Context compacted · ${event.data.omittedCount ?? (Array.isArray(event.data.omitted) ? event.data.omitted.length : 0)} older results omitted`;
-		if (event.event_type === 'runtime.checkpoint') return `Saved ${event.data.stage ?? 'agent'} progress`;
-		if (event.event_type === 'runtime.handoff') return 'Investigation finished · reserved budget for narration';
-		return event.event_type.replaceAll('.', ' ');
-	}
-
 	async function stopAgentRun() {
 		const current = agentRun;
 		if (!current || agentBusy) return;
@@ -310,16 +353,6 @@
 		try { await acceptAgentRun(await cancelBackendAgentRun(current.gameId, current.id), draftStoryId); }
 		catch (error) { turnError = error instanceof Error ? error.message : String(error); }
 		finally { agentBusy = false; }
-	}
-
-	async function openAgentSource(source: BackendAgentSource) {
-		const current = agentRun;
-		const projectId = current?.projectId ?? story.currentStory?.shelfId;
-		if (!current || !projectId) return;
-		try {
-			const read = await readBackendAgentSource(projectId, current.gameId, source);
-			if (agentRun?.id === current.id) inspectedAgentSource = { source, text: read.text };
-		} catch (error) { turnError = error instanceof Error ? error.message : String(error); }
 	}
 
 	async function answerAgentInteraction(interaction: BackendAgentInteraction, response: { optionId?: string; text?: string; roll?: true }): Promise<void> {
@@ -463,12 +496,12 @@
 	}
 
 	const actionConfig: Record<ActionType, {
-		icon: typeof Wand2;
+		icon: IconComponent;
 		label: string;
 		placeholder: string;
 	}> = {
 		do: {
-			icon: Wand2, label: 'Do', placeholder: 'What do you do?',
+			icon: Hand, label: 'Do', placeholder: 'What do you do?',
 		},
 		say: {
 			icon: MessageSquare, label: 'Say', placeholder: 'What do you say?',
@@ -477,13 +510,13 @@
 			icon: Brain, label: 'Think', placeholder: 'Private thought — NPCs cannot hear it',
 		},
 		story: {
-			icon: Sparkles, label: 'Story', placeholder: 'Describe what happens...',
+			icon: PenLine, label: 'Story', placeholder: 'Describe what happens...',
 		},
 		pov: {
-			icon: BookOpen, label: 'POV', placeholder: 'Character name | optional focus for the interlude',
+			icon: Eye, label: 'POV', placeholder: 'Character name | optional focus for the interlude',
 		},
 		free: {
-			icon: PenLine, label: 'Roleplay', placeholder: 'Mix dialogue, action, and intent...',
+			icon: Drama, label: 'Roleplay', placeholder: 'Mix dialogue, action, and intent...',
 		},
 	};
 
@@ -591,35 +624,23 @@
 		}
 	}
 
+	/** The mode trigger: opens the mode Menu (a popover, or a bottom sheet on phone) on the current mode; a second press closes it. */
 	function openModeSheet(): void {
-		modeSheetOpen = true;
+		modeSheetOpen = !modeSheetOpen;
+		if (!modeSheetOpen) return;
 		requestAnimationFrame(() => {
-			modeSheetDialog?.querySelector<HTMLButtonElement>('button[aria-pressed="true"]')?.focus();
+			document.querySelector<HTMLElement>('.mode-menu [aria-checked="true"]')?.focus({ preventScroll: true });
 		});
 	}
 
-	function closeModeSheet(returnFocus = true): void {
-		modeSheetOpen = false;
-		if (returnFocus) requestAnimationFrame(() => (modeSheetTrigger?.isConnected ? modeSheetTrigger : inputElement)?.focus());
+	function handleFieldFocus(): void {
+		clearTimeout(fieldBlurTimer);
+		fieldFocused = true;
 	}
 
-	function handleModeSheetKeydown(event: KeyboardEvent): void {
-		if (event.key === 'Escape') {
-			event.preventDefault();
-			closeModeSheet();
-			return;
-		}
-		if (event.key !== 'Tab' || !modeSheetDialog) return;
-		const controls = [...modeSheetDialog.querySelectorAll<HTMLButtonElement>('button:not(:disabled)')];
-		if (controls.length === 0) return;
-		const current = controls.indexOf(document.activeElement as HTMLButtonElement);
-		const next = event.shiftKey
-			? (current <= 0 ? controls.length - 1 : current - 1)
-			: (current === controls.length - 1 ? 0 : current + 1);
-		if (current === -1 || next !== current + (event.shiftKey ? -1 : 1)) {
-			event.preventDefault();
-			controls[next]?.focus();
-		}
+	function handleFieldBlur(): void {
+		clearTimeout(fieldBlurTimer);
+		fieldBlurTimer = setTimeout(() => { fieldFocused = false; }, 150);
 	}
 
 	function handleKeydown(e: KeyboardEvent) {
@@ -636,199 +657,189 @@
 	}
 </script>
 
-{#if preview}
-	<div class="fixed inset-0 z-50 flex items-end justify-center bg-black/60 p-0 backdrop-blur-sm sm:items-center sm:p-4" role="presentation">
-		<div class="max-h-[92dvh] w-full max-w-2xl overflow-y-auto rounded-t-2xl border border-[var(--border-primary)] bg-[var(--bg-secondary)] p-5 pb-[max(env(safe-area-inset-bottom),20px)] shadow-2xl sm:rounded-xl sm:pb-5" role="dialog" aria-modal="true" aria-labelledby="turn-preview-title">
-			<div class="mb-4 flex items-start justify-between gap-3">
-				<div>
-					<h2 id="turn-preview-title" class="flex items-center gap-2 font-display text-2xl font-medium text-[var(--text-primary)]"><BookOpen class="h-5 w-5 text-[var(--text-accent)]" />Next turn context</h2>
-					<p class="mt-1 text-xs text-[var(--text-muted)]">Context before GM tool observations. This inspection is read-only and does not send the turn.</p>
-				</div>
-				<button onclick={closePreview} class="flex h-10 w-10 items-center justify-center rounded-lg text-[var(--text-muted)] hover:bg-[var(--bg-tertiary)] hover:text-[var(--text-primary)]" aria-label="Close context preview"><X class="h-4 w-4" /></button>
-			</div>
+<Sheet open={preview !== null} onClose={closePreview} title="Next turn context" subtitle="Context before GM tool observations. This inspection is read-only and does not send the turn." size="lg">
+	{#if preview}
+		<div class="preview">
 			{#if previewIsStale}
-				<div class="mb-4 flex items-center justify-between gap-3 rounded-lg border border-amber-300/30 bg-amber-300/10 px-3 py-2 text-xs text-amber-200" role="status">
-					<span>This preview is stale because the draft, settings, or campaign changed.</span>
-					<button onclick={previewNextTurn} disabled={previewLoading} class="shrink-0 rounded px-2 py-1 font-medium text-amber-100 hover:bg-amber-200/10 disabled:opacity-50">Refresh</button>
-				</div>
+				<Notice tone="warning">
+					This preview is stale because the draft, settings, or campaign changed.
+					{#snippet actions()}<Button variant="secondary" size="sm" loading={previewLoading} onclick={() => void previewNextTurn()}>Refresh</Button>{/snippet}
+				</Notice>
 			{/if}
-			<div class="grid gap-2 text-xs sm:grid-cols-3">
-				<div class="rounded-lg border border-[var(--border-primary)] p-3"><span class="block text-[var(--text-muted)]">Model</span><strong class="text-[var(--text-primary)]">{preview.model.id ?? 'Default'} </strong><span class="block text-[var(--text-muted)]">{preview.model.capacityTokens.toLocaleString()} token capacity · {preview.model.capacitySource}</span></div>
-				<div class="rounded-lg border border-[var(--border-primary)] p-3"><span class="block text-[var(--text-muted)]">Preparation</span><strong class="text-[var(--text-primary)]">{preview.preparationMs} ms</strong><span class="block text-[var(--text-muted)]">{preview.prompt.tokenEstimate.toLocaleString()} estimated input tokens</span></div>
-				<div class="rounded-lg border border-[var(--border-primary)] p-3"><span class="block text-[var(--text-muted)]">Budgets</span><strong class="text-[var(--text-primary)]">{preview.budgets.contextTokens.toLocaleString()} context</strong><span class="block text-[var(--text-muted)]">{preview.budgets.recentDialogueTurns != null ? `${preview.budgets.recentDialogueTurns} dialogue turns` : `${preview.budgets.recentDialogueTokens.toLocaleString()} dialogue tokens`} · {preview.budgets.memoryTokens.toLocaleString()} memory tokens</span></div>
-			</div>
-			<div class="mt-4 rounded-lg border border-[var(--border-primary)] p-3">
-				<h3 class="mb-2 text-xs font-semibold uppercase tracking-wide text-[var(--text-muted)]">Request sections</h3>
-				<div class="space-y-2">
-					{#each preview.selection.sections as section}
-						<div class="flex items-center justify-between gap-3 text-xs"><span class="text-[var(--text-secondary)]">{section.label}</span><span class="tabular-nums text-[var(--text-primary)]">~{section.tokens.toLocaleString()} tokens</span></div>
+			<dl class="preview-stats">
+				<div><dt>Model</dt><dd class="preview-stat">{preview.model.id ?? 'Default'}</dd><dd class="ui-hint">{preview.model.capacityTokens.toLocaleString()} token capacity · {preview.model.capacitySource}</dd></div>
+				<div><dt>Preparation</dt><dd class="preview-stat">{preview.preparationMs} ms</dd><dd class="ui-hint">{preview.prompt.tokenEstimate.toLocaleString()} estimated input tokens</dd></div>
+				<div><dt>Budgets</dt><dd class="preview-stat">{preview.budgets.contextTokens.toLocaleString()} context</dd><dd class="ui-hint">{preview.budgets.recentDialogueTurns != null ? `${preview.budgets.recentDialogueTurns} dialogue turns` : `${preview.budgets.recentDialogueTokens.toLocaleString()} dialogue tokens`} · {preview.budgets.memoryTokens.toLocaleString()} memory tokens</dd></div>
+			</dl>
+			<section class="preview-section">
+				<h3 class="preview-label">Request sections</h3>
+				<ul class="preview-rows">
+					{#each preview.selection.sections as section, index (index)}
+						<li><span class="preview-row-name">{section.label}</span><span class="preview-row-value">~{section.tokens.toLocaleString()} tokens</span></li>
 					{/each}
-				</div>
-			</div>
-			<div class="mt-4 rounded-lg border border-[var(--border-primary)] p-3">
-				<h3 class="mb-2 text-xs font-semibold uppercase tracking-wide text-[var(--text-muted)]">Selected evidence</h3>
-				<div class="max-h-56 space-y-1 overflow-y-auto">
-					{#each preview.sourceReferences.slice(0, 80) as source}
-						<div class="flex items-center justify-between gap-3 border-b border-[var(--border-secondary)] py-1.5 text-xs last:border-0"><span class="min-w-0 truncate text-[var(--text-secondary)]" title={source.id}>{source.kind} · {source.id}</span><span class="flex shrink-0 items-center gap-2"><span class="text-[var(--text-muted)]">{source.status}</span>{#if source.position !== null}<button class="rounded px-2 py-1 text-[var(--text-accent)] hover:bg-[var(--bg-tertiary)]" onclick={() => openEvidence(source.position)}>Open source</button>{/if}</span></div>
+				</ul>
+			</section>
+			<section class="preview-section">
+				<h3 class="preview-label">Selected evidence</h3>
+				<ul class="preview-rows preview-evidence-list">
+					{#each preview.sourceReferences.slice(0, 80) as source, index (index)}
+						<li>
+							<span class="preview-row-name" title={source.id}>{source.kind} · {source.id}</span>
+							<span class="preview-row-value">
+								<span class="preview-row-status">{source.status}</span>
+								{#if source.position !== null}<Button variant="ghost" size="sm" onclick={() => openEvidence(source.position)}>Open source</Button>{/if}
+							</span>
+						</li>
 					{:else}
-						<p class="text-xs text-[var(--text-muted)]">No source references reached the request.</p>
+						<li class="ui-hint">No source references reached the request.</li>
 					{/each}
-				</div>
-			</div>
+				</ul>
+			</section>
 			{#if evidencePosition !== null}
-				<div class="mt-4 rounded-lg border border-[var(--text-accent)]/40 bg-[var(--bg-tertiary)]/40 p-3">
-					<div class="mb-2 flex items-center justify-between"><h3 class="text-xs font-semibold uppercase tracking-wide text-[var(--text-muted)]">Original evidence near position {evidencePosition}</h3>{#if evidenceLoading}<Loader2 class="h-3.5 w-3.5 animate-spin text-[var(--text-accent)]" />{/if}</div>
-					{#if evidenceError}<p class="text-xs text-amber-300">{evidenceError}</p>{:else if evidenceEntries.length === 0 && !evidenceLoading}<p class="text-xs text-[var(--text-muted)]">No visible transcript evidence was returned.</p>{:else}<div class="space-y-3">{#each evidenceEntries as entry}<article class="border-l-2 border-[var(--border-primary)] pl-3"><div class="text-[10px] uppercase tracking-wide text-[var(--text-muted)]">Position {String(entry.position ?? '?')} · {String(entry.type ?? 'entry')}</div><p class="mt-1 whitespace-pre-wrap text-xs leading-relaxed text-[var(--text-secondary)]">{String(entry.content ?? '').slice(0, 1600)}</p></article>{/each}</div>{/if}
-				</div>
+				<section class="preview-section preview-evidence" aria-busy={evidenceLoading}>
+					<h3 class="preview-label">Original evidence near position {evidencePosition}{#if evidenceLoading}<Loader2 size={14} class="animate-spin" aria-hidden="true" />{/if}</h3>
+					{#if evidenceError}
+						<Notice tone="warning" variant="inline">{evidenceError}</Notice>
+					{:else if evidenceEntries.length === 0 && !evidenceLoading}
+						<p class="ui-hint">No visible transcript evidence was returned.</p>
+					{:else}
+						{#each evidenceEntries as entry, index (index)}
+							<article class="preview-entry">
+								<p class="ui-hint">Position {String(entry.position ?? '?')} · {String(entry.type ?? 'entry')}</p>
+								<p class="preview-entry-text">{String(entry.content ?? '').slice(0, 1600)}</p>
+							</article>
+						{/each}
+					{/if}
+				</section>
 			{/if}
-			{#if preview.warnings.length}<p class="mt-3 text-xs text-amber-300">{preview.warnings.join(' ')}</p>{/if}
+			{#if preview.warnings.length}<Notice tone="warning">{preview.warnings.join(' ')}</Notice>{/if}
 		</div>
-	</div>
-{/if}
-
-{#if modeSheetOpen}
-	<div class="fixed inset-0 z-50 flex items-end bg-black/55 sm:hidden" role="presentation">
-		<button class="absolute inset-0" onclick={() => closeModeSheet()} aria-label="Close action mode menu"></button>
-		<div bind:this={modeSheetDialog} onkeydown={handleModeSheetKeydown} tabindex="-1" class="relative z-10 w-full rounded-t-[1.75rem] border border-white/10 bg-[var(--bg-secondary)] p-4 pb-[max(env(safe-area-inset-bottom),16px)] shadow-2xl" role="dialog" aria-modal="true" aria-labelledby="action-mode-title">
-			<div class="mx-auto mb-3 h-1 w-10 rounded-full bg-white/20"></div>
-			<div class="mb-2 flex items-center justify-between"><h2 id="action-mode-title" class="font-semibold text-[var(--text-primary)]">How will you act?</h2><button class="flex h-11 w-11 items-center justify-center rounded-full text-[var(--text-muted)]" onclick={() => closeModeSheet()} aria-label="Close action mode menu"><X class="h-5 w-5" /></button></div>
-			<div class="grid grid-cols-2 gap-2">
-				{#each actionTypes as type}
-					{@const config = actionConfig[type]}
-					<button class="flex min-h-14 items-center gap-3 rounded-xl px-4 text-left {actionType === type ? 'bg-[var(--text-accent)] text-[#09090b]' : 'bg-[var(--bg-tertiary)] text-[var(--text-primary)]'}" onclick={() => { selectActionType(type); closeModeSheet(); }} aria-pressed={actionType === type}>
-						<config.icon class="h-4 w-4" /><span><strong class="block text-sm">{config.label === 'Story' ? 'Narrate / Story' : config.label}</strong><small class="block opacity-70">{config.placeholder}</small></span>
-					</button>
-				{/each}
-			</div>
-		</div>
-	</div>
-{/if}
+	{/if}
+</Sheet>
 
 <div class="turn-composer">
-	{#if agentRestoring || agentRun || startingAgentRun}
-		<div class="turn-status-strip" class:needs-answer={agentRun?.status === 'awaiting_input'} class:needs-attention={agentRun?.status === 'failed'}>
-			<span class="turn-status-icon" aria-hidden="true">
-				{#if agentRestoring || startingAgentRun || agentRun?.status === 'running' || agentRun?.status === 'committing'}<Loader2 size={17} class="animate-spin" />
-				{:else if agentRun?.status === 'awaiting_input'}<MessageSquare size={17} />
-				{:else}<BookOpen size={17} />{/if}
-			</span>
-			<div class="turn-status-copy" role="status" aria-live="polite" aria-atomic="true"><strong>{turnStatusTitle}</strong><span>{turnStatusHint}</span></div>
-			{#if activeAgentRun}<button type="button" onclick={stopAgentRun} disabled={agentBusy || !online} class="turn-stop" aria-label="Stop this turn" title={!online ? 'Reconnect to stop this turn' : 'Stop this saved turn'}><Square size={12} /><span>Stop</span></button>{/if}
-		</div>
-	{/if}
-	<div class="turn-support">
-	{#if agentRun && agentRun.status !== 'completed'}
-		<div class="turn-interactions" aria-label="Game Master interactions">
-			{#each agentRun.interactions as interaction (interaction.id)}
-				{#if interaction.kind === 'question'}
-					<section class="turn-question" aria-label={interaction.status === 'pending' ? 'Your choice' : 'Previous choice'}>
-						<span class="question-eyebrow">{interaction.status === 'pending' ? 'Your choice' : 'Previous choice'}</span>
-						<div class="question-prompt">{interaction.prompt}</div>
-						{#if interaction.status === 'pending'}
-							<div class="question-options">
-								{#each interaction.options as option (option.id)}
-									<button type="button" disabled={agentBusy || !online} onclick={() => answerAgentInteraction(interaction, { optionId: option.id })} class="question-option">{option.label}</button>
-								{/each}
-							</div>
-							{#if interaction.options_meta.allowCustom}
-								<div class="question-custom">
-									<input aria-label="Custom answer" placeholder="Or write your own answer…" bind:value={customAnswer} maxlength="1000" />
-									<button type="button" disabled={agentBusy || !online || !customAnswer.trim()} onclick={() => answerAgentInteraction(interaction, { text: customAnswer.trim() })} class="question-submit">Answer</button>
-								</div>
-							{/if}
-						{:else if interaction.status === 'answered'}
-							<div class="mt-1 text-xs text-[var(--text-secondary)]">Answered: {answeredQuestion(interaction)}</div>
-						{:else}<p class="question-closed">This question is {interaction.status}.</p>
-						{/if}
-					</section>
-				{:else if interaction.kind === 'roll'}
-					{#if interaction.status === 'pending'}
-						<section class="turn-question" aria-label="Your dice roll">
-							<span class="question-eyebrow">Your dice roll</span>
-							<div class="question-prompt">{interaction.prompt}</div>
-							<div class="mt-1 text-xs text-[var(--text-muted)]">{interaction.options_meta.targetCharacterName ? `${String(interaction.options_meta.targetCharacterName)} · ` : ''}{interaction.options_meta.skillName ? `${String(interaction.options_meta.skillName)} · ` : ''}{String(interaction.options_meta.diceExpression ?? '')}</div>
-							<button type="button" disabled={agentBusy || !online} onclick={() => answerAgentInteraction(interaction, { roll: true })} class="question-submit mt-3">Roll dice</button>
-						</section>
-					{:else if interaction.status === 'answered' && readBackendDiceRoll(interaction.response)}
-						<DiceRollCard actor={readBackendDiceRoll(interaction.response)?.targetCharacterName ?? 'Player'} portrait={visibleRollPortrait(story.characters, readBackendDiceRoll(interaction.response)?.targetCharacterId)} roll={readBackendDiceRoll(interaction.response)!} />
-					{/if}
+	{#if statusKind}
+		<div class="turn-status" class:needs-answer={statusKind === 'awaiting_input'}>
+			<div class="turn-status-row">
+				<span class="turn-status-icon" aria-hidden="true">
+					{#if statusKind === 'awaiting_input'}
+						{#if pendingInteraction?.kind === 'roll'}<Dices size={16} />{:else}<MessageSquare size={16} />{/if}
+					{:else}<Loader2 size={16} class="animate-spin" />{/if}
+				</span>
+				<div class="turn-status-copy">
+					<strong role="status" aria-live="polite">{turnStatusTitle}</strong>
+					{#if turnStatusHint}<span class="turn-status-hint">{turnStatusHint}</span>{/if}
+				</div>
+				{#if activeAgentRun}
+					<Button variant="secondary" size="sm" icon={Square} disabled={agentBusy || !online} aria-label="Stop this turn" title={!online ? 'Reconnect to stop this turn' : 'Stop this saved turn'} onclick={stopAgentRun}>Stop</Button>
 				{/if}
-			{/each}
-			{#each agentRun.rolls as gmRoll (gmRoll.call_id)}
-				<DiceRollCard actor="Game Master" portrait={gmRoll.result.portraitUrl ?? null} roll={gmRoll.result} />
-			{/each}
-			{#each agentRun.images as image (image.call_id)}
-				<section class="rounded-xl border border-[var(--border-primary)] bg-[var(--bg-tertiary)] px-4 py-3 text-xs text-[var(--text-secondary)]" aria-label="Game Master image job"><strong>{image.tool === 'generateFileImage' ? 'File cover' : 'Image'} · {image.job_status ?? 'queued'}</strong>{#if image.job_status === 'complete'}<small> · {imageUsageCostLabel(image.image_usage)}</small>{/if}{#if image.job_error}<p role="alert">{image.job_error}</p>{/if}</section>
-			{/each}
-			{#each agentRun.research as item (item.call_id)}
-				<ResearchEvidenceCard research={item.result} projectId={story.currentStory?.shelfId} gameId={story.currentStory?.serverStoryId} />
-			{/each}
-		</div>
-	{/if}
-	{#if agentRun}
-		<details class="turn-activity" aria-label="Game Master activity">
-			<summary><span>Turn activity &amp; sources</span><span class="activity-count">{agentRun.activity.length} events</span></summary>
-			<div class="turn-activity-body">
-			<p class="activity-runtime">Runtime: {agentRun.continuation?.runtime ?? 'legacy'} · {agentRun.status}</p>
-			{#if agentRun.continuation?.budget}{@const budget = agentRun.continuation.budget}<p class="mt-2">{budget.modelRequests ?? 0} model requests · {budget.toolCalls ?? 0} tool calls · {budget.consumedTokens ?? 0} accounted tokens · {budget.unknownUsage ? 'some usage unknown' : 'usage accounted'}</p>{#if budget.stopReason}<p role="status">Stopped: {String(budget.stopReason)}</p>{/if}{/if}
-			{#if agentRun.activity.length}<ol class="mt-2 space-y-1" aria-label="Persisted tool activity">{#each agentRun.activity as event (event.seq)}<li>{agentActivityLabel(event)}</li>{/each}</ol>{/if}
-			{#if agentRun.continuation?.receipts?.length}<details class="mt-2"><summary>Model request receipts</summary>{#each agentRun.continuation.receipts as receipt}<p class="mt-1">{receipt.stage ?? 'agent'} · {receipt.model ?? 'configured model'} · {receipt.inputTokens ?? 'unknown'} input / {receipt.reservedOutputTokens ?? 'unknown'} output allowance · {receipt.requestBytes ?? 'unknown'} bytes</p>{#if receipt.requestHash}<code class="block break-all">{receipt.requestHash}</code>{/if}{/each}</details>{/if}
-			{#if agentRun.sources.length}<details class="mt-2"><summary>Observed public sources</summary>{#each agentRun.sources as source (source.callId)}<button type="button" onclick={() => openAgentSource(source)} class="mt-1 block text-left underline">{source.path} · lines {source.startLine}-{source.endLine} · revision {source.revision}</button>{/each}</details>{/if}
 			</div>
-		</details>
-	{/if}
-	{#if inspectedAgentSource}<section class="rounded-xl border border-[var(--border-primary)] bg-[var(--bg-tertiary)] px-4 py-3 text-xs text-[var(--text-secondary)]" aria-label="Observed source range"><strong>{inspectedAgentSource.source.path} · lines {inspectedAgentSource.source.startLine}–{inspectedAgentSource.source.endLine}</strong><p>Revision {inspectedAgentSource.source.revision}</p><pre class="max-h-64 overflow-auto whitespace-pre-wrap">{inspectedAgentSource.text}</pre><button type="button" onclick={() => { inspectedAgentSource = null; }} class="mt-2 underline">Close source</button></section>{/if}
-	{#if localOnlyStory}
-		<div class="composer-notice local-only-notice" role="status">
-			<Upload size={15} />
-			<span>This story is saved only in this browser. You can read and export it here; import it to the story server to keep playing. Your draft stays in the box.</span>
-			<button type="button" class="composer-notice-action" onclick={importLocalStory} disabled={importingStory || !online}>{importingStory ? 'Importing…' : 'Import and continue'}</button>
-		</div>
-		{#if importError}
-			<div class="composer-notice" role="alert">Import failed: {importError}</div>
-		{/if}
-	{:else if story.hydratingWorld}
-		<div class="composer-notice" role="status">
-			<Loader2 class="h-3.5 w-3.5 animate-spin" />
-			<span>Loading memory and world state...</span>
-		</div>
-	{:else if story.worldHydrationError}
-		<div class="composer-notice" role="alert">
-			{#if storyServerUnavailable}
-				The story server isn't running. Start Mtherios on this computer to continue this story.
-			{:else}
-				Memory load had trouble; context may be thin.
+			{#if sentMove}<p class="turn-status-move" title={sentMove}><span class="sr-only">Your move: </span>“{sentMove}”</p>{/if}
+			{#if agentRun && activeAgentRun}
+				<Disclosure quiet summary="Details" meta={`${agentRun.activity.length} ${agentRun.activity.length === 1 ? 'event' : 'events'}`} class="turn-status-details">
+					<RunActivity run={agentRun} />
+				</Disclosure>
 			{/if}
 		</div>
 	{/if}
-	{#if turnError}
-		<div class="composer-notice" role="alert">{turnError}</div>
-	{/if}
-	{#if previewError}
-		<div class="composer-notice" role="alert">Context preview failed: {previewError}</div>
-	{/if}
-	{#if !online}
-		<div class="composer-notice" role="status"><WifiOff size={15} />Offline — your draft is saved; reconnect to send.</div>
-	{/if}
-	</div>
 
-	<div class="action-composer">
-		{#if !isCreativeMode}
-			<div class="composer-modes" role="group" aria-label="Action mode">
-				{#each actionTypes as type}
-					{@const config = actionConfig[type]}
-					<button class="mode-button" onclick={() => selectActionType(type)} title={config.placeholder} aria-pressed={actionType === type}>
-						<config.icon class="h-3.5 w-3.5" />
-						<span>{config.label}</span>
-					</button>
+	{#if showInteractions || noticeStack.visible.length}
+	<div class="turn-support">
+		{#if agentRun && showInteractions}
+			<div class="turn-interactions">
+				{#each agentRun.interactions as interaction (interaction.id)}
+					{#if interaction.kind === 'question'}
+						<section class="turn-question" class:is-pending={interaction.status === 'pending'} aria-label={interaction.status === 'pending' ? 'Your choice' : 'Previous choice'}>
+							<p class="question-label">{interaction.status === 'pending' ? 'Your choice' : 'Previous choice'}</p>
+							<p class="question-prompt">{interaction.prompt}</p>
+							{#if interaction.status === 'pending'}
+								<div class="question-options">
+									{#each interaction.options as option (option.id)}
+										<button type="button" class="chip question-option" disabled={agentBusy || !online} onclick={() => answerAgentInteraction(interaction, { optionId: option.id })}>{option.label}</button>
+									{/each}
+								</div>
+								{#if interaction.options_meta.allowCustom}
+									<div class="question-custom">
+										<input class="ui-input" aria-label="Custom answer" placeholder="Or write your own answer…" bind:value={customAnswer} maxlength="1000" />
+										<Button variant="primary" size="sm" disabled={agentBusy || !online || !customAnswer.trim()} onclick={() => answerAgentInteraction(interaction, { text: customAnswer.trim() })}>Answer</Button>
+									</div>
+								{/if}
+							{:else if interaction.status === 'answered'}
+								<p class="question-answer">You chose: {answeredQuestion(interaction)}</p>
+							{:else}<p class="question-closed">This question is {interaction.status}.</p>
+							{/if}
+						</section>
+					{:else if interaction.kind === 'roll'}
+						{#if interaction.status === 'pending'}
+							<section class="turn-question is-pending" aria-label="Your dice roll">
+								<p class="question-label">Your dice roll</p>
+								<p class="question-prompt">{interaction.prompt}</p>
+								<p class="ui-meta">
+									{#if interaction.options_meta.targetCharacterName}<span>{String(interaction.options_meta.targetCharacterName)}</span>{/if}
+									{#if interaction.options_meta.skillName}<span>{String(interaction.options_meta.skillName)}</span>{/if}
+									<span>{String(interaction.options_meta.diceExpression ?? '')}</span>
+								</p>
+								<div class="question-actions">
+									<Button variant="primary" size="sm" icon={Dices} disabled={agentBusy || !online} onclick={() => answerAgentInteraction(interaction, { roll: true })}>Roll dice</Button>
+								</div>
+							</section>
+						{:else if interaction.status === 'answered' && readBackendDiceRoll(interaction.response)}
+							<DiceRollCard actor={readBackendDiceRoll(interaction.response)?.targetCharacterName ?? 'Player'} portrait={visibleRollPortrait(story.characters, readBackendDiceRoll(interaction.response)?.targetCharacterId)} roll={readBackendDiceRoll(interaction.response)!} />
+						{/if}
+					{/if}
+				{/each}
+				{#each agentRun.rolls as gmRoll (gmRoll.call_id)}
+					<DiceRollCard actor="Game Master" portrait={gmRoll.result.portraitUrl ?? null} roll={gmRoll.result} />
+				{/each}
+				{#each agentRun.images as image (image.call_id)}
+					<SceneImage
+						state={imageJobState(image.job_status, image.job_error)}
+						src={image.image_result?.url?.startsWith('/api/assets/') ? image.image_result.url : null}
+						assetId={image.image_result?.assetId ?? null}
+						projectId={story.currentStory?.shelfId ?? null}
+						gameId={story.currentStory?.serverStoryId ?? null}
+						caption={image.job_status === 'complete' ? imageUsageCostLabel(image.image_usage) : null}
+						error={image.job_error}
+						label={image.tool === 'generateFileImage' ? 'File cover' : 'Image'}
+						alt="Game Master artwork"
+					/>
+				{/each}
+				{#each agentRun.research as item (item.call_id)}
+					<ResearchEvidenceCard research={item.result} projectId={story.currentStory?.shelfId} gameId={story.currentStory?.serverStoryId} />
 				{/each}
 			</div>
 		{/if}
+		{#if noticeStack.visible.length}
+			<div class="composer-notices">
+				{#each noticeStack.visible as notice (notice.key)}
+					{#snippet noticeActions()}
+						{#if notice.importAction}
+							<Button variant="primary" size="sm" loading={importingStory} disabled={!online} onclick={importLocalStory}>Import and continue</Button>
+						{:else if notice.run}
+							<Disclosure quiet summary="Run details" class="notice-run-details"><RunActivity run={notice.run} /></Disclosure>
+						{/if}
+					{/snippet}
+					<Notice tone={notice.tone} title={notice.title} onDismiss={notice.dismiss} actions={notice.importAction || notice.run ? noticeActions : undefined}>{notice.text}</Notice>
+				{/each}
+				{#if noticeStack.hidden > 0}
+					<Button variant="ghost" size="sm" class="notices-toggle" onclick={() => { noticesExpanded = true; }}>Show {noticeStack.hidden} more</Button>
+				{:else if noticesExpanded && composerNotices.length > 2}
+					<Button variant="ghost" size="sm" class="notices-toggle" onclick={() => { noticesExpanded = false; }}>Show fewer</Button>
+				{/if}
+			</div>
+		{/if}
+	</div>
+	{/if}
+
+	<div class="action-composer" class:is-resting={resting}>
 		<textarea
 			bind:this={inputElement}
 			value={inputValue}
 			oninput={handleDraftInput}
 			onkeydown={handleKeydown}
+			onfocus={handleFieldFocus}
+			onblur={handleFieldBlur}
+			use:autoGrow={{ minRows: resting ? 1 : 2, maxRows: 8, value: inputValue }}
 			placeholder={isCreativeMode ? 'Describe what happens next...' : actionConfig[actionType].placeholder}
 			aria-label={isCreativeMode ? 'Story continuation' : `${actionConfig[actionType].label} input`}
 			rows="2"
@@ -837,141 +848,135 @@
 		<div class="composer-footer">
 			{#if !isCreativeMode}
 				{@const ModeIcon = actionConfig[actionType].icon}
-				<button bind:this={modeSheetTrigger} class="mobile-mode-button" onclick={openModeSheet} aria-haspopup="dialog" aria-expanded={modeSheetOpen} aria-label="Choose action mode, currently {actionConfig[actionType].label}">
-					<ModeIcon class="h-3.5 w-3.5" />{actionConfig[actionType].label}<ChevronDown class="h-3.5 w-3.5" />
-				</button>
+				<Menu label="Action mode" placement="top-start" class="mode-menu" bind:open={modeSheetOpen}>
+					{#snippet trigger({ props })}
+						<Button variant="ghost" size="sm" icon={ModeIcon} iconEnd={ChevronDown} class="mode-trigger" aria-label="Choose action mode, currently {actionConfig[actionType].label}" {...props} onclick={openModeSheet}>{actionConfig[actionType].label}</Button>
+					{/snippet}
+					{#each actionTypes as type (type)}
+						{@const config = actionConfig[type]}
+						<MenuItem label={config.label} icon={config.icon} hint={config.placeholder} checked={actionType === type} onselect={() => selectActionType(type)} />
+					{/each}
+				</Menu>
 			{/if}
 			<div class="composer-hint">
-				{#if activeAgentRun || agentRestoring}
-					<span>You can prepare your next move here.</span>
-				{:else if startingTurn}
-					<Loader2 class="h-3.5 w-3.5 animate-spin" /><span>Sending your move…</span>
-				{:else}
-					<span class="desktop-shortcut"><kbd>Enter</kbd> to send <span aria-hidden="true">·</span> <kbd>Shift + Enter</kbd> for a new line</span>
-					<span class="touch-shortcut">Your next move</span>
+				{#if startingTurn}
+					<Loader2 size={14} class="animate-spin" aria-hidden="true" /><span>Sending your move…</span>
+				{:else if previewLoading}
+					<Loader2 size={14} class="animate-spin" aria-hidden="true" /><span>Preparing the context preview…</span>
+				{:else if keyboardHint}
+					<span>Enter to send · Shift+Enter for a new line</span>
 				{/if}
 			</div>
-			{#if activeAgentRun || agentRestoring || startingAgentRun}
-				<button class="submit-button pending-button" disabled title={turnStatusTitle}>{#if agentRun?.status === 'awaiting_input'}<MessageSquare size={15} /><span>Answer above</span>{:else}<Loader2 size={15} class="animate-spin" /><span>{agentRestoring ? 'Restoring' : 'Working'}</span>{/if}</button>
-			{:else}
-				{#if backendTurnEnabled}
-					<button bind:this={previewButton} onclick={requestPreview} disabled={!inputValue.trim() || sendBlocked || previewLoading} class="submit-button preview-button" title="Preview the server context for this draft" aria-label="Preview context">
-						{#if previewLoading}<Loader2 class="h-3.5 w-3.5 animate-spin" />{:else}<BookOpen class="h-3.5 w-3.5" />{/if}<span>Preview context</span>
-					</button>
-				{/if}
-				<button
-					onclick={handleSubmit}
-					disabled={!inputValue.trim() || sendBlocked}
-					class="submit-button"
-					title={localOnlyStory ? 'Import this story to keep playing' : !online ? 'Reconnect to send' : storyServerUnavailable ? 'Story server unavailable' : story.hydratingWorld ? 'Memory is still loading' : 'Send'}
-					aria-label="Send turn"
-				>
-					<span>Send</span><Send class="h-3.5 w-3.5" />
-				</button>
+			{#if backendTurnEnabled}
+				<IconButton label="Preview context" icon={ScanSearch} class="preview-control" title="Preview the server context for this draft" disabled={!inputValue.trim() || sendBlocked || previewLoading} bind:element={previewButton} onclick={requestPreview} />
 			{/if}
+			<Button
+				variant="primary"
+				iconEnd={Send}
+				class="send-control"
+				disabled={!inputValue.trim() || sendBlocked}
+				title={localOnlyStory ? 'Import this story to keep playing' : !online ? 'Reconnect to send' : storyServerUnavailable ? 'Story server unavailable' : story.hydratingWorld ? 'Memory is still loading' : activeAgentRun || agentRestoring ? turnStatusTitle : 'Send'}
+				aria-label="Send turn"
+				onclick={handleSubmit}
+			><span class="send-label">Send</span></Button>
 		</div>
 	</div>
 </div>
 
 <style>
-	.turn-composer { display: flex; flex-direction: column; gap: .5rem; max-height: min(65dvh, calc(var(--visual-viewport-height, 100dvh) * .65)); }
-	.turn-status-strip { display: flex; align-items: center; gap: .7rem; flex-shrink: 0; padding: .7rem .85rem; border: 1px solid var(--border-secondary); border-radius: .75rem; background: var(--bg-secondary); }
-	.turn-status-icon { display: grid; place-items: center; width: 2rem; height: 2rem; flex-shrink: 0; border-radius: .6rem; color: var(--text-accent); background: color-mix(in srgb, var(--text-accent) 9%, transparent); }
-	.turn-status-copy { display: grid; gap: .15rem; min-width: 0; flex: 1; }
-	.turn-status-copy strong { font-size: .8rem; line-height: 1.35; font-weight: 600; color: var(--text-primary); }
-	.turn-status-copy > span { font-size: .69rem; line-height: 1.4; color: var(--text-muted); }
-	.needs-answer { border-color: color-mix(in srgb, var(--text-accent) 40%, var(--border-primary)); }
-	.needs-attention { border-color: color-mix(in srgb, var(--color-crimson-400) 40%, var(--border-primary)); }
-	.turn-stop { display: inline-flex; align-items: center; justify-content: center; gap: .45rem; flex-shrink: 0; min-height: 2.5rem; padding: 0 .8rem; border: 1px solid var(--border-primary); border-radius: .5rem; color: var(--text-primary); font-size: .75rem; }
-	.turn-stop:hover:not(:disabled) { border-color: var(--color-crimson-400); color: var(--color-crimson-400); }
-	.turn-stop:disabled { opacity: .45; cursor: not-allowed; }
-	.turn-support { min-height: 0; max-height: min(28dvh, 18rem); overflow-y: auto; overscroll-behavior: contain; scrollbar-gutter: stable; border-radius: .75rem; }
-	.turn-support:empty { display: none; }
-	.turn-support > * + * { margin-top: .5rem; }
-	.turn-interactions { display: grid; gap: .5rem; }
-	.turn-interactions:empty { display: none; }
-	.turn-question { padding: .9rem 1rem; border: 1px solid color-mix(in srgb, var(--text-accent) 30%, var(--border-primary)); border-radius: .75rem; background: color-mix(in srgb, var(--text-accent) 5%, var(--bg-secondary)); }
-	.question-eyebrow { display: block; margin-bottom: .4rem; color: var(--text-accent); font-size: .6rem; font-weight: 650; letter-spacing: .12em; text-transform: uppercase; }
-	.question-prompt { font-size: .9rem; font-weight: 500; line-height: 1.55; color: var(--text-primary); overflow-wrap: anywhere; }
-	.question-options { display: flex; flex-wrap: wrap; gap: .5rem; margin-top: .75rem; }
-	.question-option { min-height: 2.75rem; padding: .55rem .85rem; border: 1px solid var(--border-primary); border-radius: .5rem; background: var(--bg-secondary); color: var(--text-primary); font-size: .8rem; line-height: 1.45; text-align: left; overflow-wrap: anywhere; }
-	.question-option:hover:not(:disabled) { border-color: var(--text-accent); background: var(--bg-tertiary); }
-	.question-custom { display: flex; gap: .5rem; margin-top: .65rem; }
-	.question-custom input { min-width: 0; flex: 1; padding: .65rem .8rem; border: 1px solid var(--border-primary); border-radius: .5rem; background: var(--bg-primary); color: var(--text-primary); font-size: .8rem; }
-	.question-submit { min-height: 2.75rem; padding: .55rem .9rem; border-radius: .5rem; background: var(--text-accent); color: var(--bg-primary); font-size: .8rem; font-weight: 600; }
-	.question-option:disabled, .question-submit:disabled { opacity: .45; cursor: not-allowed; }
-	.question-closed { margin-top: .4rem; font-size: .75rem; color: var(--text-muted); }
-	.turn-activity { border: 1px solid var(--border-secondary); border-radius: .65rem; color: var(--text-secondary); background: var(--bg-secondary); font-size: .75rem; }
-	.turn-activity > summary { min-height: 2.65rem; padding: .7rem .85rem; cursor: pointer; color: var(--text-secondary); }
-	.activity-count { margin-left: .5rem; color: var(--text-muted); font-size: .65rem; }
-	.turn-activity-body { padding: 0 .9rem .9rem; overflow-wrap: anywhere; line-height: 1.6; }
-	.turn-activity-body :global(summary) { cursor: pointer; padding-block: .25rem; }
-	.turn-activity-body ol { border-left: 1px solid var(--border-primary); padding-left: .85rem; }
-	.activity-runtime { color: var(--text-muted); font-size: .68rem; }
-	.composer-notice { display: flex; align-items: flex-start; gap: .5rem; padding: .6rem .85rem; border: 1px solid var(--border-primary); border-radius: .6rem; color: var(--text-secondary); background: var(--bg-secondary); font-size: .75rem; line-height: 1.5; overflow-wrap: anywhere; }
-	.composer-notice-action { flex-shrink: 0; margin-left: auto; min-height: 2.25rem; padding: 0 .75rem; border-radius: .5rem; background: var(--text-accent); color: var(--bg-primary); font-size: .75rem; font-weight: 600; }
-	.composer-notice-action:disabled { opacity: .45; cursor: not-allowed; }
-	.local-only-notice { align-items: center; }
-	.composer-notice[role='alert'] { color: var(--text-accent); border-color: color-mix(in srgb, var(--text-accent) 35%, var(--border-primary)); }
-	.turn-composer :is(button, summary, input):focus-visible { outline: 2px solid var(--text-accent); outline-offset: 3px; }
-	.action-composer {
-		flex-shrink: 0;
-		overflow: hidden;
-		border: 1px solid var(--border-primary);
-		border-radius: 1rem;
-		background: var(--bg-secondary);
-		box-shadow: 0 8px 28px rgb(0 0 0 / 0.08);
-		transition: border-color 160ms ease, box-shadow 160ms ease;
-	}
-	.action-composer:focus-within {
-		border-color: color-mix(in srgb, var(--text-accent) 65%, var(--border-primary));
-		box-shadow: 0 0 0 3px color-mix(in srgb, var(--text-accent) 8%, transparent);
-	}
-	.composer-modes { display: none; align-items: center; gap: 0.25rem; padding: 0.4rem 0.6rem; border-bottom: 1px solid var(--border-secondary); }
-	.mode-button, .mobile-mode-button { display: inline-flex; align-items: center; justify-content: center; gap: 0.4rem; min-height: 2.25rem; border-radius: 0.5rem; padding: 0 0.65rem; font-size: 0.75rem; font-weight: 500; color: var(--text-muted); transition: color 150ms ease, background 150ms ease; }
-	.mode-button:hover, .mobile-mode-button:hover { color: var(--text-primary); background: var(--bg-tertiary); }
-	.mode-button[aria-pressed='true'] { color: var(--text-accent); background: color-mix(in srgb, var(--text-accent) 12%, transparent); }
-	.composer-input { display: block; width: 100%; min-height: 4.5rem; max-height: min(9rem, 18dvh); resize: none; overflow-y: auto; field-sizing: content; padding: 1rem 1.1rem 0.5rem; background: transparent; color: var(--text-primary); font-size: 1rem; line-height: 1.65; outline: none; }
+	.turn-composer { display: flex; flex-direction: column; gap: var(--space-2); max-height: min(65dvh, calc(var(--visual-viewport-height, 100dvh) * .65)); }
+
+	/* Status line: only while a turn is in progress. */
+	.turn-status { display: grid; flex-shrink: 0; gap: var(--space-1); padding: 0 var(--space-1); }
+	.turn-status-row { display: flex; align-items: center; gap: var(--space-3); min-width: 0; }
+	.turn-status-icon { display: grid; flex-shrink: 0; place-items: center; width: 28px; height: 28px; border-radius: var(--r-md); background: var(--accent-soft); color: var(--text-accent); }
+	.turn-status-copy { display: grid; flex: 1 1 auto; gap: 1px; min-width: 0; }
+	.turn-status-copy strong { color: var(--text-primary); font: var(--weight-medium) var(--fs-13) / var(--lh-tight) var(--font-ui); }
+	.turn-status-hint { overflow: hidden; color: var(--text-muted); font: var(--weight-regular) var(--fs-12) / var(--lh-ui) var(--font-ui); text-overflow: ellipsis; white-space: nowrap; }
+	.turn-status-move { margin: 0; overflow: hidden; padding-left: 40px; color: var(--text-muted); font: italic var(--weight-regular) var(--fs-12) / var(--lh-ui) var(--font-ui); text-overflow: ellipsis; white-space: nowrap; }
+	.turn-status :global(.turn-status-details) { padding-left: 40px; }
+	/* The status line does not shrink, so the run's Details scroll in their own box and the field, Send and a
+	   pending question stay on screen. */
+	.turn-status :global(.turn-status-details > .disclosure-body) { max-height: min(12rem, calc(var(--visual-viewport-height, 100dvh) * .2)); overflow-y: auto; overscroll-behavior: contain; }
+
+	/* Questions, rolls and in-run cards, then the notice stack; they scroll before the field shrinks. */
+	.turn-support { display: grid; gap: var(--space-2); min-height: 0; max-height: min(32dvh, 20rem); overflow-y: auto; overscroll-behavior: contain; }
+	.turn-interactions { display: grid; gap: var(--space-2); }
+	.turn-question { display: grid; gap: var(--space-1); min-width: 0; padding: var(--space-1) var(--space-1) var(--space-1) var(--space-3); box-shadow: inset 2px 0 0 var(--border-primary); }
+	.turn-question.is-pending { box-shadow: inset 2px 0 0 var(--accent-line); }
+	.turn-question p { margin: 0; overflow-wrap: anywhere; }
+	.question-label { color: var(--text-secondary); font: var(--weight-medium) var(--fs-12) / var(--lh-ui) var(--font-ui); }
+	.question-prompt { color: var(--text-primary); font: var(--weight-regular) 0.9375rem / var(--lh-ui) var(--font-ui); }
+	.question-options { display: flex; flex-wrap: wrap; gap: var(--space-2); margin-top: var(--space-2); }
+	.question-option { font-size: var(--fs-13); white-space: normal; }
+	.question-custom { display: flex; align-items: center; gap: var(--space-2); margin-top: var(--space-2); }
+	.question-custom .ui-input { flex: 1 1 auto; min-width: 0; }
+	.question-actions { margin-top: var(--space-2); }
+	.question-answer { color: var(--text-secondary); font: var(--weight-regular) var(--fs-13) / var(--lh-ui) var(--font-ui); }
+	.question-closed { color: var(--text-muted); font: var(--weight-regular) var(--fs-12) / var(--lh-ui) var(--font-ui); }
+	.composer-notices { display: grid; gap: var(--space-2); }
+	.composer-notices :global(.notice-run-details) { width: 100%; }
+	.composer-notices :global(.notices-toggle) { justify-self: start; }
+
+	/* The field card, aligned to the reader column by the dock. */
+	.action-composer { display: grid; flex-shrink: 0; grid-template-columns: minmax(0, 1fr); min-width: 0; border: var(--border-w) solid var(--border-primary); border-radius: var(--r-lg); background: var(--bg-secondary); transition: border-color var(--dur-1) var(--ease-out); }
+	.action-composer:focus-within { border-color: var(--accent-line); }
+	/* autoGrow grows the field up to 8 rows, but never past this share of the visible viewport (the phone keyboard
+	   shrinks it), so the footer row with Send always fits under the dock's cap. */
+	.composer-input { display: block; width: 100%; min-width: 0; max-height: min(13rem, max(3.5rem, calc(var(--visual-viewport-height, 100dvh) * .28))); resize: none; padding: 12px 14px 4px; border: 0; background: transparent; color: var(--text-primary); font: var(--weight-regular) 0.9375rem / 1.6 var(--font-ui); outline: none; }
 	.composer-input::placeholder { color: var(--text-muted); }
-	.composer-footer { display: flex; align-items: center; gap: 0.5rem; padding: 0.15rem 0.65rem 0.65rem; }
-	.mobile-mode-button { min-height: 2.75rem; color: var(--text-accent); }
-	.composer-hint { display: flex; align-items: center; gap: 0.4rem; min-width: 0; padding-left: 0.45rem; color: var(--text-muted); font-size: 0.65rem; }
-	.composer-hint kbd { font-family: inherit; }
-	.desktop-shortcut, .touch-shortcut { display: none; }
-	.submit-button { display: inline-flex; align-items: center; justify-content: center; gap: 0.65rem; flex-shrink: 0; min-height: 2.75rem; margin-left: auto; border: 1px solid transparent; border-radius: 0.65rem; padding: 0 1.05rem; background: var(--text-accent); color: var(--bg-primary); font-size: 0.75rem; font-weight: 650; transition: opacity 150ms ease, transform 150ms ease; }
-	.submit-button:hover:not(:disabled) { filter: brightness(1.08); }
-	.submit-button:active:not(:disabled) { transform: scale(0.97); }
-	.submit-button:disabled { opacity: 0.32; cursor: not-allowed; }
-	.preview-button { margin-left: auto; padding-inline: .75rem; border-color: var(--border-primary); background: transparent; color: var(--text-secondary); font-weight: 500; }
-	.preview-button + .submit-button { margin-left: 0; }
-	.pending-button:disabled { opacity: .65; background: var(--bg-tertiary); color: var(--text-secondary); cursor: default; }
-	@media (min-width: 640px) {
-		.composer-modes { display: flex; }
-		.mobile-mode-button { display: none; }
-		.composer-input { font-size: 0.925rem; }
-		.submit-button { min-height: 2.25rem; }
-		.desktop-shortcut { display: inline; }
-	}
-	@media (hover: none) and (pointer: coarse) {
-		.desktop-shortcut { display: none; }
-		.mode-button { min-height: 2.75rem; }
-		.touch-shortcut { display: inline; }
-	}
+	.composer-footer { display: flex; align-items: center; gap: var(--space-2); min-width: 0; min-height: 40px; padding: 0 var(--space-2) var(--space-2); }
+	.composer-hint { display: flex; flex: 1 1 auto; align-items: center; gap: 6px; min-width: 0; overflow: hidden; color: var(--text-muted); font: var(--weight-regular) var(--fs-12) / var(--lh-ui) var(--font-ui); white-space: nowrap; }
+	.composer-hint span { overflow: hidden; text-overflow: ellipsis; }
+	.action-composer :global(.mode-trigger) { flex-shrink: 0; }
+	.action-composer :global(.send-control) { flex-shrink: 0; }
+
+	/* Long mode hints shrink before the mode names do. The popover gets a wider cap; the phone sheet stays full width. */
+	:global(.ui-menu.mode-menu:not(.ui-menu--sheet)) { max-width: min(26rem, calc(100vw - 16px)); }
+	:global(.mode-menu .ui-menu-item-label) { flex: 0 0 auto; }
+	:global(.mode-menu .ui-menu-item-hint) { flex: 1 1 auto; min-width: 0; overflow: hidden; text-align: right; text-overflow: ellipsis; white-space: nowrap; }
+
 	@media (max-width: 639px) {
-		.turn-status-strip { padding: .6rem .7rem; gap: .55rem; }
-		.turn-status-copy strong { font-size: .75rem; }
-		.turn-status-copy > span { font-size: .65rem; }
-		.turn-stop { min-height: 2.75rem; }
+		.composer-input { padding-inline: 12px; font-size: var(--fs-16); }
+		.send-label { display: none; }
+		.action-composer :global(.send-control) { gap: 0; min-width: var(--tap); padding: 0 12px; }
 		.question-options { display: grid; }
-		.question-custom input { font-size: 1rem; }
-		.composer-hint, .touch-shortcut, .preview-button span { display: none; }
-		.preview-button { min-width: 2.75rem; padding-inline: .5rem; }
+		/* At rest (empty, unfocused): one 48px row, [Do ▾] [field] [Send]. It expands on focus. */
+		.action-composer.is-resting { grid-template-columns: auto minmax(0, 1fr) auto; align-items: center; min-height: 48px; padding: 0 2px; }
+		.action-composer.is-resting .composer-footer { display: contents; }
+		.action-composer.is-resting :global(.mode-trigger) { grid-row: 1; grid-column: 1; }
+		.action-composer.is-resting .composer-input { grid-row: 1; grid-column: 2; padding: 10px 8px; }
+		.action-composer.is-resting :global(.send-control) { grid-row: 1; grid-column: 3; }
+		.action-composer.is-resting .composer-hint,
+		.action-composer.is-resting :global(.preview-control) { display: none; }
 	}
 	@media (max-height: 600px) {
-		.turn-status-copy > span { display: none; }
-		.turn-status-strip { padding-block: .35rem; }
-		.composer-input { min-height: 2.75rem; max-height: 5rem; padding-top: .5rem; }
-		.composer-modes { padding-block: .2rem; }
+		.turn-status-hint, .turn-status-move { display: none; }
+		.turn-support { max-height: 24dvh; }
+		.composer-input { max-height: min(5rem, max(3.5rem, calc(var(--visual-viewport-height, 100dvh) * .28))); }
 	}
+
+	/* Preview context sheet */
+	.preview { display: grid; gap: var(--space-5); min-width: 0; color: var(--text-secondary); font: var(--weight-regular) var(--fs-13) / var(--lh-ui) var(--font-ui); }
+	.preview p { margin: 0; }
+	.preview-stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(10rem, 1fr)); gap: var(--space-4); margin: 0; }
+	.preview-stats > div { display: grid; gap: 2px; min-width: 0; }
+	.preview-stats dt { color: var(--text-muted); font-size: var(--fs-12); }
+	.preview-stats dd { margin: 0; overflow-wrap: anywhere; }
+	.preview-stat { color: var(--text-primary); font-size: var(--fs-16); font-weight: var(--weight-medium); font-variant-numeric: tabular-nums; }
+	.preview-section { display: grid; gap: var(--space-2); min-width: 0; }
+	.preview-label { display: flex; align-items: center; gap: var(--space-2); margin: 0; color: var(--text-primary); font: var(--weight-medium) var(--fs-13) / var(--lh-tight) var(--font-ui); letter-spacing: 0; }
+	.preview-rows { display: grid; grid-template-columns: minmax(0, 1fr); margin: 0; padding: 0; list-style: none; }
+	/* min-width: 0 lets the name column ellipsize, so the status and Open source stay in view on a phone. */
+	.preview-rows > li { display: flex; align-items: center; justify-content: space-between; gap: var(--space-3); min-width: 0; min-height: 32px; box-shadow: inset 0 -1px 0 var(--border-secondary); }
+	.preview-rows > li:last-child { box-shadow: none; }
+	.preview-evidence-list { max-height: 16rem; overflow-y: auto; }
+	.preview-row-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+	.preview-row-value { display: flex; flex-shrink: 0; align-items: center; gap: var(--space-2); color: var(--text-primary); font-variant-numeric: tabular-nums; }
+	.preview-row-status { color: var(--text-muted); font-size: var(--fs-12); }
+	.preview-evidence { padding: var(--space-3); border-radius: var(--r-md); background: var(--bg-secondary); }
+	.preview-entry { display: grid; gap: 2px; padding-left: var(--space-3); box-shadow: inset 2px 0 0 var(--border-primary); }
+	.preview-entry-text { color: var(--text-secondary); font-size: var(--fs-12); white-space: pre-wrap; overflow-wrap: anywhere; }
+
 	@media (prefers-reduced-motion: reduce) { .turn-composer :global(.animate-spin) { animation: none; } }
 </style>

@@ -1,5 +1,6 @@
 <script lang="ts">
-	import { Download, RefreshCw, Share, WifiOff, X } from 'lucide-svelte';
+	import { Share } from 'lucide-svelte';
+	import { Button, Notice } from '$lib/components/ui';
 	import { onMount } from 'svelte';
 	import { isIosSafari, isStandalone } from '$lib/utils/pwa';
 
@@ -74,28 +75,43 @@
 </script>
 
 {#if !online || reconnecting}
-	<div class="fixed inset-x-3 top-[max(env(safe-area-inset-top),12px)] z-[80] mx-auto flex min-h-11 max-w-md items-center gap-2 rounded-xl border border-white/10 bg-[#1c1c21]/95 px-3 py-2 text-xs shadow-xl backdrop-blur-xl" role="status">
-		{#if online}<RefreshCw class="h-4 w-4 animate-spin text-[var(--text-accent)]" />{:else}<WifiOff class="h-4 w-4 text-[var(--color-crimson-400)]" />{/if}
-		<span class="text-[var(--text-secondary)]">{online ? 'Reconnecting to the chronicle…' : 'Offline — reading and drafts remain available; turns are disabled.'}</span>
+	<div class="pwa-toast pwa-top">
+		<Notice tone={online ? 'info' : 'warning'}>{online ? 'Reconnecting…' : 'Offline — reading and drafts remain available; turns are disabled.'}</Notice>
 	</div>
 {/if}
 
 {#if showInstallCoach}
-	<aside class="fixed inset-x-3 bottom-[max(env(safe-area-inset-bottom),12px)] z-[70] mx-auto max-w-md rounded-2xl border border-white/10 bg-[#1c1c21]/95 p-4 shadow-2xl backdrop-blur-xl" aria-label="Install MythEngine">
-		<div class="flex items-start gap-3">
-			<div class="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl bg-[var(--text-accent)]/12 text-[var(--text-accent)]"><Download class="h-5 w-5" /></div>
-			<div class="min-w-0 flex-1">
-				<p class="font-semibold text-[var(--text-primary)]">Keep the chronicle on your Home Screen</p>
-				<p class="mt-1 text-sm leading-relaxed text-[var(--text-secondary)]">Tap <Share class="mx-0.5 inline h-4 w-4" /> Share, then <strong>Add to Home Screen</strong>.</p>
-			</div>
-			<button onclick={dismissInstallCoach} class="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl text-[var(--text-muted)]" aria-label="Dismiss install instructions"><X class="h-5 w-5" /></button>
-		</div>
+	<aside class="pwa-toast pwa-bottom pwa-install" aria-label="Install MythEngine">
+		<Notice title="Add MythEngine to your Home Screen" onDismiss={dismissInstallCoach}>
+			Tap <Share class="mx-0.5 inline h-4 w-4 align-text-bottom" aria-hidden="true" /> Share, then <strong>Add to Home Screen</strong>.
+		</Notice>
 	</aside>
 {/if}
 
 {#if updateReady}
-	<div class="fixed inset-x-3 bottom-[max(env(safe-area-inset-bottom),12px)] z-[90] mx-auto flex max-w-md items-center gap-3 rounded-2xl border border-white/10 bg-[#1c1c21]/95 p-3 shadow-2xl backdrop-blur-xl" role="status">
-		<div class="min-w-0 flex-1"><p class="text-sm font-semibold text-[var(--text-primary)]">A new chronicle is ready</p><p class="text-xs text-[var(--text-muted)]">Reload to update the app shell.</p></div>
-		<button onclick={reloadUpdate} class="min-h-11 rounded-xl bg-[var(--text-accent)] px-4 text-sm font-semibold text-[#09090b]">Reload</button>
+	<div class="pwa-toast pwa-bottom pwa-update">
+		<Notice title="A new version is ready">
+			Reload to update the app shell.
+			{#snippet actions()}<Button variant="primary" size="sm" onclick={reloadUpdate}>Reload</Button>{/snippet}
+		</Notice>
 	</div>
 {/if}
+
+<style>
+	/* Floating notices: an opaque overlay surface under the Notice's tone tint. */
+	.pwa-toast {
+		position: fixed;
+		left: 12px;
+		right: 12px;
+		max-width: 28rem;
+		margin-inline: auto;
+		border-radius: var(--r-lg);
+		background: var(--bg-elevated);
+		box-shadow: var(--elevation-overlay);
+	}
+	.pwa-toast :global(.ui-notice) { min-height: var(--tap); padding: 12px 14px; border-radius: inherit; }
+	.pwa-top { top: max(env(safe-area-inset-top), 12px); z-index: calc(var(--z-dialog) + 20); }
+	.pwa-bottom { bottom: max(env(safe-area-inset-bottom), 12px); }
+	.pwa-install { z-index: calc(var(--z-dialog) + 10); }
+	.pwa-update { z-index: calc(var(--z-dialog) + 30); }
+</style>

@@ -936,7 +936,8 @@ describe('legacy API route gateway compatibility', () => {
 			{
 				storyId: 'story_alpha',
 				command: 'jobs.reindexStory',
-				args: reindexBody,
+				// The schema defaults memoryNodes to false: a reindex re-embeds memory only when asked.
+				args: { ...reindexBody, memoryNodes: false },
 			},
 			{
 				storyId: 'story_alpha',

@@ -1,3 +1,5 @@
+import { CHECK_TIER_LABELS, CHECK_TIERS, ODDS_MARKER_PATTERN, type CheckTier } from './dice';
+
 export type DialogueSpeakerInput =
 	| string
 	| {
@@ -185,6 +187,24 @@ function renderTextWithBreaks(text: string): string {
 	return escapeHtml(text).replace(/\n/g, '<br/>');
 }
 
+/**
+ * Inline *emphasis*: a pair of single asterisks around non-space text on one line. It runs on
+ * already-escaped text, one run at a time between dialogue spans, so emphasis never crosses a
+ * dialogue span or a paragraph. '**' and an unmatched '*' stay literal.
+ */
+const EMPHASIS_PATTERN = /(?<!\*)\*(?![\s*])([^*\n]*[^\s*])\*(?!\*)/g;
+
+function renderNarrativeText(text: string): string {
+	return escapeHtml(text).replace(EMPHASIS_PATTERN, '<em>$1</em>').replace(/\n/g, '<br/>');
+}
+
+/** A whole paragraph wrapped in single asterisks (a letter, a sign, an inner voice) and holding no other '*'. */
+function asideText(paragraph: string): string | null {
+	if (paragraph.length < 3 || !paragraph.startsWith('*') || !paragraph.endsWith('*')) return null;
+	const inner = paragraph.slice(1, -1);
+	return inner.includes('*') || !inner.trim() ? null : inner.trim();
+}
+
 function renderDialogueSpan(quote: string, speaker: SpeakerCandidate | null): string {
 	const speakerAttrs = speaker
 		? ` data-speaker="${escapeHtmlAttribute(speaker.displayName)}" title="${escapeHtmlAttribute(speaker.displayName)}"`
@@ -205,15 +225,18 @@ function renderParagraphWithDialogue(paragraph: string, speakers: readonly Speak
 		const quoteEnd = quoteStart + match[0].length;
 		const speaker = inferSpeaker(paragraph, quoteStart, quoteEnd, speakers);
 
-		html += renderTextWithBreaks(paragraph.slice(lastIndex, quoteStart));
+		html += renderNarrativeText(paragraph.slice(lastIndex, quoteStart));
 		html += renderDialogueSpan(quote, speaker);
 
 		lastIndex = quoteEnd;
 	}
 
-	html += renderTextWithBreaks(paragraph.slice(lastIndex));
+	html += renderNarrativeText(paragraph.slice(lastIndex));
 	return html;
 }
+
+/** Lucide 'dices', inline because narrative HTML is a string. */
+const DICE_ICON = '<svg class="dice-roll-icon" xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect width="12" height="12" x="2" y="10" rx="2" ry="2"/><path d="m17.92 14 3.5-3.5a2.24 2.24 0 0 0 0-3l-5-4.92a2.24 2.24 0 0 0-3 0L10 6"/><path d="M6 18h.01"/><path d="M10 14h.01"/><path d="M15 6h.01"/><path d="M18 9h.01"/></svg>';
 
 /**
  * Render a {{dice:...}} marker as a styled dice roll card.
@@ -223,7 +246,7 @@ function renderDiceCard(marker: string): string {
 	const match = marker.match(
 		/\{\{dice:([^|]+)\|(\d+)\|(\d+)\|(\d+)\|(pass|fail)\|([^|]*)\|([^|}]*)(?:\|(crit-success|crit-failure))?\}\}/,
 	);
-	if (!match) return `<p class="text-sm leading-relaxed text-[var(--text-primary)] mb-2">${renderTextWithBreaks(marker)}</p>`;
+	if (!match) return `<p>${renderTextWithBreaks(marker)}</p>`;
 
 	const [, notation, natural, total, dc, result, ability, description, critical] = match;
 	const isPass = result === 'pass';
@@ -237,13 +260,13 @@ function renderDiceCard(marker: string): string {
 		? (critical === 'crit-success' ? 'dice-crit-success' : 'dice-crit-failure')
 		: (isPass ? 'dice-pass' : 'dice-fail');
 	const outcomeText = isCrit
-		? (critical === 'crit-success' ? 'CRITICAL SUCCESS' : 'CRITICAL FAILURE')
-		: (isPass ? 'SUCCESS' : 'FAILURE');
-	const label = ability ? `${escapeHtml(ability)} Check` : 'Roll';
+		? (critical === 'crit-success' ? 'Critical success' : 'Critical failure')
+		: (isPass ? 'Success' : 'Failure');
+	const label = ability ? `${escapeHtml(ability)} check` : 'Roll';
 
 	return `<div class="dice-card ${outcomeClass}">
 		<div class="dice-card-header">
-			<span class="dice-card-icon">&#127922;</span>
+			${DICE_ICON}
 			<span class="dice-card-label">${label}</span>
 		</div>
 		<div class="dice-card-body">
@@ -255,8 +278,39 @@ function renderDiceCard(marker: string): string {
 	</div>`;
 }
 
+const ODDS_OUTCOME_CLASS: Readonly<Record<CheckTier, string>> = Object.freeze({
+	success: 'dice-pass', success_cost: 'dice-pass', failure: 'dice-fail', failure_complication: 'dice-crit-failure',
+});
+
 /**
- * Format narrative text with consistent dialogue highlighting and dice roll cards.
+ * Render a {{odds:...}} marker (a check weighed by the Decisions model, or its d20 fallback) as a card.
+ * Format: {{odds:ability|description|tier|success,cost,failure,complication percentages|source}}
+ */
+function renderOddsCard(marker: string): string {
+	const match = marker.match(ODDS_MARKER_PATTERN);
+	if (!match) return `<p>${renderTextWithBreaks(marker)}</p>`;
+	const [, ability, description, tier, percentages, source] = match;
+	const outcome = tier as CheckTier;
+	const values = percentages ? percentages.split(',').map(Number) : [];
+	const odds = values.length === CHECK_TIERS.length
+		? CHECK_TIERS.map((item, index) => `${escapeHtml(CHECK_TIER_LABELS[item])} ${values[index]}%`).join(' · ')
+		: '';
+	const detail = odds || (source.startsWith('d20:') ? escapeHtml(source.slice(4)) : '');
+	const label = ability ? `${escapeHtml(ability)} check` : 'Check';
+	return `<div class="dice-card ${ODDS_OUTCOME_CLASS[outcome]}">
+		<div class="dice-card-header">
+			${DICE_ICON}
+			<span class="dice-card-label">${label}</span>
+		</div>
+		${detail ? `<div class="dice-card-body"><span class="dice-card-detail">${detail}</span></div>` : ''}
+		<div class="dice-card-outcome">${escapeHtml(CHECK_TIER_LABELS[outcome])}</div>
+		${description ? `<div class="dice-card-desc">${escapeHtml(description)}</div>` : ''}
+	</div>`;
+}
+
+/**
+ * Format narrative text as bare paragraphs for .prose-mtherios: dialogue spans, *emphasis*,
+ * whole-paragraph asides and legacy dice cards. Every text run is escaped before markup is added.
  */
 export function formatNarrative(text: string, speakers: readonly DialogueSpeakerInput[] = []): string {
 	const speakerCandidates = buildSpeakerCandidates(speakers);
@@ -270,9 +324,14 @@ export function formatNarrative(text: string, speakers: readonly DialogueSpeaker
 			if (trimmed.startsWith('{{dice:')) {
 				return renderDiceCard(trimmed);
 			}
+			if (trimmed.startsWith('{{odds:')) {
+				return renderOddsCard(trimmed);
+			}
 
-			const html = renderParagraphWithDialogue(trimmed, speakerCandidates);
-			return `<p class="text-sm leading-relaxed text-[var(--text-primary)] mb-2">${html}</p>`;
+			const aside = asideText(trimmed);
+			if (aside !== null) return `<p class="aside">${renderParagraphWithDialogue(aside, speakerCandidates)}</p>`;
+
+			return `<p>${renderParagraphWithDialogue(trimmed, speakerCandidates)}</p>`;
 		})
 		.join('');
 }

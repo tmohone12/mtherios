@@ -1306,8 +1306,8 @@ export interface APISettings {
 
 export type ReasoningEffort = 'off' | 'low' | 'medium' | 'high'
 
-// Mtherios: single theme, no theme registry needed
-export type ThemeId = 'mtherios'
+// 'mtherios' is the dark default; 'light' and 'system' stay hidden in Settings until the light theme ships.
+export type ThemeId = 'mtherios' | 'light' | 'system'
 
 export type FontSource = 'default' | 'system' | 'google'
 
@@ -1324,6 +1324,10 @@ export interface UISettings {
   disableActionPrefixes: boolean
   showReasoning: boolean
   sidebarWidth: number
+  /** Reader focus mode: hides the app rail, tab bar, story header and meters. */
+  readerFocus?: boolean
+  /** Desktop rail collapsed to icons. */
+  railCollapsed?: boolean
   autoScroll: boolean
   showScrollToTop: boolean
   showScrollToBottom: boolean

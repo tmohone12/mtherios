@@ -22,7 +22,10 @@ export const worldHappeningKindSchema = z.enum(['political', 'military', 'econom
 export const worldHappeningStakesSchema = z.enum(['low', 'medium', 'high']);
 /** How far news of a happening travels; mapped to story-event visibility when persisted. */
 export const worldHappeningReachSchema = z.enum(['public', 'regional', 'secret']);
-export const worldHappeningSeedTypeSchema = z.enum(['thread', 'faction_goal', 'forecast', 'event', 'new']);
+export const worldHappeningSeedTypeSchema = z.enum(['thread', 'faction_goal', 'forecast', 'event', 'agenda', 'new']);
+/** How an `agenda` happening moved a named character's own plan (applied to their NPC agency when the happening is canon). */
+export const worldHappeningAgendaProgressSchema = z.enum(['advanced', 'completed', 'setback']);
+export type WorldHappeningAgendaProgress = z.infer<typeof worldHappeningAgendaProgressSchema>;
 export type WorldHappeningKind = z.infer<typeof worldHappeningKindSchema>;
 export type WorldHappeningStakes = z.infer<typeof worldHappeningStakesSchema>;
 

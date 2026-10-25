@@ -173,7 +173,7 @@ function createDbMock(options: { characterRows?: Array<typeof entities.$inferSel
 beforeEach(() => {
 	vi.clearAllMocks();
 	mocks.bumpStoryVersion.mockResolvedValue(42);
-	mocks.recordApiCallLog.mockResolvedValue(null);
+	mocks.recordApiCallLog.mockResolvedValue({ id: 'log' });
 	mocks.resolveServiceGeneration.mockResolvedValue({
 		setting: null,
 		profile: {
@@ -485,7 +485,18 @@ describe('refineChapterCharacterUpdates', () => {
 	it.each(['', 'null', '[]', '{}', '{"updates":"wrong shape"}'])('rejects blank or wrong-shaped responses: %s', async text => {
 		mocks.generateServerTextWithMetrics.mockResolvedValueOnce({ text, model: 'test', endpoint: 'mock', durationMs: 1, promptChars: 20, responseChars: text.length, usage: {} });
 		await expect(refineChapterCharacterUpdates({ storyId: 'story_alpha', chapterWindow: [1, 2], candidates: [{ entityId: 'mira', name: 'Mira', state: {} }] })).rejects.toThrow();
-		expect(mocks.recordApiCallLog).toHaveBeenCalledWith(expect.objectContaining({ status: 'error' }));
+		expect(mocks.recordApiCallLog).toHaveBeenCalledWith(expect.objectContaining({ status: 'error' }), undefined);
+	});
+
+	it('logs a refused flex dispatch as its own row, with each attempt\'s service tier', async () => {
+		const attempt = (fields: Record<string, unknown>) => ({ providerRequestId: null, billingRequestId: null, completionId: null, requestHash: 'hash',
+			startedAt: '2026-10-23T12:00:00.000Z', model: 'test', endpoint: 'mock', durationMs: 1, promptChars: 20, responseChars: null, finishReason: null, usage: {}, error: null, ...fields });
+		mocks.generateServerTextWithMetrics.mockResolvedValueOnce({ text: '', model: 'test', endpoint: 'mock', durationMs: 2, promptChars: 20, responseChars: 0, usage: {},
+			attempts: [attempt({ attemptId: 'attempt_0', attempt: 0, status: 'error', statusCode: 503, error: 'flex busy', requestedServiceTier: 'flex' }),
+				attempt({ attemptId: 'attempt_1', attempt: 1, status: 'success', statusCode: 200, responseChars: 0, servedServiceTier: 'default' })] });
+		await expect(refineChapterCharacterUpdates({ storyId: 'story_alpha', chapterWindow: [1, 2], candidates: [{ entityId: 'mira', name: 'Mira', state: {} }] })).rejects.toThrow();
+		expect(mocks.recordApiCallLog.mock.calls.map(([row, options]) => [row.status, row.metadata.requestedServiceTier ?? null, row.metadata.servedServiceTier ?? null, options?.id]))
+			.toEqual([['error', 'flex', null, 'attempt_0'], ['error', null, 'default', 'attempt_1']]);
 	});
 
 	it.each([{ confidence: 0.3, evidence: ['She has grey eyes.'] }, { confidence: 0.9, evidence: [] }, { confidence: 0.9, evidence: ['She is secretly a dragon.'] }])('rejects unsupported enrichment %#', async support => {
@@ -580,7 +591,7 @@ describe('refineChapterCharacterUpdates', () => {
 			operation: 'chapter.character_update',
 			status: 'success',
 			metadata: expect.objectContaining({ parseOutcome: 'parsed' }),
-		}));
+		}), undefined);
 	});
 
 	it('honors an explicitly disabled character-update service without falling back', async () => {

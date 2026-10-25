@@ -1,9 +1,12 @@
 <script lang="ts">
+	import { Pencil, RotateCcw, Save, Trash2 } from 'lucide-svelte';
 	import { story } from '$lib/stores/story.svelte';
 	import { saveBackendPlotEdit } from '$lib/services/backendMemory';
 	import { AGREEMENT_STATUSES } from '$lib/contracts/agreements';
 	import type { PlotEdit } from '$lib/contracts/plotEditing';
 	import type { Agreement, Scheme } from '$lib/types';
+	import { Button, Field, Notice } from '$lib/components/ui';
+
 	let { agreement, scheme, deleted = false, serverVersion, onSaved }: { agreement?: Agreement; scheme?: Scheme; deleted?: boolean; serverVersion: number; onSaved: () => Promise<void> } = $props();
 	let confirmingDelete = $state(false);
 	let draft = $state<Extract<PlotEdit, { target: 'agreement' | 'scheme' }> | null>(null);
@@ -13,6 +16,7 @@
 	let busy = $state(false);
 	let error = $state('');
 	let saved = $state(false);
+	const kind = $derived(agreement ? 'agreement' : 'scheme');
 	async function changeDeletion(action: 'delete' | 'restore') {
 		if (!story.currentStory || (!agreement && !scheme)) return;
 		busy = true; error = ''; saved = false;
@@ -49,57 +53,80 @@
 	}
 </script>
 
-<div class="commitment-editor mt-2">
+<div class="commitment-editor">
 	{#if deleted}
-		<p class="text-xs text-[var(--text-muted)]">Deleted from current context. Historical transcript text is unchanged.</p>
-		<button disabled={busy} class="min-h-11 text-xs text-[var(--text-accent)]" onclick={() => changeDeletion('restore')}>Restore {agreement ? 'agreement' : 'scheme'}</button>
+		<p class="ui-hint">Deleted from current context. Historical transcript text is unchanged.</p>
+		<div class="editor-actions"><Button variant="ghost" size="sm" icon={RotateCcw} loading={busy} onclick={() => changeDeletion('restore')}>Restore {kind}</Button></div>
 	{:else if !draft}
-		<button disabled={busy} class="min-h-11 text-xs text-[var(--text-accent)]" onclick={begin}>Edit {agreement ? 'agreement' : 'scheme'}</button>
-		<button disabled={busy} class="ml-4 min-h-11 text-xs text-red-400" onclick={() => confirmingDelete = true}>Delete {agreement ? 'agreement' : 'scheme'}</button>
+		<div class="editor-actions">
+			<Button variant="ghost" size="sm" icon={Pencil} disabled={busy} onclick={begin}>Edit {kind}</Button>
+			<Button variant="ghost" size="sm" icon={Trash2} class="is-danger" disabled={busy} onclick={() => confirmingDelete = true}>Delete {kind}</Button>
+		</div>
 	{/if}
 	{#if confirmingDelete && !deleted}
-		<p class="text-xs">Delete this record from current context and remove explicitly linked Director pressure? You can restore the record from deleted records; cancelled events will not restart.</p>
-		<button disabled={busy} class="min-h-11 text-xs text-red-400" onclick={() => changeDeletion('delete')}>Confirm deletion</button>
-		<button disabled={busy} class="ml-4 min-h-11 text-xs" onclick={() => confirmingDelete = false}>Keep record</button>
+		<Notice tone="warning">
+			Delete this record from current context and remove explicitly linked Director pressure? You can restore the record from deleted records; cancelled events will not restart.
+			{#snippet actions()}
+				<Button variant="danger" size="sm" loading={busy} onclick={() => changeDeletion('delete')}>Confirm deletion</Button>
+				<Button variant="ghost" size="sm" disabled={busy} onclick={() => confirmingDelete = false}>Keep record</Button>
+			{/snippet}
+		</Notice>
 	{/if}
-	{#if saved}<p role="status" class="text-xs text-[var(--text-accent)]">Saved to campaign records.</p>{/if}
-	{#if error}<p role="alert" class="text-xs text-red-400">{error}</p>{/if}
+	{#if saved}<Notice tone="success" variant="inline">Saved to campaign records.</Notice>{/if}
+	{#if error}<Notice tone="danger">{error}</Notice>{/if}
 	{#if draft}
-		<fieldset class="space-y-3" disabled={busy}>
-			<legend class="text-sm font-semibold">Edit {draft.target}</legend>
+		<fieldset class="editor-form" disabled={busy}>
+			<legend class="editor-legend">Edit {draft.target}</legend>
 			{#if draft.target === 'agreement'}
-				<label>Agreement terms<textarea rows="4" bind:value={draft.terms}></textarea></label>
-				<label>Parties (one per line)<textarea rows="3" bind:value={parties}></textarea></label>
-				<label>Category<select bind:value={draft.category}>{#each ['treaty','pact','alliance','oath','debt','promise','marriage','bond','contract','vassalage','bargain-with-entity'] as category}<option value={category}>{category}</option>{/each}</select></label>
-				<label>Agreement status<select bind:value={draft.status}>{#each AGREEMENT_STATUSES as status}<option value={status}>{status}</option>{/each}</select></label>
-				<label>Agreement visibility<select bind:value={draft.secrecy}><option>public</option><option>known</option><option>secret</option></select></label>
-				<label>Consequences (one per line)<textarea rows="3" bind:value={consequences}></textarea></label>
-				<p class="text-xs text-[var(--text-muted)]">Only active and contested agreements remain current obligations. Other statuses preserve them as history.</p>
-			{:else}
-				<label>Scheme goal<textarea rows="3" bind:value={draft.goal}></textarea></label>
-				<label>Scheme trigger<textarea rows="2" bind:value={draft.trigger}></textarea></label>
-				<label>Scheme status<select bind:value={draft.status}>{#each ['incubating','active','climaxing','resolved','foiled','abandoned'] as status}<option value={status}>{status}</option>{/each}</select></label>
-				<label>Scheme visibility<select bind:value={draft.secrecy}><option>secret</option><option>rumored</option><option>known</option></select></label>
-				<label>Pressure (0–100)<input type="number" min="0" max="100" bind:value={draft.pressure} /></label>
-				<label>Current stage<select bind:value={draft.currentStageIndex}>{#each draft.stages as stage, index}<option value={index}>{index + 1}: {stage.label}</option>{/each}</select></label>
+				{@const agreementDraft = draft}
+				<Field label="Agreement terms">{#snippet children({ id })}<textarea {id} class="ui-textarea" rows="4" bind:value={agreementDraft.terms}></textarea>{/snippet}</Field>
+				<Field label="Parties (one per line)">{#snippet children({ id })}<textarea {id} class="ui-textarea" rows="3" bind:value={parties}></textarea>{/snippet}</Field>
+				<div class="editor-grid">
+					<Field label="Category">{#snippet children({ id })}<select {id} class="ui-select" bind:value={agreementDraft.category}>{#each ['treaty','pact','alliance','oath','debt','promise','marriage','bond','contract','vassalage','bargain-with-entity'] as category}<option value={category}>{category}</option>{/each}</select>{/snippet}</Field>
+					<Field label="Agreement status">{#snippet children({ id })}<select {id} class="ui-select" bind:value={agreementDraft.status}>{#each AGREEMENT_STATUSES as status}<option value={status}>{status}</option>{/each}</select>{/snippet}</Field>
+					<Field label="Agreement visibility">{#snippet children({ id })}<select {id} class="ui-select" bind:value={agreementDraft.secrecy}><option>public</option><option>known</option><option>secret</option></select>{/snippet}</Field>
+				</div>
+				<Field label="Consequences (one per line)">{#snippet children({ id })}<textarea {id} class="ui-textarea" rows="3" bind:value={consequences}></textarea>{/snippet}</Field>
+				<p class="ui-hint">Only active and contested agreements remain current obligations. Other statuses preserve them as history.</p>
+			{:else if draft.target === 'scheme'}
+				{@const schemeDraft = draft}
+				<Field label="Scheme goal">{#snippet children({ id })}<textarea {id} class="ui-textarea" rows="3" bind:value={schemeDraft.goal}></textarea>{/snippet}</Field>
+				<Field label="Scheme trigger">{#snippet children({ id })}<textarea {id} class="ui-textarea" rows="2" bind:value={schemeDraft.trigger}></textarea>{/snippet}</Field>
+				<div class="editor-grid">
+					<Field label="Scheme status">{#snippet children({ id })}<select {id} class="ui-select" bind:value={schemeDraft.status}>{#each ['incubating','active','climaxing','resolved','foiled','abandoned'] as status}<option value={status}>{status}</option>{/each}</select>{/snippet}</Field>
+					<Field label="Scheme visibility">{#snippet children({ id })}<select {id} class="ui-select" bind:value={schemeDraft.secrecy}><option>secret</option><option>rumored</option><option>known</option></select>{/snippet}</Field>
+					<Field label="Pressure (0–100)">{#snippet children({ id })}<input {id} class="ui-input" type="number" min="0" max="100" bind:value={schemeDraft.pressure} />{/snippet}</Field>
+				</div>
+				<Field label="Current stage">{#snippet children({ id })}<select {id} class="ui-select" bind:value={schemeDraft.currentStageIndex}>{#each schemeDraft.stages as stage, index}<option value={index}>{index + 1}: {stage.label}</option>{/each}</select>{/snippet}</Field>
 				{#if stagesJson === null}
-					{#each draft.stages as stage, index}
-						<div class="rounded-lg bg-[var(--bg-primary)] p-2">
-							<label>Stage {index + 1} label<input bind:value={stage.label} /></label>
-							<label>Stage {index + 1} hook<textarea rows="2" bind:value={stage.hook}></textarea></label>
-							<label class="flex items-center gap-2"><input type="checkbox" checked={stage.completed} onchange={event => { stage.completed = event.currentTarget.checked; stage.completedAt = stage.completed ? Date.now() : null; }} /> Completed</label>
+					{#each schemeDraft.stages as stage, index}
+						<div class="stage">
+							<Field label="Stage {index + 1} label">{#snippet children({ id })}<input {id} class="ui-input" bind:value={stage.label} />{/snippet}</Field>
+							<Field label="Stage {index + 1} hook">{#snippet children({ id })}<textarea {id} class="ui-textarea" rows="2" bind:value={stage.hook}></textarea>{/snippet}</Field>
+							<label class="check-row"><input type="checkbox" checked={stage.completed} onchange={event => { stage.completed = event.currentTarget.checked; stage.completedAt = stage.completed ? Date.now() : null; }} /> Completed</label>
 						</div>
 					{/each}
-					<button class="min-h-11 text-xs text-[var(--text-accent)]" onclick={() => { if (draft?.target === 'scheme') stagesJson = JSON.stringify($state.snapshot(draft.stages), null, 2); }}>Advanced: edit stages and conditions</button>
-				{:else}<label>Stages JSON (including trigger conditions)<textarea rows="12" bind:value={stagesJson}></textarea></label>{/if}
-				<p class="text-xs text-[var(--text-muted)]">Saving updates the linked story thread and removes its old Director pressure. Resolved, foiled and abandoned schemes stop being active.</p>
+					<div><Button variant="ghost" size="sm" onclick={() => { if (draft?.target === 'scheme') stagesJson = JSON.stringify($state.snapshot(draft.stages), null, 2); }}>Advanced: edit stages and conditions</Button></div>
+				{:else}
+					<Field label="Stages JSON (including trigger conditions)">{#snippet children({ id })}<textarea {id} class="ui-code" rows="12" bind:value={stagesJson}></textarea>{/snippet}</Field>
+				{/if}
+				<p class="ui-hint">Saving updates the linked story thread and removes its old Director pressure. Resolved, foiled and abandoned schemes stop being active.</p>
 			{/if}
-			<div class="flex gap-4"><button class="min-h-11 text-sm text-[var(--text-accent)]" onclick={save}>{busy ? 'Saving…' : 'Save changes'}</button><button class="min-h-11 text-sm" onclick={() => draft = null}>Cancel changes</button></div>
+			<div class="editor-actions">
+				<Button variant="primary" size="sm" icon={Save} loading={busy} onclick={save}>Save changes</Button>
+				<Button variant="ghost" size="sm" onclick={() => draft = null}>Cancel changes</Button>
+			</div>
 		</fieldset>
 	{/if}
 </div>
 
 <style>
-	label { display: block; font-size: 0.75rem; }
-	textarea, select, input:not([type='checkbox']) { display: block; width: 100%; margin-top: 0.25rem; padding: 0.5rem; border-radius: 0.4rem; background: var(--bg-primary); color: var(--text-primary); font-size: 0.875rem; }
+	.commitment-editor { display: grid; gap: var(--space-2); min-width: 0; margin-top: var(--space-1); }
+	.editor-actions { display: flex; flex-wrap: wrap; gap: var(--space-1); }
+	.editor-form { display: grid; gap: var(--space-3); min-width: 0; margin: 0; padding: var(--space-3); border: 0; border-radius: var(--r-lg); background: var(--tint-1); }
+	.editor-legend { padding: 0; color: var(--text-primary); font: var(--weight-strong) var(--fs-13) / var(--lh-tight) var(--font-ui); text-transform: capitalize; }
+	.editor-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: var(--space-3); }
+	.stage { display: grid; gap: var(--space-2); padding-left: var(--space-3); box-shadow: inset 2px 0 0 var(--border-primary); }
+	.check-row { display: inline-flex; align-items: center; gap: var(--space-2); min-height: 32px; color: var(--text-secondary); font-size: var(--fs-13); }
+	@media (max-width: 639px) { .editor-grid { grid-template-columns: minmax(0, 1fr); } .check-row { min-height: 44px; } }
 </style>

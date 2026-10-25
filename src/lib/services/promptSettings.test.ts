@@ -90,22 +90,22 @@ describe('terminal prompt settings client', () => {
 			classifier: 'Return strict JSON.',
 		});
 
+		// Exactly the prompt field: a resolved provider, model or sampling value would reach the
+		// server as a connection/parameter patch and could create profiles or phantom overrides.
 		expect(patch).toEqual([
-			expect.objectContaining({
-				serviceId: 'narrative',
-				providerType: 'deepseek',
-				model: 'deepseek-v4-pro',
-				temperature: 1,
-				systemPromptOverride: null,
-			}),
-			expect.objectContaining({
-				serviceId: 'classifier',
-				providerType: 'openrouter',
-				model: 'deepseek/deepseek-v4-flash',
-				temperature: 0.2,
-				systemPromptOverride: 'Return strict JSON.',
-			}),
+			{ serviceId: 'narrative', systemPromptOverride: null },
+			{ serviceId: 'classifier', systemPromptOverride: 'Return strict JSON.' },
 		]);
+		for (const row of patch) {
+			for (const key of ['providerType', 'baseUrl', 'model', 'apiKeyRef', 'temperature', 'maxTokens', 'contextBudget', 'enabled', 'metadata']) {
+				expect(row).not.toHaveProperty(key);
+			}
+		}
+	});
+
+	it('leaves unchanged prompts out of the patch', () => {
+		const rows = [setting('narrative', 'Same prompt'), setting('classifier', null)];
+		expect(buildPromptOverridePatch(rows, { narrative: 'Same prompt', classifier: '   ' })).toEqual([]);
 	});
 
 	it('loads terminal LLM settings from the shared settings endpoint', async () => {
@@ -156,14 +156,7 @@ describe('terminal prompt settings client', () => {
 
 		const body = await lastPatchBody();
 		expect(body).toEqual({
-			settings: [
-				expect.objectContaining({
-					serviceId: 'narrative',
-					providerType: 'deepseek',
-					model: 'deepseek-v4-pro',
-					systemPromptOverride: null,
-				}),
-			],
+			settings: [{ serviceId: 'narrative', systemPromptOverride: null }],
 		});
 	});
 });

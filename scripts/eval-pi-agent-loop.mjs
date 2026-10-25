@@ -4,6 +4,10 @@ import { basename, resolve, sep } from 'node:path';
 import { sql } from 'drizzle-orm';
 import { fixture } from '../evals/replay/court-intrigue.mjs';
 
+// The Pi narration repeats the investigation's tools with tool_choice 'none' for its cached
+// prefix; only a callable tool list is an investigation request.
+const plannerRequest = body => Boolean(body.tools?.length) && body.tool_choice !== 'none';
+
 // Called only by eval-turns after it verifies its own disposable database.
 export async function runPiAgentLoop({ root, db, schema, load }) {
   const sourceRoot = await mkdtemp(resolve(root, 'pi-replay-sources-'));
@@ -94,7 +98,7 @@ export async function runPiAgentLoop({ root, db, schema, load }) {
       assert(['replay-narrative', 'replay-classifier'].includes(body.model), 'Pi replay used an unexpected provider model');
       requests.push(body);
       let message = { role: 'assistant', content: body.response_format ? JSON.stringify(data.extraction) : data.narration };
-      if (body.tools?.length) {
+      if (plannerRequest(body)) {
         for (const entry of body.messages) if (entry.role === 'tool') resultsById.set(entry.tool_call_id, entry.content);
         const index = investigationRequests++;
         if (index === 1) assert(resultsById.get('list_root')?.includes('History'), 'Second lookup did not receive the first native result');
@@ -114,7 +118,7 @@ export async function runPiAgentLoop({ root, db, schema, load }) {
       clientContext: { deferStateExtraction: false, contextBudget: 12000, chapterThreshold: 200, postChapterBuffer: 100 } };
     const completed = await startAgentRun({ turn }, storyId);
     const [run] = await db.execute(sql`select * from agent_runs where id=${completed.id}`);
-    assert.equal(completed.status, 'completed', `Pi run failed: ${completed.error}; receipts=${JSON.stringify(run.continuation.receipts.map(receipt => ({ stage: receipt.stage, model: receipt.model, index: receipt.index, status: receipt.status })))}; requests=${JSON.stringify(requests.map(request => ({ model: request.model, native: Boolean(request.tools?.length), classifier: Boolean(request.response_format) })))}`);
+    assert.equal(completed.status, 'completed', `Pi run failed: ${completed.error}; receipts=${JSON.stringify(run.continuation.receipts.map(receipt => ({ stage: receipt.stage, model: receipt.model, index: receipt.index, status: receipt.status })))}; requests=${JSON.stringify(requests.map(request => ({ model: request.model, native: plannerRequest(request), classifier: Boolean(request.response_format) })))}`);
     assert.equal(investigationRequests, 5, 'Pi did not perform all four dependent lookups');
     assert.equal(run.continuation.runtime, 'pi-v1');
     assert.equal(run.continuation.state.budget.toolCalls, 4);
@@ -130,8 +134,10 @@ export async function runPiAgentLoop({ root, db, schema, load }) {
     const before = requests.length;
     assert.equal((await startAgentRun({ turn }, storyId)).id, completed.id, 'Duplicate client turn produced another run');
     assert.equal(requests.length, before, 'Duplicate completed run dispatched a provider request');
-    const narrator = requests.filter(request => request.model === 'replay-narrative' && !request.tools?.length);
+    const narrator = requests.filter(request => request.model === 'replay-narrative' && !plannerRequest(request));
     assert.equal(narrator.length, 1, 'Final narration should have exactly one provider request');
+    if (narrator[0].tools) assert.deepEqual({ tools: narrator[0].tools, toolChoice: narrator[0].tool_choice },
+      { tools: requests.find(plannerRequest).tools, toolChoice: 'none' }, 'Narration did not repeat the investigation tools uncallable');
     assert(!requests.some(request => request.model === 'replay-pi-forbidden-active-recall'), 'Pi dispatched the saved legacy Active Recall profile');
     assert(!requests.some(request => request.messages.some(message => String(message.content).includes('bounded, read-only recall planner'))), 'Pi repeated the direct adaptive recall scheduler');
     assert(!JSON.stringify(narrator).includes('A sealed letter may be delivered unopened'), 'GM-only mounted text escaped into the public narrator context');

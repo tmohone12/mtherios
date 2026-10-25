@@ -1,6 +1,8 @@
 import {migrateGame} from './gameMigration';
 import { getLocationMap, listLocationMapHistory, restoreLocationMap, saveLocationMap } from './locationMaps';
-import { addFactionDetail, readFactionProfile, saveFactionMembers } from '$lib/server/factions/authoring';
+import { addFactionDetail, readFactionProfile, saveFactionMembers, saveFactionStanding } from '$lib/server/factions/authoring';
+import { listStorySecrets, revealSecretNow, saveSecretLeak } from '$lib/server/turn/secretLeaks';
+import { engineFactionStandingSaveArgsSchema, engineSecretListArgsSchema, engineSecretRevealArgsSchema, engineSecretSaveArgsSchema } from '$lib/contracts/engine';
 import { contentCommand } from './content';
 import { selectContentCover } from './imageAssets';
 import { generateManualSceneImage } from './imageRequests';
@@ -55,6 +57,7 @@ import {
 	llmSettingsPatchSchema,
 	reindexStoryRequestSchema,
 	searchQuerySchema,
+	type AiHelperGenerateCommandResult,
 	type CampaignProjection,
 	type EngineCacheStatus,
 	type EngineCacheStatusArgs,
@@ -65,6 +68,8 @@ import {
 	type EngineWorldChronicleAdvanceArgs,
 	type LlmServiceSetting,
 	type LlmServiceSettingPatch,
+	modelServiceTiersArgsSchema,
+	type ModelServiceTiersCommandResult,
 	type RecordPatchRequest,
 	worldRecordsQuerySchema,
 } from '$lib/contracts/engine';
@@ -186,8 +191,18 @@ import {
 import { getAppStatus, type AppStatusInput } from './appStatus';
 import { getDatabaseHealth } from './databaseHealth';
 import { listApiCallLogs, recordApiCallLog } from './apiCallLogs';
-import { listLlmServiceSettings, saveLocalApiKeyRefs, upsertLlmServiceSettings } from './llmSettings';
-import { describeModelSettings, saveModelSettings } from './modelSettings';
+import { listLlmServiceSettings } from './llmSettings';
+import { describeModelSettings, saveLegacyServicePatches, saveModelSettings } from './modelSettings';
+import { probeModelConnection } from './modelProbe';
+import { lookupModelServiceTiers } from './modelServiceTiers';
+import { runHelperGeneration } from './helperGeneration';
+import {
+	helperGenerateArgsSchema,
+	modelConnectionProbeArgsSchema,
+	type HelperGenerateArgs,
+	type ModelConnectionProbeArgs,
+	type ModelConnectionProbeResult,
+} from '$lib/contracts/modelTasks';
 import { buildPromptPacketDebug, type PromptPacketDebugInput } from './promptDiagnostics';
 import {
 	getWorldRecord,
@@ -268,6 +283,9 @@ export interface EngineCommandHandlers {
 	recordApiCallLog?: (input: Parameters<typeof recordApiCallLog>[0]) => Promise<JsonRecord | null>;
 	listLlmSettings?: () => Promise<LlmServiceSetting[]>;
 	saveLlmSettings?: (input: LlmSettingsSaveInput) => Promise<LlmServiceSetting[]>;
+	probeModelConnection?: (args: ModelConnectionProbeArgs) => Promise<ModelConnectionProbeResult>;
+	lookupModelServiceTiers?: (model: string) => Promise<ModelServiceTiersCommandResult>;
+	runHelperGeneration?: (args: HelperGenerateArgs) => Promise<AiHelperGenerateCommandResult>;
 	buildPromptPacketDebug?: (input: PromptPacketDebugInput) => Promise<JsonRecord>;
 	getWorldDatabaseSchema?: () => Promise<JsonRecord> | JsonRecord;
 	importWorldDatabaseBundle?: (input: WorldDatabaseImportRequest) => Promise<JsonRecord>;
@@ -427,10 +445,11 @@ export async function executeEngineCommand(
 	const listApiLogs = handlers.listApiCallLogs ?? listApiCallLogs;
 	const recordApiLog = handlers.recordApiCallLog ?? recordApiCallLog;
 	const listLlmSettings = handlers.listLlmSettings ?? listLlmServiceSettings;
-	const saveLlmSettings = handlers.saveLlmSettings ?? (async (input: LlmSettingsSaveInput) => {
-		saveLocalApiKeyRefs(input.secrets);
-		return await upsertLlmServiceSettings(input.settings);
-	});
+	// Secrets are written after the settings transaction commits, so a rejected patch stores no key.
+	const saveLlmSettings = handlers.saveLlmSettings ?? ((input: LlmSettingsSaveInput) => saveLegacyServicePatches(input.settings, input.secrets));
+	const probeConnection = handlers.probeModelConnection ?? probeModelConnection;
+	const lookupServiceTiers = handlers.lookupModelServiceTiers ?? lookupModelServiceTiers;
+	const generateHelper = handlers.runHelperGeneration ?? runHelperGeneration;
 	const loadPromptPacketDebug = handlers.buildPromptPacketDebug ?? buildPromptPacketDebug;
 	const loadWorldDatabaseSchema = handlers.getWorldDatabaseSchema ?? (() => TERMINAL_WORLD_DATABASE_SCHEMA);
 	const importWorldDatabase = handlers.importWorldDatabaseBundle ?? importWorldDatabaseBundle;
@@ -883,6 +902,48 @@ export async function executeEngineCommand(
 					updatedAt: nowIso(),
 				} satisfies EngineCommandResponse;
 				if (request.command === 'settings.models.save') publishEngineEvent({ storyId: request.storyId, type: 'state.changed', data: response.projectionChanges });
+				publishSucceededEvent(response);
+				return response;
+			}
+			case 'settings.models.probe': {
+				// Read-only: no settings change, so no state.changed. Args (and any typed secret) are never published.
+				const args = modelConnectionProbeArgsSchema.parse(request.args ?? {});
+				const probe = await probeConnection(args);
+				const response = {
+					...base,
+					status: 'succeeded',
+					result: { probe },
+					projectionChanges: { modelSettings: { probedProvider: args.providerType, ok: probe.ok } },
+					updatedAt: nowIso(),
+				} satisfies EngineCommandResponse;
+				publishSucceededEvent(response);
+				return response;
+			}
+			case 'settings.models.serviceTiers': {
+				// Read-only public price lookup: no settings change, so no state.changed. A failed lookup is an empty list.
+				const args = modelServiceTiersArgsSchema.parse(request.args ?? {});
+				const result = await lookupServiceTiers(args.model);
+				const response = {
+					...base,
+					status: 'succeeded',
+					result,
+					projectionChanges: { modelSettings: { serviceTiersModel: args.model, tierCount: result.tiers.length, serviceTiersStatus: result.status } },
+					updatedAt: nowIso(),
+				} satisfies EngineCommandResponse;
+				publishSucceededEvent(response);
+				return response;
+			}
+			case 'ai.helper.generate': {
+				// The prompt and generated text stay in the response; the event names only the task.
+				const args = helperGenerateArgsSchema.parse(request.args ?? {});
+				const result = await generateHelper(args);
+				const response = {
+					...base,
+					status: 'succeeded',
+					result,
+					projectionChanges: { helpers: { taskId: args.taskId } },
+					updatedAt: nowIso(),
+				} satisfies EngineCommandResponse;
 				publishSucceededEvent(response);
 				return response;
 			}
@@ -2885,6 +2946,33 @@ export async function executeEngineCommand(
 				publishSucceededEvent(response);
 				return response;
 			}
+			case 'world.faction.standing.save': {
+				const args = engineFactionStandingSaveArgsSchema.parse(request.args ?? {});
+				const result = await saveFactionStanding(request.storyId, args);
+				const response = { ...base, status: 'succeeded', result, projectionChanges: { worldRecord: { type: 'factions', recordId: result.factionId, storyId: request.storyId, serverVersion: result.version } }, updatedAt: nowIso() } satisfies EngineCommandResponse;
+				publishEngineEvent({ storyId: request.storyId, type: 'state.changed', data: response.projectionChanges });
+				publishSucceededEvent(response);
+				return response;
+			}
+			case 'world.secret.list': {
+				const args = engineSecretListArgsSchema.parse(request.args ?? {});
+				// A read: no projection change and no stream event.
+				return { ...base, status: 'succeeded', result: await listStorySecrets(request.storyId, args), updatedAt: nowIso() } satisfies EngineCommandResponse;
+			}
+			case 'world.secret.save':
+			case 'world.secret.reveal': {
+				const result = request.command === 'world.secret.save'
+					? await saveSecretLeak(request.storyId, engineSecretSaveArgsSchema.parse(request.args ?? {}))
+					: await revealSecretNow(request.storyId, engineSecretRevealArgsSchema.parse(request.args ?? {}));
+				const response = {
+					...base, status: 'succeeded', result,
+					projectionChanges: { worldRecord: { type: 'facts', recordId: result.secret.id, storyId: request.storyId, serverVersion: result.serverVersion } },
+					updatedAt: nowIso(),
+				} satisfies EngineCommandResponse;
+				publishEngineEvent({ storyId: request.storyId, type: 'state.changed', data: response.projectionChanges });
+				publishSucceededEvent(response);
+				return response;
+			}
 			case 'world.chronicle.advance': {
 				const args = engineWorldChronicleAdvanceArgsSchema.parse(request.args ?? {});
 				const outcome = await runWorldChronicle({ storyId: request.storyId, ...args });
@@ -3100,6 +3188,9 @@ export async function executeEngineCommand(
 			...(error instanceof MutationError ? { errorDetails: { code: error.code, details: error.details } } : {}),
 			updatedAt: nowIso(),
 		} satisfies EngineCommandResponse;
+		// The browser shows a failed command as an error toast; keep the cause in the server log too
+		// (command, story and message only: no arguments, which can hold player text or keys).
+		console.warn(`[engine] ${request.command} failed for ${request.storyId}: ${response.error.slice(0, 300)}`);
 		publishEngineEvent({
 			storyId: request.storyId,
 			type: 'command.failed',

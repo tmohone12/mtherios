@@ -177,6 +177,24 @@ export async function chooseJevOption(input: {
 	return { optionId: answer.choice, memoryId, model: parsed.model, confidence: answer.confidence, sourceIds, usage: evaluation ? combinedDecisionUsage([evaluation.json, response.json]) : parsed.usage ?? null, ...(evaluation ? { psychology: evaluation.psychology } : {}) };
 }
 
+export interface JevChoiceAnswer { choice: string; confidence: number; probabilities: Record<string, number> }
+/** Several independent choice questions over one evidence state, in one typed request. */
+export async function askJevChoices(input: {
+	profile: ServerGenerationOptions['profile']; model: string; state: unknown;
+	questions: Record<string, { instructions: string; criteria: Record<string, string> }>;
+	storyId?: string; operation?: string; signal?: AbortSignal;
+}): Promise<Record<string, JevChoiceAnswer>> {
+	const response = await requestDecision({ ...input, questions: Object.fromEntries(Object.entries(input.questions)
+		.map(([key, question]) => [key, { type: 'choice', ...question }])) });
+	return z.object({ answers: z.record(z.string(), z.object({ type: z.literal('choice'), choice: z.string(),
+		confidence: probability, probabilities: z.record(z.string(), probability) })) }).parse(response.json).answers;
+}
+/** The chosen criterion when both the answer and its probability clear the bar; otherwise abstain. */
+export function confidentJevChoice(answer: JevChoiceAnswer | undefined, criteria: Record<string, string>, min = 0.8): string | null {
+	if (!answer || !Object.hasOwn(criteria, answer.choice)) return null;
+	return answer.confidence >= min && (answer.probabilities[answer.choice] ?? 0) >= min ? answer.choice : null;
+}
+
 /** One typed request checks all proposed turn changes; abstention leaves the existing extractor in charge. */
 export async function verifyJevTurnMemory(input: {
 	profile: ServerGenerationOptions['profile']; model: string; narration: string;

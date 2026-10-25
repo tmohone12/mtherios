@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { createStory, deleteStory, updateStory } from '$lib/services/database';
-import { downloadStoryAsJson, exportStory, importStoryFromJson, type StoryExportData } from './storySync';
+import { createStory, deleteStory, getSetting, getStory, updateStory } from '$lib/services/database';
+import { downloadStoryAsJson, exportStory, importStoryFromJson, withoutProviderKeys, type StoryExportData } from './storySync';
 
 const fetchMock = vi.fn();
 
@@ -96,6 +96,7 @@ function engineResponse(command: string, result: unknown, status: 'succeeded' | 
 describe('story sync engine gateway client', () => {
 	beforeEach(() => {
 		vi.clearAllMocks();
+		vi.mocked(getSetting).mockResolvedValue(undefined);
 		fetchMock.mockReset();
 		vi.stubGlobal('fetch', fetchMock);
 	});
@@ -190,6 +191,34 @@ describe('story sync engine gateway client', () => {
 		const importedId = await importStoryFromJson(file);
 		expect(updateStory).toHaveBeenCalledWith(importedId, { syncStatus: 'offline' });
 		expect(deleteStory).not.toHaveBeenCalled();
+	});
+
+	it('exports a browser-only story with every provider key blanked and other settings kept', async () => {
+		const profiles = [
+			{ id: 'profile_or', name: 'OpenRouter', providerType: 'openrouter', apiKey: 'sk-or-browser-secret', baseUrl: 'https://openrouter.ai/api/v1', customModels: ['z-ai/glm-5.3'], createdAt: 1 },
+			{ id: 'terminal:anthropic::env:ANTHROPIC_API_KEY', name: 'Server Anthropic', providerType: 'anthropic', apiKey: '', terminalApiKeyRef: 'env:ANTHROPIC_API_KEY', createdAt: 2 },
+		];
+		const stored: Record<string, string> = { apiProfiles: JSON.stringify(profiles), activeProfileId: 'profile_or', narrativeModel: 'z-ai/glm-5.3', serviceConfigs: '{"suggestions":{"enabled":false}}' };
+		vi.mocked(getStory).mockResolvedValueOnce({ id: 'local_story', title: 'Offline Save', serverStoryId: null } as never);
+		vi.mocked(getSetting).mockImplementation(async (key: string) => stored[key]);
+
+		const exported = await exportStory('local_story');
+
+		expect(fetchMock).not.toHaveBeenCalled();
+		expect(JSON.stringify(exported)).not.toContain('sk-or-browser-secret');
+		expect(JSON.parse(exported.settings!.apiProfiles!)).toEqual(profiles.map(profile => ({ ...profile, apiKey: '' })));
+		expect(exported.settings).toMatchObject({ activeProfileId: 'profile_or', narrativeModel: 'z-ai/glm-5.3', serviceConfigs: stored.serviceConfigs });
+	});
+
+	it('omits malformed browser profiles from an export instead of copying them', async () => {
+		vi.mocked(getStory).mockResolvedValueOnce({ id: 'local_story', title: 'Offline Save', serverStoryId: null } as never);
+		vi.mocked(getSetting).mockImplementation(async (key: string) => key === 'apiProfiles' ? '{"apiKey":"sk-not-a-list' : key === 'activeProfileId' ? 'profile_or' : undefined);
+
+		const exported = await exportStory('local_story');
+
+		expect(exported.settings).toEqual({ activeProfileId: 'profile_or' });
+		expect(withoutProviderKeys('{"id":"p","apiKey":"sk-object"}')).toBeNull();
+		expect(withoutProviderKeys('[]')).toBe('[]');
 	});
 
 	it('does not silently create a partial offline story when a world database import fails', async () => {

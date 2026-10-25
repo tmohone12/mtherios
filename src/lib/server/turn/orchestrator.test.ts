@@ -31,6 +31,7 @@ import {
 	isOutOfCharacterTurn,
 	loadServerWikiContextWithCache,
 	logSlowTurn,
+	narrationContextBudget,
 	normalizeGmToolArgs,
 	parseGmExplorationPlan,
 	parseActiveRecallPlan,
@@ -145,6 +146,14 @@ describe('turn-mode routing', () => {
 		expect(result.value).not.toContain('Visitors need sponsorship');
 		expect(ranges.every(range => Math.min(range.end, end) <= Math.max(range.start, start))).toBe(true);
 		expect(countTokens(result.value)).toBeLessThanOrEqual(350);
+	});
+	it('leaves the final narration scene budget room for the tool definitions it sends', () => {
+		const fixed = { capacityTokens: 20_000, maxTokens: 4_096, fixedTokens: 6_000 };
+		expect(narrationContextBudget(fixed)).toBe(20_000 - 4_096 - 544 - 6_000);
+		// A Pi narration repeating ~3k tokens of investigation tools trims the scene by that much more.
+		expect(narrationContextBudget({ ...fixed, toolTokens: 3_000 })).toBe(narrationContextBudget(fixed) - 3_000);
+		expect(narrationContextBudget({ ...fixed, toolTokens: 20_000 })).toBe(0);
+		expect(narrationContextBudget({ capacityTokens: 20_000, fixedTokens: 0 })).toBe(20_000 - 4_096 - 544);
 	});
 	it('does not treat a partial or blank persisted turn as a completed generation', () => {
 		expect(isCompletePersistedTurnPair({ content: 'I enter.' }, null)).toBe(false);

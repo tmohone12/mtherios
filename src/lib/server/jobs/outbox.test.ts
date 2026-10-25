@@ -177,7 +177,7 @@ describe('job enqueue conflicts', () => {
 		await enqueueImportProjectionJobs({ storyId: 'story_1', counts: {}, serverVersion: 7 });
 		const insertedJobs = db.values.mock.calls.map(([row]) => row);
 		expect(insertedJobs.map((row) => row.type)).toEqual([
-			'refresh_scene_checkpoint', 'rebuild_retrieval_projection', 'embed_memory_nodes', 'index_canonical_records', 'sync_story_vault',
+			'refresh_scene_checkpoint', 'rebuild_retrieval_projection', 'backfill_memory_embeddings', 'index_canonical_records', 'sync_story_vault',
 		]);
 	});
 

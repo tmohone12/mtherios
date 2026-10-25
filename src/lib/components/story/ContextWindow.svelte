@@ -1,35 +1,19 @@
 <script lang="ts">
 	import { story } from '$lib/stores/story.svelte';
 	import { settings } from '$lib/stores/settings.svelte';
+	import { storyUi } from '$lib/stores/storyUi.svelte';
 	import { normalizeBackendContextBudget, recordedDynamicContextBudget } from '$lib/services/backendTurnContext';
-	import {
-		CONTEXT_BUDGET_STEPS,
-		contextBudgetSliderIndexToValue,
-		contextBudgetValueToSliderIndex,
-		formatTokenBudgetCompact,
-	} from '$lib/services/memorySettings';
-	import { patchTerminalLlmSettings } from '$lib/services/terminalSettings';
+	import { formatTokenBudgetCompact } from '$lib/services/memorySettings';
 	import { gmTurnReceiptSchema } from '$lib/contracts/memory';
-	import { Gauge } from 'lucide-svelte';
-	import ContextSelection from './ContextSelection.svelte';
+	import { Meter, Pill } from '$lib/components/ui';
 
-	/** Next-turn setting; 0 is Auto, which the server derives from the GameMaster model's capacity. */
-	let selectedBudget = $state(0);
-
-	$effect(() => { selectedBudget = normalizeBackendContextBudget(settings.contextBudget); });
-
-	function onBudgetSliderInput(index: number) {
-		selectedBudget = contextBudgetSliderIndexToValue(index);
-	}
-
-	async function onBudgetChange() {
-		settings.contextBudget = normalizeBackendContextBudget(selectedBudget);
-		selectedBudget = settings.contextBudget;
-		await settings.saveContextBudget();
-		await patchTerminalLlmSettings(['narrative', 'classifier'].map(serviceId => ({ serviceId, contextBudget: settings.contextBudget || null }))).catch((error) => {
-			console.warn('[ContextWindow] Server context budget sync failed:', error);
-		});
-	}
+	/**
+	 * The last request the server recorded for this story. The next-turn budget is edited only
+	 * in Settings → Memory, just above this card; 0 is Auto, sized by the server from the
+	 * GameMaster model's capacity. What reached the narrator is shown once, in the passage's
+	 * Turn details, which the link below opens.
+	 */
+	const nextBudget = $derived(normalizeBackendContextBudget(settings.contextBudget));
 
 	function formatBudget(val: number): string {
 		return formatTokenBudgetCompact(val);
@@ -65,123 +49,114 @@
 
 	const sections = $derived((backendReceipt?.selection?.sections ?? []).filter(section => section.tokens > 0)
 		.map((section, index) => ({ key: section.id, label: section.label, tokens: section.tokens,
-			color: ['bg-[var(--color-surface-400)]', 'bg-[var(--text-accent)]', 'bg-[var(--sage)]', 'bg-[#779a9c]'][index % 4] })));
+			color: ['bg-fg-muted', 'bg-brass', 'bg-success', 'bg-info'][index % 4] })));
+
+	function openTurnDetails() {
+		storyUi.requestTurnDetails();
+	}
 </script>
 
-<div class="context-window">
-	<div class="mb-4 flex items-center justify-between gap-3">
-		<div class="flex items-center gap-2">
-			<Gauge class="h-4 w-4 text-[var(--text-accent)]" />
-			<h3 class="font-display text-xl text-[var(--text-primary)]">Context window</h3>
+<section class="models-section context-window" aria-labelledby="context-window-title">
+	<div class="cw-top">
+		<div class="models-section-head">
+			<h4 id="context-window-title">Last turn (recorded)</h4>
 		</div>
-		<span class="rounded-lg border border-[var(--border-primary)] bg-[var(--bg-tertiary)] px-2.5 py-1 text-xs font-medium tabular-nums text-[var(--text-accent)]" title="Setting for the next turn">Next turn: {formatBudget(selectedBudget)}</span>
-	</div>
-
-	<!-- Budget slider -->
-	<div class="mb-4">
-		<label for="story-context-budget" class="mb-1 block text-xs text-[var(--text-muted)]">Scene and memory budget for the next turn{selectedBudget ? '' : ' · Auto fits the GameMaster model'}</label>
-		<input
-			id="story-context-budget"
-			type="range"
-			min="0"
-			max={CONTEXT_BUDGET_STEPS.length - 1}
-			step="1"
-			value={contextBudgetValueToSliderIndex(selectedBudget)}
-			oninput={(event) => onBudgetSliderInput(Number((event.target as HTMLInputElement).value))}
-			onchange={onBudgetChange}
-			class="h-6 w-full cursor-pointer accent-[var(--text-accent)]"
-			aria-valuetext={`${selectedBudget.toLocaleString()} tokens`}
-		/>
-		<div class="flex justify-between text-[10px] text-[var(--text-muted)] mt-0.5">
-			<span>Auto</span><span>{formatBudget(CONTEXT_BUDGET_STEPS[CONTEXT_BUDGET_STEPS.length - 1])}</span>
-		</div>
+		<Pill tone="accent" title="Scene and memory budget for the next turn, set above">Next turn: {formatBudget(nextBudget)}</Pill>
 	</div>
 
 	{#if stats}
 		{#if backendReceipt?.budgets.recentDialogueTurnsMax !== undefined}
-			<p class="mb-3 text-xs text-[var(--text-secondary)]">Recorded recent dialogue: ~{stats.history.toLocaleString()} tokens, up to {backendReceipt.budgets.recentDialogueTurnsMax} turns. Next turn: {settings.uiSettings.recentDialogueTurns} turns, adjustable in Settings → Memory.</p>
+			<p class="cw-text">Recorded recent dialogue: ~{stats.history.toLocaleString()} tokens, up to {backendReceipt.budgets.recentDialogueTurnsMax} turns. Next turn: {settings.uiSettings.recentDialogueTurns} turns, adjustable above.</p>
 		{:else if backendReceipt?.budgets.recentDialogueTokensMax !== undefined}
-			<p class="mb-3 text-xs text-[var(--text-secondary)]">Recorded recent dialogue: ~{stats.history.toLocaleString()} / {backendReceipt.budgets.recentDialogueTokensMax.toLocaleString()} tokens. Next turn: {settings.uiSettings.recentDialogueTurns} turns, adjustable in Settings → Memory.</p>
+			<p class="cw-text">Recorded recent dialogue: ~{stats.history.toLocaleString()} / {backendReceipt.budgets.recentDialogueTokensMax.toLocaleString()} tokens. Next turn: {settings.uiSettings.recentDialogueTurns} turns, adjustable above.</p>
 		{/if}
-		<p class="mb-3 text-[11px] text-[var(--text-muted)]">{backendReceipt?.selection ? 'Last recorded narration request · token counts estimated by the server' : 'Older receipt · the final request selection was not recorded'}</p>
-		<!-- Usage bar -->
-		{#if recordedBudget}
-		<div class="rounded-full bg-[var(--bg-primary)] h-2 overflow-hidden mb-3" role="meter" aria-label="Recorded scene and memory budget used" aria-valuenow={usagePercent} aria-valuemin="0" aria-valuemax="100">
-			<div class="flex h-full">
-				<div class="h-full bg-[var(--text-accent)]" style="width: {usagePercent}%"></div>
-			</div>
-		</div>
+		<p class="ui-hint">{backendReceipt?.selection ? 'Last recorded narration request · token counts estimated by the server' : 'Older receipt · the final request selection was not recorded'}</p>
 
-		<!-- Total -->
-		<div class="flex items-center justify-between mb-4 gap-3">
-			<span class="text-xs text-[var(--text-muted)]">
-				Recorded scene and memory: ~{recordedBudget.used.toLocaleString()} / {formatBudget(recordedBudget.max)} tokens
-			</span>
-			<span class="text-xs font-semibold tabular-nums {usagePercent > 80 ? 'text-[var(--color-crimson-400)]' : usagePercent > 50 ? 'text-[var(--text-accent)]' : 'text-[var(--sage)]'}">
-				{usagePercent.toFixed(1)}%
-			</span>
-		</div>
+		{#if recordedBudget}
+			<div class="cw-budget">
+				<Meter label="Recorded scene and memory (tokens)" value={recordedBudget.used} max={recordedBudget.max} tone="accent" />
+				<div class="cw-budget-line">
+					<span>~{recordedBudget.used.toLocaleString()} / {formatBudget(recordedBudget.max)} tokens</span>
+					<span class="cw-percent {usagePercent > 80 ? 'text-danger' : usagePercent > 50 ? 'text-brass' : 'text-success'}">{usagePercent.toFixed(1)}%</span>
+				</div>
+			</div>
 		{/if}
 		{#if backendReceipt}
-			<p class="mb-4 text-xs text-[var(--text-secondary)]">Recorded request total: ~{stats.total.toLocaleString()} tokens, including instructions, dialogue and action.{#if !recordedBudget} No scene budget was recorded for this request.{/if}</p>
+			<p class="cw-text">Recorded request total: ~{stats.total.toLocaleString()} tokens, including instructions, dialogue and action.{#if !recordedBudget} No scene budget was recorded for this request.{/if}</p>
 		{/if}
+
 		{#if activeRecall}
-			<section class="mb-4 rounded-lg border border-[var(--border-primary)] bg-[var(--bg-tertiary)] p-3 text-xs">
-				<div class="flex items-center justify-between gap-3"><span class="font-medium text-[var(--text-primary)]">GM research</span><span class="capitalize text-[var(--text-accent)]">{activeRecall.status.replaceAll('_', ' ')}</span></div>
-				{#if activeRecall.reason}<p class="mt-1 text-[var(--text-secondary)]">{activeRecall.reason}</p>{/if}
-				{#if activeRecall.searchedSourceIds.length}<p class="mt-2 break-all text-[11px] text-[var(--text-muted)]">Evidence retained: {activeRecall.searchedSourceIds.join(', ')}</p>{/if}
-				{#if activeRecall.omissions.length}<p class="mt-1 text-[11px] text-[var(--text-muted)]">Omitted: {activeRecall.omissions.join(' ')}</p>{/if}
-				<p class="mt-2 text-[11px] text-[var(--text-muted)]">This runs only during submission; the next-turn preview contains preparation, not these observations.</p>
-			</section>
+			<div class="cw-block">
+				<div class="cw-row"><span class="cw-strong">GM research</span><span class="cw-status">{activeRecall.status.replaceAll('_', ' ')}</span></div>
+				{#if activeRecall.reason}<p class="cw-text">{activeRecall.reason}</p>{/if}
+				{#if activeRecall.searchedSourceIds.length}<p class="ui-hint break-all">Evidence retained: {activeRecall.searchedSourceIds.join(', ')}</p>{/if}
+				{#if activeRecall.omissions.length}<p class="ui-hint">Omitted: {activeRecall.omissions.join(' ')}</p>{/if}
+				<p class="ui-hint">This runs only during submission; the next-turn preview contains preparation, not these observations.</p>
+			</div>
 		{/if}
 		{#if actorDecisions.length}
-			<section class="mb-4 rounded-lg border border-[var(--border-primary)] bg-[var(--bg-tertiary)] p-3 text-xs">
-				<div class="font-medium text-[var(--text-primary)]">Actor decision proposals</div>
+			<div class="cw-block">
+				<span class="cw-strong">Actor decision proposals</span>
 				{#each actorDecisions as decision}
-					<div class="mt-2 border-t border-[var(--border-secondary)] pt-2 first:border-0 first:pt-0">
-						<div class="flex items-center justify-between gap-3"><span class="text-[var(--text-primary)]">{decision.actorName}</span><span class="capitalize text-[var(--text-accent)]">{decision.status.replaceAll('_', ' ')}</span></div>
-						{#if decision.model}<p class="mt-1 text-[11px] text-[var(--text-muted)]">Model: {decision.model}</p>{/if}
-                        {#if decision.psychology}
-                            <div class="mt-2 space-y-1 text-[var(--text-secondary)]">
-                                <p>Perception: {decision.psychology.judgment ?? 'uncertain'} · Emotional impact: {decision.psychology.emotionalIntensity === null ? 'uncertain' : decision.psychology.emotionalIntensity + '/5'}</p>
-                                <p>Response style: {decision.psychology.actionTriage ?? 'uncertain'} · Confidence: {Math.round(decision.psychology.confidence * 100)}%</p>
-                                <p>Suggested relationship change: {decision.psychology.relationshipDelta === null ? 'uncertain' : (decision.psychology.relationshipDelta > 0 ? '+' : '') + decision.psychology.relationshipDelta} (not applied)</p>
-                            </div>
-                        {/if}
-                        {#if decision.rationale}<p class="mt-1 text-[11px] text-[var(--text-muted)]">{decision.rationale}</p>{/if}
-						{#if decision.immediateAction}<p class="mt-1 text-[var(--text-secondary)]">{decision.immediateAction}</p>{/if}
-						{#if decision.condition}<p class="mt-1 text-[var(--text-secondary)]">Condition: {decision.condition}</p>{/if}
-						{#if decision.reason}<p class="mt-1 text-[11px] text-[var(--text-muted)]">{decision.reason}</p>{/if}
-						{#if decision.knowledgeSourceIds.length}<p class="mt-1 break-all text-[11px] text-[var(--text-muted)]">Evidence: {decision.knowledgeSourceIds.join(', ')}</p>{/if}
+					<div class="cw-decision">
+						<div class="cw-row"><span class="text-fg">{decision.actorName}</span><span class="cw-status">{decision.status.replaceAll('_', ' ')}</span></div>
+						{#if decision.model}<p class="ui-hint">Model: {decision.model}</p>{/if}
+						{#if decision.psychology}
+							<div class="cw-text grid gap-1">
+								<p>Perception: {decision.psychology.judgment ?? 'uncertain'} · Emotional impact: {decision.psychology.emotionalIntensity === null ? 'uncertain' : decision.psychology.emotionalIntensity + '/5'}</p>
+								<p>Response style: {decision.psychology.actionTriage ?? 'uncertain'} · Confidence: {Math.round(decision.psychology.confidence * 100)}%</p>
+								<p>Suggested relationship change: {decision.psychology.relationshipDelta === null ? 'uncertain' : (decision.psychology.relationshipDelta > 0 ? '+' : '') + decision.psychology.relationshipDelta} (not applied)</p>
+							</div>
+						{/if}
+						{#if decision.rationale}<p class="ui-hint">{decision.rationale}</p>{/if}
+						{#if decision.immediateAction}<p class="cw-text">{decision.immediateAction}</p>{/if}
+						{#if decision.condition}<p class="cw-text">Condition: {decision.condition}</p>{/if}
+						{#if decision.reason}<p class="ui-hint">{decision.reason}</p>{/if}
+						{#if decision.knowledgeSourceIds.length}<p class="ui-hint break-all">Evidence: {decision.knowledgeSourceIds.join(', ')}</p>{/if}
 					</div>
 				{/each}
-				<p class="mt-2 text-[11px] text-[var(--text-muted)]">These are submission-time proposals, not accepted canon or a replacement for player choice.</p>
-			</section>
+				<p class="ui-hint">These are submission-time proposals, not accepted canon or a replacement for player choice.</p>
+			</div>
 		{/if}
 
-		<!-- Breakdown -->
-		<div class="context-breakdown space-y-2.5 border-t border-[var(--border-secondary)] pt-3">
-			{#each sections as section}
-				<div class="flex items-center justify-between text-xs">
-					<div class="flex items-center gap-1.5">
-						<div class="h-2 w-2 rounded-full {section.color}"></div>
-						<span class="text-[var(--text-muted)]">{section.label}</span>
+		{#if sections.length}
+			<div class="cw-block cw-breakdown">
+				{#each sections as section}
+					<div class="cw-row">
+						<span class="flex items-center gap-2">
+							<span class="h-2 w-2 shrink-0 rounded-full {section.color}" aria-hidden="true"></span>
+							<span class="text-fg-muted">{section.label}</span>
+						</span>
+						<span class="text-fg">~{section.tokens.toLocaleString()}</span>
 					</div>
-					<span class="text-[var(--text-primary)] tabular-nums">~{section.tokens.toLocaleString()}</span>
-				</div>
-			{/each}
-		</div>
+				{/each}
+			</div>
+		{/if}
 
-		{#if backendReceipt?.selection}
-			<ContextSelection selection={backendReceipt.selection} />
+		{#if backendReceipt}
+			<div class="cw-block cw-details">
+				<span class="ui-hint">What reached the narrator is listed in the passage's Turn details.</span>
+				<button type="button" class="ui-link text-xs" onclick={openTurnDetails}>Open latest turn details</button>
+			</div>
 		{/if}
 	{:else}
-		<p class="text-xs text-[var(--text-muted)]">{!story.currentStory ? 'No story loaded.' : story.currentStory.serverStoryId ? 'Send a turn to see the context recorded by the server.' : 'This story is saved only in this browser, so no request has been recorded. Import it to keep playing.'}</p>
+		<p class="ui-hint">{!story.currentStory ? 'No story loaded.' : story.currentStory.serverStoryId ? 'Send a turn to see the context recorded by the server.' : 'This story is saved only in this browser, so no request has been recorded. Import it to keep playing.'}</p>
 	{/if}
-</div>
+</section>
 
 <style>
-	.context-window { padding: 1.25rem; border: 1px solid var(--border-primary); border-radius: 1rem; background: var(--bg-secondary); }
-	.context-breakdown { font-variant-numeric: tabular-nums; }
-	@media (max-width: 639px) { .context-window { padding: 1rem; } }
+	.cw-top { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; }
+	.cw-text { color: var(--text-secondary); font-size: var(--fs-13); line-height: var(--lh-ui); }
+	.cw-budget { display: grid; gap: 6px; }
+	.cw-budget-line { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; color: var(--text-muted); font-size: var(--fs-12); font-variant-numeric: tabular-nums; }
+	.cw-percent { font-weight: var(--weight-strong); }
+	.cw-block { display: grid; gap: 6px; padding-top: 12px; box-shadow: inset 0 1px 0 var(--border-secondary); font-size: var(--fs-13); }
+	.cw-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+	.cw-strong { color: var(--text-primary); font-weight: var(--weight-medium); }
+	.cw-status { display: inline-block; color: var(--text-accent); }
+	.cw-status::first-letter { text-transform: uppercase; }
+	.cw-decision { display: grid; gap: 4px; padding-top: 8px; }
+	.cw-decision + .cw-decision { box-shadow: inset 0 1px 0 var(--border-secondary); }
+	.cw-breakdown { gap: 8px; font-variant-numeric: tabular-nums; }
+	.cw-details { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 6px 12px; }
 </style>

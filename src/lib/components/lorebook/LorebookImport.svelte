@@ -1,10 +1,10 @@
 <script lang="ts">
-	import { Upload, FileJson, Check, AlertCircle, ChevronDown, ChevronUp, Trash2 } from 'lucide-svelte';
+	import { AlertTriangle, CalendarDays, FileJson, FileText, Flag, Lightbulb, MapPin, Sword, Upload, User } from 'lucide-svelte';
 	import { parseLorebook, getImportSummary, convertToEntries, type ImportedEntry, type LorebookImportResult } from '$lib/services/lorebookImporter';
 	import { saveCanonicalLorebookEntry } from '$lib/services/canonicalWrites';
 	import { uuid } from '$lib/utils/uuid';
 	import type { Entry } from '$lib/types';
-	import { fade } from 'svelte/transition';
+	import { Button, Disclosure, EmptyState, Notice, Pill, type IconComponent } from '$lib/components/ui';
 
 	interface Props {
 		/** Pass a real storyId to save immediately, or 'buffer' to defer (wizard mode). */
@@ -22,9 +22,10 @@
 	let importedEntries = $state<ImportedEntry[]>([]);
 	let saving = $state(false);
 	let saved = $state(false);
-	let showDetails = $state(false);
+	let savedCount = $state(0);
 	let selectedEntries = $state<Set<number>>(new Set());
 	let errorMsg = $state('');
+	let fileInput: HTMLInputElement | null = $state(null);
 
 	function handleDrop(e: DragEvent) {
 		e.preventDefault();
@@ -37,12 +38,14 @@
 		const input = e.target as HTMLInputElement;
 		const file = input.files?.[0];
 		if (file) processFile(file);
+		input.value = '';
 	}
 
 	async function processFile(file: File) {
 		importResult = null;
 		importedEntries = [];
 		saved = false;
+		errorMsg = '';
 
 		try {
 			const text = await file.text();
@@ -65,6 +68,13 @@
 		}
 	}
 
+	function reset() {
+		importResult = null;
+		importedEntries = [];
+		saved = false;
+		errorMsg = '';
+	}
+
 	function toggleEntry(index: number) {
 		const next = new Set(selectedEntries);
 		if (next.has(index)) next.delete(index);
@@ -83,36 +93,36 @@
 	async function saveSelected() {
 		saving = true;
 		errorMsg = '';
-		
+
 		// Debug: Check DB status
 		const { debugDatabaseStatus } = await import('$lib/services/database');
 		await debugDatabaseStatus();
-		
+
 		const selected = $state.snapshot(importedEntries).filter((_, i: number) => selectedEntries.has(i));
 
 		if (isBuffered) {
 			// Wizard mode: hand entries back to parent, don't write to DB yet
 			saving = false;
 			saved = true;
+			savedCount = selected.length;
 			onImported?.(selected);
 		} else {
 			// Direct mode: write to DB immediately
 			try {
 				const converted = convertToEntries(selected, 'import');
-				const now = Date.now();
 				let successCount = 0;
 
 				for (const entry of converted) {
 					try {
 						const id = uuid();
 						console.log('Creating lorebook entry:', { name: entry.name, id, storyId });
-						
+
 						const fullEntry: Entry = {
 							...entry,
 							id,
 							storyId,
 						};
-						
+
 						// Debug: log the full entry structure
 						console.log('Full entry structure:', {
 							id: fullEntry.id,
@@ -126,7 +136,7 @@
 							createdAt: fullEntry.createdAt,
 							updatedAt: fullEntry.updatedAt,
 						});
-						
+
 						await saveCanonicalLorebookEntry(fullEntry, 'create');
 						successCount++;
 					} catch (entryErr) {
@@ -143,10 +153,11 @@
 				}
 
 				saved = true;
+				savedCount = successCount;
 				onImported?.(successCount);
 			} catch (e) {
 				console.error('Lorebook import failed:', e);
-				errorMsg = e instanceof Error ? e.message : 'Import failed — check console for details';
+				errorMsg = e instanceof Error ? e.message : 'Import failed — check the console for details.';
 			}
 			saving = false;
 		}
@@ -155,156 +166,133 @@
 	const summary = $derived(importedEntries.length > 0 ? getImportSummary(importedEntries) : null);
 	const selectedCount = $derived(selectedEntries.size);
 
-	const typeIcons: Record<string, string> = {
-		character: '👤',
-		location: '📍',
-		item: '🗡️',
-		faction: '🏴',
-		concept: '💡',
-		event: '📅',
+	const typeIcons: Record<string, IconComponent> = {
+		character: User,
+		location: MapPin,
+		item: Sword,
+		faction: Flag,
+		concept: Lightbulb,
+		event: CalendarDays,
 	};
+
+	function entriesLabel(count: number): string {
+		return `${count} ${count === 1 ? 'entry' : 'entries'}`;
+	}
+
+	function typeLabel(type: string): string {
+		return type ? type[0].toUpperCase() + type.slice(1) : 'Other';
+	}
 </script>
 
-<div class="space-y-4">
+<div class="lorebook-import">
 	{#if !importResult}
-		<!-- Drop zone -->
 		<div
-			class="relative rounded-xl border-2 border-dashed transition-all
-				{dragOver ? 'border-[var(--color-gold-400)] bg-[rgba(212,168,83,0.08)]' : 'border-[var(--border-primary)] hover:border-[var(--color-gold-600)]'}"
-			ondragover={(e) => { e.preventDefault(); dragOver = true; }}
-			ondragleave={() => dragOver = false}
-			ondrop={handleDrop}
+			class="drop-zone"
+			class:is-over={dragOver}
 			role="region"
+			aria-label="Drop a lorebook file"
+			ondragover={(e) => { e.preventDefault(); dragOver = true; }}
+			ondragleave={() => (dragOver = false)}
+			ondrop={handleDrop}
 		>
-			<label class="flex cursor-pointer flex-col items-center gap-3 px-6 py-10">
-				<div class="flex h-14 w-14 items-center justify-center rounded-full bg-[var(--bg-tertiary)]">
-					<Upload class="h-7 w-7 text-[var(--text-accent)]" />
-				</div>
-				<div class="text-center">
-					<span class="font-display text-sm font-semibold text-[var(--text-primary)]">Import Lorebook</span>
-					<p class="mt-1 text-xs text-[var(--text-muted)]">
-						Drop a JSON file or tap to browse.<br/>
-						Supports SillyTavern &amp; Aventura formats.
-					</p>
-				</div>
-				<input type="file" accept=".json,.jsonl" class="hidden" onchange={handleFileSelect} />
-			</label>
+			<input bind:this={fileInput} type="file" accept=".json,.jsonl" hidden onchange={handleFileSelect} />
+			<EmptyState icon={Upload} title="Import a lorebook" description="Drop a JSON file here, or browse. SillyTavern and Aventura formats are supported.">
+				{#snippet actions()}<Button variant="secondary" size="sm" onclick={() => fileInput?.click()}>Browse…</Button>{/snippet}
+			</EmptyState>
 		</div>
-
 	{:else if !importResult.success}
-		<!-- Error state -->
-		<div class="rounded-xl border border-red-500/20 bg-red-500/5 p-4" transition:fade>
-			<div class="flex items-center gap-3">
-				<AlertCircle class="h-5 w-5 text-red-400" />
-				<span class="font-display text-sm font-semibold text-red-400">Import Failed</span>
-			</div>
-			{#each importResult.errors as error}
-				<p class="mt-2 text-sm text-red-300">{error}</p>
-			{/each}
-			<button class="mt-3 text-sm text-[var(--text-muted)] hover:text-[var(--text-primary)]"
-				onclick={() => { importResult = null; importedEntries = []; }}>
-				Try another file
-			</button>
-		</div>
-
+		<Notice tone="danger" title="Import failed">
+			{#each importResult.errors as error, index (index)}<p>{error}</p>{/each}
+			{#snippet actions()}<Button variant="secondary" size="sm" onclick={reset}>Try another file</Button>{/snippet}
+		</Notice>
 	{:else if saved}
-		<!-- Success state -->
-		<div class="rounded-xl border border-emerald-500/20 bg-emerald-500/5 p-5 text-center" transition:fade>
-			<Check class="mx-auto h-8 w-8 text-emerald-400" />
-			<p class="mt-2 font-display text-sm font-semibold text-emerald-400">{selectedCount} entries imported!</p>
-			<button class="mt-3 text-sm text-[var(--text-muted)] hover:text-[var(--text-primary)]"
-				onclick={() => { importResult = null; importedEntries = []; saved = false; }}>
-				Import another
-			</button>
-		</div>
-
+		<Notice tone="success">
+			{isBuffered ? `${entriesLabel(savedCount)} ready — saved when you begin the story` : `${entriesLabel(savedCount)} imported.`}
+			{#snippet actions()}<Button variant="ghost" size="sm" onclick={reset}>Import another</Button>{/snippet}
+		</Notice>
 	{:else}
-		<!-- Preview & select -->
-		<div class="space-y-4" transition:fade>
-			<!-- Summary bar -->
-			<div class="flex items-center justify-between rounded-xl bg-[var(--bg-tertiary)] px-4 py-3">
-				<div class="flex items-center gap-3">
-					<FileJson class="h-5 w-5 text-[var(--text-accent)]" />
-					<div>
-						<span class="font-display text-sm font-semibold text-[var(--text-primary)]">{summary?.total} entries found</span>
-						<span class="ml-2 text-xs text-[var(--text-muted)]">({importResult.metadata.format})</span>
-					</div>
-				</div>
-				<button class="text-[var(--text-muted)] hover:text-[var(--text-primary)]"
-					onclick={() => showDetails = !showDetails}>
-					{#if showDetails}<ChevronUp class="h-4 w-4" />{:else}<ChevronDown class="h-4 w-4" />{/if}
-				</button>
+		<div class="preview">
+			<div class="preview-head">
+				<FileJson size={18} class="preview-icon" aria-hidden="true" />
+				<p class="preview-title">{entriesLabel(summary?.total ?? importedEntries.length)} found</p>
+				<Pill>{importResult.metadata.format}</Pill>
 			</div>
 
-			{#if summary && showDetails}
-			<!-- Type breakdown -->
-			<div class="grid grid-cols-3 gap-2">
-				{#each Object.entries(summary.byType).filter(([_, count]) => count > 0) as [type, count]}
-					<div class="flex items-center gap-2 rounded-lg bg-[var(--bg-tertiary)] px-3 py-2 text-xs">
-						<span>{typeIcons[type] ?? '📄'}</span>
-						<span class="capitalize text-[var(--text-muted)]">{type}</span>
-						<span class="ml-auto font-mono text-[var(--text-primary)]">{count}</span>
-					</div>
-				{/each}
-			</div>
+			{#if summary}
+				<Disclosure summary="By type" quiet>
+					<ul class="type-list">
+						{#each Object.entries(summary.byType).filter(([, count]) => count > 0) as [type, count] (type)}
+							{@const TypeIcon = typeIcons[type] ?? FileText}
+							<li class="type-row"><TypeIcon size={14} aria-hidden="true" /><span class="type-name">{typeLabel(type)}</span><span class="type-count">{count}</span></li>
+						{/each}
+					</ul>
+				</Disclosure>
 			{/if}
 
-			<!-- Select/deselect all -->
-			<div class="flex items-center justify-between">
-				<span class="text-xs text-[var(--text-muted)]">{selectedCount} of {importedEntries.length} selected</span>
-				<div class="flex gap-2">
-					<button class="text-xs text-[var(--text-accent)] hover:underline" onclick={selectAll}>All</button>
-					<button class="text-xs text-[var(--text-muted)] hover:underline" onclick={deselectAll}>None</button>
+			<div class="select-row">
+				<span class="ui-meta"><span>{selectedCount} of {importedEntries.length} selected</span></span>
+				<div class="select-actions">
+					<Button variant="ghost" size="sm" onclick={selectAll}>All</Button>
+					<Button variant="ghost" size="sm" onclick={deselectAll}>None</Button>
 				</div>
 			</div>
 
-			<!-- Entry list -->
-			<div class="max-h-64 space-y-1.5 overflow-y-auto">
-				{#each importedEntries as entry, i}
-					<button
-						class="flex w-full items-center gap-3 rounded-lg border px-3 py-2.5 text-left transition-colors
-							{selectedEntries.has(i)
-								? 'border-[var(--color-gold-600)]/30 bg-[rgba(212,168,83,0.06)]'
-								: 'border-[var(--border-primary)] opacity-50'}"
-						onclick={() => toggleEntry(i)}
-					>
-						<div class="flex h-6 w-6 items-center justify-center rounded border text-xs
-							{selectedEntries.has(i) ? 'border-[var(--color-gold-400)] bg-[var(--color-gold-400)] text-[var(--bg-primary)]' : 'border-[var(--border-primary)]'}">
-							{#if selectedEntries.has(i)}<Check class="h-3.5 w-3.5" />{/if}
-						</div>
-						<span class="text-sm">{typeIcons[entry.type] ?? '📄'}</span>
-						<div class="flex-1 min-w-0">
-							<div class="truncate text-sm text-[var(--text-primary)]">{entry.name}</div>
-							<div class="truncate text-xs text-[var(--text-muted)]">{entry.keywords.slice(0, 3).join(', ')}</div>
-						</div>
-					</button>
+			<ul class="entry-list">
+				{#each importedEntries as entry, i (i)}
+					{@const TypeIcon = typeIcons[entry.type] ?? FileText}
+					<li>
+						<label class="entry-row">
+							<input type="checkbox" class="entry-check" checked={selectedEntries.has(i)} onchange={() => toggleEntry(i)} />
+							<TypeIcon size={16} class="entry-icon" aria-hidden="true" />
+							<span class="entry-text">
+								<span class="entry-name">{entry.name}</span>
+								{#if entry.keywords.length}<span class="entry-keywords">{entry.keywords.slice(0, 3).join(', ')}</span>{/if}
+							</span>
+						</label>
+					</li>
 				{/each}
+			</ul>
+
+			<div class="preview-actions">
+				<Button variant="ghost" onclick={reset}>Cancel</Button>
+				<Button variant="primary" loading={saving} disabled={selectedCount === 0 || saving} onclick={saveSelected}>Import {entriesLabel(selectedCount)}</Button>
 			</div>
 
-			<!-- Actions -->
-			<div class="flex gap-3">
-				<button class="flex-1 rounded-xl border border-[var(--border-primary)] px-4 py-3 text-sm text-[var(--text-muted)] hover:text-[var(--text-primary)]"
-					onclick={() => { importResult = null; importedEntries = []; }}>
-					Cancel
-				</button>
-				<button class="flex-1 rounded-xl bg-gradient-to-r from-[var(--color-gold-400)] to-[var(--color-gold-600)] px-4 py-3 font-display text-sm font-semibold tracking-wide text-[var(--bg-primary)] transition-all hover:shadow-lg hover:shadow-[rgba(212,168,83,0.3)] disabled:opacity-50"
-					disabled={selectedCount === 0 || saving}
-					onclick={saveSelected}>
-					{#if saving}Importing...{:else}Import {selectedCount} Entries{/if}
-				</button>
-			</div>
-
-			{#if errorMsg}
-				<div class="rounded-lg border border-red-500/20 bg-red-500/5 px-3 py-2 text-xs text-red-400">
-					{errorMsg}
-				</div>
-			{/if}
+			{#if errorMsg}<Notice tone="danger">{errorMsg}</Notice>{/if}
 
 			{#if importResult.warnings.length > 0}
-				<div class="text-xs text-amber-400/70">
-					⚠ {importResult.warnings.length} warnings during parsing
-				</div>
+				<p class="warnings"><AlertTriangle size={14} aria-hidden="true" />{importResult.warnings.length} {importResult.warnings.length === 1 ? 'warning' : 'warnings'} during parsing</p>
 			{/if}
 		</div>
 	{/if}
 </div>
+
+<style>
+	.lorebook-import { min-width: 0; }
+	.drop-zone { border: var(--border-w) dashed var(--border-primary); border-radius: var(--r-lg); transition: border-color var(--dur-1) var(--ease-out), background-color var(--dur-1) var(--ease-out); }
+	.drop-zone.is-over { border-color: var(--accent-line); background: var(--accent-soft); }
+
+	.preview { display: grid; gap: var(--space-3); min-width: 0; }
+	.preview-head { display: flex; align-items: center; gap: var(--space-2); min-width: 0; }
+	.preview-head :global(.preview-icon) { flex-shrink: 0; color: var(--text-accent); }
+	.preview-title { color: var(--text-primary); font-size: var(--fs-14); font-weight: var(--weight-medium); }
+	.type-list { display: grid; grid-template-columns: repeat(auto-fill, minmax(9rem, 1fr)); gap: var(--space-2) var(--space-4); }
+	.type-row { display: flex; align-items: center; gap: var(--space-2); color: var(--text-muted); font-size: var(--fs-12); }
+	.type-name { flex: 1 1 auto; color: var(--text-secondary); }
+	.type-count { color: var(--text-primary); font-variant-numeric: tabular-nums; }
+	.select-row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--space-2); }
+	.select-actions { display: flex; gap: var(--space-1); }
+
+	.entry-list { display: grid; max-height: 16rem; overflow-y: auto; overscroll-behavior: contain; border-radius: var(--r-md); background: var(--bg-secondary); }
+	.entry-row { display: flex; align-items: center; gap: var(--space-3); min-height: 44px; padding: var(--space-2) var(--space-3); cursor: pointer; }
+	.entry-row:hover { background: var(--tint-1); }
+	li + li .entry-row { box-shadow: inset 0 1px 0 var(--border-secondary); }
+	.entry-check { flex-shrink: 0; width: 16px; height: 16px; accent-color: var(--text-accent); }
+	.entry-row :global(.entry-icon) { flex-shrink: 0; color: var(--text-muted); }
+	.entry-text { display: grid; min-width: 0; }
+	.entry-name { overflow: hidden; color: var(--text-primary); font-size: var(--fs-13); text-overflow: ellipsis; white-space: nowrap; }
+	.entry-keywords { overflow: hidden; color: var(--text-muted); font-size: var(--fs-12); text-overflow: ellipsis; white-space: nowrap; }
+
+	.preview-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: var(--space-2); }
+	.warnings { display: flex; align-items: center; gap: 6px; color: var(--warning); font-size: var(--fs-12); }
+</style>

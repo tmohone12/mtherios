@@ -1,4 +1,5 @@
 import { advanceNegotiation, reviewFactionIntentions, reviewGardener } from '$lib/server/factions/workflow';
+import { serviceTierOption } from '$lib/contracts/modelTasks';
 import { validateProjectAgentSettings } from '$lib/server/engine/agentSettings';
 import { processImageJob } from '$lib/server/engine/imageJobs';
 import { processAssistantBatchJob } from '$lib/server/engine/assistantBatchWorker';
@@ -42,6 +43,8 @@ export type { BackendJobFailureCause, BackendJobFailureClass } from './failureCl
 import { applyValidatedTurnUpdate, turnUpdateOperationCount, type ApplyTurnUpdateResult } from '$lib/server/turn/patchValidator';
 import { gameplayEffectSummarySchema, summarizeGameplayEffect, type GameplayEffectSummary } from '$lib/contracts/gameplayEffects';
 import type { WorldStateUpdate } from '$lib/services/ai/tools/schemas';
+import { decideExtractionJudgments, verifyExtractedChanges } from '$lib/server/turn/classifierDecisions';
+import { resolveDecisionService, type DecisionService } from '$lib/server/turn/decisionService';
 import { buildStateExtractionPrompt, isPlayerCorrectionEntry, type AgreementContextRecord, type GameplayItemRecord, type LocationIdentityRecord } from '$lib/server/turn/promptPacket';
 import {
 	buildStateExtractionResponseSchema,
@@ -1639,59 +1642,133 @@ async function loadMemoryNodesForEmbedding(job: BackendJobRow, limit = 100) {
 		.limit(limit);
 }
 
+/** A whole-story embedding pass stops after this long and continues in a follow-up job. */
+const EMBED_MEMORY_NODES_TIME_BUDGET_MS = 90_000;
+
+/** Vectors from another model or width cannot share a cosine query with the current ones. */
+function foreignEmbeddingCondition(config: NonNullable<ReturnType<typeof memoryEmbeddingConfig>>) {
+	return sql`(coalesce(${memoryNodes.metadata}->'embedding'->>'model', '') <> ${config.model} or vector_dims(${memoryNodes.embedding}) <> ${config.dimensions})`;
+}
+
+/** Queues the story's whole-story pass in the background lane (a turn never waits for it); repeats coalesce. */
+export async function enqueueMemoryEmbeddingBackfill(storyId: string, reason: string, extra: Record<string, unknown> = {}): Promise<string> {
+	const config = memoryEmbeddingConfig();
+	return enqueueBackendJob({
+		storyId,
+		type: 'backfill_memory_embeddings',
+		dedupeKey: `backfill-embed-${storyId}-${config?.model ?? 'none'}-${config?.dimensions ?? 0}`,
+		payload: { reason, ...extra },
+		maxAttempts: 3,
+	});
+}
+
+/**
+ * `embed_memory_nodes` embeds the nodes a turn or chapter named (memory lane: the next turn waits
+ * for it). `backfill_memory_embeddings`, and an `embed_memory_nodes` row without node IDs, is the
+ * whole-story pass: it clears vectors from another model or width, embeds every node without a
+ * vector for up to 90 seconds and continues in a follow-up backfill (background lane).
+ */
 async function embedMemoryNodes(job: BackendJobRow): Promise<Record<string, unknown>> {
 	const config = memoryEmbeddingConfig();
 	if (!config) {
 		return { deferred: true, reason: 'Memory embedding provider/model is not configured.' };
 	}
-	const nodes = await loadMemoryNodesForEmbedding(job, Math.max(1, config.batchSize * 8));
-	if (nodes.length === 0) return { embedded: 0, skipped: 0, reason: 'No memory nodes need embeddings.' };
-
+	const explicitNodeIds = asStringArray(asRecord(job.payload).memoryNodeIds);
+	const wholeStory = explicitNodeIds.length === 0;
+	let stale: Array<{ id: string }> = [];
+	let backfillJobId: string | null = null;
+	if (wholeStory) {
+		stale = await getDb().update(memoryNodes).set({ embedding: null, updatedAt: nowIso() }).where(and(
+			eq(memoryNodes.storyId, job.storyId),
+			sql`${memoryNodes.embedding} is not null`,
+			foreignEmbeddingCondition(config),
+		)).returning({ id: memoryNodes.id });
+	} else {
+		// A per-turn job never clears other nodes; it hands a model change to the background backfill.
+		const [foreign] = await getDb().select({ id: memoryNodes.id }).from(memoryNodes).where(and(
+			eq(memoryNodes.storyId, job.storyId),
+			sql`${memoryNodes.embedding} is not null`,
+			foreignEmbeddingCondition(config),
+		)).limit(1);
+		if (foreign) backfillJobId = await enqueueMemoryEmbeddingBackfill(job.storyId, 'model_changed', { detectedBy: job.id });
+	}
+	const startedAt = Date.now();
 	let embedded = 0;
 	let skipped = 0;
-	for (let i = 0; i < nodes.length; i += config.batchSize) {
-		const batch = nodes.slice(i, i + config.batchSize);
-		const vectors = await embedMemoryTexts(batch.map(memoryNodeEmbeddingText), config);
-		for (let j = 0; j < batch.length; j += 1) {
-			const node = batch[j];
-			let vector: number[];
-			try {
-				vector = validateMemoryEmbeddingVector(vectors[j], config.dimensions);
-			} catch (error) {
-				const message = error instanceof Error ? error.message : String(error);
-				if (message.includes('dimensions')) {
-					return {
-						embedded,
-						skipped: skipped + (nodes.length - embedded),
-						reason: message,
-						expectedDimensions: config.dimensions,
-						provider: config.provider,
-						model: config.model,
-					};
+	let passes = 0;
+	while (true) {
+		const nodes = await loadMemoryNodesForEmbedding(job, Math.max(1, config.batchSize * 8));
+		if (nodes.length === 0) break;
+		passes += 1;
+		for (let i = 0; i < nodes.length; i += config.batchSize) {
+			const batch = nodes.slice(i, i + config.batchSize);
+			const vectors = await embedMemoryTexts(batch.map(memoryNodeEmbeddingText), config, undefined, 'background');
+			for (let j = 0; j < batch.length; j += 1) {
+				const node = batch[j];
+				let vector: number[];
+				try {
+					vector = validateMemoryEmbeddingVector(vectors[j], config.dimensions);
+				} catch (error) {
+					const message = error instanceof Error ? error.message : String(error);
+					if (message.includes('dimensions')) {
+						return {
+							embedded,
+							skipped: skipped + (nodes.length - embedded),
+							reason: message,
+							expectedDimensions: config.dimensions,
+							provider: config.provider,
+							model: config.model,
+						};
+					}
+					throw error;
 				}
-				throw error;
-			}
-			const updatedAt = nowIso();
-			await getDb().update(memoryNodes).set({
-				embedding: vector,
-				metadata: {
-					...asRecord(node.metadata),
-					embedding: {
-						provider: config.provider,
-						model: config.model,
-						dimensions: vector.length,
-						jobId: job.id,
-						updatedAt,
+				const updatedAt = nowIso();
+				await getDb().update(memoryNodes).set({
+					embedding: vector,
+					metadata: {
+						...asRecord(node.metadata),
+						embedding: {
+							provider: config.provider,
+							model: config.model,
+							dimensions: vector.length,
+							jobId: job.id,
+							updatedAt,
+						},
 					},
-				},
-				updatedAt,
-			}).where(and(eq(memoryNodes.storyId, job.storyId), eq(memoryNodes.id, node.id)));
-			embedded += 1;
+					updatedAt,
+				}).where(and(eq(memoryNodes.storyId, job.storyId), eq(memoryNodes.id, node.id)));
+				embedded += 1;
+			}
 		}
+		if (explicitNodeIds.length > 0 || Date.now() - startedAt > EMBED_MEMORY_NODES_TIME_BUDGET_MS) break;
+	}
+	let remaining = 0;
+	let continuedJobId: string | null = null;
+	if (wholeStory) {
+		const [row] = await getDb().select({ count: sql<number>`count(*)::int` }).from(memoryNodes)
+			.where(and(eq(memoryNodes.storyId, job.storyId), sql`${memoryNodes.embedding} is null`));
+		remaining = Number(row?.count ?? 0);
+		if (remaining > 0 && embedded > 0) {
+			continuedJobId = await enqueueBackendJob({
+				storyId: job.storyId,
+				type: 'backfill_memory_embeddings',
+				dedupeKey: `embed-continue-${job.storyId}-${remaining}`,
+				payload: { serverVersion: asRecord(job.payload).serverVersion ?? null, continuedFrom: job.id, reason: 'time_budget' },
+				maxAttempts: 3,
+			});
+		}
+	}
+	if (embedded === 0 && stale.length === 0 && passes === 0) {
+		return { embedded: 0, skipped: 0, cleared: 0, ...(backfillJobId ? { backfillJobId } : {}), reason: 'No memory nodes need embeddings.' };
 	}
 	return {
 		embedded,
 		skipped,
+		cleared: stale.length,
+		remaining,
+		...(continuedJobId ? { continuedJobId } : {}),
+		...(backfillJobId ? { backfillJobId } : {}),
+		durationMs: Date.now() - startedAt,
 		provider: config.provider,
 		model: config.model,
 		dimensions: config.dimensions,
@@ -3680,6 +3757,9 @@ export async function extractTurnState(job: BackendJobRow, recorder?: TimingReco
 	const classifierLocations = await loadClassifierLocations(job.storyId);
 	const classifierFactions = await loadClassifierFactions(job.storyId);
 	const classifierItems = await loadGameplayItems(job.storyId);
+	let decisionService: Promise<DecisionService | null> | null = null;
+	// Resolved once, only when needed; an unavailable Decisions role leaves the Classifier path unchanged.
+	const classifierDecisionService = () => decisionService ??= resolveDecisionService().catch(() => null);
 	const [campaignStory] = await getDb().select({ metadata: stories.metadata }).from(stories).where(eq(stories.id, job.storyId)).limit(1);
 	const extractionPlan = buildDeferredStateExtractionPrompt({
 		campaignMetadata: campaignStory?.metadata,
@@ -3745,6 +3825,7 @@ export async function extractTurnState(job: BackendJobRow, recorder?: TimingReco
 			temperature: classifierGeneration.temperature,
 			maxTokens: initialGeneration.maxTokens,
 			reasoningEffort: initialGeneration.reasoningEffort,
+			...serviceTierOption(classifierGeneration),
 			system: extractionSystem,
 			prompt: extractionPrompt,
 			responseSchema: stateExtractionResponseSchema,
@@ -3799,68 +3880,89 @@ export async function extractTurnState(job: BackendJobRow, recorder?: TimingReco
 					debugSnapshot: buildTurnDebugSnapshot({ kind: 'state_extraction', playerText,
 						system: extractionSystem, prompt: extractionPrompt, output: extractionResult.text }),
 				} });
-			const repairSources = await timePhase(recorder, 'job.extract_turn_state.revalidate_sources_before_repair', {}, validateSources);
-			if (repairSources.error) {
-				return { status: 'skipped_source_invalid', reason: repairSources.error, operationCount: 0, chapterSummaryJobId };
-			}
-			extractionPrompt = buildStateExtractionRepairPrompt({
-				campaignMetadata: campaignStory?.metadata,
-				dueEventCandidates,
-				characters: classifierCharacters,
-				agreements: classifierAgreements,
-				locations: classifierLocations,
-				factions: classifierFactions,
-				items: classifierItems,
-				playerText,
-				narration,
-				attemptedOutput: extractionResult.text,
-				validationError: validationError instanceof Error ? validationError.message : String(validationError),
-			});
-			extractionSystem = `${classifierSystem}\nRepair invalid extraction JSON. Return strict JSON only.`;
-			const repairGeneration = classifierRepairGeneration(classifierGeneration, extractionResult);
-			const initialExtractionText = extractionResult.text;
-			logMetadata.maxOutputTokens = repairGeneration.maxTokens;
-			logMetadata.compactRecovery = true;
-			attemptNumber += 1;
-			try {
-				extractionResult = await timePhase(recorder, 'job.extract_turn_state.llm_repair', {
-					serviceId: 'classifier',
-					effectiveServiceId,
-					model: classifierGeneration.model ?? null,
-				}, () => generateServerTextWithMetrics({
-					profile: classifierProfile,
-					model: classifierGeneration.model,
-					temperature: 0,
-					maxTokens: repairGeneration.maxTokens,
-					maxRetries: 0,
-					reasoningEffort: repairGeneration.reasoningEffort,
-					system: extractionSystem,
-					prompt: extractionPrompt,
-					responseSchema: stateExtractionResponseSchema,
-					onAttempt: recordProviderAttempt,
-				}));
-			} catch (repairError) {
-				const failedResult = generationErrorResult(repairError);
-				if (failedResult) {
-					attemptLogged = false;
-					await logAttempt({ job, clientTurnId, profile: classifierProfile, result: failedResult,
-						status: 'error', error: repairError, metadata: {
-							...logMetadata, parseOutcome: 'not_started', applyOutcome: 'not_started',
-							debugSnapshot: buildTurnDebugSnapshot({ kind: 'state_extraction', playerText,
-								system: extractionSystem, prompt: extractionPrompt }),
-						} });
+			// The Decisions model fills invalid judgment fields before a second Classifier call is spent.
+			const decisions = await classifierDecisionService();
+			const judged = decisions ? await timePhase(recorder, 'job.extract_turn_state.decision_judgments', {}, () => decideExtractionJudgments({
+				service: decisions, text: extractionResult.text, narration, characters: classifierCharacters, storyId: job.storyId,
+			})) : null;
+			if (judged) {
+				parsedUpdate = judged.parsed;
+				Object.assign(logMetadata, { decisionJudgments: judged.decided });
+			} else {
+				const repairSources = await timePhase(recorder, 'job.extract_turn_state.revalidate_sources_before_repair', {}, validateSources);
+				if (repairSources.error) {
+					return { status: 'skipped_source_invalid', reason: repairSources.error, operationCount: 0, chapterSummaryJobId };
 				}
-				throw repairError;
+				extractionPrompt = buildStateExtractionRepairPrompt({
+					campaignMetadata: campaignStory?.metadata,
+					dueEventCandidates,
+					characters: classifierCharacters,
+					agreements: classifierAgreements,
+					locations: classifierLocations,
+					factions: classifierFactions,
+					items: classifierItems,
+					playerText,
+					narration,
+					attemptedOutput: extractionResult.text,
+					validationError: validationError instanceof Error ? validationError.message : String(validationError),
+				});
+				extractionSystem = `${classifierSystem}\nRepair invalid extraction JSON. Return strict JSON only.`;
+				const repairGeneration = classifierRepairGeneration(classifierGeneration, extractionResult);
+				const initialExtractionText = extractionResult.text;
+				logMetadata.maxOutputTokens = repairGeneration.maxTokens;
+				logMetadata.compactRecovery = true;
+				attemptNumber += 1;
+				try {
+					extractionResult = await timePhase(recorder, 'job.extract_turn_state.llm_repair', {
+						serviceId: 'classifier',
+						effectiveServiceId,
+						model: classifierGeneration.model ?? null,
+					}, () => generateServerTextWithMetrics({
+						profile: classifierProfile,
+						model: classifierGeneration.model,
+						temperature: 0,
+						maxTokens: repairGeneration.maxTokens,
+						maxRetries: 0,
+						reasoningEffort: repairGeneration.reasoningEffort,
+						...serviceTierOption(classifierGeneration),
+						system: extractionSystem,
+						prompt: extractionPrompt,
+						responseSchema: stateExtractionResponseSchema,
+						onAttempt: recordProviderAttempt,
+					}));
+				} catch (repairError) {
+					const failedResult = generationErrorResult(repairError);
+					if (failedResult) {
+						attemptLogged = false;
+						await logAttempt({ job, clientTurnId, profile: classifierProfile, result: failedResult,
+							status: 'error', error: repairError, metadata: {
+								...logMetadata, parseOutcome: 'not_started', applyOutcome: 'not_started',
+								debugSnapshot: buildTurnDebugSnapshot({ kind: 'state_extraction', playerText,
+									system: extractionSystem, prompt: extractionPrompt }),
+							} });
+					}
+					throw repairError;
+				}
+				attemptLogged = false;
+				const repairedSources = await timePhase(recorder, 'job.extract_turn_state.revalidate_sources_after_repair', {}, validateSources);
+				if (repairedSources.error) {
+					await logAttempt({ job, clientTurnId, profile: classifierProfile, result: extractionResult,
+						status: 'success', metadata: { ...logMetadata, parseOutcome: 'not_started', applyOutcome: 'skipped_source_invalid', reason: repairedSources.error } });
+					return { status: 'skipped_source_invalid', reason: repairedSources.error, operationCount: 0, chapterSummaryJobId };
+				}
+				parsedUpdate = timePhaseSync(recorder, 'job.extract_turn_state.parse_repaired_update', {}, () => parseRepairedStateExtraction(extractionResult.text, initialExtractionText));
+				if (parsedUpdate.warnings.length) Object.assign(logMetadata, { salvageWarnings: parsedUpdate.warnings });
 			}
-			attemptLogged = false;
-			const repairedSources = await timePhase(recorder, 'job.extract_turn_state.revalidate_sources_after_repair', {}, validateSources);
-			if (repairedSources.error) {
-				await logAttempt({ job, clientTurnId, profile: classifierProfile, result: extractionResult,
-					status: 'success', metadata: { ...logMetadata, parseOutcome: 'not_started', applyOutcome: 'skipped_source_invalid', reason: repairedSources.error } });
-				return { status: 'skipped_source_invalid', reason: repairedSources.error, operationCount: 0, chapterSummaryJobId };
+		}
+		if (parsedUpdate.operationCount > 0) {
+			const decisions = await classifierDecisionService();
+			if (decisions) {
+				const verified = await timePhase(recorder, 'job.extract_turn_state.decision_verify', {
+					operationCount: parsedUpdate.operationCount,
+				}, () => verifyExtractedChanges({ service: decisions, parsed: parsedUpdate!, playerText, narration, storyId: job.storyId }));
+				if (verified.dropped.length) Object.assign(logMetadata, { decisionDropped: verified.dropped });
+				parsedUpdate = verified.parsed;
 			}
-			parsedUpdate = timePhaseSync(recorder, 'job.extract_turn_state.parse_repaired_update', {}, () => parseRepairedStateExtraction(extractionResult.text, initialExtractionText));
-			if (parsedUpdate.warnings.length) Object.assign(logMetadata, { salvageWarnings: parsedUpdate.warnings });
 		}
 		const realDueEventCandidates = dueEventCandidates.filter(candidate => !isFactionCueCandidate(candidate.id));
 		const feedbackAppliedEventIds = realDueEventCandidates.length ? await applyDueEventFeedback({
@@ -4197,6 +4299,7 @@ async function processBackendJob(job: BackendJobRow, recorder?: TimingRecorder):
 			case 'update_faction_pressure':
 				return updateFactionPressure(job, recorder);
 			case 'embed_memory_nodes':
+			case 'backfill_memory_embeddings':
 				return embedMemoryNodes(job);
 			case 'rebuild_summaries': {
 				const { rebuildStorySummaries } = await import('./summaryRebuild');
@@ -4496,7 +4599,7 @@ export async function recoverMemoryCoverage(input: { storyId: string; limit?: nu
 const MEMORY_STAGE_JOB_TYPES: Record<keyof MemoryStageFreshnessReport, readonly string[]> = {
 	checkpoint: ['refresh_scene_checkpoint'],
 	consolidation: ['summarize_chapter', 'rollup_arc', 'rollup_saga'],
-	optionalIndex: ['embed_memory_nodes', 'rebuild_retrieval_projection', 'index_canonical_records', 'sync_story_vault'],
+	optionalIndex: ['embed_memory_nodes', 'backfill_memory_embeddings', 'rebuild_retrieval_projection', 'index_canonical_records', 'sync_story_vault'],
 };
 
 const UNKNOWN_MEMORY_STAGE_FRESHNESS: MemoryStageFreshness = {
@@ -4695,7 +4798,7 @@ export function isSupersededJobFailure(
 ): boolean {
 	if (row.status !== 'failed' && row.status !== 'retry') return false;
 	// A successful later turn does not repair a different turn's missing evidence.
-	if (['extract_turn_state', 'create_memory_nodes_from_events', 'embed_memory_nodes'].includes(row.type)) return false;
+	if (['extract_turn_state', 'create_memory_nodes_from_events', 'embed_memory_nodes', 'backfill_memory_embeddings'].includes(row.type)) return false;
 	const completedCreatedAt = latestCompletedCreatedAt.get(jobFamilyKey(row));
 	return Boolean(completedCreatedAt && Date.parse(completedCreatedAt) > Date.parse(row.createdAt));
 }

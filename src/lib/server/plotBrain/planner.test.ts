@@ -75,7 +75,7 @@ describe('planStrategicWorldFrameWithTerminal', () => {
 			plotCards: [],
 			activationPlan: { activateNow: [], keepDormant: [], retireOrMerge: [], rationale: 'Observe before escalating.' },
 		});
-		mocks.recordApiCallLog.mockResolvedValue(null);
+		mocks.recordApiCallLog.mockResolvedValue({ id: 'log' });
 	});
 
 	it('uses terminal settings, validates JSON, and records the provider call', async () => {
@@ -133,7 +133,38 @@ describe('planStrategicWorldFrameWithTerminal', () => {
 		expect(frame).toEqual(expect.objectContaining({ storyId: 'story_alpha', arcNumber: 0 }));
 		expect(mocks.recordApiCallLog).toHaveBeenCalledWith(expect.objectContaining({
 			storyId: 'story_alpha', serviceId: 'strategicWorldBrain', status: 'success',
-		}));
+		}), undefined);
+	});
+
+	it('logs each dispatched attempt with its service tier, including a flex request the busy pool refused', async () => {
+		const attempt = (fields: Record<string, unknown>) => ({ attemptId: `attempt_${fields.attempt}`, providerRequestId: null, billingRequestId: null, completionId: null,
+			requestHash: 'hash', startedAt: '2026-10-23T12:00:00.000Z', model: 'plot-model', endpoint: 'https://example.test/chat', durationMs: 5, promptChars: 100,
+			responseChars: null, finishReason: null, usage: { requestTokens: null, responseTokens: null, totalTokens: null }, error: null, ...fields });
+		mocks.generateServerTextWithMetrics.mockResolvedValue({
+			text: '{}', model: 'plot-model', endpoint: 'https://example.test/chat', durationMs: 20, promptChars: 100, responseChars: 2, servedServiceTier: 'default',
+			usage: { requestTokens: 25, responseTokens: 2, totalTokens: 27 },
+			attempts: [attempt({ attempt: 0, status: 'error', statusCode: 429, error: 'Server LLM request failed (429): flex capacity busy', requestedServiceTier: 'flex' }),
+				attempt({ attempt: 1, status: 'success', statusCode: 200, responseChars: 2, finishReason: 'stop', servedServiceTier: 'default',
+					usage: { requestTokens: 25, responseTokens: 2, totalTokens: 27 } })],
+		});
+
+		await planStrategicWorldFrameWithTerminal(input);
+
+		expect(mocks.recordApiCallLog).toHaveBeenCalledTimes(2);
+		expect(mocks.recordApiCallLog.mock.calls[0]).toEqual([expect.objectContaining({ status: 'error', serviceId: 'strategicWorldBrain', operation: 'plotBrain.plan',
+			metadata: expect.objectContaining({ trigger: 'manual', phase: 'generation', requestedServiceTier: 'flex', servedServiceTier: null }) }), { id: 'attempt_0' }]);
+		expect(mocks.recordApiCallLog.mock.calls[1]).toEqual([expect.objectContaining({ status: 'success',
+			metadata: expect.objectContaining({ requestedServiceTier: null, servedServiceTier: 'default' }) }), { id: 'attempt_1' }]);
+	});
+
+	it('still returns the plan when its call log cannot be saved', async () => {
+		mocks.recordApiCallLog.mockResolvedValue(null);
+		const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+		try {
+			const frame = await planStrategicWorldFrameWithTerminal(input);
+			expect(frame).toEqual(expect.objectContaining({ storyId: 'story_alpha' }));
+			expect(warn).toHaveBeenCalledWith('[plot-brain] provider call log could not be saved:', expect.any(Error));
+		} finally { warn.mockRestore(); }
 	});
 
 	it('honors configured reasoning for models that require thinking', async () => {
@@ -279,7 +310,7 @@ describe('planStrategicWorldFrameWithTerminal', () => {
 		mocks.parseJsonFromGeneratedText.mockReturnValue({});
 
 		await expect(planStrategicWorldFrameWithTerminal(input)).rejects.toThrow('Invalid input');
-		expect(mocks.recordApiCallLog).toHaveBeenCalledWith(expect.objectContaining({ status: 'error' }));
+		expect(mocks.recordApiCallLog).toHaveBeenCalledWith(expect.objectContaining({ status: 'error' }), undefined);
 	});
 
 	it('accepts an intentional quiet frame without inventing a replacement plot', async () => {
@@ -312,7 +343,7 @@ describe('planStrategicWorldFrameWithTerminal', () => {
 			status: 'error',
 			error: 'Strategic planner returned no structured object.',
 			metadata: expect.objectContaining({ phase: 'parse' }),
-		}));
+		}), undefined);
 	});
 
 	it('rejects a truncated response before attempting to parse partial JSON', async () => {
@@ -330,6 +361,6 @@ describe('planStrategicWorldFrameWithTerminal', () => {
 		expect(mocks.recordApiCallLog).toHaveBeenCalledWith(expect.objectContaining({
 			status: 'error',
 			metadata: expect.objectContaining({ finishReason: 'length' }),
-		}));
+		}), undefined);
 	});
 });

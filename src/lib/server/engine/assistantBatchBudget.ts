@@ -22,7 +22,7 @@ export function configuredAssistantBatchBudget(metadata: unknown, maxOutputToken
         outputUsdPerMillion: Number(process.env.MYTHENGINE_BATCH_OUTPUT_USD_PER_MILLION) } : null;
   const parsed = pricingSchema.safeParse(record.batchBudget ?? envBudget);
   if (!parsed.success) throw new MutationError('BUDGET_REQUIRED',
-    'Configure Batch Authoring maximum USD and upper-bound input/output prices in AI Services before planning paid helpers.');
+    'Configure Batch Authoring maximum USD and upper-bound input/output prices in Settings → Models → Authoring before planning paid helpers.');
   return assistantBatchBudgetSchema.parse({ ...parsed.data, maxOutputTokens: Math.min(Math.trunc(maxOutputTokens), 4096) });
 }
 
