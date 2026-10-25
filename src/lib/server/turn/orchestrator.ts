@@ -776,6 +776,11 @@ export function parseStateExtractionResult(text: string): ParsedStateExtraction 
 	return misplaced.length ? { ...parsed, warnings: [...misplaced, ...parsed.warnings] } : parsed;
 }
 
+/** The classifier answer with its known shape variants normalized, before validation. */
+export function normalizeStateExtractionText(text: string): unknown {
+	return normalizedStateExtraction(text);
+}
+
 function extractionUpdateRecord(raw: unknown): unknown {
 	const root = asRecord(raw);
 	return Object.prototype.hasOwnProperty.call(root, 'update') ? root.update : root;

@@ -43,6 +43,7 @@ export type { BackendJobFailureCause, BackendJobFailureClass } from './failureCl
 import { applyValidatedTurnUpdate, turnUpdateOperationCount, type ApplyTurnUpdateResult } from '$lib/server/turn/patchValidator';
 import { gameplayEffectSummarySchema, summarizeGameplayEffect, type GameplayEffectSummary } from '$lib/contracts/gameplayEffects';
 import type { WorldStateUpdate } from '$lib/services/ai/tools/schemas';
+import { decideExtractionJudgments, resolveClassifierDecisionService, verifyExtractedChanges, type ClassifierDecisionService } from '$lib/server/turn/classifierDecisions';
 import { buildStateExtractionPrompt, isPlayerCorrectionEntry, type AgreementContextRecord, type GameplayItemRecord, type LocationIdentityRecord } from '$lib/server/turn/promptPacket';
 import {
 	buildStateExtractionResponseSchema,
@@ -3755,6 +3756,9 @@ export async function extractTurnState(job: BackendJobRow, recorder?: TimingReco
 	const classifierLocations = await loadClassifierLocations(job.storyId);
 	const classifierFactions = await loadClassifierFactions(job.storyId);
 	const classifierItems = await loadGameplayItems(job.storyId);
+	let decisionService: Promise<ClassifierDecisionService | null> | null = null;
+	// Resolved once, only when needed; an unavailable Decisions role leaves the Classifier path unchanged.
+	const classifierDecisionService = () => decisionService ??= resolveClassifierDecisionService().catch(() => null);
 	const [campaignStory] = await getDb().select({ metadata: stories.metadata }).from(stories).where(eq(stories.id, job.storyId)).limit(1);
 	const extractionPlan = buildDeferredStateExtractionPrompt({
 		campaignMetadata: campaignStory?.metadata,
@@ -3875,69 +3879,89 @@ export async function extractTurnState(job: BackendJobRow, recorder?: TimingReco
 					debugSnapshot: buildTurnDebugSnapshot({ kind: 'state_extraction', playerText,
 						system: extractionSystem, prompt: extractionPrompt, output: extractionResult.text }),
 				} });
-			const repairSources = await timePhase(recorder, 'job.extract_turn_state.revalidate_sources_before_repair', {}, validateSources);
-			if (repairSources.error) {
-				return { status: 'skipped_source_invalid', reason: repairSources.error, operationCount: 0, chapterSummaryJobId };
-			}
-			extractionPrompt = buildStateExtractionRepairPrompt({
-				campaignMetadata: campaignStory?.metadata,
-				dueEventCandidates,
-				characters: classifierCharacters,
-				agreements: classifierAgreements,
-				locations: classifierLocations,
-				factions: classifierFactions,
-				items: classifierItems,
-				playerText,
-				narration,
-				attemptedOutput: extractionResult.text,
-				validationError: validationError instanceof Error ? validationError.message : String(validationError),
-			});
-			extractionSystem = `${classifierSystem}\nRepair invalid extraction JSON. Return strict JSON only.`;
-			const repairGeneration = classifierRepairGeneration(classifierGeneration, extractionResult);
-			const initialExtractionText = extractionResult.text;
-			logMetadata.maxOutputTokens = repairGeneration.maxTokens;
-			logMetadata.compactRecovery = true;
-			attemptNumber += 1;
-			try {
-				extractionResult = await timePhase(recorder, 'job.extract_turn_state.llm_repair', {
-					serviceId: 'classifier',
-					effectiveServiceId,
-					model: classifierGeneration.model ?? null,
-				}, () => generateServerTextWithMetrics({
-					profile: classifierProfile,
-					model: classifierGeneration.model,
-					temperature: 0,
-					maxTokens: repairGeneration.maxTokens,
-					maxRetries: 0,
-					reasoningEffort: repairGeneration.reasoningEffort,
-					...serviceTierOption(classifierGeneration),
-					system: extractionSystem,
-					prompt: extractionPrompt,
-					responseSchema: stateExtractionResponseSchema,
-					onAttempt: recordProviderAttempt,
-				}));
-			} catch (repairError) {
-				const failedResult = generationErrorResult(repairError);
-				if (failedResult) {
-					attemptLogged = false;
-					await logAttempt({ job, clientTurnId, profile: classifierProfile, result: failedResult,
-						status: 'error', error: repairError, metadata: {
-							...logMetadata, parseOutcome: 'not_started', applyOutcome: 'not_started',
-							debugSnapshot: buildTurnDebugSnapshot({ kind: 'state_extraction', playerText,
-								system: extractionSystem, prompt: extractionPrompt }),
-						} });
+			// The Decisions model fills invalid judgment fields before a second Classifier call is spent.
+			const decisions = await classifierDecisionService();
+			const judged = decisions ? await timePhase(recorder, 'job.extract_turn_state.decision_judgments', {}, () => decideExtractionJudgments({
+				service: decisions, text: extractionResult.text, narration, characters: classifierCharacters, storyId: job.storyId,
+			})) : null;
+			if (judged) {
+				parsedUpdate = judged.parsed;
+				Object.assign(logMetadata, { decisionJudgments: judged.decided });
+			} else {
+				const repairSources = await timePhase(recorder, 'job.extract_turn_state.revalidate_sources_before_repair', {}, validateSources);
+				if (repairSources.error) {
+					return { status: 'skipped_source_invalid', reason: repairSources.error, operationCount: 0, chapterSummaryJobId };
 				}
-				throw repairError;
+				extractionPrompt = buildStateExtractionRepairPrompt({
+					campaignMetadata: campaignStory?.metadata,
+					dueEventCandidates,
+					characters: classifierCharacters,
+					agreements: classifierAgreements,
+					locations: classifierLocations,
+					factions: classifierFactions,
+					items: classifierItems,
+					playerText,
+					narration,
+					attemptedOutput: extractionResult.text,
+					validationError: validationError instanceof Error ? validationError.message : String(validationError),
+				});
+				extractionSystem = `${classifierSystem}\nRepair invalid extraction JSON. Return strict JSON only.`;
+				const repairGeneration = classifierRepairGeneration(classifierGeneration, extractionResult);
+				const initialExtractionText = extractionResult.text;
+				logMetadata.maxOutputTokens = repairGeneration.maxTokens;
+				logMetadata.compactRecovery = true;
+				attemptNumber += 1;
+				try {
+					extractionResult = await timePhase(recorder, 'job.extract_turn_state.llm_repair', {
+						serviceId: 'classifier',
+						effectiveServiceId,
+						model: classifierGeneration.model ?? null,
+					}, () => generateServerTextWithMetrics({
+						profile: classifierProfile,
+						model: classifierGeneration.model,
+						temperature: 0,
+						maxTokens: repairGeneration.maxTokens,
+						maxRetries: 0,
+						reasoningEffort: repairGeneration.reasoningEffort,
+						...serviceTierOption(classifierGeneration),
+						system: extractionSystem,
+						prompt: extractionPrompt,
+						responseSchema: stateExtractionResponseSchema,
+						onAttempt: recordProviderAttempt,
+					}));
+				} catch (repairError) {
+					const failedResult = generationErrorResult(repairError);
+					if (failedResult) {
+						attemptLogged = false;
+						await logAttempt({ job, clientTurnId, profile: classifierProfile, result: failedResult,
+							status: 'error', error: repairError, metadata: {
+								...logMetadata, parseOutcome: 'not_started', applyOutcome: 'not_started',
+								debugSnapshot: buildTurnDebugSnapshot({ kind: 'state_extraction', playerText,
+									system: extractionSystem, prompt: extractionPrompt }),
+							} });
+					}
+					throw repairError;
+				}
+				attemptLogged = false;
+				const repairedSources = await timePhase(recorder, 'job.extract_turn_state.revalidate_sources_after_repair', {}, validateSources);
+				if (repairedSources.error) {
+					await logAttempt({ job, clientTurnId, profile: classifierProfile, result: extractionResult,
+						status: 'success', metadata: { ...logMetadata, parseOutcome: 'not_started', applyOutcome: 'skipped_source_invalid', reason: repairedSources.error } });
+					return { status: 'skipped_source_invalid', reason: repairedSources.error, operationCount: 0, chapterSummaryJobId };
+				}
+				parsedUpdate = timePhaseSync(recorder, 'job.extract_turn_state.parse_repaired_update', {}, () => parseRepairedStateExtraction(extractionResult.text, initialExtractionText));
+				if (parsedUpdate.warnings.length) Object.assign(logMetadata, { salvageWarnings: parsedUpdate.warnings });
 			}
-			attemptLogged = false;
-			const repairedSources = await timePhase(recorder, 'job.extract_turn_state.revalidate_sources_after_repair', {}, validateSources);
-			if (repairedSources.error) {
-				await logAttempt({ job, clientTurnId, profile: classifierProfile, result: extractionResult,
-					status: 'success', metadata: { ...logMetadata, parseOutcome: 'not_started', applyOutcome: 'skipped_source_invalid', reason: repairedSources.error } });
-				return { status: 'skipped_source_invalid', reason: repairedSources.error, operationCount: 0, chapterSummaryJobId };
+		}
+		if (parsedUpdate.operationCount > 0) {
+			const decisions = await classifierDecisionService();
+			if (decisions) {
+				const verified = await timePhase(recorder, 'job.extract_turn_state.decision_verify', {
+					operationCount: parsedUpdate.operationCount,
+				}, () => verifyExtractedChanges({ service: decisions, parsed: parsedUpdate!, playerText, narration, storyId: job.storyId }));
+				if (verified.dropped.length) Object.assign(logMetadata, { decisionDropped: verified.dropped });
+				parsedUpdate = verified.parsed;
 			}
-			parsedUpdate = timePhaseSync(recorder, 'job.extract_turn_state.parse_repaired_update', {}, () => parseRepairedStateExtraction(extractionResult.text, initialExtractionText));
-			if (parsedUpdate.warnings.length) Object.assign(logMetadata, { salvageWarnings: parsedUpdate.warnings });
 		}
 		const realDueEventCandidates = dueEventCandidates.filter(candidate => !isFactionCueCandidate(candidate.id));
 		const feedbackAppliedEventIds = realDueEventCandidates.length ? await applyDueEventFeedback({

@@ -14,7 +14,8 @@ vi.mock('./command', () => ({ executeEngineCommand: mocks.command }));
 vi.mock('./apiCallLogs', () => ({ recordApiCallLog: mocks.logs }));
 vi.mock('./llmSettings', () => ({ resolveServiceGeneration: mocks.resolveService, requireResolvedServiceProfile: () => { throw new Error('Legacy planner should use its recorded decision.'); } }));
 
-import { cancelAgentRun, getAgentRun, respondAgentRun, retryFailedAgentRun, startAgentRun } from './agentRuns';
+import { cancelAgentRun, getAgentRun, gmToolDefinitions, repairGmToolArguments, respondAgentRun, retryFailedAgentRun, startAgentRun } from './agentRuns';
+import { validateToolArguments } from '@earendil-works/pi-ai';
 import { createAgentRuntimeBudget } from './agentRuntime';
 import { narrationGenerationOptions } from '$lib/server/turn/orchestrator';
 import { agentRunHash } from './agentRunHash';
@@ -550,5 +551,32 @@ describe('narrator prompt cache across the investigation and narration passes', 
     const markers = JSON.stringify(narration).match(/"cache_control":\{[^}]*\}/g) ?? [];
     expect(markers).toEqual(Array(4).fill(`"cache_control":${JSON.stringify({ type: 'ephemeral', ...(ttl ? { ttl } : {}) })}`));
     expect(canonicalCommits).toBe(1);
+  });
+});
+
+describe('GM tool argument repair', () => {
+  // Shapes recorded from failed live runs (agent_runs continuation, 2026-10-24).
+  const valid = (name: keyof typeof gmToolDefinitions, args: Record<string, unknown>) =>
+    validateToolArguments({ ...gmToolDefinitions[name], label: name } as any, { type: 'toolCall', id: 'c', name, arguments: repairGmToolArguments(name, args) as any });
+  it('unwraps a provider input wrapper', () => {
+    expect(valid('search', { input: { query: 'Tyrion' } })).toEqual({ query: 'Tyrion' });
+    expect(valid('read', { input: { args: { name: 'Tyrion Lannister' }, command: 'world.actor.brief' } })).toEqual({ command: 'world.actor.brief', args: { name: 'Tyrion Lannister' } });
+  });
+  it('maps source search shapes to kind:source', () => {
+    expect(valid('search', { query: 'dragons', sourceKind: 'canonical' })).toMatchObject({ kind: 'source', sourceKind: 'canonical', query: 'dragons' });
+    expect(valid('search', { kind: 'source', pattern: 'Three-Eyed Crow' })).toMatchObject({ kind: 'source', query: 'Three-Eyed Crow' });
+    expect(valid('search', { query: 'Yhali', limit: 5 })).toEqual({ query: 'Yhali' });
+  });
+  it('moves flat read arguments under args', () => {
+    expect(valid('read', { command: 'world.actor.brief', name: 'Mace Tyrell' })).toEqual({ command: 'world.actor.brief', args: { name: 'Mace Tyrell' } });
+  });
+  it('fits long askJev text into the schema at a word boundary', () => {
+    const repaired = valid('askJev', { actorId: 'a297_char_gerold_dayne', purpose: 'immediate_response', question: `How does Ser Gerold answer? ${'He bleeds in the yard. '.repeat(20)}`,
+      options: [{ id: 'Yield and Swear', description: `Accept the king's terms ${'in his own proud fashion '.repeat(10)}` }, { id: 'refuse', description: 'Spit defiance and demand death.' }] });
+    expect(repaired.question.length).toBeLessThanOrEqual(300); expect(repaired.question.endsWith('…')).toBe(true);
+    expect(repaired.options[0]).toMatchObject({ id: 'yield_and_swear' }); expect(repaired.options[0].description.length).toBeLessThanOrEqual(200);
+  });
+  it('leaves an unrepairable call invalid', () => {
+    expect(() => valid('search', {})).toThrow();
   });
 });

@@ -71,6 +71,8 @@ export interface AgentRuntimeOptions extends Partial<AgentRuntimeState> {
   signal?: AbortSignal;
   transport?: typeof generateServerTextWithMetrics;
   executeTool: (call: NativeToolCall, signal: AbortSignal) => Promise<AgentRuntimeToolResult>;
+  /** Deterministic repair of known provider argument shapes, applied before schema validation. */
+  repairToolArguments?: (tool: string, args: Record<string, unknown>) => Record<string, unknown>;
   onSave: (state: AgentRuntimeState, reason: 'request' | 'assistant' | 'tool' | 'stopped') => Promise<void>;
   onRequest?: (options: ServerGenerationOptions, index: number, request: ServerGenerationRequest) => Promise<void> | void;
   onGeneration?: (result: ServerGenerationResult, index: number, options: ServerGenerationOptions) => Promise<void> | void;
@@ -326,7 +328,10 @@ export async function runAgentRuntime(input: AgentRuntimeOptions): Promise<Agent
     state.messages.push(message);
     await save('tool');
   };
+  const repair = (call: NativeToolCall): NativeToolCall => input.repairToolArguments
+    ? { ...call, arguments: input.repairToolArguments(call.name, call.arguments ?? {}) } : call;
   const tools: AgentTool[] = callable.map(tool => ({ ...tool, label: tool.name, parameters: tool.parameters as AgentTool['parameters'],
+    ...(input.repairToolArguments ? { prepareArguments: (args: unknown) => input.repairToolArguments!(tool.name, (args ?? {}) as Record<string, unknown>) } : {}),
     executionMode: 'sequential', execute: async (id, args) => {
       const result = await execute({ id, name: tool.name, arguments: args as Record<string, unknown> });
       return { content: [{ type: 'text', text: result.content }], details: result.details, isError: result.isError, terminate: result.pause };
@@ -392,20 +397,25 @@ export async function runAgentRuntime(input: AgentRuntimeOptions): Promise<Agent
         budget.consumedTokens += result.usage.totalTokens ?? reservedTokens;
         budget.consumedCostUsd += result.usage.providerCostUsd ?? result.usage.estimatedCostUsd ?? reservedCost;
         budget.unknownUsage ||= result.usage.totalTokens == null || (result.usage.providerCostUsd == null && result.usage.estimatedCostUsd == null);
-        const native = result.message ?? { role: 'assistant' as const, content: result.text, ...(result.toolCalls?.length ? { toolCalls: result.toolCalls } : {}) };
+        const returned = result.message ?? { role: 'assistant' as const, content: result.text, ...(result.toolCalls?.length ? { toolCalls: result.toolCalls } : {}) };
+        // The checkpoint keeps the repaired arguments, so recovery and call identity use what was executed.
+        const native = returned.toolCalls?.length ? { ...returned, toolCalls: returned.toolCalls.map(repair) } : returned;
         const callCount = native.toolCalls?.length ?? 0;
         const identities = new Map(Object.entries(budget.toolReservations ?? {}));
+        const validCallIds = new Set<string>();
         for (const call of native.toolCalls ?? []) {
           const definition = tools.find(tool => tool.name === call.name);
           if (!definition) { fail('unknown_tool'); continue; }
-          try {
-            const args = validateToolArguments(definition, { type: 'toolCall', ...call, arguments: call.arguments as any });
-            const signature = callSignature({ ...call, arguments: args });
-            if (identities.has(call.id) && identities.get(call.id) !== signature) fail('tool_call_identity_conflict');
-            identities.set(call.id, signature);
-          } catch { fail('invalid_tool_arguments'); }
+          let args: Record<string, unknown>;
+          // A schema-invalid call never executes; Pi returns the validation error as its tool result so the
+          // model can correct the call within the run's request budget.
+          try { args = validateToolArguments(definition, { type: 'toolCall', ...call, arguments: call.arguments as any }); } catch { continue; }
+          const signature = callSignature({ ...call, arguments: args });
+          if (identities.has(call.id) && identities.get(call.id) !== signature) fail('tool_call_identity_conflict');
+          identities.set(call.id, signature);
+          validCallIds.add(call.id);
         }
-        const newCallIds = new Set((native.toolCalls ?? []).filter(call => !Object.hasOwn(budget.toolReservations ?? {}, call.id)).map(call => call.id));
+        const newCallIds = new Set([...validCallIds].filter(id => !Object.hasOwn(budget.toolReservations ?? {}, id)));
         if (budget.toolCalls + newCallIds.size > limits.maxToolCalls) fail('tool_budget_exhausted');
         if (native.toolCalls?.some(call => !callable.some(tool => tool.name === call.name))) fail('unknown_tool');
         // A provider that ignores tool_choice 'none' can stream some text and then finish on a tool call the
@@ -490,7 +500,7 @@ export async function runAgentRuntime(input: AgentRuntimeOptions): Promise<Agent
       if (paused) { await recordTool({ role: 'tool', toolCallId: call.id, toolName: call.name, content: 'Skipped after an interaction paused this batch.', isError: true }); continue; }
       const definition = tools.find(tool => tool.name === call.name);
       if (!definition) throw new Error('unknown_tool');
-      const arguments_ = validateToolArguments(definition, { type: 'toolCall', ...call, arguments: call.arguments as any });
+      const arguments_ = validateToolArguments(definition, { type: 'toolCall', ...repair(call), arguments: repair(call).arguments as any });
       const result = await execute({ ...call, arguments: arguments_ });
       await recordTool({ role: 'tool', toolCallId: call.id, toolName: call.name, content: result.content, isError: result.isError });
     }

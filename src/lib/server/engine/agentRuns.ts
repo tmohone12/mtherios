@@ -123,6 +123,50 @@ definitions.read.description += ' For project/campaign documents or selected loc
 definitions.list.description += ' Use kind:source to browse content/canonical folders or approved mounts. sourceKind:mounts discovers selected local folders; mounted requires mountId. Follow returned cursors.';
 definitions.search.description += ' Use kind:source for literal search across content, canonical or approved mounted files; then read the exact sourceRef and range.';
 
+const ARGUMENT_WRAPPERS = new Set(['input', 'arguments', 'parameters', 'params']);
+const SOURCE_SEARCH_KEYS = new Set(['sourceKind', 'mountId', 'path']);
+const clampText = (value: unknown, max: number) => {
+  if (typeof value !== 'string') return value;
+  const clean = value.trim();
+  if (clean.length <= max) return clean;
+  const cut = clean.slice(0, max - 1);
+  return `${cut.slice(0, Math.max(cut.lastIndexOf(' '), Math.floor(max * 0.6))).trimEnd()}…`;
+};
+/**
+ * Deterministic repair of argument shapes providers return for the GM tools (api_call_logs/agent runs, Oct 2026):
+ * Gemini wraps arguments in `{input: {...}}`, GLM names the search query `pattern` or omits kind:source,
+ * and long askJev text overruns the schema limits. Anything still invalid is returned to the model as an error.
+ */
+export function repairGmToolArguments(tool: string, raw: Record<string, unknown>): Record<string, unknown> {
+  let args = object(raw);
+  for (let depth = 0; depth < 2; depth++) {
+    const keys = Object.keys(args);
+    if (keys.length !== 1 || !ARGUMENT_WRAPPERS.has(keys[0]) || !Object.keys(object(args[keys[0]])).length) break;
+    args = object(args[keys[0]]);
+  }
+  if ((tool === 'read' || tool === 'recall') && typeof args.command === 'string') {
+    const { command, args: nested, ...flat } = args;
+    if (Object.keys(flat).length) args = { command, args: { ...flat, ...object(nested) } };
+  }
+  if (tool === 'search') {
+    const { pattern, q, text: textQuery, keyword, kind, ...rest } = args;
+    const query = rest.query ?? pattern ?? q ?? textQuery ?? keyword;
+    const sourceKind = ['content', 'canonical', 'mounted'].includes(text(kind)) ? kind : rest.sourceKind;
+    const source = kind === 'source' || sourceKind !== undefined || Object.keys(rest).some(key => SOURCE_SEARCH_KEYS.has(key));
+    args = source ? { ...rest, kind: 'source', ...(sourceKind !== undefined ? { sourceKind } : {}), ...(query !== undefined ? { query } : {}) }
+      : query !== undefined ? { query } : rest;
+  }
+  if (tool === 'askJev') {
+    args = { ...args, question: clampText(args.question, 300),
+      ...(Array.isArray(args.options) ? { options: args.options.map(option => {
+        const item = object(option);
+        const id = typeof item.id === 'string' ? item.id.toLowerCase().replace(/[^a-z0-9_:-]+/g, '_').slice(0, 80) : item.id;
+        return { ...item, id, description: clampText(item.description, 200) };
+      }) } : {}) };
+  }
+  return args;
+}
+
 async function event(tx: Tx, runId: string, eventType: string, data: unknown) {
   await tx.execute(sql`insert into agent_run_events(run_id,event_type,data) values(${runId},${eventType},${JSON.stringify(data)}::jsonb)`);
 }
@@ -470,7 +514,7 @@ async function planNext(run: Row): Promise<Decision> {
     generated = await generateAgentText(run, 'turn.gm_planner.retry', { ...options, responseFormat: 'json_object', system: `${instruction} Return one complete JSON decision now. If no further tool is essential, return {"kind":"final","text":"done"}.` });
     attempts.push(generated);
   }
-  const invalidCall = generated.toolCalls?.map(item => toolSchema.safeParse({ tool: item.name, callId: item.id, args: item.arguments }))
+  const invalidCall = generated.toolCalls?.map(item => toolSchema.safeParse({ tool: item.name, callId: item.id, args: repairGmToolArguments(item.name, item.arguments) }))
     .find(result => !result.success);
   if (invalidCall && !invalidCall.success) {
     const errors = invalidCall.error.issues.slice(0, 4).map(issue => `${issue.path.join('.')}: ${issue.message}`).join('; ');
@@ -490,7 +534,7 @@ async function planNext(run: Row): Promise<Decision> {
   if (!generated.toolCalls?.length && !generated.text.trim()) return recordDecision(run, { kind: 'final', text: 'Planner produced no decision after retry; continue using validated observations.' });
   if (generated.toolCalls?.length) {
     const calls = generated.toolCalls.map(item => {
-      const parsed = toolSchema.safeParse({ tool: item.name, callId: item.id, args: item.arguments });
+      const parsed = toolSchema.safeParse({ tool: item.name, callId: item.id, args: repairGmToolArguments(item.name, item.arguments) });
       if (!parsed.success) throw new Error('GM tool planner returned invalid tool arguments after retry.');
       return parsed.data;
     });
@@ -1052,7 +1096,7 @@ async function advancePiWithQueryReuse(runId: string, storyId: string, options: 
         onAttempt: attempt => recordGenerationApiCalls({ storyId, serviceId: 'narrative', operation: 'turn.pi.investigation',
           profile: prepared.narrativeProfile, result: generationAttemptResult(attempt), status: attempt.status, error: attempt.error ?? undefined,
           metadata: { runId, clientTurnId: text(run.client_turn_id) } }) },
-      tools: investigationTools, onSave: persist,
+      tools: investigationTools, repairToolArguments: repairGmToolArguments, onSave: persist,
       onRequest: (generation, index, request) => requestReceipt(generation, index, request, generation.agentBudgetManaged ? 'investigation' : 'specialist'),
       onGeneration: async (result, index, generation) => {
         await logGeneration(result, generation?.agentBudgetManaged ? 'investigation' : 'specialist', generation, index);

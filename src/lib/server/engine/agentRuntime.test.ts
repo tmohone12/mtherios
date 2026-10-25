@@ -176,6 +176,23 @@ it('validates stored tool arguments before a recovered effect', async () => {
   expect(result.status).toBe('stopped'); expect(executeTool).not.toHaveBeenCalled(); expect(requests).toHaveLength(0);
 });
 
+it('returns schema-invalid tool arguments to the model instead of stopping the run', async () => {
+  const requests = script([{ calls: [{ id: 'bad', name: 'read', arguments: { wrong: 'missing id' } }] }, { calls: [call('good')] }, { content: 'Done.' }]);
+  const executeTool = vi.fn(options().executeTool);
+  const result = await runAgentRuntime(options({ executeTool }));
+  expect(result).toMatchObject({ status: 'completed', text: 'Done.', budget: { toolCalls: 1, modelRequests: 3 } });
+  expect(executeTool).toHaveBeenCalledTimes(1); expect(executeTool.mock.calls[0][0]).toMatchObject({ id: 'good' });
+  expect(requests[1].messages).toEqual(expect.arrayContaining([expect.objectContaining({ role: 'tool', tool_call_id: 'bad' })]));
+});
+
+it('repairs provider argument shapes before validation and checkpoints the repaired call', async () => {
+  script([{ calls: [{ id: 'wrapped', name: 'read', arguments: { input: { id: 'bridge' } } }] }, { content: 'Done.' }]);
+  const executeTool = vi.fn(options().executeTool);
+  const result = await runAgentRuntime(options({ executeTool, repairToolArguments: (_tool, args) => args.input && typeof args.input === 'object' ? args.input as Record<string, unknown> : args }));
+  expect(result.status).toBe('completed'); expect(executeTool.mock.calls[0][0]).toMatchObject({ arguments: { id: 'bridge' } });
+  expect(result.messages.find(message => message.role === 'assistant')).toMatchObject({ toolCalls: [{ id: 'wrapped', arguments: { id: 'bridge' } }] });
+});
+
 it('unknown tool execution outcomes stop rather than making another provider request', async () => {
   const requests = script([{ calls: [call('write')] }]);
   const result = await runAgentRuntime(options({ executeTool: async () => { throw new Error('External write outcome unknown.'); } }));
