@@ -42,6 +42,8 @@ const object = (value: unknown): Record<string, unknown> => value && typeof valu
 const text = (value: unknown) => typeof value === 'string' ? value : String(value ?? '');
 const activeGmRuns = new Map<string, { controller: AbortController; finished: Promise<void>; leaseOwner: string }>();
 const isPiRun = (run: Row) => object(run.continuation).runtime === AGENT_RUNTIME_VERSION;
+/** Time kept for the narration pass from a Pi run's time budget; Gemini narration took up to ~60 s live. */
+const NARRATION_TIME_RESERVE_MS = 60_000;
 async function generateAgentText(run: Row, operation: string, options: ServerGenerationOptions, serviceId = operation === 'turn.generate_names' ? 'nameGeneration' : 'gmToolPlanner') {
   try {
     const result = await generateServerTextWithMetrics({ ...options, onAttempt: async attempt => {
@@ -1090,7 +1092,10 @@ async function advancePiWithQueryReuse(runId: string, storyId: string, options: 
     const result = run.status === 'committing' ? { status: 'completed', reason: null } : await runAgentRuntime({ system: investigationSystem(), messages,
       completionReserve: () => ({ requests: 1, tokens: countTokens(JSON.stringify({ system: prepared.narrativeSystem,
         systemDynamic: prepared.narrativeSystemDynamic, messages: prepared.prompt.messages, prompt: prepared.narrativePrompt, tools: narrationTools }))
-        + (prepared.narrativeGeneration.maxTokens ?? 4096) + 8192 }),
+        + (prepared.narrativeGeneration.maxTokens ?? 4096) + 8192,
+        // Narration keeps time of its own: a slow investigation round is cut off, not the turn (2026-10 runs failed with
+        // deadline_exceeded after one 55-116 s investigation call left narration under a minute).
+        timeMs: Math.min(NARRATION_TIME_RESERVE_MS, Math.floor(limits.timeoutMs / 2)) }),
       budget: prior?.budget, limits, signal: controller.signal,
       generation: { ...narrator, maxTokens: prepared.narrativeGeneration.maxTokens ?? 4096, systemDynamic: prepared.narrativeSystemDynamic,
         onAttempt: attempt => recordGenerationApiCalls({ storyId, serviceId: 'narrative', operation: 'turn.pi.investigation',

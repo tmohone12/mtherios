@@ -21,8 +21,10 @@ export interface AgentRuntimeLimits {
   reservedCostPerRequestUsd?: number;
 }
 export const DEFAULT_AGENT_RUNTIME_LIMITS: AgentRuntimeLimits = {
-  maxRequests: 8, maxToolCalls: 16, maxTokens: 120_000, timeoutMs: 120_000,
+  maxRequests: 8, maxToolCalls: 16, maxTokens: 120_000, timeoutMs: 180_000,
 };
+/** An investigation round is not started with less time than this before the completion's reserved time. */
+const MIN_RESERVED_ROUND_MS = 15_000;
 export interface AgentRuntimeBudgetState {
   modelRequests: number;
   toolCalls: number;
@@ -79,8 +81,11 @@ export interface AgentRuntimeOptions extends Partial<AgentRuntimeState> {
   onEvent?: (event: AgentEvent) => Promise<void> | void;
   onContext?: (projection: AgentRuntimeContextProjection) => Promise<void> | void;
   prepareContext?: (state: AgentRuntimeState) => Promise<{ system?: string; systemDynamic?: string; systemCacheBoundaries?: number[]; messages?: ServerGenerationMessage[] }>;
-  /** Investigation may finish after recorded tools to preserve one final, validated completion. */
-  completionReserve?: () => { tokens: number; requests: number };
+  /**
+   * Investigation may finish after recorded tools to preserve one final, validated completion. `timeMs` keeps
+   * that much of the run's time budget for the completion: requests end before it, and none starts too close to it.
+   */
+  completionReserve?: () => { tokens: number; requests: number; timeMs?: number };
 }
 export interface AgentRuntimeResult extends AgentRuntimeState {
   status: 'completed' | 'paused' | 'stopped' | 'cancelled';
@@ -276,6 +281,7 @@ export async function runAgentRuntime(input: AgentRuntimeOptions): Promise<Agent
   const priorElapsed = budget.elapsedMs;
   if (budget.pausedAt != null) { budget.deadlineAt = Date.now() + Math.max(0, limits.timeoutMs - budget.elapsedMs); delete budget.pausedAt; }
   let reason: string | null = budget.stopReason ?? null, paused = false, handedOff = false, persistenceError: unknown;
+  let requestCutoff: number | null = null;
   let system = input.system, systemDynamic = input.generation.systemDynamic;
   let systemCacheBoundaries = input.generation.systemCacheBoundaries;
   let preparedMessages: ServerGenerationMessage[] | undefined;
@@ -349,11 +355,16 @@ export async function runAgentRuntime(input: AgentRuntimeOptions): Promise<Agent
         guard();
         if (budget.modelRequests >= limits.maxRequests) { fail('request_budget_exhausted'); throw new Error(reason!); }
         const messages = context.messages.flatMap(message => { const native = nativeMessage(message); return native ? [native] : []; });
+        // Time kept for the completion that follows (the narration): this request must end before it, and a
+        // request cut off there hands off to the completion instead of failing the run.
+        const reservedTimeMs = input.completionReserve?.().timeMs ?? 0;
+        requestCutoff = reservedTimeMs > 0 ? budget.deadlineAt - reservedTimeMs : null;
+        const requestDeadline = requestCutoff ?? budget.deadlineAt;
         const generation: ServerGenerationOptions = { ...input.generation, system, systemDynamic, systemCacheBoundaries, messages, prompt: '', appendPrompt: false,
           tools: input.tools, parallelToolCalls: false, maxRetries: 0, providerOutputLimit: false, agentBudgetManaged: true,
-          signal: lifecycle.signal, timeoutMs: Math.max(1, Math.min(input.generation.timeoutMs ?? limits.timeoutMs, budget.deadlineAt - Date.now())),
+          signal: lifecycle.signal, timeoutMs: Math.max(1, Math.min(input.generation.timeoutMs ?? limits.timeoutMs, requestDeadline - Date.now())),
           // A flex request's longer timeout still ends with the run's time budget.
-          deadlineAt: budget.deadlineAt, onTextDelta: callable.length ? undefined : input.generation.onTextDelta,
+          deadlineAt: requestDeadline, onTextDelta: callable.length ? undefined : input.generation.onTextDelta,
           onBeforeRequest: async request => {
             guard();
             // A second dispatch in one transport call (it runs with maxRetries 0) is the standard resend of a flex
@@ -371,6 +382,12 @@ export async function runAgentRuntime(input: AgentRuntimeOptions): Promise<Agent
               && budget.modelRequests + completion.requests <= limits.maxRequests
               && (budget.consumedTokens + budget.reservedTokens + tokens + completion.tokens > limits.maxTokens
                 || budget.modelRequests + 1 + completion.requests > limits.maxRequests)) {
+              handedOff = true;
+              throw new Error('completion_budget_reserved');
+            }
+            // Too little time before the completion's reserve for another useful round: complete with what is known.
+            if (completion && requestCutoff !== null && state.messages.at(-1)?.role === 'tool' && budget.modelRequests > 0
+              && Date.now() + MIN_RESERVED_ROUND_MS > requestCutoff) {
               handedOff = true;
               throw new Error('completion_budget_reserved');
             }
@@ -443,6 +460,14 @@ export async function runAgentRuntime(input: AgentRuntimeOptions): Promise<Agent
         stream.push({ type: 'start', partial: message });
         stream.push({ type: 'done', reason: stopReason as 'stop' | 'toolUse' | 'length', message });
       } catch (error) {
+        // A dispatched request that ran into the completion's reserve is cut off there: its result is lost
+        // (and its usage unknown), and the run completes from the evidence it already has.
+        if (!handedOff && reason === null && requestCutoff !== null && reservedTokens > 0 && !lifecycle.signal.aborted && !input.signal?.aborted
+          && Date.now() >= requestCutoff - 1000 && Date.now() < budget.deadlineAt) {
+          budget.reservedTokens -= reservedTokens; budget.reservedCostUsd -= reservedCost;
+          budget.unknownUsage = true;
+          handedOff = true;
+        }
         if (handedOff) { stopped('completion_budget_reserved'); return; }
         fail(lifecycle.signal.aborted ? reason ?? 'cancelled' : error instanceof Error ? error.message : 'provider_failed');
         stopped(reason!);

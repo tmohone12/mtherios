@@ -16,7 +16,7 @@ vi.mock('./llmSettings', () => ({ resolveServiceGeneration: mocks.resolveService
 
 import { cancelAgentRun, getAgentRun, gmToolDefinitions, repairGmToolArguments, respondAgentRun, retryFailedAgentRun, startAgentRun } from './agentRuns';
 import { validateToolArguments } from '@earendil-works/pi-ai';
-import { createAgentRuntimeBudget } from './agentRuntime';
+import { createAgentRuntimeBudget, DEFAULT_AGENT_RUNTIME_LIMITS } from './agentRuntime';
 import { narrationGenerationOptions } from '$lib/server/turn/orchestrator';
 import { agentRunHash } from './agentRunHash';
 import { recordGenerationApiCalls } from './generationAccounting';
@@ -410,7 +410,7 @@ describe('durable production GM Pi owner with scripted transport', () => {
     expect(mocks.sources).not.toHaveBeenCalled();
     expect(canonicalCommits).toBe(1);
     expect(run!.continuation.state.budget.deadlineAt).toBeGreaterThan(Date.now());
-    expect(run!.continuation.state.budget.deadlineAt).toBeLessThanOrEqual(Date.now() + 120000 - elapsedMs);
+    expect(run!.continuation.state.budget.deadlineAt).toBeLessThanOrEqual(Date.now() + DEFAULT_AGENT_RUNTIME_LIMITS.timeoutMs - elapsedMs);
     expect(run!.continuation.state.budget.elapsedMs).toBeGreaterThanOrEqual(elapsedMs);
     expect(run!.continuation.state.budget.elapsedMs).toBeLessThan(elapsedMs + 5000);
   });
