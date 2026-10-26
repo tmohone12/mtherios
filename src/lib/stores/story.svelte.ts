@@ -2333,21 +2333,26 @@ class StoryStore {
 		const storyId = current?.serverStoryId;
 		if (!current || !storyId) return;
 		const normalizedUpdates = { ...updates };
+		// The server refuses a story patch without the revision it applies to, so read the record first:
+		// turns and background jobs advance the story's server_version, and a cached version would conflict.
+		const currentRecord = await fetch(`/api/records/stories/${encodeURIComponent(storyId)}`);
+		const currentBody = await currentRecord.json().catch(() => ({}));
+		const record = currentRecord.ok && currentBody?.record && typeof currentBody.record === 'object' ? currentBody.record as Record<string, unknown> : null;
+		const expectedVersion = record && Number.isSafeInteger(Number(record.server_version)) ? Number(record.server_version) : undefined;
+		if (expectedVersion === undefined) {
+			const message = typeof currentBody?.error === 'string' ? currentBody.error : `Could not read the story before saving: ${currentRecord.status}`;
+			throw new Error(message);
+		}
 		if (updates.metadata && typeof updates.metadata === 'object' && !Array.isArray(updates.metadata)) {
-			const currentRecord = await fetch(`/api/records/stories/${encodeURIComponent(storyId)}`);
-			const currentBody = await currentRecord.json().catch(() => ({}));
-			if (currentRecord.ok) {
-				const record = currentBody?.record && typeof currentBody.record === 'object' ? currentBody.record as Record<string, unknown> : {};
-				const metadata = record.metadata && typeof record.metadata === 'object' && !Array.isArray(record.metadata)
-					? record.metadata as Record<string, unknown>
-					: {};
-				normalizedUpdates.metadata = { ...metadata, ...(updates.metadata as Record<string, unknown>) };
-			}
+			const metadata = record?.metadata && typeof record.metadata === 'object' && !Array.isArray(record.metadata)
+				? record.metadata as Record<string, unknown>
+				: {};
+			normalizedUpdates.metadata = { ...metadata, ...(updates.metadata as Record<string, unknown>) };
 		}
 		const response = await fetch(`/api/records/stories/${encodeURIComponent(storyId)}`, {
 			method: 'PATCH',
 			headers: { 'Content-Type': 'application/json' },
-			body: JSON.stringify({ updates: normalizedUpdates, reason }),
+			body: JSON.stringify({ updates: normalizedUpdates, reason, expectedVersion }),
 		});
 		const body = await response.json().catch(() => ({}));
 		if (!response.ok) {
