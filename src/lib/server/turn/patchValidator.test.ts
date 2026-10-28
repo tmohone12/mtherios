@@ -778,6 +778,30 @@ describe('applyValidatedTurnUpdate', () => {
 		expect(memory.knew).toEqual(['Mira knows the bridge bargain has a hidden witness.']);
 	});
 
+	it('never lets extraction take the player character out of play, while NPC status still changes', async () => {
+		const { db, insertCalls } = createDbMock({
+			entityRows: [
+				{ id: 'entity_aurion', storyId: 'story_1', type: 'character', name: 'Aurion', description: 'The heir.', status: 'active',
+					state: { isProtagonist: true, currentAction: 'Swimming' }, metadata: {}, sourceEntryIds: [], sourceEventIds: [], sourcePatchIds: [], createdAt: 'earlier' },
+				...entityRows,
+			],
+		});
+		dbMocks.getDb.mockReturnValue(db);
+		await applyValidatedTurnUpdate({
+			storyId: 'story_1', playerEntryId: 'entry_player', assistantEntryId: 'entry_assistant',
+			narration: 'Aurion sinks beneath the waves in his fetters while Mira sails away from the harbor.',
+			update: worldStateUpdateSchema.parse({ characters: [
+				{ name: 'Aurion', entityId: 'entity_aurion', status: 'inactive', currentAction: 'Sinking in fetters' },
+				{ name: 'Mira', entityId: 'entity_mira', status: 'departed' },
+			] }),
+			parseWarnings: [], retrievedMemoryIds: [], serverVersion: 21,
+		});
+		const saved = (id: string) => insertCalls.filter(call => call.table === entities).map(call => call.value as Record<string, unknown>).find(value => value.id === id);
+		expect(saved('entity_aurion')).toMatchObject({ status: 'active', state: expect.objectContaining({ isProtagonist: true, currentAction: 'Sinking in fetters' }) });
+		expect(saved('entity_aurion')?.state).not.toHaveProperty('status');
+		expect(saved('entity_mira')).toMatchObject({ status: 'departed' });
+	});
+
 	it('clears contradictory stale presence when an extracted actor is explicitly present', async () => {
 		const { db, updateCalls } = createDbMock({
 			entityRows: [

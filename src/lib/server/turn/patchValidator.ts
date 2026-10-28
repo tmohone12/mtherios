@@ -32,7 +32,7 @@ import { worldStateUpdateSchema, worldStateTimelineEventSchema, type WorldStateT
 import { isParallelPovEntry } from '$lib/services/ai/context/parallelPov';
 import { durableCharacterEventMemoryList } from './characterEventMemory';
 import { applyGameplayEffects, hasGameplayEffects } from './gameplayEffects';
-import { removeMisplacedMechanics, type GameplayEffectReceipt } from '$lib/contracts/gameplayEffects';
+import { isPlayerCharacterRecord, removeMisplacedMechanics, type GameplayEffectReceipt } from '$lib/contracts/gameplayEffects';
 import { boundCharacterIdentity } from '$lib/server/engine/characterContinuity';
 
 type TurnPersistenceDb = Pick<ReturnType<typeof getDb>, 'delete' | 'insert' | 'select' | 'update'>;
@@ -625,6 +625,9 @@ async function upsertEntity(
 		delete state.description;
 		description = existing.description;
 		aliases = stringList(recordValue(existing.state).aliases);
+		// Extraction never takes the player character out of play: an inactive record is dropped from the
+		// narrator's player block (a drowning turn did this in Rise of The Tiger, Oct 2026). Authors set it.
+		if (isPlayerCharacterRecord(existing)) delete state.status;
 	}
 	const nextState = mergeEntityState(existing?.state as Record<string, unknown> | null ?? {}, state, {
 		sourceEntryId: sourceEntryIds[0],

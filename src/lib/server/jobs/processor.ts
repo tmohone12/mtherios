@@ -2160,7 +2160,7 @@ export function chapterMemoryInput(
 		evidence: [
 			// Extracted/Director event prose can be wrong or describe future intent. It is not transcript history.
 			events.filter(isNarrativeChapterEvent).map(event => JSON.stringify({ eventId: event.id, sourceEntryIds: event.sourceEntryIds, threadIds: event.threadIds })).join('\n'),
-			`Existing thread catalog:\n${formatChapterThreadCatalog(existingThreads)}\nOptional threadChanges: [{threadId, action: advance|hold|stall|resolve|abandon, currentState, evidenceEventIds}]. Exact catalog IDs only. Resolve/abandon only with source event proof in this window. Optional newThreads: [{title,currentState,significance:minor|moderate|major|critical,evidenceEventIds}]. Never recreate a catalog thread. Accounts remain the priority.`,
+			`Existing thread catalog:\n${formatChapterThreadCatalog(existingThreads)}\nUse these exact IDs in threadChanges. Resolve/abandon only with source event proof in this window. Never recreate a catalog thread as a newThread. Accounts remain the priority.`,
 		].filter(Boolean).join('\n\n'),
 	};
 }
