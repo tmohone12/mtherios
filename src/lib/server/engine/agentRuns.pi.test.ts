@@ -14,7 +14,7 @@ vi.mock('./command', () => ({ executeEngineCommand: mocks.command }));
 vi.mock('./apiCallLogs', () => ({ recordApiCallLog: mocks.logs }));
 vi.mock('./llmSettings', () => ({ resolveServiceGeneration: mocks.resolveService, requireResolvedServiceProfile: () => { throw new Error('Legacy planner should use its recorded decision.'); } }));
 
-import { cancelAgentRun, getAgentRun, gmToolDefinitions, repairGmToolArguments, respondAgentRun, retryFailedAgentRun, startAgentRun } from './agentRuns';
+import { boundedGmToolResult, cancelAgentRun, getAgentRun, gmCampaignStatus, gmToolDefinitions, repairGmToolArguments, respondAgentRun, retryFailedAgentRun, startAgentRun } from './agentRuns';
 import { validateToolArguments } from '@earendil-works/pi-ai';
 import { createAgentRuntimeBudget, DEFAULT_AGENT_RUNTIME_LIMITS } from './agentRuntime';
 import { narrationGenerationOptions } from '$lib/server/turn/orchestrator';
@@ -578,5 +578,40 @@ describe('GM tool argument repair', () => {
   });
   it('leaves an unrepairable call invalid', () => {
     expect(() => valid('search', {})).toThrow();
+  });
+});
+
+describe('GM reads of large results', () => {
+  it('briefs campaign.status instead of returning the control surface', () => {
+    const projection = { mode: 'control_surface',
+      story: { title: 'Rise of The Tiger', currentTurn: 223, currentWorldTime: 'Day 9, Second Moon 297 AC', currentLocationId: 'loc', metadata: { campaignState: { facts: ['x'] }, plotBrain: 'P'.repeat(50_000) }, description: 'D'.repeat(60_000) },
+      entries: Array.from({ length: 50 }, (_, i) => ({ id: `e${i}`, content: 'E'.repeat(20_000) })),
+      arcs: [{ id: 'arc', number: 3, title: 'The Black Walls', summary: 'A'.repeat(800_000) }],
+      chapters: [{ number: 31, title: 'One', sceneOutcome: 'O'.repeat(5_000) }, { number: 32, title: 'Two', sceneOutcome: 'Done.' }],
+      threads: Array.from({ length: 20 }, (_, i) => ({ id: `t${i}`, status: 'open', description: 'T'.repeat(2_000) })),
+      recentEvents: Array.from({ length: 20 }, (_, i) => ({ id: `ev${i}`, title: 'Turn resolved', body: 'B'.repeat(10_000) })),
+      counts: { entries: 1318, arcs: 3 } };
+    const brief = gmCampaignStatus(projection);
+    expect(JSON.stringify(brief).length).toBeLessThan(20_000);
+    expect(brief).toMatchObject({ title: 'Rise of The Tiger', currentTurn: 223, counts: { entries: 1318 }, latestArc: { number: 3, title: 'The Black Walls' } });
+    expect(brief.openThreads).toHaveLength(10); expect(brief.latestChapters.map(chapter => chapter.number)).toEqual([31, 32]);
+  });
+
+  it('keeps results under the durable limit whole and cuts only past it', () => {
+    const small = { items: ['a'.repeat(200_000)] };
+    expect(boundedGmToolResult(small)).toBe(small);
+    const huge = boundedGmToolResult({ items: ['a'.repeat(2_000_000)] });
+    expect(huge).toMatchObject({ status: 'truncated' });
+    expect(JSON.stringify(huge).length).toBeLessThan(70_000);
+  });
+
+  it('completes a turn whose GM reads campaign.status on a very large story', async () => {
+    const projection = { story: { title: 'Big', currentTurn: 1, metadata: {} }, arcs: [{ id: 'arc', number: 1, title: 'Arc', summary: 'A'.repeat(3_000_000) }], counts: {} };
+    mocks.command.mockImplementation(async () => ({ status: 'succeeded', result: projection }));
+    scripted(response('', [call('status-call', 'read', { command: 'campaign.status', args: {} })]), response('Ready.'), response('The court waits.'));
+    const completed = await startAgentRun({ turn }, 'game');
+    expect(completed.status, String(completed.error)).toBe('completed');
+    expect(mocks.command.mock.calls[0][0]).toMatchObject({ command: 'campaign.status', args: { entryLimit: 1, entityLimit: 0 } });
+    expect(JSON.stringify(tools.find(t => t.call_id === 'status-call')!.result).length).toBeLessThan(20_000);
   });
 });

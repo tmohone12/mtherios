@@ -867,7 +867,7 @@ async function executeCall(run: Row, call: ToolCall) {
       const args = boundedRecallArgs(call.args.command, call.args.args);
       const response = await executeEngineCommand({ storyId: text(run.game_id), command: call.args.command,
         args: normalizeGmToolArgs({ command: call.args.command, args }), clientCommandId: `${run.id}:${call.callId}` });
-      result = response.status === 'succeeded' ? response.result : { status: 'unavailable', error: response.error ?? `${call.args.command} failed.` };
+      result = response.status === 'succeeded' ? boundedGmToolResult(response.result) : { status: 'unavailable', error: response.error ?? `${call.args.command} failed.` };
     } catch (error) {
       result = { status: 'unavailable', error: error instanceof Error ? error.message : String(error) };
     }
@@ -893,15 +893,52 @@ async function executeCall(run: Row, call: ToolCall) {
     return;
   }
   const command = call.tool === 'read' && 'command' in call.args ? call.args.command : call.tool === 'list' ? 'world.records' : 'world.search';
-  const args = call.tool === 'read' && 'args' in call.args ? call.args.args : call.tool === 'list' ? { ...('type' in call.args && call.args.type ? { type: call.args.type } : {}), limit: call.args.limit } : { q: 'query' in call.args ? call.args.query : '', limit: 10, includeSemantic: false };
+  const args = command === 'campaign.status' ? GM_CAMPAIGN_STATUS_LIMITS
+    : call.tool === 'read' && 'args' in call.args ? call.args.args : call.tool === 'list' ? { ...('type' in call.args && call.args.type ? { type: call.args.type } : {}), limit: call.args.limit } : { q: 'query' in call.args ? call.args.query : '', limit: 10, includeSemantic: false };
   const response = await executeEngineCommand({ storyId: text(run.game_id), command, args, clientCommandId: `${run.id}:${call.callId}` });
-  const result = response.status === 'succeeded' ? response.result : { status: 'unavailable', error: response.error ?? `${command} failed.` };
+  const result = response.status !== 'succeeded' ? { status: 'unavailable', error: response.error ?? `${command} failed.` }
+    : boundedGmToolResult(command === 'campaign.status' ? gmCampaignStatus(response.result) : response.result);
   await getDb().transaction(async tx => {
     const current = await scopedRun(text(run.id), text(run.game_id), true, tx);
     if (current.status !== 'running') return;
     const [savedCall] = await tx.execute(sql`select status from agent_tool_calls where run_id=${run.id} and call_id=${call.callId} for update`);
     if (savedCall?.status !== 'completed') await completeCall(tx, current, call, result);
   });
+}
+
+/** The campaign projection is the control surface (megabytes: every entry, arc and entity); the GM reads a brief of it. */
+const GM_CAMPAIGN_STATUS_LIMITS = { entryLimit: 1, entityLimit: 0, chapterLimit: 2, arcLimit: 1, sagaLimit: 1 };
+// Results are stored whole (the model sees a compacted projection); only one past the durable limit is cut.
+const GM_TOOL_RESULT_BYTES = 900_000, GM_TOOL_EXCERPT_CHARS = 60_000;
+const clip = (value: unknown, max: number) => { const flat = text(value).replace(/\s+/g, ' ').trim(); return flat.length > max ? `${flat.slice(0, max - 1)}…` : flat; };
+
+export function gmCampaignStatus(projection: unknown) {
+  const view = object(projection), story = object(view.story), metadata = object(story.metadata);
+  const rows = (key: string) => (Array.isArray(view[key]) ? view[key] : []) as unknown[];
+  const arc = object(rows('arcs').at(-1));
+  return {
+    title: story.title ?? null, currentTurn: story.currentTurn ?? null, currentWorldTime: story.currentWorldTime ?? null,
+    currentLocationId: story.currentLocationId ?? null,
+    campaignState: clip(JSON.stringify(metadata.campaignState ?? null), 4_000),
+    playerReputation: metadata.playerReputation ? clip(metadata.playerReputation, 600) : null,
+    counts: view.counts ?? {},
+    openThreads: rows('threads').slice(0, 10).map(row => { const thread = object(row);
+      return { id: thread.id, status: thread.status ?? null, description: clip(thread.description, 300) }; }),
+    latestChapters: rows('chapters').slice(-2).map(row => { const chapter = object(row);
+      return { number: chapter.number, title: chapter.title, outcome: clip(chapter.sceneOutcome, 600) }; }),
+    latestArc: arc.id ? { number: arc.number, title: arc.title, summary: clip(arc.summary, 1_200) } : null,
+    recentEvents: rows('recentEvents').slice(0, 10).map(row => { const event = object(row);
+      return { id: event.id, type: event.type ?? null, title: clip(event.title, 120), worldTime: event.worldTime ?? null, body: clip(event.body, 240) }; }),
+    note: 'Brief of the campaign control surface. Use recall or search for transcript, chapters, arcs or records in detail.',
+  };
+}
+
+/** A result past the durable tool-result limit is returned as a marked excerpt instead of failing the run. */
+export function boundedGmToolResult(result: unknown) {
+  const serialized = JSON.stringify(result ?? null);
+  if (Buffer.byteLength(serialized, 'utf8') <= GM_TOOL_RESULT_BYTES) return result;
+  return { status: 'truncated', note: `Result was ${serialized.length} characters; showing the first ${GM_TOOL_EXCERPT_CHARS}. Narrow the request for more.`,
+    excerpt: serialized.slice(0, GM_TOOL_EXCERPT_CHARS) };
 }
 
 async function completeCall(tx: Tx, run: Row, call: ToolCall, result: unknown) {
