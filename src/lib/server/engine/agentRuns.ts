@@ -14,7 +14,7 @@ import { assertAgentToolAllowed, type AgentAuthority } from './agentPolicy';
 import { updateContentInTransaction } from './content';
 import { MutationError } from './mutationSafety';
 import { generateServerTextWithMetrics, renderedTools, ServerGenerationError, type NativeToolDefinition, type ServerGenerationOptions, type ServerGenerationResult, type ServerGenerationMessage } from '$lib/server/turn/provider';
-import { applyPromptContextBudget, boundedRecallArgs, GM_RECALL_COMMANDS, narratorGenerationOptions, normalizeGmToolArgs, prepareServerTurnContext, processServerTurn, type ProcessServerTurnOptions } from '$lib/server/turn/orchestrator';
+import { applyPromptContextBudget, boundedRecallArgs, decideNarrationSpecialists, GM_RECALL_COMMANDS, narratorGenerationOptions, normalizeGmToolArgs, prepareServerTurnContext, processServerTurn, renderNarrationSpecialistContext, type NarrationSpecialists, type ProcessServerTurnOptions } from '$lib/server/turn/orchestrator';
 import { settleStoryForTurn } from '$lib/server/jobs/turnJobs';
 import { countTokens } from '$lib/utils/tokens';
 import { executeEngineCommand } from './command';
@@ -1018,7 +1018,7 @@ async function advancePiWithQueryReuse(runId: string, storyId: string, options: 
       });
     };
     await savePreparation(preparationState);
-    let prepared = await withAgentRuntimeBudget({ state: preparationState, limits, signal: controller.signal, onSave: savePreparation,
+    const preparationBudget: Parameters<typeof withAgentRuntimeBudget>[0] = { state: preparationState, limits, signal: controller.signal, onSave: savePreparation,
       onRequest: async (generation, index, request) => {
         await getDb().transaction(async tx => {
           const current = await scopedRun(runId, storyId, true, tx), continuation = object(current.continuation);
@@ -1038,7 +1038,29 @@ async function advancePiWithQueryReuse(runId: string, storyId: string, options: 
           await tx.execute(sql`update agent_runs set continuation=${JSON.stringify({ ...continuation, receipts })}::jsonb,usage=${JSON.stringify([...(current.usage as unknown[]), { stage: 'preparation', model: result.model, ...result.usage }])}::jsonb where id=${runId}`);
         });
       },
-    }, () => prepareServerTurnContext(run.request, { inspection: true }));
+    };
+    // A full (not inspection) preparation, cached for this turn: the narration pass consumes this same
+    // context, so a draft the investigation finishes with is compared against what it was written from
+    // instead of a second build that can differ (a wiki read timing out, Oct 2026).
+    let prepared = await withAgentRuntimeBudget(preparationBudget, () => prepareServerTurnContext(run.request, { cachePrepared: true }));
+    // The scene floor, secrets, actor decisions and deterministic reads are decided once, before the
+    // investigation, which reads them too; narration reuses them. Otherwise the investigation's
+    // finished draft never matched the narration prompt and every such turn was narrated twice (Oct 2026).
+    // A run checkpointed before this keeps narration deciding them, as it did.
+    let narrationSpecialists = saved.narrationSpecialists as NarrationSpecialists | undefined;
+    if (!narrationSpecialists && !preparationState.messages.length && run.status !== 'committing') {
+      const request = turnRequestSchema.parse(run.request);
+      const decided = await withAgentRuntimeBudget(preparationBudget, () => decideNarrationSpecialists({ request, prepared,
+        options: { researchAlreadyPerformed: true, runGmTool: piGmToolRunner(run), onGmActivity: options.onGmActivity, signal: controller.signal } }));
+      narrationSpecialists = decided;
+      await getDb().transaction(async tx => {
+        const current = await scopedRun(runId, storyId, true, tx), continuation = object(current.continuation);
+        if (continuation.leaseOwner !== leaseOwner || controller.signal.aborted) throw new Error('Run stopped during context preparation.');
+        await tx.execute(sql`update agent_runs set continuation=${JSON.stringify({ ...continuation, narrationSpecialists: decided })}::jsonb where id=${runId}`);
+      });
+    }
+    const specialistContext = narrationSpecialists ? renderNarrationSpecialistContext(narrationSpecialists) : '';
+    const investigationPrompt = [prepared.narrativePrompt, specialistContext].filter(Boolean).join('\n\n');
     await savePreparation(preparationState);
     const originalScene = hash({ turn: prepared.ctxWithTimeline.story.currentTurn, location: prepared.ctxWithTimeline.story.currentLocationId,
       pov: prepared.ctxWithTimeline.scenePov?.character ?? null, branch: prepared.ctxWithTimeline.recentEntries.at(-1)?.branchId ?? null });
@@ -1073,7 +1095,7 @@ async function advancePiWithQueryReuse(runId: string, storyId: string, options: 
       : !instructionAtTail;
     const investigationSystem = () => instructionInSystem ? `${prepared.narrativeSystem}\n${instruction}` : prepared.narrativeSystem;
     const messages: ServerGenerationMessage[] = prior.messages.length ? prior.messages : [
-      ...prepared.prompt.messages, { role: 'user', content: instructionAtTail ? `${prepared.narrativePrompt}\n\n${instruction}` : prepared.narrativePrompt },
+      ...prepared.prompt.messages, { role: 'user', content: instructionAtTail ? `${investigationPrompt}\n\n${instruction}` : investigationPrompt },
     ];
     const narrationToolTokens = narrationTools.length ? countTokens(JSON.stringify(narrationTools)) : 0;
     const persist = async (state: AgentRuntimeState, reason: string, narration = false) => {
@@ -1126,9 +1148,10 @@ async function advancePiWithQueryReuse(runId: string, storyId: string, options: 
       });
     };
     const { system: _narratorSystem, ...narrator } = narratorGenerationOptions(prepared);
+    let firstRequestOfAdvance = true;
     const result = run.status === 'committing' ? { status: 'completed', reason: null } : await runAgentRuntime({ system: investigationSystem(), messages,
       completionReserve: () => ({ requests: 1, tokens: countTokens(JSON.stringify({ system: prepared.narrativeSystem,
-        systemDynamic: prepared.narrativeSystemDynamic, messages: prepared.prompt.messages, prompt: prepared.narrativePrompt, tools: narrationTools }))
+        systemDynamic: prepared.narrativeSystemDynamic, messages: prepared.prompt.messages, prompt: investigationPrompt, tools: narrationTools }))
         + (prepared.narrativeGeneration.maxTokens ?? 4096) + 8192,
         // Narration keeps time of its own: a slow investigation round is cut off, not the turn (2026-10 runs failed with
         // deadline_exceeded after one 55-116 s investigation call left narration under a minute).
@@ -1146,14 +1169,16 @@ async function advancePiWithQueryReuse(runId: string, storyId: string, options: 
           await getDb().transaction(async tx => {
             const current = await scopedRun(runId, storyId, true, tx);
             const saved = object(current.continuation), state = saved.state as AgentRuntimeState;
-            if (current.status === 'running' && state.budget.toolCalls === 0) await tx.execute(sql`update agent_runs set continuation=${JSON.stringify({ ...saved, directDraft: { result, contextFingerprint: prepared.authoredContext.fingerprint, prompt: prepared.narrativePrompt, system: prepared.narrativeSystem, systemDynamic: prepared.narrativeSystemDynamic } })}::jsonb where id=${runId}`);
+            if (current.status === 'running' && state.budget.toolCalls === 0) await tx.execute(sql`update agent_runs set continuation=${JSON.stringify({ ...saved, directDraft: { result, contextFingerprint: prepared.authoredContext.fingerprint, prompt: investigationPrompt, system: prepared.narrativeSystem, systemDynamic: prepared.narrativeSystemDynamic } })}::jsonb where id=${runId}`);
           });
         }
       },
       prepareContext: async () => {
         run = await scopedRun(runId, storyId);
         if (run.status !== 'running') throw new Error('Run is no longer running.');
-        prepared = await prepareServerTurnContext(run.request, { inspection: true });
+        // The first request of this advance reads the context prepared moments ago; later rounds refresh it.
+        if (firstRequestOfAdvance) firstRequestOfAdvance = false;
+        else prepared = await prepareServerTurnContext(run.request, { inspection: true });
         if (hash({ profileId: prepared.narrativeProfile.id, provider: prepared.narrativeProfile.providerType,
           model: prepared.narrativeGeneration.model, reasoningEffort: prepared.narrativeGeneration.reasoningEffort }) !== providerFingerprint) throw new Error('The run provider/model changed during investigation.');
         const currentScene = hash({ turn: prepared.ctxWithTimeline.story.currentTurn, location: prepared.ctxWithTimeline.story.currentLocationId,
@@ -1361,6 +1386,15 @@ export function hasAnsweredResearch(observations: readonly unknown[]): boolean {
   });
 }
 
+/** Deterministic GM reads for narration, keyed to the run so a repeat replays the same command. */
+function piGmToolRunner(run: Row): NonNullable<ProcessServerTurnOptions['runGmTool']> {
+  return async call => {
+    const response = await executeEngineCommand({ storyId: text(run.game_id), command: call.command, clientCommandId: `${run.id}:gm:${call.id}`, args: normalizeGmToolArgs(call) });
+    if (response.status !== 'succeeded') throw new Error(response.error || `${call.command} failed.`);
+    return response.result;
+  };
+}
+
 async function completeTurn(run: Row, options: ProcessServerTurnOptions = {}) {
   const current = currentJevObservations(run.observations as unknown[]);
   const observations = isPiRun(run) ? formatPiNarratorObservations(current.rows) : formatNarratorObservations(current.rows, 2_800);
@@ -1373,11 +1407,8 @@ async function completeTurn(run: Row, options: ProcessServerTurnOptions = {}) {
     agentJevActionHash: actionHash,
     suppressAutomaticActorDecisions: current.playerIntervened,
     researchAlreadyPerformed: isPiRun(run) || hasAnsweredResearch(run.observations as unknown[]),
-    runGmTool: async call => {
-      const response = await executeEngineCommand({ storyId: text(run.game_id), command: call.command, clientCommandId: `${run.id}:gm:${call.id}`, args: normalizeGmToolArgs(call) });
-      if (response.status !== 'succeeded') throw new Error(response.error || `${call.command} failed.`);
-      return response.result;
-    },
+    narrationSpecialists: isPiRun(run) ? object(run.continuation).narrationSpecialists as NarrationSpecialists | undefined : undefined,
+    runGmTool: piGmToolRunner(run),
   });
   await getDb().transaction(async tx => {
     const current = await scopedRun(text(run.id), text(run.game_id), true, tx);

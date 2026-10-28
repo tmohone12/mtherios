@@ -17,7 +17,7 @@ vi.mock('./llmSettings', () => ({ resolveServiceGeneration: mocks.resolveService
 import { boundedGmToolResult, cancelAgentRun, getAgentRun, gmCampaignStatus, gmToolDefinitions, repairGmToolArguments, respondAgentRun, retryFailedAgentRun, startAgentRun } from './agentRuns';
 import { validateToolArguments } from '@earendil-works/pi-ai';
 import { createAgentRuntimeBudget, DEFAULT_AGENT_RUNTIME_LIMITS } from './agentRuntime';
-import { narrationGenerationOptions } from '$lib/server/turn/orchestrator';
+import { narrationGenerationOptions, renderNarrationSpecialistContext } from '$lib/server/turn/orchestrator';
 import { agentRunHash } from './agentRunHash';
 import { recordGenerationApiCalls } from './generationAccounting';
 import { embedMemoryText } from '$lib/server/memory/embeddings';
@@ -56,8 +56,9 @@ beforeEach(() => {
   mocks.logs.mockResolvedValue({ id: 'saved' });
   mocks.resolveService.mockResolvedValue({ profile: null, setting: {}, generation: {} });
   mocks.settings.mockImplementation(async () => ({ effective: { ...shippedAgentSettings, gmPiRuntime: piEnabled, gmQuestions: true }, sources: {} }));
-  mocks.prepare.mockResolvedValue({ ctxWithTimeline: { story: { id: 'game', currentTurn: 0, currentLocationId: 'bridge' }, recentEntries: [], scenePov: null }, authoredContext: { fingerprint: 'authored-fixture' },
-    prompt: { messages: [], contextRecords: [], stableContextRecords: [], dialogueSourceIds: [] }, narrativeContextRecords: [], narrativeContextSource: '', stableContextSent: '', narrativeService: { setting: { metadata: {} } }, narrativeGeneration: { model: 'scripted-gm', maxTokens: 1024 }, narrativeProfile: profile, narrativePrompt: turn.playerText, narrativeSystem: 'GM fixture', narrativeSystemDynamic: '', narrativePromptCacheKey: 'fixture' });
+  mocks.prepare.mockResolvedValue({ ctxWithTimeline: { story: { id: 'game', currentTurn: 0, currentLocationId: 'bridge', shelfId: 'project', settings: {} }, recentEntries: [], scenePov: null, entities: [], factions: [], beliefs: [] }, authoredContext: { fingerprint: 'authored-fixture' },
+    oocMode: false, retrieved: { nodes: [{ id: 'memory-fixture', metadata: {} }] }, gmBrief: { currentTurn: 0 }, wikiContext: { pageCount: 1, sourcePaths: [] }, contextReceipt: { skipped: [] },
+    prompt: { messages: [], contextRecords: [], stableContextRecords: [], dialogueSourceIds: [], sceneCast: [] }, narrativeContextRecords: [], narrativeContextSource: '', stableContextSent: '', narrativeService: { setting: { metadata: {} } }, narrativeGeneration: { model: 'scripted-gm', maxTokens: 1024 }, narrativeProfile: profile, narrativePrompt: turn.playerText, narrativeSystem: 'GM fixture', narrativeSystemDynamic: '', narrativePromptCacheKey: 'fixture' });
   mocks.sources.mockImplementation(async (_authority: unknown, args: Row) => ({ sourceRef: args.sourceRef ?? 'content:promise', text: args.sourceRef === 'content:rule' ? 'Current city rule permits the promise.' : 'The promise refers to content:rule.', visibility: 'public', revision: '1:1', sha256: 'a'.repeat(64), startLine: 1, endLine: 1, truncated: false }));
   mocks.process.mockImplementation(async (_request: unknown, options: Row) => {
     const generated = options.generateNarration ? await options.generateNarration(narration) : response('Legacy completed scene.');
@@ -123,7 +124,7 @@ beforeEach(() => {
 });
 
 describe('durable production GM Pi owner with scripted transport', () => {
-  it('passes the shared cache ordering and refreshed stable boundaries to browser GM requests', async () => {
+  it('passes the shared cache ordering and its own prepared boundaries to browser GM requests', async () => {
     const prepared = await mocks.prepare();
     prepared.narrativeProfile = { ...profile, providerType: 'openrouter' };
     prepared.narrativeGeneration.model = 'google/gemini-4-argon';
@@ -138,12 +139,13 @@ describe('durable production GM Pi owner with scripted transport', () => {
     expect(completed.status, String(completed.error)).toBe('completed');
     const request = mocks.provider.mock.calls[0][0] as ServerGenerationOptions;
     expect(request).toMatchObject({ contextAfterDialogue: true, appendPrompt: false, cacheTtl: '1h',
-      systemDynamic: 'Current scene snapshot.', systemCacheBoundaries: [25, 43] });
+      systemDynamic: 'Current scene snapshot.', systemCacheBoundaries: [24, 42] });
     // Gemini keeps the original shape: the GM instruction ends the system prompt (its implicit cache matched that).
     expect(request.system.startsWith(`${prepared.narrativeSystem}\n${GM_INSTRUCTION_START}`)).toBe(true);
     expect(request.messages!.slice(0, 2)).toEqual(prepared.prompt.messages);
     expect(request.messages!.at(-1)).toMatchObject({ role: 'user', content: turn.playerText });
-    expect(mocks.prepare.mock.calls.length).toBeGreaterThan(1);
+    // One cached preparation serves the first request and the narration pass; nothing re-prepares in between.
+    expect(mocks.prepare.mock.calls.slice(1).map(([, options]) => options)).toEqual([{ cachePrepared: true }]);
   });
 
   it('completes a large-context dice turn by preserving narration capacity instead of requesting an extra draft', async () => {
@@ -224,7 +226,8 @@ describe('durable production GM Pi owner with scripted transport', () => {
     try {
       const completed = await startAgentRun({ turn }, 'game');
       expect(completed.status, String(completed.error)).toBe('completed');
-      expect(mocks.prepare.mock.calls.length).toBeGreaterThanOrEqual(4); // Fresh state, no cached scene.
+      // The run's preparation serves the first round; each round after tool results refreshes it.
+      expect(mocks.prepare.mock.calls.length).toBe(3);
       expect(fetched).toHaveBeenCalledTimes(2);
       expect(run!.continuation.state.budget).toMatchObject({ modelRequests: 6, toolCalls: 2, reservedTokens: 0 });
       expect(run!.continuation.limits.maxRequests).toBe(8);
@@ -298,6 +301,29 @@ describe('durable production GM Pi owner with scripted transport', () => {
     expect(mocks.logs.mock.calls.map(([row]) => row.operation)).toEqual(matches ? ['turn.pi.investigation'] : ['turn.pi.investigation', 'turn.pi.narration']);
     expect(completed.result).toMatchObject({ turn: { narration: matches ? 'Buffered player-visible scene.' : 'Regenerated changed scene.' } });
     expect(canonicalCommits).toBe(1);
+  });
+  it('decides the narrator specialist context before investigation, so a tool-free draft is not narrated again', async () => {
+    // Live, Oct 2026: 637 of 958 tool-free turns were narrated twice, because the deterministic reads, scene floor,
+    // secrets and actor decisions joined the prompt only after the investigation had written its draft.
+    const prepared = await mocks.prepare();
+    mocks.prepare.mockResolvedValue({ ...prepared, retrieved: { nodes: [] }, wikiContext: null });
+    mocks.command.mockImplementation(async () => ({ status: 'succeeded', result: { nodes: [{ id: 'memory:promise', content: 'The keeper swore the bridge promise.' }] } }));
+    scripted(response('The keeper remembers the promise.'));
+    mocks.process.mockImplementation(async (_request: unknown, options: Row) => {
+      // processServerTurn's narration prompt: the prepared prompt, then the specialist blocks.
+      const prompt = [turn.playerText, renderNarrationSpecialistContext(options.narrationSpecialists, options.agentRunObservations)].filter(Boolean).join('\n\n');
+      const generated = await options.generateNarration({ ...narration, system: 'GM fixture', systemDynamic: '', prompt });
+      expect(generated.accounting).toMatchObject({ kind: 'reuse', sourceOperation: 'turn.pi.investigation' });
+      canonicalCommits++;
+      return { narration: generated.text, serverVersion: 1 };
+    });
+    const completed = await startAgentRun({ turn }, 'game');
+    expect(completed.status, String(completed.error)).toBe('completed');
+    expect(mocks.command).toHaveBeenCalledWith(expect.objectContaining({ command: 'memory.retrieve' }));
+    expect(run?.continuation.narrationSpecialists.gmToolObservations).toHaveLength(1);
+    expect(String((mocks.provider.mock.calls[0][0] as ServerGenerationOptions).messages?.at(-1)?.content)).toContain('The keeper swore the bridge promise.');
+    expect(mocks.provider).toHaveBeenCalledTimes(1);
+    expect(completed.result).toMatchObject({ turn: { narration: 'The keeper remembers the promise.' } });
   });
   it('follows four dependent source calls and retains native results through final narration', async () => {
     scripted(response('', [call('search', 'search', { kind: 'source', query: 'promise' })]),
