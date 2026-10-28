@@ -1617,7 +1617,7 @@ function compactCanonicalRecordForGm(value: unknown): Record<string, unknown> {
 	return Object.keys(result).length > 0 ? result : { id: record.id ?? null };
 }
 
-function compactWorldRecordsResult(value: unknown, args: Record<string, unknown>, maxChars: number): string | null {
+export function compactWorldRecordsResult(value: unknown, args: Record<string, unknown>, maxChars: number): string | null {
 	const page = asRecord(value);
 	if (!Array.isArray(page.records)) return null;
 	const cursor = typeof args.cursor === 'string' || typeof args.cursor === 'number'
@@ -1651,7 +1651,7 @@ function compactWorldRecordsResult(value: unknown, args: Record<string, unknown>
 	return serialized.length <= maxChars ? serialized : null;
 }
 
-function compactWorldSearchResult(value: unknown, maxChars: number): string | null {
+export function compactWorldSearchResult(value: unknown, maxChars: number): string | null {
 	const page = asRecord(value);
 	if (!Array.isArray(page.results)) return null;
 	const summaries = page.results.map((item) => {

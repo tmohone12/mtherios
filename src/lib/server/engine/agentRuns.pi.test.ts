@@ -14,7 +14,7 @@ vi.mock('./command', () => ({ executeEngineCommand: mocks.command }));
 vi.mock('./apiCallLogs', () => ({ recordApiCallLog: mocks.logs }));
 vi.mock('./llmSettings', () => ({ resolveServiceGeneration: mocks.resolveService, requireResolvedServiceProfile: () => { throw new Error('Legacy planner should use its recorded decision.'); } }));
 
-import { boundedGmToolResult, cancelAgentRun, getAgentRun, gmCampaignStatus, gmToolDefinitions, repairGmToolArguments, respondAgentRun, retryFailedAgentRun, startAgentRun } from './agentRuns';
+import { boundedGmToolResult, cancelAgentRun, getAgentRun, gmCampaignStatus, gmToolDefinitions, gmToolResultForModel, repairGmToolArguments, respondAgentRun, retryFailedAgentRun, startAgentRun } from './agentRuns';
 import { validateToolArguments } from '@earendil-works/pi-ai';
 import { createAgentRuntimeBudget, DEFAULT_AGENT_RUNTIME_LIMITS } from './agentRuntime';
 import { narrationGenerationOptions, renderNarrationSpecialistContext } from '$lib/server/turn/orchestrator';
@@ -629,6 +629,32 @@ describe('GM reads of large results', () => {
     const huge = boundedGmToolResult({ items: ['a'.repeat(2_000_000)] });
     expect(huge).toMatchObject({ status: 'truncated' });
     expect(JSON.stringify(huge).length).toBeLessThan(70_000);
+  });
+
+  it('shows the model compact search hits and record reads without turn diagnostics', () => {
+    const transcriptRow = (i: number) => ({ id: `narration_${i}`, type: 'narration', content: `Belaerys rides north ${i}. ${'N'.repeat(3_000)}`,
+      content_search_vector: "'belaerys':1 ".repeat(800), metadata: { contextReceipt: { items: 'C'.repeat(29_000) }, gmTurnReceipt: 'G'.repeat(2_400), actionType: 'say' } });
+    const search = { storyId: 'game', query: 'Belaerys', warnings: [], results: [
+      { score: 1, title: 'Turn 12', source: 'keyword', recordId: 'narration_1', recordType: 'transcript', record: transcriptRow(1) },
+      { score: 0.8, title: 'The Black Walls', source: 'keyword', recordId: 'arc_1', recordType: 'arcs',
+        record: { id: 'arc_1', title: 'The Black Walls', summary: 'Belaerys took the walls.', metadata: { characterArcs: 'A'.repeat(750_000) } } }] };
+    const hits = gmToolResultForModel({ tool: 'search', callId: 's', args: { query: 'Belaerys' } } as never, search);
+    expect(hits.length).toBeLessThan(8_000);
+    expect(JSON.parse(hits).results.map((hit: { recordId: string }) => hit.recordId)).toEqual(['narration_1', 'arc_1']);
+    expect(hits).toContain('Belaerys took the walls.');
+
+    const record = gmToolResultForModel({ tool: 'recall', callId: 'r', args: { command: 'world.record.get', args: { type: 'transcript', recordId: 'narration_1' } } } as never, { type: 'transcript', record: transcriptRow(1) });
+    expect(record).toContain('Belaerys rides north 1.');
+    expect(record).toContain('"actionType":"say"');
+    expect(record).not.toMatch(/content_search_vector|contextReceipt|gmTurnReceipt/);
+
+    const around = gmToolResultForModel({ tool: 'recall', callId: 'a', args: { command: 'campaign.entriesAround', args: { position: 10, radius: 20 } } } as never,
+      { storyId: 'game', position: 10, entries: Array.from({ length: 41 }, (_, i) => transcriptRow(i)) });
+    expect(JSON.parse(around)).toMatchObject({ status: 'truncated' });
+    expect(around.length).toBeLessThan(40_000);
+
+    const memory = { storyId: 'game', packet: 'P', nodes: [], renderedItems: [], trace: 'T'.repeat(100_000) };
+    expect(gmToolResultForModel({ tool: 'recall', callId: 'm', args: { command: 'memory.retrieve', args: {} } } as never, memory)).toBe(JSON.stringify(memory));
   });
 
   it('completes a turn whose GM reads campaign.status on a very large story', async () => {

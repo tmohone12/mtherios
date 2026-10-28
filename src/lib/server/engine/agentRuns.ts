@@ -14,7 +14,7 @@ import { assertAgentToolAllowed, type AgentAuthority } from './agentPolicy';
 import { updateContentInTransaction } from './content';
 import { MutationError } from './mutationSafety';
 import { generateServerTextWithMetrics, renderedTools, ServerGenerationError, type NativeToolDefinition, type ServerGenerationOptions, type ServerGenerationResult, type ServerGenerationMessage } from '$lib/server/turn/provider';
-import { applyPromptContextBudget, boundedRecallArgs, decideNarrationSpecialists, GM_RECALL_COMMANDS, narratorGenerationOptions, normalizeGmToolArgs, prepareServerTurnContext, processServerTurn, renderNarrationSpecialistContext, type NarrationSpecialists, type ProcessServerTurnOptions } from '$lib/server/turn/orchestrator';
+import { applyPromptContextBudget, boundedRecallArgs, compactWorldRecordsResult, compactWorldSearchResult, decideNarrationSpecialists, GM_RECALL_COMMANDS, narratorGenerationOptions, normalizeGmToolArgs, prepareServerTurnContext, processServerTurn, renderNarrationSpecialistContext, type NarrationSpecialists, type ProcessServerTurnOptions } from '$lib/server/turn/orchestrator';
 import { settleStoryForTurn } from '$lib/server/jobs/turnJobs';
 import { countTokens } from '$lib/utils/tokens';
 import { executeEngineCommand } from './command';
@@ -101,7 +101,7 @@ const toolDescriptions: Record<ToolCall['tool'], string> = {
   list: 'List bounded canonical world records in this game.',
   research: 'Locally research public game history and current records; returns short source-linked excerpts. No provider is called by this tool.',
   recall: 'Read bounded GM-only historical or lore evidence when the prepared context leaves a material gap. Search first, then read a specific result in a later round. These results are for GM reasoning and must not be narrated as player-known facts without scene evidence.',
-  search: 'Search canonical world records in this game.',
+  search: 'Search canonical world records in this game. Returns compact hits (recordType, recordId, title, snippet); read one in full with recall world.record.get.',
   askUserQuestion: 'Pause this turn for one player answer. Supply stable option IDs and labels.',
   gmRollDice: 'Roll game-system dice on the server for a GM or NPC action. Optional fileName shows the public cover of one exact game file on the roll card. Returns raw faces, kept dice, group subtotals, and total; interpret success using the game rules.',
   askJev: 'Ask the configured Decisions model about one known NPC using that NPC\'s isolated beliefs and witnessed evidence. Keep the question under 300 characters and each plausible action under 200 characters. Set purpose to immediate_response only when options describe the NPC\'s immediate response to this player action; the turn can reuse that choice. The server adds a hold option. Its answer is advisory, not a completed action or a source of new facts.',
@@ -941,6 +941,34 @@ export function boundedGmToolResult(result: unknown) {
     excerpt: serialized.slice(0, GM_TOOL_EXCERPT_CHARS) };
 }
 
+// Turn diagnostics and index columns on stored rows; the model never needs them to reason about the story.
+const GM_MODEL_OMITTED_KEYS = new Set(['content_search_vector', 'contextReceipt', 'gmTurnReceipt', 'engineCache', 'generationTimings',
+  'retrievedMemoryIds', 'dueEventCandidates', 'dueEventFeedbackReceipt', 'dueEventSourceFingerprint', 'wikiContextCitations', 'projectionFingerprint']);
+const GM_SEARCH_MODEL_CHARS = 8_000, GM_RECORD_MODEL_CHARS = 32_000;
+const withoutDiagnostics = (value: unknown): unknown => Array.isArray(value) ? value.map(withoutDiagnostics)
+  : value && typeof value === 'object' ? Object.fromEntries(Object.entries(value).filter(([key]) => !GM_MODEL_OMITTED_KEYS.has(key)).map(([key, item]) => [key, withoutDiagnostics(item)]))
+  : value;
+
+/**
+ * What the investigation model reads for an engine-command receipt; agent_tool_calls keeps the receipt whole.
+ * Search hits and record reads returned whole rows, turn diagnostics and the tsvector included: one search sent
+ * 898k characters (an arc's metadata alone was 747k) and the next request was 705k input tokens (Oct 2026).
+ * Searches and lists get the narrator explorer's compact hits; memory.retrieve and source files keep their own bounds.
+ */
+export function gmToolResultForModel(call: ToolCall, result: unknown): string {
+  const serialized = JSON.stringify(result ?? null);
+  if ('kind' in call.args || (call.tool !== 'search' && call.tool !== 'list' && call.tool !== 'read' && call.tool !== 'recall')) return serialized;
+  const command = call.tool === 'search' ? 'world.search' : call.tool === 'list' ? 'world.records' : 'command' in call.args ? call.args.command : '';
+  if (command === 'memory.retrieve') return serialized;
+  const compact = command === 'world.search' ? compactWorldSearchResult(result, GM_SEARCH_MODEL_CHARS)
+    : command === 'world.records' ? compactWorldRecordsResult(result, object(call.args), GM_SEARCH_MODEL_CHARS) : null;
+  if (compact) return compact;
+  const view = JSON.stringify(withoutDiagnostics(result ?? null));
+  if (view.length <= GM_RECORD_MODEL_CHARS) return view;
+  return JSON.stringify({ status: 'truncated', note: `Result was ${view.length} characters; showing the first ${GM_RECORD_MODEL_CHARS}. Narrow the request (one recordId, a smaller radius or limit) for the rest.`,
+    excerpt: view.slice(0, GM_RECORD_MODEL_CHARS) });
+}
+
 async function completeCall(tx: Tx, run: Row, call: ToolCall, result: unknown) {
   const serialized = JSON.stringify(result ?? null);
   if (isPiRun(run) && Buffer.byteLength(serialized, 'utf8') > 1_000_000) throw new Error('Tool result exceeds the durable artifact limit; request a smaller source range.');
@@ -1217,7 +1245,9 @@ async function advancePiWithQueryReuse(runId: string, storyId: string, options: 
         const [receipt] = await getDb().execute(sql`select status,result,error from agent_tool_calls where run_id=${runId} and call_id=${call.id}`);
         if (latest.status === 'awaiting_input') return { content: JSON.stringify({ status: 'awaiting_player', callId: call.id }), pause: true };
         if (latest.status !== 'running' || !receipt || !['completed', 'failed'].includes(text(receipt.status))) throw new Error('Tool did not produce a completed receipt.');
-        return { content: JSON.stringify(receipt.result ?? null), details: { callId: call.id, tool: call.name }, isError: receipt.status === 'failed' };
+        const parsed = toolSchema.safeParse({ tool: call.name, callId: call.id, args: call.arguments });
+        return { content: parsed.success ? gmToolResultForModel(parsed.data, receipt.result) : JSON.stringify(receipt.result ?? null),
+          details: { callId: call.id, tool: call.name }, isError: receipt.status === 'failed' };
       },
     });
     if (result.status === 'paused') return;
