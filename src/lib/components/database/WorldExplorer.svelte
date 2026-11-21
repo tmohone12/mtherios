@@ -7,6 +7,7 @@
 	import FactionProfileEditor from '$lib/components/content/FactionProfileEditor.svelte';
 	import LocationWorkspace from './LocationWorkspace.svelte';
 	import { app, type LoreTarget } from '$lib/stores/app.svelte';
+	import WorldPlanningView from './WorldPlanningView.svelte';
 	import { Button, CodeBlock, Disclosure, EmptyState, Field, IconButton, Menu, MenuItem, MenuSeparator, NavItem, Notice, PageHeader, Pill, SearchInput, Sheet, Switch } from '$lib/components/ui';
 	import {
 		Activity,
@@ -171,7 +172,7 @@
 	let creatingDatabase = $state(false);
 	let characterDraftInstructions = $state('Update this NPC from recent story context.');
 	let showGmToolkit = $state(false);
-	let gmTool = $state<'actor' | 'scene' | 'relationships' | 'threads'>('actor');
+	let gmTool = $state<'actor' | 'scene' | 'relationships' | 'threads' | 'planning'>('actor');
 	let gmTarget = $state('');
 	let gmActors = $state('');
 	let gmAvailableMinutes = $state('');
@@ -965,6 +966,9 @@
 			} else if (gmTool === 'threads') {
 				command = 'plot.thread.board';
 				args = { query: gmTarget.trim(), limit: 12 };
+			} else if (gmTool === 'planning') {
+				command = 'world.planning.status';
+				args = {};
 			}
 			gmToolResult = await runEngineCommand(selectedStoryId, command, args);
 		} catch (error) {
@@ -1939,14 +1943,19 @@
 						<option value="scene">Scene check</option>
 						<option value="relationships">Relationship web</option>
 						<option value="threads">Thread board</option>
+						<option value="planning">World planning</option>
 					</select>
 				{/snippet}
 			</Field>
+{#if gmTool !== 'planning'}
 			<Field label={gmTool === 'actor' ? 'Actor name' : gmTool === 'scene' ? 'Scene location' : gmTool === 'relationships' ? 'Actor names, comma separated' : 'Thread search (optional)'}>
 				{#snippet children(field)}
 					<input class="ui-input" id={field.id} bind:value={gmTarget} onkeydown={(event) => event.key === 'Enter' && runGmTool()} placeholder={gmTool === 'actor' ? 'Mira' : gmTool === 'scene' ? 'Harbor Court' : gmTool === 'relationships' ? 'Mira, Harbor Lord' : 'marriage, missing ledger'} />
 				{/snippet}
 			</Field>
+			{:else}
+				<p class="ui-hint">What the background planners last decided for this story, when they run again and what they have cost. Nothing is asked of a model.</p>
+			{/if}
 			{#if gmTool === 'scene'}
 				<div class="toolkit-grid">
 					<Field label="Actors, comma separated">
@@ -1958,9 +1967,10 @@
 				</div>
 			{/if}
 			<div class="toolkit-actions">
-				<Button icon={Search} loading={gmToolBusy} onclick={runGmTool} disabled={gmToolBusy || (gmTool === 'actor' && !gmTarget.trim()) || (gmTool === 'relationships' && !gmTarget.trim() && !gmActors.trim())}>{gmToolBusy ? 'Inspecting canon' : 'Run tool'}</Button>
+				<Button icon={Search} loading={gmToolBusy} onclick={runGmTool} disabled={gmToolBusy || (gmTool === 'actor' && !gmTarget.trim()) || (gmTool === 'relationships' && !gmTarget.trim() && !gmActors.trim())}>{gmToolBusy ? 'Inspecting canon' : gmTool === 'planning' ? 'Show planning' : 'Run tool'}</Button>
 			</div>
-			{#if gmToolResult}<CodeBlock value={gmToolResult} label="Evidence receipt" />{/if}
+			{#if gmToolResult && gmTool === 'planning'}<WorldPlanningView status={gmToolResult} />{/if}
+			{#if gmToolResult}<CodeBlock value={gmToolResult} label={gmTool === 'planning' ? 'Raw planning data' : 'Evidence receipt'} />{/if}
 		</section>
 
 		<section class="toolkit-section" aria-label="Create a character">

@@ -186,7 +186,17 @@ export async function reviewFactionIntentions(storyId: string, triggerId: string
  });
 }
 
-export async function reviewGardener(storyId: string) {
+/** How long a finished forecast review stands before a scheduled job asks again; a material event shortens it. */
+const GARDENER_REVIEW_TURNS = 8;
+const GARDENER_MATERIAL_TURNS = 3;
+
+/**
+ * `cadence` is set by the background job. The world time and the newest events change on almost every turn,
+ * so the evidence fingerprint alone let a scheduled job re-ask after nearly every turn although each review
+ * records that the next is due eight turns on. With a cadence, a finished review stands until that turn, a new
+ * chapter, or (three turns on) a material event. Explicit reviews pass none and are decided by evidence alone.
+ */
+export async function reviewGardener(storyId: string, cadence?: { material?: boolean }) {
  return withFactionLane(async () => {
   const story = await storySnapshot(storyId);
   const workflow = record(record(story.metadata).factionWorkflow);
@@ -206,6 +216,11 @@ export async function reviewGardener(storyId: string) {
   // A held (failed) review of the same evidence is retried once the normal 8-turn window has passed;
   // otherwise one timeout left forecasts empty until a new chapter or event changed the evidence.
   const gardener = record(workflow.gardener);
+  const latestChapterId = recentChapters.at(-1)?.id ?? null;
+  if (cadence && gardener.status === 'reviewed' && typeof gardener.lastTurn === 'number' && story.currentTurn >= gardener.lastTurn
+   && story.currentTurn - gardener.lastTurn < (cadence.material ? GARDENER_MATERIAL_TURNS : GARDENER_REVIEW_TURNS)
+   && (gardener.chapterId === undefined || gardener.chapterId === latestChapterId))
+   return { status: 'skipped', reason: 'not_due' };
   if (gardener.fingerprint === hash && (gardener.status !== 'held' || typeof gardener.lastTurn !== 'number' || story.currentTurn - gardener.lastTurn < 8))
    return { status: 'skipped', reason: 'unchanged_context' };
   let forecasts: z.infer<typeof forecastsSchema> = [];
@@ -217,7 +232,7 @@ export async function reviewGardener(storyId: string) {
   } catch (error) { reason = error instanceof Error ? error.message.slice(0, 240) : 'gardener_failed'; }
   const saved = await saveGardener(storyId, {
    // Changed evidence invalidates old forecasts even if the model is unavailable.
-   forecasts, gardener: { fingerprint: hash, lastTurn: story.currentTurn, nextReviewTurn: story.currentTurn + 8, status: reason ? 'held' : 'reviewed', reason } });
+   forecasts, gardener: { fingerprint: hash, lastTurn: story.currentTurn, nextReviewTurn: story.currentTurn + GARDENER_REVIEW_TURNS, chapterId: latestChapterId, status: reason ? 'held' : 'reviewed', reason } });
   return { status: saved ? (reason ? 'held' : 'reviewed') : 'held', reason: saved ? reason : 'stale_snapshot', forecastCount: saved ? forecasts.length : 0, eventCount: 0 };
  });
 }

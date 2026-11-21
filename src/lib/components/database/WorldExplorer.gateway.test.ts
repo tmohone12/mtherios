@@ -102,6 +102,7 @@ describe('WorldExplorer control-surface boundary', () => {
 		expect(source).toContain("command = 'world.scene.check'");
 		expect(source).toContain("command = 'world.relationship.web'");
 		expect(source).toContain("command = 'plot.thread.board'");
+		expect(source).toContain("command = 'world.planning.status'");
 		expect(source).toContain('Evidence receipt');
 	});
 

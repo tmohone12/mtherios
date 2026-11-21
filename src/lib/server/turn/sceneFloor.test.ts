@@ -160,6 +160,28 @@ describe('deciding the floor for a turn', () => {
 		expect(result).toMatchObject({ floor: null, check: null, requestsUsed: 1, ruleIds: ['war'] });
 	});
 
+	it('settles only the player attempt for a GM-led turn, and nothing where the check is off', async () => {
+		mocks.resolveServiceGeneration.mockResolvedValue(service());
+		mocks.requestSceneFloorDecision.mockResolvedValue({ durationMs: 10, json: { model: 'typesafe/jev-1.13', answers: {
+			action_risk: choice('uncertain'), action_skill: choice('k0'), action_difficulty: choice('hard'), action_outcome: outcome } } });
+		const result = await decideTurnSceneFloor({ request: { storyId: 'story', playerText: 'I cut at the raider.' }, cast: [], ctx, location: null, warnings: [], player, rules: [], checkOnly: true });
+		expect(result).toMatchObject({ floor: null, requestsUsed: 1, check: { skill: 'Swordsmanship', difficulty: 'hard' } });
+		expect(result.ruleIds).toBeUndefined();
+		expect(Object.keys(mocks.requestSceneFloorDecision.mock.calls[0][0].questions)).toEqual(['action_risk', 'action_skill', 'action_difficulty', 'action_outcome']);
+		mocks.requestSceneFloorDecision.mockClear();
+		for (const metadata of [{ actionCheck: 'off' }, { floorMode: 'shadow' }, { floorMode: 'off' }]) {
+			mocks.resolveServiceGeneration.mockResolvedValue(service(metadata));
+			expect(await decideTurnSceneFloor({ request: { storyId: 'story', playerText: 'I cut at the raider.' }, cast: [], ctx, location: null, warnings: [], player, rules: [], checkOnly: true }))
+				.toEqual({ floor: null, check: null, requestsUsed: 0 });
+		}
+		expect(mocks.requestSceneFloorDecision).not.toHaveBeenCalled();
+		// A request that fails is reported, so the GameMaster is not told the attempt was routine.
+		mocks.resolveServiceGeneration.mockResolvedValue(service());
+		mocks.requestSceneFloorDecision.mockRejectedValue(new Error('connect ECONNREFUSED'));
+		expect(await decideTurnSceneFloor({ request: { storyId: 'story', playerText: 'I cut at the raider.' }, cast: [], ctx, location: null, warnings: [], player, rules: [], checkOnly: true }))
+			.toEqual({ floor: null, check: null, requestsUsed: 1, checkUnavailable: true });
+	});
+
 	it('leaves the rules undecided when the request fails or Decisions is off', async () => {
 		mocks.resolveServiceGeneration.mockResolvedValue(service());
 		mocks.requestSceneFloorDecision.mockRejectedValue(new Error('provider down'));

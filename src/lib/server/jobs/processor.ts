@@ -4364,7 +4364,7 @@ export function plotBrainJobIsSuperseded(
 }
 
 async function planPlotBrain(job: BackendJobRow, recorder?: TimingRecorder): Promise<Record<string, unknown>> {
- return reviewGardener(job.storyId);
+ return reviewGardener(job.storyId, { material: asRecord(job.payload).trigger === 'faction_shock' });
 }
 
 async function processBackendJob(job: BackendJobRow, recorder?: TimingRecorder): Promise<Record<string, unknown>> {

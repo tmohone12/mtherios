@@ -187,6 +187,11 @@ describe('GM-led prompt parts', () => {
 		expect(full).toContain('- effects:');
 		// The same text every turn, so it can sit in the cached part of the request.
 		expect(gmLedInstruction({ tools: ['search', 'recall', 'bash', 'gmRollDice', 'askPlayerToRoll'] })).toBe(full);
+		// Where the Decisions model settles the player's attempt, the GameMaster is told so and keeps only its own dice.
+		const decided = gmLedInstruction({ tools: ['gmRollDice'], playerCheckDecided: true });
+		expect(decided).toContain('<action_check>');
+		expect(decided).not.toContain('askPlayerToRoll');
+		expect(full).not.toContain('<action_check>');
 		const bare = gmLedInstruction({ tools: [] });
 		expect(bare).not.toContain('Look something up');
 		expect(bare).not.toContain('gmRollDice');
