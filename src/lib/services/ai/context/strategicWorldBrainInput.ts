@@ -1,4 +1,5 @@
 import { isCurrentAgreement } from '$lib/contracts/agreements';
+import { formatFactionHoldings, hasCountedHoldings } from '$lib/contracts/factionHoldings';
 import type {
 	Agreement,
 	Arc,
@@ -122,7 +123,9 @@ function formatUnresolvedFactionMemberNames(names: string[]): string {
 function formatFaction(entry: Entry, characters: Entry[] = []): string {
 	const state = entry.state as (FactionEntryState & { recordedResources?: string[]; recordedRelations?: string[]; allies?: string[]; enemies?: string[]; identity?: string }) | undefined;
 	const goals = formatFactionGoals(state?.goals ?? []);
-	const resources = formatFactionResources(state?.resources);
+	// Counted holdings replace the old 0-100 capacity scores once a faction has them.
+	const strength = state?.holdings && (hasCountedHoldings(state.holdings) || state.holdings.assets.length) ? formatFactionHoldings(state.holdings) : '';
+	const resources = strength ? '' : formatFactionResources(state?.resources);
 	const relations = state?.interFactionRelations
 		? Object.entries(state.interFactionRelations)
 			.slice(0, 8)
@@ -147,7 +150,8 @@ function formatFaction(entry: Entry, characters: Entry[] = []): string {
 		memberNames.length ? `  Members: ${memberNames.join(', ')}` : '',
 		unresolvedMemberNames ? `  Unresolved member references: ${unresolvedMemberNames}` : '',
 		goals ? `  Goals: ${goals}` : '',
-		resources ? `  Resources: ${resources}` : '',
+		strength ? `  Strength: ${strength}` : '',
+		resources ? `  Resources (0-100 capacity scores): ${resources}` : '',
 		state?.recordedResources?.length ? `  Recorded resources: ${state.recordedResources.slice(0, 8).map(value => compact(value, 120)).join('; ')}` : '',
 		relations ? `  Relations: ${relations}` : '',
 		state?.recordedRelations?.length ? `  Recorded relations: ${state.recordedRelations.slice(0, 8).map(value => compact(value, 160)).join('; ')}` : '',

@@ -127,14 +127,47 @@ function isTransientQdrantFailure(error) {
 	return status === 408 || status === 429 || (typeof status === 'number' && status >= 500);
 }
 
-async function listWikiPoints(config) {
+/**
+ * Stored vectors that can be reused instead of re-embedded: points whose `embedKey` (model plus the
+ * exact embedded text) equals the chunk's, keyed by point id. A point written before keys existed is
+ * reused when its stored title and text equal the chunk's (the collection is per embedding model).
+ * Missing collection or no match reuses nothing.
+ * @param {Array<{ id: string, payload: { embedKey?: string, title?: string, text?: string } }>} chunks
+ */
+export async function reusableWikiVectors(chunks, config = qdrantConfig(), batchSize = 256) {
+	const wanted = new Map(chunks.filter((chunk) => chunk.payload?.embedKey).map((chunk) => [String(chunk.id), chunk.payload]));
+	const vectors = new Map();
+	if (!wanted.size) return vectors;
+	const matching = (await listWikiPoints(config, ['embedKey', 'title', 'text']))
+		.filter((point) => {
+			const chunk = wanted.get(String(point.id));
+			if (!chunk) return false;
+			if (point.payload?.embedKey) return point.payload.embedKey === chunk.embedKey;
+			return typeof point.payload?.text === 'string' && point.payload.text === chunk.text && point.payload.title === chunk.title;
+		})
+		.map((point) => point.id);
+	for (let i = 0; i < matching.length; i += batchSize) {
+		const data = await requestQdrant(`/collections/${encodeURIComponent(config.collection)}/points`, {
+			method: 'POST',
+			body: { ids: matching.slice(i, i + batchSize), with_vector: true, with_payload: false },
+			allow404: true,
+			config,
+		});
+		for (const point of data?.result ?? []) {
+			if (Array.isArray(point?.vector) && point.vector.length) vectors.set(String(point.id), point.vector);
+		}
+	}
+	return vectors;
+}
+
+async function listWikiPoints(config, withPayload = true) {
 	const points = [];
 	let offset;
 
 	do {
 		const body = {
 			limit: 256,
-			with_payload: true,
+			with_payload: withPayload,
 			with_vector: false,
 			filter: wikiPointFilter(),
 		};

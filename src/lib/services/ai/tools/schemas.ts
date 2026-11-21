@@ -7,6 +7,7 @@
 
 import { z } from 'zod';
 import { campaignStateChangeSchema } from '$lib/contracts/campaignState';
+import { influenceTierKeySchema } from '$lib/contracts/factionHoldings';
 import { npcAgencySchema } from '$lib/contracts/npcAgency';
 import { GAMEPLAY_EFFECT_LIMIT, gameplayEffectSchema } from '$lib/contracts/gameplayEffects';
 
@@ -21,7 +22,8 @@ export const worldStateCharacterSchema = z.object({
 		quote: z.string().trim().min(12).max(1200),
 	})).max(8).optional(),
 	aliases: z.array(z.string()).optional().default([]),
-	status: z.enum(['active', 'departed', 'deceased', 'inactive']).optional(),
+	status: z.enum(['active', 'departed', 'deceased', 'inactive']).optional()
+		.describe('Only "deceased" (died on the page) or "departed" (left the story for good). A character who is merely elsewhere keeps their status: omit it. "inactive" is ignored.'),
 	description: z.string().nullable().optional().default(null),
 	relationship: z.string().nullable().optional().default(null),
 	traits: z.array(z.string()).optional().default([]),
@@ -44,6 +46,9 @@ export const worldStateCharacterSchema = z.object({
 	rank: z.string().nullable().optional(),
 	background: z.string().nullable().optional(),
 	goals: z.array(z.string()).optional().default([]),
+	// Lasting changes in who the person is. The GameMaster's update writes them (turn/gmLed.ts); the Classifier's
+	// schema leaves the field out and a turn applies it only from the GameMaster (patchValidator.ts).
+	developments: z.array(z.string()).optional(),
 	...npcAgencySchema.shape,
 	independentActionEvidence: z.string().trim().min(12).max(1600).optional(),
 	independentActionVisibility: z.enum(['public', 'player_known', 'secret']).optional(),
@@ -201,13 +206,17 @@ export const worldStateFactionGoalSchema = z.object({
 	deadline: z.string().nullable().optional(),
 });
 
-export const worldStateFactionResourcesSchema = z.object({
-	military: z.number().min(0).max(100).optional().default(50),
-	wealth: z.number().min(0).max(100).optional().default(50),
-	influence: z.number().min(0).max(100).optional().default(50),
-	information: z.number().min(0).max(100).optional().default(50),
-	morale: z.number().min(0).max(100).optional().default(50),
-});
+/**
+ * What the narration states a faction commands, as whole-faction totals (contracts/factionHoldings). It replaced
+ * five 0-100 scores whose defaults of 50 overwrote every faction the classifier touched.
+ */
+export const worldStateFactionStrengthSchema = z.object({
+	soldiers: z.number().min(0).nullable().optional().describe('Total fighting men the narration states the faction now commands. Omit unless a number is stated.'),
+	ships: z.number().min(0).nullable().optional().describe('Total ships the narration states. Omit unless stated.'),
+	gold: z.number().min(0).nullable().optional().describe('Treasury in coin the narration states. Omit unless stated.'),
+	gold_unit: z.string().max(40).nullable().optional().describe('Coin the treasury is counted in, e.g. "gold dragons".'),
+	influence: influenceTierKeySchema.nullable().optional().describe('How far the faction\'s word now carries, only when the narration makes it clear.'),
+}).describe('Only stated totals for the whole faction. Leave the object out when no number or reach is stated; never estimate.');
 
 export const worldStateFactionProjectSchema = z.object({
 	project: z.string(),
@@ -234,7 +243,7 @@ export const worldStateLorebookEntrySchema = z.object({
 	known_members: z.array(z.string()).optional().default([]),
 	faction_goals: z.array(worldStateFactionGoalSchema).optional().default([]),
 	faction_projects: z.array(worldStateFactionProjectSchema).optional().default([]),
-	faction_resources: worldStateFactionResourcesSchema.nullable().optional().default(null),
+	faction_strength: worldStateFactionStrengthSchema.nullable().optional().default(null),
 	faction_disposition: z.enum(['aggressive', 'defensive', 'scheming', 'neutral', 'desperate']).nullable().optional().default(null),
 	territory: z.array(z.string()).optional().default([]),
 });

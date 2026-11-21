@@ -36,7 +36,7 @@ describe('mtherios MCP engine tools', () => {
 
 	it('publishes bounded capability tools and preserves empty-list clears on the wire', async () => {
 		const schema = mcp.tools.find(tool => tool.name === 'mtherios_update_player_capabilities')!.inputSchema as any;
-		expect(schema.anyOf).toEqual([{ required: ['abilities'] }, { required: ['buffs'] }]);
+		expect(schema.anyOf).toEqual([{ required: ['skills'] }, { required: ['abilities'] }, { required: ['buffs'] }, { required: ['limits'] }]);
 		expect(schema.properties.buffs).toMatchObject({ maxItems: 12, items: { maxLength: 300 } });
 		const requests: any[] = [];
 		const result = await mcp.callTool('mtherios_update_player_capabilities', { storyId: 'story_alpha', characterId: 'player', buffs: [], expectedVersion: 7, reason: 'Ward ended', clientCommandId: 'capability_clear' }, {
@@ -59,7 +59,7 @@ describe('mtherios MCP engine tools', () => {
 		});
 		expect(result).toMatchObject({ playerCapabilities: { abilities: [], buffs: [] }, serverVersion: 8 });
 		await expect(mcp.callTool('mtherios_get_player_capabilities', args, { requestJson: async () => ({ status: 'failed', error: 'Record not found' }) })).rejects.toThrow('Record not found');
-		await expect(mcp.callTool('mtherios_update_player_capabilities', args)).rejects.toThrow('Supply abilities or buffs');
+		await expect(mcp.callTool('mtherios_update_player_capabilities', args)).rejects.toThrow('Supply skills, abilities, buffs or limits');
 	});
 
 	it('keeps the published MCP manifest in sync with tools/list', () => {

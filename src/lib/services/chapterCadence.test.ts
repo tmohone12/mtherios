@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { selectArcRollupBatches, selectCompletedChapterTurns, selectNextChapterWindow, type ChapterSourceEntry } from './chapterCadence';
+import { plannedChapterWindowEnd, selectArcRollupBatches, selectCompletedChapterTurns, selectNextChapterWindow, type ChapterSourceEntry } from './chapterCadence';
 
 describe('arcs after historical backfills', () => {
 	const chapters = Array.from({ length: 106 }, (_, index) => ({ id: `chapter_${index + 1}`, number: index + 1 }));
@@ -117,5 +117,35 @@ describe('completed-turn chapter windows', () => {
 		expect(selectNextChapterWindow(entries)?.endPosition).toBe(41);
 		entries[3].position = 1;
 		expect(selectCompletedChapterTurns(entries)).toHaveLength(19);
+	});
+});
+
+describe('planned chapter windows', () => {
+	it('ends at the last complete 20-turn window and ignores the open one', () => {
+		expect(plannedChapterWindowEnd(turns(19), -1)).toBe(-1);
+		expect(plannedChapterWindowEnd(turns(47), -1)).toBe(81);
+		// After a committed first chapter (turn 20 ends at 41) the next complete window ends at turn 40.
+		expect(plannedChapterWindowEnd(turns(47), 41)).toBe(81);
+		expect(plannedChapterWindowEnd(turns(39), 41)).toBe(41);
+	});
+
+	it('counts parallel POV turns as the chapter job does', () => {
+		const entries = turns(20);
+		entries[0].content = '/pov Captain | Read the sealed letter';
+		entries[1].metadata = { narrativeMode: 'parallel_pov', parallelPov: { character: 'Captain' } };
+		expect(plannedChapterWindowEnd(entries, -1)).toBe(41);
+	});
+
+	it('keeps an interleaved action with the later window that holds its reply', () => {
+		const entries = [
+			...turns(20),
+			{ id: 'early', type: 'user_action', content: 'I signal the fleet.', position: 40.5, parentId: null },
+			{ id: 'early-reply', type: 'narration', content: 'The fleet answers.', position: 42.5, parentId: 'early' },
+			...turns(19, 21),
+		];
+		expect(selectNextChapterWindow(entries)!.endPosition).toBe(41);
+		expect(plannedChapterWindowEnd(entries, -1)).toBe(79);
+		// An action a committed chapter already holds cannot open a later turn.
+		expect(plannedChapterWindowEnd(entries, 41, ['early'])).toBe(41);
 	});
 });

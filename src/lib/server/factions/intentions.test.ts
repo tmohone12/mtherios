@@ -99,7 +99,8 @@ describe('bounded faction intentions', () => {
   expect(() => validateIntentions([{...intention,costs:[{resourceId:'grain',amount:60},{resourceId:'grain',amount:60}]}],packet())).toThrow('cost');
   expect(() => validateIntentions([{...intention,id:'wait'}],packet())).toThrow('Duplicate');
   expect(() => validateIntentions(Array(4).fill(intention),packet())).toThrow();
-  expect(() => validateIntentions([{...intention,earliestWorldTime:'after five turns'}],packet())).toThrow('world time');
+  // A start date the day counter cannot read is dropped; the plan itself stands.
+  expect(validateIntentions([{...intention,earliestWorldTime:'the Second Moon of 303 AC'}],packet())[0].earliestWorldTime).toBeNull();
  });
  it('keeps actor location independent of the canonical player location', () => {
   const request = memoryRetrieveRequestSchema.parse({storyId:'story',anchor:'actor',locationId:'distant_court',sceneEntityIds:['envoy']});

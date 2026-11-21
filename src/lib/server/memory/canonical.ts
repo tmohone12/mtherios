@@ -8,7 +8,7 @@ import { exportLocationMapAssets } from '$lib/server/engine/locationMapPortabili
 import { exportPortraitAssets } from '$lib/server/engine/portraitAssetPortability';
 import { and, asc, desc, eq, gt, gte, inArray, lt, ne, sql } from 'drizzle-orm';
 import { getDb } from '$lib/server/db/client';
-import { playerCapabilitiesSchema } from '$lib/contracts/playerCapabilities';
+import { playerCapabilitiesSchema, readPlayerCapabilities } from '$lib/contracts/playerCapabilities';
 import { agentSettingsDocumentSchema } from '$lib/contracts/agentTools';
 import { projectImageStyleSchema } from '$lib/contracts/imageStyle';
 import { remapImportedRecordIds } from '$lib/server/db/importIds';
@@ -57,8 +57,9 @@ import {
 } from '$lib/contracts/memory';
 import { createShelfRequestSchema, updateShelfRequestSchema } from '$lib/contracts/shelves';
 import { enqueueBackendJob, enqueueImportProjectionJobs, enqueueStoryVaultSyncJob, enqueueTurnProjectionJobs } from '$lib/server/jobs/outbox';
+import { discardTurnUndo } from '$lib/server/turn/turnUndo';
 import { deleteStoryVaultArtifacts } from '$lib/server/wiki/storyVault';
-import { getCampaignProjection } from '$lib/server/engine/projections';
+import { browserArcRow, browserChapterRow, browserSagaRow, browserStoryRow, getCampaignProjection } from '$lib/server/engine/projections';
 import { entityResolutionSummary, isCharacterTitleOnlyName, resolveEntityIdentity, shouldReuseResolvedEntity } from './entityResolver';
 import type { EngineCampaignBootstrapArgs } from '$lib/contracts/engine';
 import { readCampaignMeters } from '$lib/contracts/gameplayEffects';
@@ -679,6 +680,8 @@ export async function getBootstrap(storyId: string, options: Partial<EngineCampa
 	const db = getDb();
 	const limits = normalizeBootstrapOptions(options);
 	const includeSecret = options.includeSecret === true;
+	// The browser's load (engineCampaignBootstrapArgsSchema.browserView): skip what it reads elsewhere or never reads.
+	const browserView = options.browserView === true;
 	const [story] = await db.select().from(stories).where(eq(stories.id, storyId)).limit(1);
 	if (!story) throw new Error(`Story not found: ${storyId}`);
 
@@ -703,20 +706,20 @@ export async function getBootstrap(storyId: string, options: Partial<EngineCampa
 		nodeRows,
 		projection,
 	] = await Promise.all([
-		limits.entryLimit === 0 ? Promise.resolve([]) : db
+		limits.entryLimit === 0 || browserView ? Promise.resolve([]) : db
 			.select()
 			.from(storyEntries)
 			.where(eq(storyEntries.storyId, storyId))
 			.orderBy(desc(storyEntries.position))
 			.limit(limits.entryLimit),
 		db.select({ count: sql<number>`count(*)::int` }).from(storyEntries).where(eq(storyEntries.storyId, storyId)),
-		limits.entityLimit === 0 ? Promise.resolve([]) : db.select().from(entities).where(includeSecret ? eq(entities.storyId, storyId) : and(eq(entities.storyId, storyId), ne(entities.visibility, 'secret'))).orderBy(desc(entities.updatedAt)).limit(limits.entityLimit),
-		limits.relationshipLimit === 0 ? Promise.resolve([]) : db.select().from(relationships).where(eq(relationships.storyId, storyId)).limit(limits.relationshipLimit),
-		limits.factionLimit === 0 ? Promise.resolve([]) : db.select().from(factions).where(eq(factions.storyId, storyId)).limit(limits.factionLimit),
-		limits.factionMembershipLimit === 0 ? Promise.resolve([]) : db.select().from(factionMemberships).where(eq(factionMemberships.storyId, storyId)).limit(limits.factionMembershipLimit),
-		limits.factionResourceLimit === 0 ? Promise.resolve([]) : db.select().from(factionResources).where(eq(factionResources.storyId, storyId)).limit(limits.factionResourceLimit),
-		limits.factionGoalLimit === 0 ? Promise.resolve([]) : db.select().from(factionGoals).where(includeSecret ? eq(factionGoals.storyId, storyId) : and(eq(factionGoals.storyId, storyId), ne(factionGoals.secrecy, 'secret'))).limit(limits.factionGoalLimit),
-		limits.factionProjectLimit === 0 ? Promise.resolve([]) : db.select().from(factionProjects).where(includeSecret ? eq(factionProjects.storyId, storyId) : and(eq(factionProjects.storyId, storyId), ne(factionProjects.visibility, 'secret'))).limit(limits.factionProjectLimit),
+		limits.entityLimit === 0 || browserView ? Promise.resolve([]) : db.select().from(entities).where(includeSecret ? eq(entities.storyId, storyId) : and(eq(entities.storyId, storyId), ne(entities.visibility, 'secret'))).orderBy(desc(entities.updatedAt)).limit(limits.entityLimit),
+		limits.relationshipLimit === 0 || browserView ? Promise.resolve([]) : db.select().from(relationships).where(eq(relationships.storyId, storyId)).limit(limits.relationshipLimit),
+		limits.factionLimit === 0 || browserView ? Promise.resolve([]) : db.select().from(factions).where(eq(factions.storyId, storyId)).limit(limits.factionLimit),
+		limits.factionMembershipLimit === 0 || browserView ? Promise.resolve([]) : db.select().from(factionMemberships).where(eq(factionMemberships.storyId, storyId)).limit(limits.factionMembershipLimit),
+		limits.factionResourceLimit === 0 || browserView ? Promise.resolve([]) : db.select().from(factionResources).where(eq(factionResources.storyId, storyId)).limit(limits.factionResourceLimit),
+		limits.factionGoalLimit === 0 || browserView ? Promise.resolve([]) : db.select().from(factionGoals).where(includeSecret ? eq(factionGoals.storyId, storyId) : and(eq(factionGoals.storyId, storyId), ne(factionGoals.secrecy, 'secret'))).limit(limits.factionGoalLimit),
+		limits.factionProjectLimit === 0 || browserView ? Promise.resolve([]) : db.select().from(factionProjects).where(includeSecret ? eq(factionProjects.storyId, storyId) : and(eq(factionProjects.storyId, storyId), ne(factionProjects.visibility, 'secret'))).limit(limits.factionProjectLimit),
 		limits.agreementLimit === 0 ? Promise.resolve([]) : db.select().from(agreements).where(and(eq(agreements.storyId, storyId), ne(agreements.status, 'deleted'), includeSecret ? undefined : ne(agreements.secrecy, 'secret'))).limit(limits.agreementLimit),
 		limits.npcBeliefLimit === 0 ? Promise.resolve([]) : db.select().from(npcBeliefs).where(eq(npcBeliefs.storyId, storyId)).orderBy(desc(npcBeliefs.updatedAt)).limit(limits.npcBeliefLimit),
 		limits.threadLimit === 0 ? Promise.resolve([]) : db.select().from(storyThreads).where(eq(storyThreads.storyId, storyId)).limit(limits.threadLimit),
@@ -726,12 +729,15 @@ export async function getBootstrap(storyId: string, options: Partial<EngineCampa
 		limits.eventLimit === 0 ? Promise.resolve([]) : db.select().from(storyEvents).where(includeSecret
 			? eq(storyEvents.storyId, storyId)
 			: and(eq(storyEvents.storyId, storyId), ne(storyEvents.visibility, 'secret'), eq(storyEvents.status, 'committed'))).orderBy(desc(storyEvents.createdAt)).limit(limits.eventLimit),
-		limits.patchLimit === 0 ? Promise.resolve([]) : db.select().from(statePatches).where(eq(statePatches.storyId, storyId)).orderBy(desc(statePatches.createdAt)).limit(limits.patchLimit),
+		limits.patchLimit === 0 || browserView ? Promise.resolve([]) : db.select().from(statePatches).where(eq(statePatches.storyId, storyId)).orderBy(desc(statePatches.createdAt)).limit(limits.patchLimit),
 		limits.memoryNodeLimit === 0 ? Promise.resolve([]) : db.select().from(memoryNodes).where(and(eq(memoryNodes.storyId, storyId), sql`coalesce(${memoryNodes.metadata}->>'playerDeleted', 'false') != 'true'`, includeSecret ? undefined : ne(memoryNodes.visibility, 'secret'))).orderBy(desc(memoryNodes.updatedAt)).limit(limits.memoryNodeLimit),
-		getCampaignProjection(storyId, { entryLimit: limits.entryLimit }),
+		getCampaignProjection(storyId, { entryLimit: limits.entryLimit, ...(options.includeFullCast === true ? { includeFullCast: true } : {}), ...(browserView ? { browserView: true } : {}) }),
 	]);
+	const sortedChapters = [...chapterRows].sort((a, b) => a.number - b.number);
+	const sortedArcs = [...arcRows].sort((a, b) => a.number - b.number);
+	const sortedSagas = [...sagaRows].sort((a, b) => a.number - b.number);
 	return {
-		story,
+		story: browserView ? browserStoryRow(story) : story,
 		serverVersion: story.serverVersion,
 		entries: [...entriesRows].sort((a, b) => a.position - b.position),
 		entryCount: Number(entryCountRows[0]?.count ?? entriesRows.length),
@@ -745,13 +751,14 @@ export async function getBootstrap(storyId: string, options: Partial<EngineCampa
 		agreements: agreementRows,
 		npcBeliefs: npcBeliefRows,
 		threads: threadRows,
-		chapters: [...chapterRows].sort((a, b) => a.number - b.number),
-		arcs: [...arcRows].sort((a, b) => a.number - b.number),
-		sagas: [...sagaRows].sort((a, b) => a.number - b.number),
+		chapters: browserView ? sortedChapters.map(browserChapterRow) : sortedChapters,
+		arcs: browserView ? sortedArcs.map(browserArcRow) : sortedArcs,
+		sagas: browserView ? sortedSagas.map(browserSagaRow) : sortedSagas,
 		recentEvents: eventRows,
 		recentPatches: patchRows,
 		memoryNodes: nodeRows.map((row) => ({ ...row, embedding: undefined })),
-		projection,
+		// The browser takes chapters, arcs, sagas and events from the top-level lists above, so its projection does not repeat them.
+		projection: browserView ? { ...projection, chapters: [], arcs: [], sagas: [], recentEvents: [] } : projection,
 	};
 }
 
@@ -831,27 +838,57 @@ export function keepEffectOwnedState(existing: JsonRecord, incoming: JsonRecord)
 	return state;
 }
 
-function entityStateFromEntry(entry: JsonRecord): JsonRecord {
+/** Omitted fields keep their saved values; an explicit [] or null clears them (abilities and buffs are separate lists). */
+function entityStateFromEntry(entry: JsonRecord, existingState: JsonRecord = {}): JsonRecord {
 	const state = asRecord(entry.state);
+	const capabilities = asRecord(state.playerCapabilities), saved = readPlayerCapabilities(existingState.playerCapabilities);
 	return {
 		...state,
-		...(Object.prototype.hasOwnProperty.call(state, 'playerCapabilities') ? { playerCapabilities: playerCapabilitiesSchema.parse(state.playerCapabilities) } : {}),
-		hiddenInfo: asNullableString(entry.hiddenInfo),
+		...(Object.hasOwn(state, 'playerCapabilities') ? { playerCapabilities: playerCapabilitiesSchema.parse({ ...capabilities,
+			skills: capabilities.skills ?? saved.skills, abilities: capabilities.abilities ?? saved.abilities,
+			buffs: capabilities.buffs ?? saved.buffs, limits: capabilities.limits ?? saved.limits }) } : {}),
+		...(Object.hasOwn(entry, 'hiddenInfo') ? { hiddenInfo: asNullableString(entry.hiddenInfo) } : {}),
 	};
+}
+
+type ManualEditScope = { fields: Set<string>; stateKeys: Set<string> };
+const SCOPED_ENTRY_FIELDS = ['description', 'hiddenInfo', 'aliases', 'injection', 'adventureState', 'creativeState', 'loreManagementBlacklisted', 'status', 'visibility', 'mentionCount', 'createdBy'];
+
+/** `metadata.manualEdit` from the browser (canonicalWrites.manualEditScope); absent for API, MCP and import writes. */
+function manualEditScopeFrom(entry: JsonRecord): ManualEditScope | null {
+	const scope = asRecord(asRecord(entry.metadata).manualEdit);
+	if (!Array.isArray(scope.fields) || !Array.isArray(scope.stateKeys)) return null;
+	return { fields: new Set(asStringArray(scope.fields)), stateKeys: new Set(asStringArray(scope.stateKeys)) };
+}
+
+/** The entry with only its edited top-level fields; an unedited name stays the saved one. */
+function scopedEntry(entry: JsonRecord, scope: ManualEditScope, savedName: string): JsonRecord {
+	const scoped = Object.fromEntries(Object.entries(entry).filter(([key]) => !SCOPED_ENTRY_FIELDS.includes(key) || scope.fields.has(key)));
+	return { ...scoped, name: scope.fields.has('name') ? entry.name : savedName, state: entry.state };
+}
+
+/** Current state with only the edited keys replaced (or removed when the edit dropped them). */
+function scopedStateEdit(current: JsonRecord, incoming: JsonRecord, scope: ManualEditScope): JsonRecord {
+	const next = { ...current };
+	for (const key of [...scope.stateKeys, ...(scope.fields.has('hiddenInfo') ? ['hiddenInfo'] : [])]) {
+		if (Object.hasOwn(incoming, key)) next[key] = incoming[key]; else delete next[key];
+	}
+	return next;
 }
 
 function entityMetadataFromEntry(entry: JsonRecord, existing: JsonRecord = {}): JsonRecord {
 	return {
 		...existing,
 		originalTable: asString(existing.originalTable, 'lorebookEntries'),
-		originalMetadata: existing.originalMetadata ?? entry.metadata ?? null,
-		localAliases: asStringArray(entry.aliases),
-		localInjection: asRecord(entry.injection),
-		localAdventureState: entry.adventureState ?? null,
-		localCreativeState: entry.creativeState ?? null,
-		localCreatedBy: asString(entry.createdBy, 'user'),
-		localMentionCount: asNumber(entry.mentionCount, 0),
-		loreManagementBlacklisted: asBoolean(entry.loreManagementBlacklisted),
+		originalMetadata: existing.originalMetadata ?? (entry.metadata ? (({ manualEdit: _scope, ...rest }) => rest)(asRecord(entry.metadata)) : null),
+		// A partial save (REST PATCH, MCP) keeps whatever it does not name.
+		localAliases: Object.hasOwn(entry, 'aliases') ? asStringArray(entry.aliases) : existing.localAliases ?? [],
+		localInjection: Object.hasOwn(entry, 'injection') ? asRecord(entry.injection) : existing.localInjection ?? {},
+		localAdventureState: Object.hasOwn(entry, 'adventureState') ? entry.adventureState ?? null : existing.localAdventureState ?? null,
+		localCreativeState: Object.hasOwn(entry, 'creativeState') ? entry.creativeState ?? null : existing.localCreativeState ?? null,
+		localCreatedBy: Object.hasOwn(entry, 'createdBy') ? asString(entry.createdBy, 'user') : asString(existing.localCreatedBy, 'user'),
+		localMentionCount: Object.hasOwn(entry, 'mentionCount') ? asNumber(entry.mentionCount, 0) : asNumber(existing.localMentionCount, 0),
+		loreManagementBlacklisted: Object.hasOwn(entry, 'loreManagementBlacklisted') ? asBoolean(entry.loreManagementBlacklisted) : asBoolean(existing.loreManagementBlacklisted),
 		updatedBy: 'wiki-command',
 	};
 }
@@ -873,8 +910,11 @@ export async function upsertBackendEntityFromEntry(storyId: string, rawEntry: un
 			if (sourceRows.length !== sourceIds.length || !sourceRows.length) throw new Error('Automatic character updates require original sources from this story.');
 			if (sourceRows.some(row => ['user_action', 'system', 'ooc', 'chapter_summary'].includes(row.type) || asRecord(row.metadata).nonCanon || asRecord(row.metadata).non_canon || asRecord(row.metadata).superseded)) throw new Error('Automatic character updates require canonical narrative passages, not summaries or excluded sources.');
 			const bounded = boundCharacterIdentity({ storyId, entityId: current.id, names: [current.name, ...asStringArray(asRecord(current.state).aliases), ...asStringArray(asRecord(current.metadata).localAliases)], current: baseline, patch,
-				sources: sourceRows.map(row => ({ id: row.id, storyId: row.storyId, content: row.content, narrative: !asRecord(row.metadata).nonCanon && !asRecord(row.metadata).non_canon && !asRecord(row.metadata).superseded && row.type !== 'user_action' })) });
+				sources: sourceRows.map(row => ({ id: row.id, storyId: row.storyId, content: row.content, narrative: !asRecord(row.metadata).nonCanon && !asRecord(row.metadata).non_canon && !asRecord(row.metadata).superseded && row.type !== 'user_action' })),
+				autoApply: true });
 			const proposalId = bounded.conflicts.length ? `character_identity_proposal_${createHash('sha256').update(JSON.stringify([storyId, current.id, sourceRows.map(row => [row.id, createHash('sha256').update(row.content).digest('hex')]).sort(), bounded.conflicts.map(conflict => [conflict.field, conflict.previous, conflict.proposed])])).digest('hex').slice(0, 32)}` : null;
+			// Nothing left to apply (authored prose is never rewritten automatically): no version bump, no write.
+			if (!proposalId && !Object.keys(bounded.patch).length) return { storyId, serverVersion: current.serverVersion, entity: current, identityReviewProposalId: null };
 			if (proposalId && !Object.keys(bounded.patch).length) {
 				const [previous] = await tx.select().from(patchProposals).where(and(eq(patchProposals.storyId, storyId), eq(patchProposals.id, proposalId))).limit(1);
 				if (previous) return { storyId, serverVersion: current.serverVersion, entity: current, identityReviewProposalId: proposalId };
@@ -895,7 +935,6 @@ export async function upsertBackendEntityFromEntry(storyId: string, rawEntry: un
 		await queueStoryVaultSync(storyId, result.serverVersion, 'automatic-character-delta', { entityId: result.entity.id });
 		return result;
 	}
-	const incomingState = entityStateFromEntry(entry);
 	const requestedEntityId = asNullableString(entry.id);
 	const name = asString(entry.name).trim();
 	if (!name) throw new Error('Wiki entry name is required.');
@@ -925,10 +964,22 @@ export async function upsertBackendEntityFromEntry(storyId: string, rawEntry: un
 			sourcePatchIds,
 		},
 	});
-	const entityId = shouldReuseResolvedEntity(resolution) && resolution.entityId
-		? resolution.entityId
-		: requestedEntityId ?? id('entity');
+	// Saving a record that exists edits that record. The resolver may tie it with a same-named
+	// character (both score 1.0) and would otherwise write the sheet onto the other one.
+	const [requested] = requestedEntityId
+		? await db.select({ id: entities.id }).from(entities).where(and(eq(entities.storyId, storyId), eq(entities.id, requestedEntityId))).limit(1)
+		: [];
+	const entityId = requested
+		? requested.id
+		: shouldReuseResolvedEntity(resolution) && resolution.entityId ? resolution.entityId : requestedEntityId ?? id('entity');
 	const [existing] = await db.select().from(entities).where(and(eq(entities.storyId, storyId), eq(entities.id, entityId))).limit(1);
+	// A browser edit names what it changed against its local copy, which may predate turns committed since.
+	// Only those fields and state keys are applied to the current row; everything else stays as the server has it.
+	const scope = existing ? manualEditScopeFrom(entry) : null;
+	const edit = scope ? scopedEntry(entry, scope, existing!.name) : entry;
+	const scopedState = entityStateFromEntry(edit, asRecord(existing?.state));
+	const incomingState = scope ? scopedStateEdit(asRecord(existing!.state), scopedState, scope) : scopedState;
+	const savedDescription = Object.hasOwn(edit, 'description') ? asString(edit.description) : existing?.description ?? '';
 	const matchingCharacterReferences = type === 'character'
 		? await loadMatchingCharacterReferenceProposals(db, storyId, [name, ...entryAliases])
 		: [];
@@ -950,24 +1001,27 @@ export async function upsertBackendEntityFromEntry(storyId: string, rawEntry: un
 		...matchingCharacterReferences.flatMap((proposal) => [proposal.sourcePatchIds, proposal.id]),
 	);
 	const metadata = {
-		...entityMetadataFromEntry(entry, asRecord(existing?.metadata)),
+		...entityMetadataFromEntry(edit, asRecord(existing?.metadata)),
 		entityResolver: entityResolutionSummary(resolution),
 		...(matchingCharacterReferences.length > 0 ? {
 			resolvedCharacterReferenceProposalIds: matchingCharacterReferences.map((proposal) => proposal.id),
 		} : {}),
 	};
-	const canonicalName = existing && normalizeAlias(existing.name) !== normalizeAlias(name) && existing.name.length >= name.length
+	// A resolver merge keeps the fuller of two names ("Mara Tyrell" over "Mara"); an edit of the record itself
+	// is a rename and takes the new name even when it is shorter.
+	const editedName = asString(edit.name, name);
+	const canonicalName = existing && existing.id !== requestedEntityId && normalizeAlias(existing.name) !== normalizeAlias(editedName) && existing.name.length >= editedName.length
 		? existing.name
-		: name;
-	const status = asString(entry.status, asString(state.status, existing?.status ?? 'active'));
-	const visibility = asString(entry.visibility, existing?.visibility ?? 'player_known');
+		: editedName;
+	const status = asString(edit.status, asString(state.status, existing?.status ?? 'active'));
+	const visibility = asString(edit.visibility, existing?.visibility ?? 'player_known');
 
 	const [entity] = await db.insert(entities).values({
 		id: entityId,
 		storyId,
 		type,
 		name: canonicalName,
-		description,
+		description: savedDescription,
 		status,
 		visibility,
 		state,
@@ -983,7 +1037,7 @@ export async function upsertBackendEntityFromEntry(storyId: string, rawEntry: un
 		set: {
 			type,
 			name: canonicalName,
-			description,
+			description: savedDescription,
 			status,
 			visibility,
 			state,
@@ -998,7 +1052,7 @@ export async function upsertBackendEntityFromEntry(storyId: string, rawEntry: un
 
 	await db.delete(entityAliases).where(and(eq(entityAliases.storyId, storyId), eq(entityAliases.entityId, entityId)));
 	const matchedAliases = resolution.candidates.find((candidate) => candidate.entityId === entityId)?.aliases ?? [];
-	const aliases = [...new Set([canonicalName, name, ...matchedAliases, ...asStringArray(entry.aliases)])]
+	const aliases = [...new Set([canonicalName, editedName, ...matchedAliases, ...(scope && !scope.fields.has('aliases') ? asStringArray(asRecord(existing?.metadata).localAliases) : asStringArray(edit.aliases))])]
 		.map((alias) => ({ alias, normalizedAlias: normalizeAlias(alias) }))
 		.filter((alias) => alias.normalizedAlias);
 	for (const alias of aliases) {
@@ -1684,6 +1738,7 @@ export async function revertToContextCheckpoint(storyId: string, input: unknown)
 			eq(contextCheckpoints.id, checkpointId),
 		)).limit(1);
 		if (!checkpoint) throw new Error(`Context checkpoint not found: ${checkpointId}`);
+		await discardTurnUndo(tx, storyId);
 		const snapshot = asRecord(checkpoint.snapshot);
 		const storySnapshot = asRecord(snapshot.story);
 		const snapshotTables = asRecord(snapshot.tables);

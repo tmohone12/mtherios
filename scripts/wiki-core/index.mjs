@@ -1,8 +1,9 @@
 #!/usr/bin/env node
 
+import { createHash } from 'node:crypto';
 import { parseArgs, readIntFlag, requireVaultAndRest } from './lib/cli.mjs';
 import { embedInBatches, embeddingConfig } from './lib/embeddings.mjs';
-import { prepareAndSyncWikiIndex, qdrantConfig } from './lib/qdrant.mjs';
+import { prepareAndSyncWikiIndex, qdrantConfig, reusableWikiVectors } from './lib/qdrant.mjs';
 import { chunkMarkdown, loadVault } from './lib/vault.mjs';
 
 const usage = `Usage:
@@ -52,11 +53,23 @@ const result = await prepareAndSyncWikiIndex(async () => {
 	chunkCount = chunks.length;
 	if (chunks.length === 0) return { vectorSize: null, points: [] };
 
-	const vectors = await embedInBatches(
-		chunks.map((chunk) => `${chunk.payload.title}\n${chunk.content}`),
-		embeddings,
-		({ done, total }) => console.log(`Embedded ${done}/${total}`),
-	);
+	// Only chunks whose embedded text (or model) changed are embedded again; a story vault resync
+	// otherwise re-embedded every chunk on CPU and held the job lane for most of an hour.
+	const texts = chunks.map((chunk) => `${chunk.payload.title}\n${chunk.content}`);
+	chunks.forEach((chunk, index) => {
+		chunk.payload.embedKey = createHash('sha256').update(`${embeddings.provider}|${embeddings.model}|${texts[index]}`).digest('hex').slice(0, 32);
+	});
+	const reused = await reusableWikiVectors(chunks, qdrant).catch((error) => {
+		console.log(`Vector reuse unavailable (${error instanceof Error ? error.message : String(error)}); embedding every chunk.`);
+		return new Map();
+	});
+	const missing = chunks.map((chunk, index) => index).filter((index) => !reused.has(String(chunks[index].id)));
+	console.log(`Reusing ${chunks.length - missing.length} unchanged chunks; embedding ${missing.length}.`);
+	const embedded = missing.length
+		? await embedInBatches(missing.map((index) => texts[index]), embeddings, ({ done, total }) => console.log(`Embedded ${done}/${total}`))
+		: [];
+	const vectors = chunks.map((chunk) => reused.get(String(chunk.id)));
+	missing.forEach((index, position) => { vectors[index] = embedded[position]; });
 	const vectorSize = vectors[0]?.length;
 	if (!vectorSize) throw new Error('Embedding provider returned an empty vector.');
 	return {

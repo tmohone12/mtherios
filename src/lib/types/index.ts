@@ -734,9 +734,15 @@ export interface FactionEntryState extends BaseEntryState {
   status: 'allied' | 'neutral' | 'hostile' | 'unknown'
   knownMembers: string[] // Entry IDs of known members
   unresolvedKnownMembers?: string[] // Mentioned member names not yet approved as character canon
+  /** Character entity id of the faction's leader, when the server knows one. */
+  leaderEntityId?: string
+  /** The leader's name as the server resolved it. */
+  leaderName?: string
   // Extended faction simulation fields (optional for backward compatibility)
   goals?: FactionGoal[]
   resources?: FactionResources
+  /** Counted soldiers, ships, gold, influence tier and named assets (contracts/factionHoldings). */
+  holdings?: import('$lib/contracts/factionHoldings').FactionHoldings
   disposition?: 'aggressive' | 'defensive' | 'scheming' | 'neutral' | 'desperate'
   /**
    * factionName → relation. Pre-F4 stories store a `number` (legacy standing-only).
@@ -745,6 +751,15 @@ export interface FactionEntryState extends BaseEntryState {
   interFactionRelations?: Record<string, FactionRelation | number>
   territory?: string[] // Region/location names this faction controls
   lastActionChapter?: number // Chapter number when faction last acted (for cadence tracking)
+  // Fields the server projection adds (engine/projections.ts enrichFactionEntities); absent in browser-only stories.
+  /** Id of the canonical faction row behind this entry. */
+  canonicalFactionId?: string
+  /** Whether the faction takes part in the world simulation; the Player view lists only these. */
+  operational?: boolean
+  /** World pressure on the faction, 0 to 100. */
+  pressure?: number
+  /** Open, non-secret projects. `progress` is a 0 to 1 fraction. */
+  projects?: Array<{ id: string; project: string; progress: number; status: string; dueTurn?: number | null }>
 }
 
 // Faction goal tracking

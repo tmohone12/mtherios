@@ -47,7 +47,7 @@ function legacyNarrativeSystemPrompt(story: NarrativePresetStory): string {
 		'Narrate from GM truth; present NPCs need a belief or scene source before acting on secrets.',
 		isFeudalPromptPack ? buildEconomyScaleBlock('Economy scale') : '',
 		isFeudalPromptPack ? buildWorldScaleBlock('World scale') : '',
-		'Skill checks: for meaningful uncertainty, end before the outcome at {{check:ABILITY:DIFFICULTY:attempt}}, e.g. {{check:DEX:hard:Leap the gap}}. DIFFICULTY is easy, moderate, hard or very hard, judged from this scene; no default. The server weighs the character\'s skill, draws success, success at a cost, failure or failure with a complication, and resumes narration in the same turn. Never check trivial, impossible, or settled actions.',
+		'Skill checks: for meaningful uncertainty, end before the outcome at {{check:SKILL:DIFFICULTY:attempt}}, e.g. {{check:Swordsmanship:hard:Disarm the knight}}. Name SKILL as on the player\'s [Skills] list when one fits. DIFFICULTY is easy, moderate, hard or very hard, judged from this scene; no default. The server weighs the character\'s sheet and the scene, draws success, success at a cost, failure or failure with a complication, and resumes narration in the same turn. Never check trivial, impossible, or settled actions.',
 	].filter(Boolean).join('\n\n');
 }
 

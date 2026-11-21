@@ -834,7 +834,7 @@ function renderWorldDatabase(data: Awaited<ReturnType<typeof loadStoryVaultData>
 		'- `factions`: political/social group records with pressure, legacy member IDs, and compatibility goal/resource fields.',
 		'- `faction_memberships`: normalized membership edges from characters/entities into factions.',
 		'- `faction_goals`: normalized active, closed, public, and secret faction objectives.',
-		'- `faction_resources`: normalized military, social, economic, magical, territorial, or logistical resources.',
+		'- `faction_resources`: normalized resources: counted holdings (soldiers, ships, gold, influence tier, named assets) and other ledger rows such as grain.',
 		'- `relationships`: durable edges between entities.',
 		'- `npc_beliefs`: what a character believes about an entity, faction-linked entity, or situation.',
 		'- `story_events`, `story_threads`, `agreements`, `memory_nodes`, `chapters`, and `arcs`: the living history and retrieval layer.',

@@ -5,6 +5,7 @@ const mocks = vi.hoisted(() => ({
 	getDb: vi.fn(),
 	bumpStoryVersion: vi.fn(),
 	resolveServiceGeneration: vi.fn(),
+	gmLedTaskGeneration: vi.fn(),
 	generateServerTextWithMetrics: vi.fn(),
 	parseJsonFromGeneratedText: vi.fn(),
 	recordApiCallLog: vi.fn(),
@@ -20,6 +21,10 @@ vi.mock('$lib/server/memory/canonical', () => ({
 
 vi.mock('./llmSettings', () => ({
 	resolveServiceGeneration: mocks.resolveServiceGeneration,
+}));
+
+vi.mock('./gmLedModels', () => ({
+	gmLedTaskGeneration: mocks.gmLedTaskGeneration,
 }));
 
 vi.mock('./apiCallLogs', () => ({
@@ -174,6 +179,8 @@ beforeEach(() => {
 	vi.clearAllMocks();
 	mocks.bumpStoryVersion.mockResolvedValue(42);
 	mocks.recordApiCallLog.mockResolvedValue({ id: 'log' });
+	// Not a GM-led story unless a test says so.
+	mocks.gmLedTaskGeneration.mockReset().mockResolvedValue(null);
 	mocks.resolveServiceGeneration.mockResolvedValue({
 		setting: null,
 		profile: {
@@ -482,6 +489,19 @@ describe('refineChapterCharacterUpdates', () => {
 		const result = await refineChapterCharacterUpdates({ storyId: 'story_alpha', chapterWindow: [1, 2], sourceEvidence: [{ id: 'original', content: 'Mira stands at the quay. She has grey eyes.' }], candidates: [{ entityId: 'mira', name: 'Mira', description: 'She has grey eyes.', state: {} }] });
 		expect(result.updates[0]).toMatchObject({ evidence: ['She has grey eyes.'], state: { developments: ['Appearance: Grey eyes'] } });
 	});
+	it('revises durable goals, remembers the retired ones, and shows the model what the character witnessed', async () => {
+		const passage = 'Varys watched the usurper\'s fleet burn and swore to see the King crowned in the Red Keep.';
+		const text = JSON.stringify({ updates: [{ entityId: 'varys', confidence: 0.9, evidence: [passage],
+			patch: { motivations: ['See the King crowned in the Red Keep'], retiredMotivations: [{ goal: 'Destroy the usurper\'s fleet', outcome: 'achieved' }],
+				knownFacts: ['The usurper\'s fleet burned at Blackwater'] } }] });
+		mocks.generateServerTextWithMetrics.mockResolvedValueOnce({ text, model: 'test', endpoint: 'mock', durationMs: 1, promptChars: 20, responseChars: text.length, usage: {} });
+		const result = await refineChapterCharacterUpdates({ storyId: 'story_alpha', chapterWindow: [1, 2], sourceEvidence: [{ id: 'original', content: passage }],
+			candidates: [{ entityId: 'varys', name: 'Varys', state: { motivations: ['Destroy the usurper\'s fleet', 'Serve the King'] }, learned: ['(witness) Blackwater: the fleet burned'] }] });
+		expect(result.updates[0].state).toMatchObject({ motivations: ['See the King crowned in the Red Keep'], developments: ['Achieved: Destroy the usurper\'s fleet'],
+			knownFacts: ['The usurper\'s fleet burned at Blackwater'] });
+		expect(mocks.generateServerTextWithMetrics.mock.calls.at(-1)?.[0].prompt).toContain('(witness) Blackwater: the fleet burned');
+	});
+
 	it.each(['', 'null', '[]', '{}', '{"updates":"wrong shape"}'])('rejects blank or wrong-shaped responses: %s', async text => {
 		mocks.generateServerTextWithMetrics.mockResolvedValueOnce({ text, model: 'test', endpoint: 'mock', durationMs: 1, promptChars: 20, responseChars: text.length, usage: {} });
 		await expect(refineChapterCharacterUpdates({ storyId: 'story_alpha', chapterWindow: [1, 2], candidates: [{ entityId: 'mira', name: 'Mira', state: {} }] })).rejects.toThrow();
@@ -592,6 +612,34 @@ describe('refineChapterCharacterUpdates', () => {
 			status: 'success',
 			metadata: expect.objectContaining({ parseOutcome: 'parsed' }),
 		}), undefined);
+	});
+
+	it('has the GameMaster model do the refresh in a GM-led story, with the configured model as its backup', async () => {
+		mocks.gmLedTaskGeneration.mockResolvedValue({ setting: null, systemPromptOverride: null, missingReason: null,
+			profile: { id: 'gm', name: 'GameMaster', providerType: 'anthropic', apiKey: 'test-key' }, generation: { model: 'claude-opus-5-5', temperature: 0.2, maxTokens: 8192, reasoningEffort: 'low' } });
+		const args = { storyId: 'story_alpha', chapterWindow: [7, 8] as [number, number],
+			sourceEvidence: [{ id: 'original', content: 'Mira barred the quay and swore she would never serve the guild again.' }],
+			candidates: [{ entityId: 'npc_mira', name: 'Mira', state: {} }] };
+		const answer = (model: string) => ({ model, endpoint: 'mock', durationMs: 1, promptChars: 100, responseChars: 100, usage: { requestTokens: null, responseTokens: null, totalTokens: null },
+			text: JSON.stringify({ updates: [{ entityId: 'npc_mira', patch: { developments: ['Mira broke with the guild for good.'] }, evidence: ['swore she would never serve the guild again'], confidence: 0.9 }] }) });
+		mocks.generateServerTextWithMetrics.mockResolvedValueOnce(answer('claude-opus-5-5'));
+		const refreshed = await refineChapterCharacterUpdates(args);
+		expect(mocks.gmLedTaskGeneration).toHaveBeenCalledWith('story_alpha', 'characterUpdate');
+		expect(mocks.generateServerTextWithMetrics.mock.calls.map(([call]) => [call.model, call.reasoningEffort, call.timeoutMs])).toEqual([['claude-opus-5-5', 'low', 180000]]);
+		expect(refreshed).toMatchObject({ status: 'generated', model: 'claude-opus-5-5', updates: [{ entityId: 'npc_mira', state: { developments: ['Mira broke with the guild for good.'] } }] });
+
+		// The GameMaster's request fails: the configured Character continuity model does the refresh.
+		mocks.generateServerTextWithMetrics.mockReset();
+		mocks.generateServerTextWithMetrics.mockRejectedValueOnce(new Error('Server LLM request failed (529): overloaded')).mockResolvedValueOnce(answer('test-model'));
+		const backup = await refineChapterCharacterUpdates(args);
+		expect(mocks.generateServerTextWithMetrics.mock.calls.map(([call]) => call.model)).toEqual(['claude-opus-5-5', 'test-model']);
+		expect(backup).toMatchObject({ status: 'generated', model: 'test-model' });
+
+		// With no configured model the GameMaster alone still refreshes.
+		mocks.generateServerTextWithMetrics.mockReset();
+		mocks.generateServerTextWithMetrics.mockResolvedValueOnce(answer('claude-opus-5-5'));
+		mocks.resolveServiceGeneration.mockResolvedValueOnce({ setting: null, profile: null, generation: {}, systemPromptOverride: null, missingReason: 'Model configuration needed: Classifier has no model profile.' });
+		await expect(refineChapterCharacterUpdates(args)).resolves.toMatchObject({ status: 'generated', model: 'claude-opus-5-5' });
 	});
 
 	it('honors an explicitly disabled character-update service without falling back', async () => {

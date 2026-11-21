@@ -118,7 +118,9 @@ export function validateIntentions(raw: unknown, packet: ReturnType<typeof actor
  if (choices.some(choice => ['wait','investigate'].includes(choice.id)) || new Set(choices.map(choice => choice.id)).size !== choices.length) throw new Error('Duplicate options.');
  for (const choice of choices) {
   if (choice.basis.some(id => !packet.sourceIds.includes(id))) throw new Error('Unknown evidence basis.');
-  if (choice.earliestWorldTime !== null && worldDay(choice.earliestWorldTime) === null) throw new Error('Unsupported earliest world time.');
+  // A date the day-counter cannot read ("the Second Moon of 303 AC" on a named calendar) is not a reason to
+  // throw away the whole plan: 7 of 40 Silver Tiger reviews died here. The option stands without a start gate.
+  if (choice.earliestWorldTime !== null && worldDay(choice.earliestWorldTime) === null) choice.earliestWorldTime = null;
   const totals = new Map<string, number>();
   for (const cost of choice.costs) totals.set(cost.resourceId, (totals.get(cost.resourceId) ?? 0) + cost.amount);
   for (const [resourceId, amount] of totals) {

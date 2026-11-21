@@ -402,5 +402,13 @@ export async function resolveEntityIdentity(input: {
 		}
 		return chooseEntityResolution({ requestedId: input.candidate.id, candidates: locationCandidates });
 	}
+	if (input.candidate.type === 'character') {
+		// A person is not "possibly" a house, a place or a thing because the names resemble each other:
+		// "Emmon Frey" beside the faction "Frey of the Crossing" is a new person. Only another character, or a
+		// record carrying exactly this name, bears on who they are.
+		const identityCandidates = candidates.filter((candidate) =>
+			candidate.type === 'character' || candidate.entityId === input.candidate.id || candidate.signals.some((signal) => signal.startsWith('exact:')));
+		return chooseEntityResolution({ requestedId: input.candidate.id, candidates: identityCandidates });
+	}
 	return chooseEntityResolution({ requestedId: input.candidate.id, candidates });
 }

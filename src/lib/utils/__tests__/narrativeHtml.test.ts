@@ -103,3 +103,31 @@ describe('formatNarrative', () => {
 		expect(html).not.toMatch(/\p{Extended_Pictographic}/u);
 	});
 });
+
+describe('formatNarrative with a whole cast as speakers', () => {
+	// A long campaign passes every character (180+) for every passage; most never appear near a quote.
+	const cast = [
+		'Lord Symon Santagar', 'Ser Barristan Selmy', 'Daenerys Targaryen', 'Tyrion Lannister', 'Varys', 'Élaena Vaedar',
+		...Array.from({ length: 200 }, (_, index) => `Lord Extra Bannerman${index}`),
+	];
+
+	it('still finds the speaker by a titled name, a core name, a first name or an accented name', () => {
+		const html = formatNarrative([
+			'Lord Symon Santagar said, "The law is plain."',
+			'"Then read it," Barristan said.',
+			'Tyrion Lannister: "I have read it twice."',
+			'"Enough," said Élaena Vaedar.',
+		].join('\n\n'), cast);
+		for (const speaker of ['Lord Symon Santagar', 'Ser Barristan Selmy', 'Tyrion Lannister', 'Élaena Vaedar']) expect(html).toContain(`data-speaker="${speaker}"`);
+	});
+
+	it('gives the same speakers on a second pass and for an equal list built separately', () => {
+		const text = 'Varys smiled. "Little birds," he said.\n\n"Dragons," Daenerys Targaryen answered.';
+		const first = formatNarrative(text, cast);
+		expect(formatNarrative(text, cast)).toBe(first);
+		expect(formatNarrative(text, [...cast])).toBe(first);
+		expect(first).toContain('data-speaker="Daenerys Targaryen"');
+		// A quote with no cast member nearby has no speaker.
+		expect(formatNarrative('The wind said nothing. "Who goes there?"', cast)).not.toContain('data-speaker');
+	});
+});

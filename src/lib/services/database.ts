@@ -1091,3 +1091,65 @@ export async function deleteSyncOp(id: string): Promise<void> {
 
 export { db };
 export type { MtheriosDB };
+
+/*
+ * Batch writes for loading a story. Opening a long campaign wrote about 1,200 records one transaction at a time
+ * (transcript entries and threads one after another), which kept the story text off screen for about two seconds.
+ * Each of these writes a whole list in one transaction, with the same conversion as the single-record puts.
+ */
+export async function bulkPutStoryEntries(entries: StoryEntry[]): Promise<void> {
+	await bulkPutRecords(db.storyEntries, entries);
+}
+
+export async function bulkPutStoryThreads(threads: StoryThread[]): Promise<void> {
+	await bulkPutRecords(db.storyThreads, threads);
+}
+
+export async function bulkPutLorebookEntries(entries: Entry[]): Promise<void> {
+	await bulkPutRecords(db.lorebookEntries, entries);
+}
+
+export async function bulkPutCharacters(characters: Character[]): Promise<void> {
+	await bulkPutRecords(db.characters, characters);
+}
+
+export async function bulkPutLocations(locations: Location[]): Promise<void> {
+	await bulkPutRecords(db.locations, locations);
+}
+
+export async function bulkPutItems(items: Item[]): Promise<void> {
+	await bulkPutRecords(db.items, items);
+}
+
+export async function bulkPutAgreements(agreements: Agreement[]): Promise<void> {
+	await bulkPutRecords(db.agreements, agreements);
+}
+
+export async function bulkPutWorldEvents(events: WorldEvent[]): Promise<void> {
+	await bulkPutRecords(db.worldEvents, events);
+}
+
+export async function bulkPutConversationMemory(entries: ConversationMemoryEntry[]): Promise<void> {
+	await bulkPutRecords(db.conversationMemory, entries);
+}
+
+export async function bulkPutChapters(chapters: Chapter[]): Promise<void> {
+	await bulkPutRecords(db.chapters, chapters);
+}
+
+export async function bulkPutArcs(arcs: Arc[]): Promise<void> {
+	await bulkPutRecords(db.arcs, arcs);
+}
+
+export async function bulkPutSagas(sagas: Saga[]): Promise<void> {
+	await bulkPutRecords(db.sagas, sagas);
+}
+
+/** Removes chapters, arcs and sagas the server no longer has, one transaction per table. */
+export async function bulkDeleteMemoryRecords(ids: { chapters: string[]; arcs: string[]; sagas: string[] }): Promise<void> {
+	await Promise.all([
+		ids.chapters.length ? db.chapters.bulkDelete(ids.chapters) : undefined,
+		ids.arcs.length ? db.arcs.bulkDelete(ids.arcs) : undefined,
+		ids.sagas.length ? db.sagas.bulkDelete(ids.sagas) : undefined,
+	]);
+}

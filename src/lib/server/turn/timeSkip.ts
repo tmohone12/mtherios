@@ -1,7 +1,10 @@
+import { isParallelPovEntry } from '$lib/services/ai/context/parallelPov';
+
 /**
- * A time skip the narrator has not yet played past. When the World Chronicle advances the clock,
- * the previous scene ended at the old time; until a narration is written after the change, every
- * turn tells the narrator how much time passed and that the scene must reopen after the gap.
+ * A time skip the narrator has not yet played past. When the World Chronicle or a parallel-POV scene
+ * advances the clock, the player character's scene ended at the old time; until a primary narration
+ * is written after the change, every turn tells the narrator how much time passed and that the scene
+ * must reopen after the gap.
  */
 export interface PendingTimeSkip {
 	changeId: string;
@@ -14,7 +17,12 @@ export interface PendingTimeSkip {
 	afterLabel: string | null;
 	reason: string;
 	createdAt: string;
+	/** A parallel-POV scene moved the clock during this gap. */
+	byParallelPov?: boolean;
 }
+
+/** Clock proposers whose advances leave the player character's scene behind. */
+export const TIME_SKIP_PROPOSERS = ['world_chronicle', 'parallel_pov'] as const;
 
 export interface ClockChangeRow {
 	id: string;
@@ -36,29 +44,39 @@ const CHRONICLE_OP_PREFIX = 'world-chronicle:';
 const MINUTES_PER_DAY = 24 * 60;
 const HAPPENING_LIMIT = 6;
 
-function isInCharacterNarration(entry: EntryRow): boolean {
+/** A narration of the player character's own scene: in character, and not a parallel-POV interlude. */
+function isPrimaryNarration(entry: EntryRow): boolean {
 	if (entry.type !== 'narration') return false;
 	const metadata = entry.metadata ?? {};
-	return metadata.nonCanon !== true && metadata.actionType !== 'ooc' && metadata.narrativeMode !== 'ooc';
+	return metadata.nonCanon !== true && metadata.actionType !== 'ooc' && metadata.narrativeMode !== 'ooc' && !isParallelPovEntry(entry);
 }
 
-/** The latest chronicle clock change, unless an in-character narration has been written since it. */
-export function pendingTimeSkip(change: ClockChangeRow | null | undefined, entries: EntryRow[]): PendingTimeSkip | null {
-	if (!change || change.status !== 'applied' || change.proposer !== 'world_chronicle' || !((change.appliedMinutes ?? 0) > 0)) return null;
-	const changedAt = Date.parse(change.createdAt);
-	if (!Number.isFinite(changedAt)) return null;
-	if (entries.some(entry => isInCharacterNarration(entry) && Date.parse(entry.createdAt) >= changedAt)) return null;
-	const metadata = change.metadata ?? {};
+/**
+ * The clock advances (chronicle and parallel-POV) made since the player character's last narrated
+ * scene, joined into one gap; null once a primary narration has followed them. A POV interlude does
+ * not close the gap: the player character still has to catch up to the new time.
+ */
+export function pendingTimeSkip(changes: ClockChangeRow | ClockChangeRow[] | null | undefined, entries: EntryRow[]): PendingTimeSkip | null {
+	const lastPrimary = Math.max(-Infinity, ...entries.filter(isPrimaryNarration).map(entry => Date.parse(entry.createdAt)).filter(Number.isFinite));
+	const gap = (Array.isArray(changes) ? changes : changes ? [changes] : [])
+		.filter(change => change.status === 'applied' && (TIME_SKIP_PROPOSERS as readonly string[]).includes(change.proposer) && (change.appliedMinutes ?? 0) > 0)
+		.filter(change => Number.isFinite(Date.parse(change.createdAt)) && Date.parse(change.createdAt) >= lastPrimary)
+		.sort((left, right) => Date.parse(left.createdAt) - Date.parse(right.createdAt));
+	const latest = gap.at(-1);
+	if (!latest) return null;
+	const chronicle = gap.findLast(change => change.opKey.startsWith(CHRONICLE_OP_PREFIX));
+	const metadata = gap.length === 1 ? latest.metadata ?? {} : {};
 	return {
-		changeId: change.id,
-		jobId: change.opKey.startsWith(CHRONICLE_OP_PREFIX) ? change.opKey.slice(CHRONICLE_OP_PREFIX.length) : null,
+		changeId: latest.id,
+		jobId: chronicle ? chronicle.opKey.slice(CHRONICLE_OP_PREFIX.length) : null,
 		span: typeof metadata.span === 'string' ? metadata.span : null,
 		days: typeof metadata.days === 'number' && Number.isFinite(metadata.days) ? metadata.days : null,
-		appliedMinutes: change.appliedMinutes ?? 0,
-		beforeLabel: change.beforeLabel,
-		afterLabel: change.afterLabel,
-		reason: change.reason,
-		createdAt: change.createdAt,
+		appliedMinutes: gap.reduce((total, change) => total + (change.appliedMinutes ?? 0), 0),
+		beforeLabel: gap[0].beforeLabel,
+		afterLabel: latest.afterLabel,
+		reason: latest.reason,
+		createdAt: latest.createdAt,
+		...(gap.some(change => change.proposer === 'parallel_pov') ? { byParallelPov: true } : {}),
 	};
 }
 
@@ -79,7 +97,8 @@ export function renderTimeSkipNotice(skip: PendingTimeSkip, events: EventRow[], 
 	const news = events.filter(event => event.type === 'world_happening' && event.status === 'committed' && event.visibility === 'public'
 		&& skip.jobId !== null && (event.metadata ?? {}).chronicleJobId === skip.jobId).slice(0, HAPPENING_LIMIT);
 	const text = [
-		`Time skip: ${timeSkipLength(skip)} passed off-screen since the last narrated scene${skip.beforeLabel || skip.afterLabel ? ` (the clock moved from ${skip.beforeLabel ?? 'the previous time'} to ${skip.afterLabel ?? 'now'})` : ''}.`,
+		`Time skip: ${timeSkipLength(skip)} passed off-screen since the player character's last narrated scene${skip.beforeLabel || skip.afterLabel ? ` (the clock moved from ${skip.beforeLabel ?? 'the previous time'} to ${skip.afterLabel ?? 'now'})` : ''}.`,
+		skip.byParallelPov ? 'A parallel POV scene carried the world forward to this time; the world clock is the one time for every character, so the player character has lived through the same interval.' : '',
 		'That scene is over. Do not resume its last moment or answer as if no time had passed. Open this turn after the gap: in a sentence or two, establish the new time, where the player character now is, and what changed for them in the interval (journeys completed, wounds healed or not, waits ended), then let the player action happen in that new moment. Keep everyone\'s plans, injuries and whereabouts consistent with the time elapsed. What happened during the gap stays unnarrated except as consequence or news.',
 		news.length ? `Public happenings of the gap that may have reached the character as news (report or consequence, never witnessed):\n${news.map(event =>
 			`- ${event.title}: ${event.body}${event.worldTime ? ` (${event.worldTime})` : ''}`).join('\n')}` : '',

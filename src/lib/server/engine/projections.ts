@@ -1,4 +1,5 @@
-import { and, desc, eq, sql } from 'drizzle-orm';
+import { and, desc, eq, inArray, isNotNull, notInArray, or, sql } from 'drizzle-orm';
+import { isLegacyScoreRow, readFactionHoldings } from '$lib/contracts/factionHoldings';
 import type { CampaignProjection, CampaignVaultStatus, EngineCacheStatus } from '$lib/contracts/engine';
 import { getDb } from '$lib/server/db/client';
 import { arcs, chapters, entities, factionGoals, factionMemberships, factionProjects, factionResources, factions, memoryNodes, sagas, stories, storyEntries, storyEvents, storyThreads } from '$lib/server/db/schema';
@@ -42,6 +43,41 @@ function asStringArray(value: unknown): string[] {
 	return Array.isArray(value) ? value.filter((item): item is string => typeof item === 'string' && item.trim().length > 0) : [];
 }
 
+/** Entity types the World panel lists in full when a caller asks for `includeFullCast`. */
+const CAST_ENTITY_TYPES = ['character', 'faction'];
+/** Canonical entity visibilities; 'gm' and 'secret' stay out of the Player view. */
+const ENTITY_VISIBILITIES = ['public', 'player_known', 'gm', 'secret'];
+/** Upper bound on the character and faction rows a full-cast projection returns. */
+export const FULL_CAST_ENTITY_LIMIT = 600;
+
+function normalizeEntityLimit(value: number | null | undefined): number {
+	return typeof value === 'number' && Number.isFinite(value) ? Math.max(0, Math.min(200, Math.trunc(value))) : 200;
+}
+
+/**
+ * Picks the entity rows a projection returns. By default that is the first `entityLimit` rows. With `includeFullCast`
+ * every character and faction row is kept (up to FULL_CAST_ENTITY_LIMIT) and `entityLimit` bounds only the other
+ * types, so a story with many locations and items still shows its whole cast. Rows are de-duplicated by id and keep
+ * their input order. `entityLimit` 0 always returns no entities.
+ */
+export function selectProjectionEntities(rows: JsonRecord[], options: { entityLimit: number; includeFullCast?: boolean }): JsonRecord[] {
+	if (options.entityLimit <= 0) return [];
+	if (!options.includeFullCast) return rows.slice(0, options.entityLimit);
+	const seen = new Set<string>();
+	let cast = 0;
+	let others = 0;
+	return rows.filter((row) => {
+		const id = String(row.id ?? '');
+		if (seen.has(id)) return false;
+		const isCast = typeof row.type === 'string' && CAST_ENTITY_TYPES.includes(row.type);
+		if (isCast ? cast >= FULL_CAST_ENTITY_LIMIT : others >= options.entityLimit) return false;
+		seen.add(id);
+		if (isCast) cast += 1;
+		else others += 1;
+		return true;
+	});
+}
+
 export function enrichFactionEntities(input: {
 	entities: JsonRecord[];
 	factions: Array<typeof factions.$inferSelect>;
@@ -49,10 +85,22 @@ export function enrichFactionEntities(input: {
 	resources: Array<typeof factionResources.$inferSelect>;
 	goals: Array<typeof factionGoals.$inferSelect>;
 	projects: Array<typeof factionProjects.$inferSelect>;
+	/** Names of leader characters that are not among `entities` (the projection loads only a bounded entity window). */
+	leaderNames?: Map<string, string>;
 }): JsonRecord[] {
 	const entityById = new Map(input.entities.map((entity) => [String(entity.id ?? ''), entity]));
+	const characterName = (id: string): string | null => {
+		const loaded = entityById.get(id);
+		const name = loaded?.type === 'character' && typeof loaded.name === 'string' ? loaded.name : input.leaderNames?.get(id);
+		return typeof name === 'string' && name.trim() ? name.trim() : null;
+	};
 	for (const faction of input.factions) {
-		const entityId = faction.entityId ?? faction.id;
+		// A faction linked to a character (an older leader save) must not overwrite that character's projection.
+		const linked = faction.entityId ? entityById.get(faction.entityId) : undefined;
+		const entityId = faction.entityId && linked?.type !== 'character' ? faction.entityId : faction.id;
+		const factionMetadata = asRecord(faction.metadata);
+		// A faction with no entity row of its own has no canonical visibility. It takes the faction row's
+		// metadata.visibility and is otherwise GM-only, the same default as the source files (sourceFiles.ts).
 		const entity = entityById.get(entityId) ?? {
 			id: entityId,
 			storyId: faction.storyId,
@@ -60,17 +108,18 @@ export function enrichFactionEntities(input: {
 			name: faction.name,
 			description: null,
 			status: 'active',
-			visibility: 'player_known',
+			visibility: typeof factionMetadata.visibility === 'string' && ENTITY_VISIBILITIES.includes(factionMetadata.visibility) ? factionMetadata.visibility : 'gm',
 			metadata: {},
 			createdAt: faction.createdAt,
 			updatedAt: faction.updatedAt,
 		};
 		const existingState = asRecord(entity.state);
 		const entityMetadata = asRecord(entity.metadata);
-		const factionMetadata = asRecord(faction.metadata);
 		const legacyResources = asRecord(faction.resources);
-		const normalizedResources = Object.fromEntries(input.resources
-			.filter((resource) => resource.factionId === faction.id && resource.visibility !== 'secret')
+		const ownResources = input.resources.filter((resource) => resource.factionId === faction.id && resource.visibility !== 'secret' && resource.status !== 'retired');
+		const holdings = readFactionHoldings(ownResources);
+		const normalizedResources = Object.fromEntries(ownResources
+			.filter((resource) => isLegacyScoreRow(resource))
 			.map((resource) => [resource.kind || resource.name, resource.amount ?? resource.status]));
 		const resourceNumber = (key: string, fallback: number) => {
 			const value = normalizedResources[key] ?? legacyResources[key];
@@ -91,6 +140,15 @@ export function enrichFactionEntities(input: {
 			.map((membership) => membership.entityId)
 			.filter((id): id is string => Boolean(id));
 		const effectiveMembers = factionMembershipRows.length ? knownMembers : asStringArray(faction.memberEntityIds);
+		// Same order as the faction sheet (factions/authoring.ts readFactionProfile): an active leader membership,
+		// then the saved metadata.leaderEntityId, then an older save whose entityId points at the leader character.
+		const leaderMembership = factionMembershipRows.find((membership) => membership.role === 'leader' && membership.status === 'active' && membership.entityId);
+		const savedLeaderId = typeof factionMetadata.leaderEntityId === 'string' && factionMetadata.leaderEntityId.trim() ? factionMetadata.leaderEntityId : null;
+		const leaderEntityId = leaderMembership?.entityId ?? savedLeaderId ?? (linked?.type === 'character' ? faction.entityId : null);
+		// A membership marked secret stays out of the projection, like secret members, goals and projects.
+		const leaderIsSecret = Boolean(leaderEntityId && factionMembershipRows.some((membership) => membership.entityId === leaderEntityId && membership.visibility === 'secret'));
+		const leaderName = leaderEntityId && !leaderIsSecret ? characterName(leaderEntityId) : null;
+		const { leaderName: _staleLeaderName, leaderEntityId: _staleLeaderEntityId, ...baseState } = existingState;
 		const visibleProjects = input.projects
 			.filter((project) => project.factionId === faction.id && project.visibility !== 'secret' && !['completed', 'cancelled'].includes(project.status))
 			.map((project) => ({ id: project.id, project: project.project, progress: project.progress, status: project.status, dueTurn: project.dueTurn }));
@@ -101,7 +159,7 @@ export function enrichFactionEntities(input: {
 		}) && (factionMetadata.worldSimEnabled === true
 			|| goals.length > 0
 			|| visibleProjects.length > 0
-			|| Object.keys(normalizedResources).length > 0
+			|| ownResources.length > 0
 			|| effectiveMembers.length > 0
 			|| asStringArray(faction.territoryIds).length > 0
 			|| asStringArray(faction.goals).length > 0);
@@ -119,9 +177,11 @@ export function enrichFactionEntities(input: {
 				...((entityMetadata.scratchSeed === true || factionMetadata.scratchSeed === true) ? { scratchSeed: true } : {}),
 			},
 			state: {
-				...existingState,
+				...baseState,
 				type: 'faction',
 				canonicalFactionId: faction.id,
+				...(leaderEntityId && !leaderIsSecret ? { leaderEntityId } : {}),
+				...(leaderName ? { leaderName } : {}),
 				operational,
 				knownMembers: [...new Set(effectiveMembers)],
 				goals: goals.length > 0 ? goals : asStringArray(faction.goals).map((description) => ({ description, priority: 5, progress: 0, type: 'survival' })),
@@ -133,6 +193,7 @@ export function enrichFactionEntities(input: {
 					morale: resourceNumber('morale', 50),
 					...normalizedResources,
 				},
+				holdings,
 				disposition: existingState.disposition ?? (faction.pressure >= 70 ? 'aggressive' : faction.pressure >= 40 ? 'scheming' : 'neutral'),
 				territory: asStringArray(faction.territoryIds),
 				pressure: faction.pressure,
@@ -141,6 +202,12 @@ export function enrichFactionEntities(input: {
 		});
 	}
 	return [...entityById.values()];
+}
+
+/** The bounded membership window plus the separately read leader rows, each row once (by id), window order first. */
+export function mergeMembershipRows<T extends { id: string }>(windowRows: T[], leaderRows: T[]): T[] {
+	const seen = new Set(windowRows.map((row) => row.id));
+	return [...windowRows, ...leaderRows.filter((row) => !seen.has(row.id))];
 }
 
 /** Where a projected story thread's text came from. Only `story` threads are written as player-facing narrative. */
@@ -191,19 +258,32 @@ export function classifyProjectedThreads(input: {
 	});
 }
 
+export interface CampaignProjectionOptions {
+	entryLimit?: number | null;
+	entityLimit?: number | null;
+	chapterLimit?: number | null;
+	arcLimit?: number | null;
+	sagaLimit?: number | null;
+	/**
+	 * Return every character and faction of the story (up to FULL_CAST_ENTITY_LIMIT) and let `entityLimit` bound only
+	 * the other entity types. The browser's World panel asks for this; the turn pipeline does not.
+	 */
+	includeFullCast?: boolean | null;
+	/** Leave out what the browser never reads (browserProjectionView). Only the browser's story loads ask for this. */
+	browserView?: boolean | null;
+}
+
 export function buildCampaignProjection(
 	input: BuildCampaignProjectionInput,
-	options: { entryLimit?: number | null; entityLimit?: number | null; chapterLimit?: number | null; arcLimit?: number | null; sagaLimit?: number | null } = {},
+	options: CampaignProjectionOptions = {},
 ): CampaignProjection {
 	const entryLimit = clampLimit(options.entryLimit, 80);
-	const entityLimit = typeof options.entityLimit === 'number' && Number.isFinite(options.entityLimit)
-		? Math.max(0, Math.min(200, Math.trunc(options.entityLimit)))
-		: 200;
+	const entityLimit = normalizeEntityLimit(options.entityLimit);
 	const chapterLimit = clampLimit(options.chapterLimit, 200);
 	const arcLimit = clampLimit(options.arcLimit, 80);
 	const sagaLimit = clampLimit(options.sagaLimit, 40);
 	const entries = (input.entries ?? []).slice(-entryLimit);
-	const entityRows = (input.entities ?? []).slice(0, entityLimit);
+	const entityRows = selectProjectionEntities(input.entities ?? [], { entityLimit, includeFullCast: options.includeFullCast === true });
 	const chapterRows = (input.chapters ?? []).slice(-chapterLimit);
 	const arcRows = (input.arcs ?? []).slice(-arcLimit);
 	const sagaRows = (input.sagas ?? []).slice(-sagaLimit);
@@ -233,13 +313,12 @@ export function buildCampaignProjection(
 
 export async function getCampaignProjection(
 	storyId: string,
-	options: { entryLimit?: number | null; entityLimit?: number | null; chapterLimit?: number | null; arcLimit?: number | null; sagaLimit?: number | null } = {},
+	options: CampaignProjectionOptions = {},
 ): Promise<CampaignProjection> {
 	const db = getDb();
 	const entryLimit = clampLimit(options.entryLimit, 80);
-	const entityLimit = typeof options.entityLimit === 'number' && Number.isFinite(options.entityLimit)
-		? Math.max(0, Math.min(200, Math.trunc(options.entityLimit)))
-		: 200;
+	const entityLimit = normalizeEntityLimit(options.entityLimit);
+	const includeFullCast = options.includeFullCast === true && entityLimit > 0;
 	const chapterLimit = clampLimit(options.chapterLimit, 200);
 	const arcLimit = clampLimit(options.arcLimit, 80);
 	const sagaLimit = clampLimit(options.sagaLimit, 40);
@@ -249,8 +328,10 @@ export async function getCampaignProjection(
 	const [
 		entryRows,
 		entityRows,
+		leaderNameRows,
 		factionRows,
 		factionMembershipRows,
+		leaderMembershipRows,
 		factionResourceRows,
 		factionGoalRows,
 		factionProjectRows,
@@ -276,16 +357,55 @@ export async function getCampaignProjection(
 			.where(eq(storyEntries.storyId, storyId))
 			.orderBy(desc(storyEntries.position))
 			.limit(entryLimit),
-		entityLimit > 0
-			? db
-				.select()
-				.from(entities)
-				.where(eq(entities.storyId, storyId))
-				.orderBy(desc(entities.updatedAt))
-				.limit(entityLimit)
-			: Promise.resolve([] as Array<typeof entities.$inferSelect>),
+		entityLimit <= 0
+			? Promise.resolve([] as Array<typeof entities.$inferSelect>)
+			: includeFullCast
+				? Promise.all([
+					db
+						.select()
+						.from(entities)
+						.where(and(eq(entities.storyId, storyId), inArray(entities.type, CAST_ENTITY_TYPES)))
+						.orderBy(desc(entities.updatedAt))
+						.limit(FULL_CAST_ENTITY_LIMIT),
+					db
+						.select()
+						.from(entities)
+						.where(and(eq(entities.storyId, storyId), notInArray(entities.type, CAST_ENTITY_TYPES)))
+						.orderBy(desc(entities.updatedAt))
+						.limit(entityLimit),
+				]).then(([castRows, otherRows]) => [...castRows, ...otherRows])
+				: db
+					.select()
+					.from(entities)
+					.where(eq(entities.storyId, storyId))
+					.orderBy(desc(entities.updatedAt))
+					.limit(entityLimit),
+		// Leader characters by id and name, so a faction's leader resolves even when that character is outside the entity window.
+		db.select({ id: entities.id, name: entities.name }).from(entities).where(and(
+			eq(entities.storyId, storyId),
+			eq(entities.type, 'character'),
+			or(
+				inArray(entities.id, db.select({ id: sql<string>`${factions.metadata}->>'leaderEntityId'` }).from(factions)
+					.where(and(eq(factions.storyId, storyId), sql`${factions.metadata}->>'leaderEntityId' is not null`))),
+				inArray(entities.id, db.select({ id: sql<string>`${factions.entityId}` }).from(factions)
+					.where(and(eq(factions.storyId, storyId), isNotNull(factions.entityId)))),
+				inArray(entities.id, db.select({ id: sql<string>`${factionMemberships.entityId}` }).from(factionMemberships)
+					.where(and(eq(factionMemberships.storyId, storyId), eq(factionMemberships.role, 'leader'), isNotNull(factionMemberships.entityId)))),
+			),
+		)).limit(400),
 		db.select().from(factions).where(eq(factions.storyId, storyId)).limit(200),
 		db.select().from(factionMemberships).where(eq(factionMemberships.storyId, storyId)).limit(400),
+		// The memberships that decide a faction's leader and whether that leadership is secret, read on their own so
+		// the 400-row window above cannot drop them: every leader-role row, and the rows of a saved or linked leader.
+		db.select().from(factionMemberships).where(and(
+			eq(factionMemberships.storyId, storyId),
+			isNotNull(factionMemberships.entityId),
+			or(
+				eq(factionMemberships.role, 'leader'),
+				sql`exists (select 1 from ${factions} where ${factions.id} = ${factionMemberships.factionId}
+					and (${factions.metadata}->>'leaderEntityId' = ${factionMemberships.entityId} or ${factions.entityId} = ${factionMemberships.entityId}))`,
+			),
+		)).limit(600),
 		db.select().from(factionResources).where(eq(factionResources.storyId, storyId)).limit(400),
 		db.select().from(factionGoals).where(eq(factionGoals.storyId, storyId)).limit(400),
 		db.select().from(factionProjects).where(eq(factionProjects.storyId, storyId)).limit(400),
@@ -345,16 +465,17 @@ export async function getCampaignProjection(
 		getEngineCacheStatus(storyId),
 	]);
 
-	return buildCampaignProjection({
+	const projection = buildCampaignProjection({
 		story,
 		entries: [...entryRows].sort((a, b) => a.position - b.position),
 		entities: enrichFactionEntities({
 			entities: entityRows,
 			factions: factionRows,
-			memberships: factionMembershipRows,
+			memberships: mergeMembershipRows(factionMembershipRows, leaderMembershipRows),
 			resources: factionResourceRows,
 			goals: factionGoalRows,
 			projects: factionProjectRows,
+			leaderNames: new Map(leaderNameRows.map((row) => [row.id, row.name])),
 		}),
 		threads: classifyProjectedThreads({ storyId, threads: threadRows, storyMetadata: story.metadata, schemeNodes: schemeNodeRows }),
 		recentEvents: recentEventRows,
@@ -370,5 +491,66 @@ export async function getCampaignProjection(
 		memoryNodeCount: Number(memoryNodeCountRows[0]?.count ?? 0),
 		vaultStatus,
 		cacheStatus,
-	}, { entryLimit, entityLimit, chapterLimit, arcLimit, sagaLimit });
+	}, { entryLimit, entityLimit, chapterLimit, arcLimit, sagaLimit, includeFullCast });
+	return options.browserView === true ? browserProjectionView(projection) : projection;
+}
+
+/*
+ * The browser view of story rows. A story load sent megabytes the browser never reads: source-id lists, chapter and
+ * arc source accounts, resolver notes, server-only story histories and turn bookkeeping. These are left out of the
+ * browser's copy only; the turn pipeline, CLI and MCP keep full rows. Every key dropped here is either unread in the
+ * browser or merged from the server's own row when the browser saves (canonical.ts upsertBackendEntityFromEntry
+ * unions source ids and starts metadata from the stored row; entries are insert-only from the browser).
+ */
+const BROWSER_OMITTED = {
+	entryMetadata: ['dueEventCandidates', 'engineCache', 'wikiContextCitations', 'retrievedMemoryIds', 'generationTimings'],
+	entity: ['sourcePatchIds', 'sourceEventIds'],
+	entityMetadata: ['entityResolver'],
+	entityState: ['eventMemory'],
+	chapter: ['sourceEventIds'],
+	chapterMetadata: ['sourceAccounts', 'completion'],
+	arc: ['sourceEventIds'],
+	arcMetadata: ['sourceAccounts', 'sourceEntryIds'],
+	saga: ['sourceEventIds'],
+	sagaMetadata: ['sourceEntryIds'],
+	storyMetadata: ['campaignStateReviewHistory', 'campaignStateRemovalHistory', 'factionWorkflow'],
+} as const;
+
+function withoutKeys<T>(value: T, keys: readonly string[]): T {
+	if (!value || typeof value !== 'object' || Array.isArray(value) || !keys.some((key) => Object.hasOwn(value, key))) return value;
+	const copy = { ...(value as Record<string, unknown>) };
+	for (const key of keys) delete copy[key];
+	return copy as T;
+}
+
+/** A row without `keys`, and without `nestedKeys` inside each named nested object (metadata, state). */
+function browserRow<T>(row: T, keys: readonly string[], nested: Record<string, readonly string[]> = {}): T {
+	const copy = withoutKeys(row, keys) as Record<string, unknown>;
+	let result = copy;
+	for (const [field, nestedKeys] of Object.entries(nested)) {
+		const inner = copy?.[field];
+		const trimmed = withoutKeys(inner, nestedKeys);
+		if (trimmed !== inner) result = { ...result, [field]: trimmed };
+	}
+	return result as T;
+}
+
+export const browserEntryRow = <T>(row: T): T => browserRow(row, [], { metadata: BROWSER_OMITTED.entryMetadata });
+export const browserEntityRow = <T>(row: T): T => browserRow(row, BROWSER_OMITTED.entity, { metadata: BROWSER_OMITTED.entityMetadata, state: BROWSER_OMITTED.entityState });
+export const browserChapterRow = <T>(row: T): T => browserRow(row, BROWSER_OMITTED.chapter, { metadata: BROWSER_OMITTED.chapterMetadata });
+export const browserArcRow = <T>(row: T): T => browserRow(row, BROWSER_OMITTED.arc, { metadata: BROWSER_OMITTED.arcMetadata });
+export const browserSagaRow = <T>(row: T): T => browserRow(row, BROWSER_OMITTED.saga, { metadata: BROWSER_OMITTED.sagaMetadata });
+export const browserStoryRow = <T>(row: T): T => browserRow(row, [], { metadata: BROWSER_OMITTED.storyMetadata });
+
+/** The projection the browser loads: same rows, without the fields it never reads. */
+export function browserProjectionView(projection: CampaignProjection): CampaignProjection {
+	return {
+		...projection,
+		story: browserStoryRow(projection.story),
+		entries: projection.entries.map(browserEntryRow),
+		entities: projection.entities.map(browserEntityRow),
+		chapters: projection.chapters.map(browserChapterRow),
+		arcs: projection.arcs.map(browserArcRow),
+		sagas: projection.sagas.map(browserSagaRow),
+	};
 }

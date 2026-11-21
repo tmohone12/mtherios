@@ -51,6 +51,25 @@ describe('world database import', () => {
 		expect(db.transaction).not.toHaveBeenCalled();
 	});
 
+	it('rejects unknown event types before writing because the story payload could not load them', async () => {
+		const db = { select: vi.fn(), delete: vi.fn(), transaction: vi.fn() };
+		dbMocks.getDb.mockReturnValue(db);
+
+		await expect(importWorldDatabaseBundle({
+			bundle: {
+				worldDatabase: {
+					story: { id: 'story_bad_event_type', title: 'Bad Event Type' },
+					events: [
+						{ id: 'event_ok', type: 'imported_lore_event', title: 'Legacy alias' },
+						{ id: 'event_history', type: 'history', title: 'Seeded history' },
+					],
+				},
+			},
+			options: { preserveIds: true, replaceExisting: false, syncWiki: false },
+		})).rejects.toThrow('unknown event types (event_history: history)');
+		expect(db.transaction).not.toHaveBeenCalled();
+	});
+
 	it('rejects an implicit merge when the source project ID already exists', async () => {
 		const db = {
 			select: vi.fn(() => ({ from: () => ({ where: () => ({ limit: async () => [{ id: 'shelf_existing' }] }) }) })),

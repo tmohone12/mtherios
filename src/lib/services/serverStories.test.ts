@@ -273,7 +273,7 @@ describe('server story control-surface client', () => {
 
 		const result = await fetchBackendStoryBootstrap('story_alpha');
 
-		expect(result).toEqual(bootstrap);
+		expect(result).toEqual({ ...bootstrap, servedAt: '2026-06-05T12:00:00.000Z' });
 		expect(fetchMock).toHaveBeenCalledWith('/api/engine/command', expect.objectContaining({ method: 'POST' }));
 		expect(JSON.parse(String(fetchMock.mock.calls[0]?.[1]?.body))).toEqual({
 			storyId: 'story_alpha',
@@ -296,6 +296,8 @@ describe('server story control-surface client', () => {
 				eventLimit: 80,
 				patchLimit: 80,
 				memoryNodeLimit: 80,
+				includeFullCast: true,
+				browserView: true,
 			},
 		});
 	});
@@ -342,7 +344,7 @@ describe('server story control-surface client', () => {
 		const result = fetchBackendStoryBootstrap('story_alpha');
 		await vi.advanceTimersByTimeAsync(200);
 
-		await expect(result).resolves.toEqual(bootstrap);
+		await expect(result).resolves.toEqual({ ...bootstrap, servedAt: '2026-06-05T12:00:00.000Z' });
 		expect(fetchMock).toHaveBeenCalledTimes(2);
 	});
 
@@ -371,7 +373,7 @@ describe('server story control-surface client', () => {
 			id: 'local_story',
 			serverStoryId: 'story_missing',
 			title: 'Long Campaign',
-		} as Story)).resolves.toEqual(recoveredBootstrap);
+		} as Story)).resolves.toEqual({ ...recoveredBootstrap, servedAt: '2026-06-05T12:00:00.000Z' });
 
 		expect(fetchMock.mock.calls.map((call) => JSON.parse(String(call[1]?.body)).storyId)).toEqual([
 			'story_missing',
@@ -452,11 +454,11 @@ describe('server story control-surface client', () => {
 
 		const result = await fetchBackendStoryProjection('story_alpha', 120);
 
-		expect(result).toEqual(projection);
+		expect(result).toEqual({ ...projection, servedAt: '2026-06-05T12:00:00.000Z' });
 		expect(JSON.parse(String(fetchMock.mock.calls[0]?.[1]?.body))).toEqual({
 			storyId: 'story_alpha',
 			command: 'campaign.status',
-			args: { entryLimit: 120, entityLimit: 200 },
+			args: { entryLimit: 120, entityLimit: 200, includeFullCast: true, browserView: true },
 		});
 	});
 

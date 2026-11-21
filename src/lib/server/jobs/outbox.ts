@@ -634,7 +634,7 @@ export async function enqueueFactionCadenceJob(input: { storyId: string; current
 
 export async function enqueuePlotBrainJob(input: {
 	storyId: string;
-	trigger: 'scheduled_refresh' | 'arc_created' | 'faction_shock';
+	trigger: 'scheduled_refresh' | 'chapter_committed' | 'arc_created' | 'faction_shock';
 	scopeId: string;
 	skipIfPlanned?: boolean;
 }, db: OutboxDb | OutboxTx = getDb()): Promise<string> {

@@ -764,6 +764,31 @@ describe('job status summaries', () => {
 		expect(summarizeBackendJobs([]).memoryStageFreshness.optionalIndex.status).toBe('unknown');
 	});
 
+	it('counts an aggregated row of finished jobs the same as the jobs it stands for', () => {
+		const base = { attemptCount: 1, maxAttempts: 3, runAfter: '2026-06-05T20:00:00.000Z', lockedAt: null, lockedBy: null, lastError: null, payload: {}, metadata: {} };
+		const job = (id: string, type: string, status: string, updatedAt: string, payload: Record<string, unknown> = {}) =>
+			({ ...base, id, storyId: 'story_1', type, status, createdAt: updatedAt, updatedAt, payload });
+		const failed = { ...job('failed', 'summarize_chapter', 'failed', '2026-06-05T18:00:00.000Z'), lastError: 'Provider returned HTTP 500.' };
+		const individual = [
+			job('c1', 'summarize_chapter', 'complete', '2026-06-05T10:00:00.000Z', { sourceVersion: 4 }),
+			job('c2', 'summarize_chapter', 'complete', '2026-06-05T12:00:00.000Z', { sourceVersion: 9 }),
+			job('c3', 'extract_turn_state', 'complete', '2026-06-05T11:00:00.000Z'),
+			job('x1', 'extract_turn_state', 'cancelled', '2026-06-05T09:00:00.000Z'),
+			failed,
+		];
+		const aggregated = [
+			{ ...job('finished:a', 'summarize_chapter', 'complete', '2026-06-05T12:00:00.000Z', { sourceVersion: 9 }), count: 2 },
+			{ ...job('finished:b', 'extract_turn_state', 'complete', '2026-06-05T11:00:00.000Z'), count: 1 },
+			{ ...job('finished:c', 'extract_turn_state', 'cancelled', '2026-06-05T09:00:00.000Z'), count: 1 },
+			failed,
+		];
+		const expected = summarizeBackendJobs(individual);
+		expect(summarizeBackendJobs(aggregated)).toEqual(expected);
+		expect(expected).toMatchObject({ total: 5, complete: 3, byStatus: { complete: 3, cancelled: 1, failed: 1 }, memoryProcessing: { complete: 1 } });
+		// The 18:00 failure is newer than the last completion (12:00), so it stays active and is the stage's newest job.
+		expect(expected.memoryStageFreshness.consolidation).toMatchObject({ jobCount: 3, completedCount: 2, failedCount: 1, latestSourceVersion: null });
+	});
+
 	it('classifies active failures by story, stage, cause, retryability and source version', () => {
 		const base = {
 			attemptCount: 3,

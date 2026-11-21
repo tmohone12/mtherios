@@ -49,3 +49,23 @@ describe('pending time skip', () => {
 		expect(captured).toEqual(['requiredScene:timeskip:change_1']);
 	});
 });
+
+describe('time skips carried by parallel POV scenes', () => {
+	const pov = (id: string, createdAt: string, minutes: number, before: string, after: string) => change({ id, proposer: 'parallel_pov', opKey: `turn:${id}`,
+		appliedMinutes: minutes, beforeLabel: before, afterLabel: after, reason: 'Parallel POV scene moved world time forward.', metadata: null, createdAt });
+
+	it('stays pending through later POV narrations and joins every advance since the last primary scene', () => {
+		const skip = pendingTimeSkip([
+			pov('pov_2', '2026-11-04T10:00:00.000Z', 30 * 1440, 'Day 1, Eleventh Moon, 298 AC', 'Day 1, Twelfth Moon, 298 AC'),
+			pov('pov_1', '2026-11-04T09:00:00.000Z', 60 * 1440, 'Day 29, Ninth Moon, 298 AC', 'Day 1, Eleventh Moon, 298 AC'),
+			change({ id: 'old', createdAt: '2026-11-01T00:00:00.000Z' }),
+		], [narration('2026-11-04T08:00:00.000Z'), narration('2026-11-04T09:30:00.000Z', { narrativeMode: 'parallel_pov' })]);
+		expect(skip).toMatchObject({ changeId: 'pov_2', appliedMinutes: 90 * 1440, beforeLabel: 'Day 29, Ninth Moon, 298 AC', afterLabel: 'Day 1, Twelfth Moon, 298 AC', byParallelPov: true, jobId: null });
+		expect(timeSkipLength(skip!)).toBe('90 days');
+		expect(renderTimeSkipNotice(skip!, [])).toContain('A parallel POV scene carried the world forward');
+	});
+
+	it('ends once the player character has a narrated scene after the jump', () => {
+		expect(pendingTimeSkip([pov('pov_1', '2026-11-04T09:00:00.000Z', 1440, 'a', 'b')], [narration('2026-11-04T09:10:00.000Z')])).toBeNull();
+	});
+});

@@ -80,6 +80,12 @@ describe('character contract in turn context', () => {
 		expect(rendered.includedSections).toEqual(expect.arrayContaining(['Personality', 'Voice']));
 	});
 
+	it('leads with the durable drive and the newest scene aim, not the oldest goals', () => {
+		const card = normalizeCharacterCard({ entity: { id: 'npc_varys', name: 'Varys', state: { personality: 'Patient.',
+			motivations: ['See the King crowned'], goals: ['Old errand', 'Older errand', 'See the ships off'] } } });
+		expect(renderCharacterCard(card, { tier: 'scene', view: 'actor' }).text).toContain('[Goals]: See the King crowned; See the ships off');
+	});
+
 	it('adapts legacy metadata aliases with provenance and leaves the stored record untouched', () => {
 		const metadata = { speechStyle: 'Old voice', bio: 'Imported biography', npcEventMemory: { knew: ['Knew the old pact.'] }, aliases: ['The Widow'] };
 		const snapshot = structuredClone(metadata);

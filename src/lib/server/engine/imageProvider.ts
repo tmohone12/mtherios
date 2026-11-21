@@ -82,7 +82,11 @@ export async function generateOpenAiImage(input: { apiKey: string; model: string
     const detail = JSON.stringify(error);
     // Return a fixed diagnostic, never raw provider text or credentials.
     const reason = /content.management.policy|content[_ -]?filter|moderation|safety.system/i.test(detail)
-      ? ' The provider content filter rejected the prompt.' : '';
+      ? ' The provider content filter rejected the prompt.'
+      // OpenRouter answers 404 when the account's allowed-providers list excludes every provider that serves the model.
+      : /allowed[ -]providers/i.test(detail) ? ' Your OpenRouter account does not allow the provider that serves this image model. Allow it under OpenRouter Settings, Privacy, or choose an image model from a provider you allow.'
+      : /no endpoints found/i.test(detail) ? ' No provider is serving this image model right now. Choose another image model.'
+      : '';
     throw new Error(`Image provider returned HTTP ${response.status}.${reason}`);
   }
   const result = await boundedJson(response);

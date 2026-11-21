@@ -60,7 +60,7 @@ describe('patchWorldRecord', () => {
 
 	it('merges one capability list under the row lock while retaining stats and the other list', async () => {
 		const state = { relationship: 'self', bio: 'A harbor scout.', playerSheet: { abilities: { cha: 16 } }, playerCapabilities: { abilities: ['Keen senses'], buffs: ['Old ward'] } };
-		const expected = { ...state, playerCapabilities: { abilities: ['Keen senses'], buffs: [] } };
+		const expected = { ...state, playerCapabilities: { skills: [], abilities: ['Keen senses'], buffs: [], limits: [] } };
 		const inserts: any[] = [];
 		const execute = vi.fn().mockResolvedValueOnce([{ id: 'player', server_version: 11, story_id: 'story_alpha', type: 'character', state }]).mockResolvedValueOnce([{ server_version: 12 }]).mockResolvedValueOnce([{ id: 'player', server_version: 11, story_id: 'story_alpha', type: 'character', state: expected }]);
 		const tx = { execute, insert: () => ({ values: async (value: any) => { inserts.push(value); } }) };

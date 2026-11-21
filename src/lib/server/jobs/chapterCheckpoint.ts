@@ -10,12 +10,12 @@ import { backendJobs, chapters, entities, stories, storyEvents, storyThreads } f
 import { applyChapterCampaignFactReview, readCampaignState } from '$lib/contracts/campaignState';
 import { CHAPTER_TURN_COUNT, selectCompletedChapterTurns, selectNextChapterWindow } from '$lib/services/chapterCadence';
 import type { TimingRecorder } from '$lib/server/performance/timing';
-import { buildChapterThreadPlan, chapterThreadMetadata, type ChapterThreadPlan } from '$lib/server/plotBrain/chapterThreads';
+import { buildChapterThreadPlan, chapterThreadMetadata, chapterThreadQuietness, type ChapterThreadPlan } from '$lib/server/plotBrain/chapterThreads';
 import { chapterFollowUpJobId, chapterFollowUpKinds, enqueueChapterFollowUpJobs, enqueueChapterSummaryJob, enqueuePlotBrainJob } from './outbox';
 import { CHAPTER_SUMMARIZER_REVISION, type MemoryInput } from './summaryGeneration';
-import { CHAPTER_WINDOW_EXTRACTION_WAITS, CHAPTER_WINDOW_EXTRACTION_WAIT_MS, changedChapterWindowRows, chapterWindowDraftHash, chapterWindowExtraction, chapterWindowFailure,
+import { CHAPTER_WINDOW_EXTRACTION_WAITS, CHAPTER_WINDOW_LEASE_RENEW_MS, CHAPTER_WINDOW_EXTRACTION_WAIT_MS, changedChapterWindowRows, chapterWindowDraftHash, chapterWindowExtraction, chapterWindowFailure,
 	chapterWindowFrozenRows, chapterWindowIsOpen, chapterWindowLeaseActive, chapterWindowSourceRows, claimChapterWindowGeneration, ensureReviewedChapterFollowUps,
-	freezeChapterWindow, invalidateChapterWindow, latestChapterWindowAttempt, loadChapterWindowRows, markChapterWindowCommitted, transitionChapterWindow,
+	freezeChapterWindow, invalidateChapterWindow, latestChapterWindowAttempt, loadChapterWindowRows, markChapterWindowCommitted, renewChapterWindowLease, transitionChapterWindow,
 	type ChapterWindowAttempt } from './chapterWindows';
 import {
 	CHAPTER_PROJECTION_COMPILER, CHARACTER_CONTEXT_AUTO_APPLY_CHAPTER_INTERVAL, asNumber, asRecord, asStringArray, autoApplyChapterCharacterContextUpdates,
@@ -107,17 +107,24 @@ export async function createChapterCheckpoint(job: BackendJobRow, recorder?: Tim
 		// The exact summarizer request is frozen on first claim; a retry or restart repeats it,
 		// so a checkpointed provider result is reused instead of bought again.
 		const inputs = attempt.inputs ? null : await timePhase(recorder, 'job.summarize_chapter.freeze_inputs', { entries: chapterEntries.length }, async () => {
-			const [events, existingThreads, [campaignStory]] = await Promise.all([
+			const [events, existingThreads, [campaignStory], chapterTimes] = await Promise.all([
 				loadEventsForEntries(job.storyId, sourceEntryIds),
 				db.select().from(storyThreads).where(eq(storyThreads.storyId, job.storyId))
 					.orderBy(sql`case when ${storyThreads.status} = 'closed' then 1 else 0 end`, desc(storyThreads.updatedAt)).limit(200),
 				db.select({ metadata: stories.metadata }).from(stories).where(eq(stories.id, job.storyId)).limit(1),
+				loadChapterTimes(db, job.storyId),
 			]);
-			return chapterMemoryInput(chapterEntries, events, existingThreads, readCampaignState(campaignStory?.metadata));
+			return chapterMemoryInput(chapterEntries, events, chapterThreadQuietness(existingThreads, chapterTimes), readCampaignState(campaignStory?.metadata));
 		});
 		const claimed = await claimChapterWindowGeneration(db, attempt, job.id, inputs as unknown as Record<string, unknown> | null, { extraction: extractionRecord });
 		if (!claimed) return { created: false, reason: 'window_generating', ...windowRef };
 		attempt = claimed;
+		// One whole-chapter request may stream for ~10 minutes and a split adds more, so the lease is kept
+		// alive while this job works; an expired lease lets another job take the window and void this draft.
+		const lease = setInterval(() => {
+			void renewChapterWindowLease(db, claimed, job.id).catch(error => console.warn('[jobs] chapter window lease renewal failed:', error));
+		}, CHAPTER_WINDOW_LEASE_RENEW_MS);
+		lease.unref?.();
 		try {
 			digest = await timePhase(recorder, 'job.summarize_chapter.llm_memory_digest', { entries: chapterEntries.length },
 				() => summarizeChapterMemoryFromInput(claimed.inputs as unknown as MemoryInput, chapterEntries));
@@ -126,6 +133,8 @@ export async function createChapterCheckpoint(job: BackendJobRow, recorder?: Tim
 			await transitionChapterWindow(db, claimed, outcome.state, { failure: outcome.failure, ownerJobId: null, leaseUntil: null }, ['generating'])
 				.catch(stateError => console.warn('[jobs] chapter window failure state could not be saved:', stateError));
 			throw error;
+		} finally {
+			clearInterval(lease);
 		}
 		const validated = await transitionChapterWindow(db, claimed, 'validated', { draft: digest as unknown as Record<string, unknown>,
 			draftHash: chapterWindowDraftHash(digest), ownerJobId: null, leaseUntil: null }, ['generating']);
@@ -167,8 +176,8 @@ export async function createChapterCheckpoint(job: BackendJobRow, recorder?: Tim
 		// chapter instead of discarding its transcript summary.
 		const events = await loadEventsForEntries(job.storyId, sourceEntryIds, tx);
 		const sourceEventIds = events.map((event) => event.id);
-		const existingThreads = await tx.select().from(storyThreads).where(eq(storyThreads.storyId, job.storyId))
-			.orderBy(sql`case when ${storyThreads.status} = 'closed' then 1 else 0 end`, desc(storyThreads.updatedAt)).limit(200);
+		const existingThreads = chapterThreadQuietness(await tx.select().from(storyThreads).where(eq(storyThreads.storyId, job.storyId))
+			.orderBy(sql`case when ${storyThreads.status} = 'closed' then 1 else 0 end`, desc(storyThreads.updatedAt)).limit(200), await loadChapterTimes(tx, job.storyId));
 		const now = nowIso();
 		const sourceFingerprint = projectionFingerprint({
 			compiler: CHAPTER_PROJECTION_COMPILER,
@@ -309,7 +318,9 @@ export async function createChapterCheckpoint(job: BackendJobRow, recorder?: Tim
 	}
 	const saved = committed as { chapter: ChapterRow; serverVersion: number; followUps: Record<string, string>; eventCount: number } | null;
 	if (!saved) return { created: false, reason: 'projection_superseded', chapterId, ...windowRef };
+	const next = await queueNextCompleteChapterWindow(job.storyId, saved.chapter.id, saved.serverVersion, recorder);
 	return {
+		...next,
 		created: true,
 		chapterId: saved.chapter.id,
 		number: saved.chapter.number,
@@ -321,6 +332,21 @@ export async function createChapterCheckpoint(job: BackendJobRow, recorder?: Tim
 		window: windowRef,
 		...(invalidations.length ? { invalidations } : {}),
 	};
+}
+
+/** One job writes one chapter. When the next window is already complete (a backlog after a stalled
+ * chapter), its job is queued now instead of waiting for another turn. The chapter is already
+ * committed, so a queueing failure is reported, not thrown; the next turn queues the window anyway. */
+async function queueNextCompleteChapterWindow(storyId: string, chapterId: string, serverVersion: number, recorder?: TimingRecorder): Promise<Record<string, unknown>> {
+	try {
+		return await timePhase(recorder, 'job.summarize_chapter.queue_next_window', {}, async () => {
+			const { endPosition } = await lastChapterBoundary(storyId);
+			if (!selectNextChapterWindow(await loadEntriesAfter(storyId, endPosition, CHAPTER_TURN_COUNT * 2))) return {};
+			return { nextChapterJobId: await enqueueChapterSummaryJob({ storyId, serverVersion, dedupeKey: `chapter-summary-after-${chapterId}-${serverVersion}` }) };
+		});
+	} catch (error) {
+		return { nextChapterJobError: error instanceof Error ? error.message : String(error) };
+	}
 }
 
 /** A validated draft is reused only when it is intact and still covers the frozen turns. */
@@ -388,7 +414,9 @@ export async function applyChapterThreadFollowUp(job: BackendJobRow, recorder?: 
 		now,
 		afterApply: async (tx, applied) => {
 			const plotBrainJobId = await enqueuePlotBrainJob({
-				storyId: job.storyId, trigger: 'scheduled_refresh', scopeId: chapter.id, skipIfPlanned: true,
+				// A new chapter changes the Director's current situation: not gated by the 8-turn refresh, and keyed
+				// by chapter so it cannot collide with the turn's own scheduled job.
+				storyId: job.storyId, trigger: 'chapter_committed', scopeId: chapter.id, skipIfPlanned: true,
 			}, tx);
 			const result = { applied: true, chapterId: chapter.id, chapterNumber: chapter.number, ...applied, plotBrainJobId: plotBrainJobId || null, appliedAt: now };
 			// The receipt commits with the thread writes; a retry after an unrecorded
@@ -450,4 +478,9 @@ export async function applyChapterCharacterFollowUp(job: BackendJobRow, recorder
 		characterContextUpdates,
 		automaticCharacterContextUpdates,
 	};
+}
+
+/** Commit times of the story's chapters, for counting how long each thread has gone unmoved. */
+async function loadChapterTimes(db: Pick<ReturnType<typeof getDb>, 'select'>, storyId: string): Promise<string[]> {
+	return (await db.select({ createdAt: chapters.createdAt }).from(chapters).where(eq(chapters.storyId, storyId))).map((row) => row.createdAt);
 }

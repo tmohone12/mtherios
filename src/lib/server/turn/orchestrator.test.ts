@@ -4,6 +4,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { createMemoryEngineCacheRepository } from '$lib/server/engine/cache';
 import { countTokens } from '$lib/utils/tokens';
 import { agentRunHash } from '$lib/server/engine/agentRunHash';
+import { GM_OUTCOME_AUTHORITY_BLOCK } from '$lib/services/ai/context/gmAuthority';
 import {
 	applyPromptContextBudget,
 	actorDecisionCandidates,
@@ -29,6 +30,9 @@ import {
 	hasMatchingAgentJevAttempt,
 	isCompletePersistedTurnPair,
 	isOutOfCharacterTurn,
+	isStoryDirectionTurn,
+	playerInputLabel,
+	STORY_DIRECTION_DIRECTIVE,
 	loadServerWikiContextWithCache,
 	logSlowTurn,
 	narrationContextBudget,
@@ -195,6 +199,28 @@ describe('turn-mode routing', () => {
 		expect(shouldRunGmExploration({ playerText: '> I walk back to the ships.', actionType: 'do' })).toBe(false);
 		expect(shouldRunGmExploration({ playerText: 'What progress has unloading made?', actionType: 'say' })).toBe(false);
 		expect(shouldRunGmExploration({ playerText: '> I negotiate a secret alliance with the harbor master.', actionType: 'do' })).toBe(true);
+	});
+
+	it('treats the Story selection as the player writing as author, not an attempt', () => {
+		const direction = { playerText: 'A storm takes the ship. I wake on a strange shore and ask the woman who she is.', actionType: 'story' as const };
+		expect(isStoryDirectionTurn(direction)).toBe(true);
+		expect(playerInputLabel(direction)).toBe('Story direction, written by the player as author');
+		expect(STORY_DIRECTION_DIRECTIVE).toContain('TURN MODE: STORY DIRECTION');
+		expect(STORY_DIRECTION_DIRECTIVE).toContain('happens as written');
+		// The narrator's standing rules name the same mode, so the two do not contradict each other.
+		expect(GM_OUTCOME_AUTHORITY_BLOCK).toContain('TURN MODE: STORY DIRECTION');
+		// Other selections, out-of-character requests and POV commands keep their own handling.
+		expect(isStoryDirectionTurn({ ...direction, actionType: 'free' })).toBe(false);
+		expect(isStoryDirectionTurn({ ...direction, actionType: undefined })).toBe(false);
+		expect(isStoryDirectionTurn({ playerText: 'OOC: fix the date.', actionType: 'story' })).toBe(false);
+		expect(isStoryDirectionTurn({ playerText: '/pov Mira', actionType: 'story' })).toBe(false);
+		expect(playerInputLabel({ playerText: '/pov Mira', actionType: 'story' })).toBe('OOC parallel POV command');
+		expect(playerInputLabel({ playerText: 'I open the door.', actionType: 'do' })).toBe('Player action');
+		// No character is asked whether they go along with what the author wrote.
+		const entities = [{ id: 'npc_mira', type: 'character', name: 'Mira', state: {} }];
+		const context = { presentNpcIds: ['npc_mira'], sceneEntityIds: [], threadIds: [] };
+		expect(actorDecisionCandidates({ request: { playerText: 'I negotiate with Mira and she agrees.', actionType: 'say', clientContext: context }, entities })).toHaveLength(1);
+		expect(actorDecisionCandidates({ request: { playerText: 'I negotiate with Mira and she agrees.', actionType: 'story', clientContext: context }, entities })).toEqual([]);
 	});
 
 	it('only requests active recall for a concrete historical gap', () => {

@@ -202,6 +202,25 @@ export function shouldRefreshCampaignProjection(event: EngineStreamEvent | null 
 	return false;
 }
 
+/**
+ * Whether a refresh-requesting stream event asks for data the loaded projection already holds, so refetching it
+ * (megabytes for a large story) would change nothing. The stream replays recent events and sends a counts-only
+ * `campaign.status` on every connect: an event created before the projection was served, or a status whose
+ * counts match the loaded ones, needs no refresh. `servedAt` is server time in milliseconds.
+ */
+export function streamEventAlreadyLoaded(
+	event: EngineStreamEvent,
+	loaded: { servedAt: number | null; counts: Record<string, number> | object | null },
+): boolean {
+	const created = Date.parse(event.createdAt);
+	if (loaded.servedAt !== null && Number.isFinite(created) && created < loaded.servedAt) return true;
+	if (event.type !== 'campaign.status' || !loaded.counts) return false;
+	const reported = asRecord(event.data.counts);
+	const current = loaded.counts as Record<string, unknown>;
+	const keys = Object.keys(reported);
+	return keys.length > 0 && keys.every((key) => reported[key] === current[key]);
+}
+
 export function openEngineEventStream(options: OpenEngineEventStreamOptions): EngineStreamSubscription {
 	const url = buildEngineStreamUrl(options.storyId, options.replay ?? 25);
 	const source = (options.eventSourceFactory ?? defaultEventSourceFactory)(url);

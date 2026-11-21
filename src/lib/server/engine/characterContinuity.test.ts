@@ -4,6 +4,24 @@ import { boundCharacterIdentity, characterIdentityRevision } from './characterCo
 const identity = { bio: 'Su Lan is a Yi Tish first-rank courtesan raised in Yin.', appearance: 'Golden skin and dark eyes.', stats: { hp: 12 }, personality: 'Patient and practical.' };
 const base = { storyId: 'veil', entityId: 'moon', names: ['Su Lan', 'The Weeping Moon'], current: identity, sources: [] };
 describe('bounded character continuity', () => {
+	it('lets a sourced chapter refresh add known facts and developments, but still reviews other identity changes', () => {
+		const current = { ...identity, knownFacts: ['The Moon is hunted.'], developments: [] };
+		const result = boundCharacterIdentity({ ...base, current, accumulate: true,
+			patch: { knownFacts: ['The Moon is hunted.', 'Su Lan learned the prince is alive.'], developments: ['Su Lan lost her fan in the fire.'], personality: 'Reckless.' } });
+		expect(result.patch).toEqual({ knownFacts: ['Su Lan learned the prince is alive.'], developments: ['Su Lan lost her fan in the fire.'] });
+		expect(result.conflicts.map(conflict => conflict.field)).toEqual(['personality']);
+		// Without the chapter refresh's evidence checks, the same additions are reviewed.
+		expect(boundCharacterIdentity({ ...base, current, patch: { knownFacts: ['Su Lan learned the prince is alive.'] } }).patch).toEqual({});
+	});
+
+	it('applies identity changes without review: lists grow, titles update, hidden info appends, authored prose stays', () => {
+		const current = { ...identity, aliases: ['The Weeping Moon'], rank: 'courtesan', hiddenInfo: 'Carries a poisoned pin.' };
+		const result = boundCharacterIdentity({ ...base, current, autoApply: true,
+			patch: { aliases: ['The Weeping Moon', 'Lady Lan'], rank: 'royal consort', hiddenInfo: 'Writes to the Lengii court.', bio: 'Su Lan is a Lengii spy.', personality: 'Reckless.' } });
+		expect(result.conflicts).toEqual([]);
+		expect(result.patch).toEqual({ aliases: ['The Weeping Moon', 'Lady Lan'], rank: 'royal consort', hiddenInfo: 'Carries a poisoned pin.\nWrites to the Lengii court.' });
+	});
+
 	it('keeps courtesan identity through an unsupported spy inference and allows new scene details', () => {
 		const result = boundCharacterIdentity({ ...base, patch: { bio: 'Su Lan is a Lengii spy.', currentAction: 'Su Lan delivers a sealed letter.', presentation: 'A blue travel cloak.' } });
 		expect(result.patch).toEqual({ currentAction: 'Su Lan delivers a sealed letter.', presentation: 'A blue travel cloak.' });

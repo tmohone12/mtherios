@@ -408,7 +408,7 @@ async function transcriptRecallRows(request: MemoryRetrieveRequest): Promise<Tra
 async function candidateNodes(request: MemoryRetrieveRequest): Promise<{ nodes: MemoryNode[]; request: MemoryRetrieveRequest; debug: string[] }> {
 	const db = getDb();
 	const hadQuery = Boolean(request.query.trim());
-	const searchRequest = { ...request, query: memoryQueryTokens(request.query).join(' ') };
+	const searchRequest = { ...request, query: memoryQueryTokens(request.query).join(' '), rawQuery: request.query };
 	const { sceneEntityIds, entityLookups, scratchEntityIds } = await expandSceneEntities(searchRequest);
 	const scratchEntityIdSet = new Set(scratchEntityIds);
 	const sourceTypeFilter = request.sourceTypes?.length

@@ -80,7 +80,9 @@ export interface AgentRuntimeOptions extends Partial<AgentRuntimeState> {
   onGeneration?: (result: ServerGenerationResult, index: number, options: ServerGenerationOptions) => Promise<void> | void;
   onEvent?: (event: AgentEvent) => Promise<void> | void;
   onContext?: (projection: AgentRuntimeContextProjection) => Promise<void> | void;
-  prepareContext?: (state: AgentRuntimeState) => Promise<{ system?: string; systemDynamic?: string; systemCacheBoundaries?: number[]; messages?: ServerGenerationMessage[] }>;
+  prepareContext?: (state: AgentRuntimeState) => Promise<{ system?: string; systemDynamic?: string; systemCacheBoundaries?: number[];
+    /** The system prompt's history range for the refreshed `system` (provider.ts, systemHistory); offsets from an older prompt would cut the new one wrongly. */
+    systemHistory?: ServerGenerationOptions['systemHistory'] | null; messages?: ServerGenerationMessage[] }>;
   /**
    * Investigation may finish after recorded tools to preserve one final, validated completion. `timeMs` keeps
    * that much of the run's time budget for the completion: requests end before it, and none starts too close to it.
@@ -284,6 +286,7 @@ export async function runAgentRuntime(input: AgentRuntimeOptions): Promise<Agent
   let requestCutoff: number | null = null;
   let system = input.system, systemDynamic = input.generation.systemDynamic;
   let systemCacheBoundaries = input.generation.systemCacheBoundaries;
+  let systemHistory = input.generation.systemHistory;
   let preparedMessages: ServerGenerationMessage[] | undefined;
   const generations: ServerGenerationResult[] = [];
   const lifecycle = new AbortController();
@@ -360,7 +363,7 @@ export async function runAgentRuntime(input: AgentRuntimeOptions): Promise<Agent
         const reservedTimeMs = input.completionReserve?.().timeMs ?? 0;
         requestCutoff = reservedTimeMs > 0 ? budget.deadlineAt - reservedTimeMs : null;
         const requestDeadline = requestCutoff ?? budget.deadlineAt;
-        const generation: ServerGenerationOptions = { ...input.generation, system, systemDynamic, systemCacheBoundaries, messages, prompt: '', appendPrompt: false,
+        const generation: ServerGenerationOptions = { ...input.generation, system, systemDynamic, systemCacheBoundaries, systemHistory, messages, prompt: '', appendPrompt: false,
           tools: input.tools, parallelToolCalls: false, maxRetries: 0, providerOutputLimit: false, agentBudgetManaged: true,
           signal: lifecycle.signal, timeoutMs: Math.max(1, Math.min(input.generation.timeoutMs ?? limits.timeoutMs, requestDeadline - Date.now())),
           // A flex request's longer timeout still ends with the run's time budget.
@@ -484,6 +487,7 @@ export async function runAgentRuntime(input: AgentRuntimeOptions): Promise<Agent
       if (prepared?.system !== undefined) system = prepared.system;
       if (prepared?.systemDynamic !== undefined) systemDynamic = prepared.systemDynamic;
       if (prepared?.systemCacheBoundaries !== undefined) systemCacheBoundaries = prepared.systemCacheBoundaries;
+      if (prepared?.systemHistory !== undefined) systemHistory = prepared.systemHistory ?? undefined;
       preparedMessages = prepared?.messages;
       return undefined;
     },

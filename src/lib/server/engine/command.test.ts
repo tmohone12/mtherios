@@ -449,6 +449,28 @@ describe('engine command envelope', () => {
 			mode: 'control_surface',
 		}));
 		expect(projectionCalls).toEqual([{ entryLimit: 42, entityLimit: 77, chapterLimit: undefined, arcLimit: undefined, sagaLimit: undefined }]);
+		// The full cast is opt-in: a caller that does not ask for it gets today's bounded entity window.
+		expect(projectionCalls[0]).not.toHaveProperty('includeFullCast');
+
+		await executeEngineCommand({
+			command: 'campaign.status',
+			storyId: 'story_alpha',
+			clientCommandId: 'cmd_2',
+			args: { entryLimit: 42, entityLimit: 200, includeFullCast: true },
+		}, {
+			loadCampaignProjection: async (storyId, options) => {
+				projectionCalls.push(options);
+				return {
+					mode: 'control_surface',
+					story: { id: storyId, title: 'Long Campaign', serverVersion: 3 },
+					entries: [], entities: [], threads: [], recentEvents: [], chapters: [], arcs: [], sagas: [],
+					counts: { entries: 0, entities: 0, events: 0, memoryNodes: 0, chapters: 0, arcs: 0, sagas: 0 },
+					vault: { vaultPath: 'data/vaults/campaigns/story_alpha', fileCount: 0, lastIndexedVersion: 3 },
+					cache: { storyId, entryCount: 0, hitCount: 0, missCount: 0, tokenEstimate: 0, byKind: [], segments: [] },
+				};
+			},
+		});
+		expect(projectionCalls[1]).toMatchObject({ entityLimit: 200, includeFullCast: true });
 	});
 
 	it('routes campaign bootstrap through the shared backend command surface', async () => {

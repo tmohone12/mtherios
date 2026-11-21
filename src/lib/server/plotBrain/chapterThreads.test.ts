@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import {
 	buildChapterThreadPlan,
 	chapterThreadMetadata,
+	chapterThreadQuietness,
 	coerceChapterThreadDirectives,
 	humanizeChapterOpenThreads,
 	type ChapterCanonicalThread,
@@ -165,5 +166,33 @@ describe('chapter thread reconciliation', () => {
 		expect(humanizeChapterOpenThreads([existingThread.id, 'The Ashen Throne: duplicate wording'], [existingThread])).toEqual([
 			existingThread.description,
 		]);
+	});
+
+	it('counts the chapters committed since a thread last moved', () => {
+		const [counted] = chapterThreadQuietness([{ id: 'thread', updatedAt: '2026-08-02T00:00:00.000Z' }],
+			['2026-08-01T00:00:00.000Z', '2026-08-03T00:00:00.000Z', '2026-08-04T00:00:00.000Z']);
+		expect(counted.quietChapters).toBe(2);
+	});
+
+	it('stalls a quiet open thread and abandons a quiet stalled one, but keeps critical and recently moved threads', () => {
+		const result = plan({ existingThreads: [
+			{ ...existingThread, id: 'quiet_open', quietChapters: 3 },
+			{ ...existingThread, id: 'quiet_stalled', status: 'stalled', quietChapters: 4 },
+			{ ...existingThread, id: 'quiet_critical', status: 'stalled', significance: 'critical', quietChapters: 9 },
+			{ ...existingThread, id: 'recent', quietChapters: 2 },
+			{ ...existingThread, id: 'quiet_but_moved', quietChapters: 5 },
+		], directives: { threadChanges: [{ threadId: 'quiet_but_moved', action: 'advance', currentState: 'Moving again.', evidenceEventIds: ['event_7'] }], newThreads: [] } });
+		const byId = new Map(result.updates.map(update => [update.threadId, update.values]));
+		expect(byId.get('quiet_open')).toMatchObject({ status: 'stalled' });
+		expect(byId.get('quiet_stalled')).toMatchObject({ status: 'closed', closureReason: 'Abandoned by chapter chapter_7: no story movement for 4 chapters.' });
+		expect(byId.has('quiet_critical')).toBe(false);
+		expect(byId.has('recent')).toBe(false);
+		expect(byId.get('quiet_but_moved')).toMatchObject({ status: 'open' });
+	});
+
+	it('lets the summarizer abandon a stalled thread without an event, but not an open one', () => {
+		const result = plan({ existingThreads: [{ ...existingThread, id: 'stalled', status: 'stalled' }, { ...existingThread, id: 'open' }],
+			directives: { threadChanges: [{ threadId: 'stalled', action: 'abandon', evidenceEventIds: [] }, { threadId: 'open', action: 'abandon', evidenceEventIds: [] }], newThreads: [] } });
+		expect(result.updates.map(update => [update.threadId, update.values.status])).toEqual([['stalled', 'closed']]);
 	});
 });

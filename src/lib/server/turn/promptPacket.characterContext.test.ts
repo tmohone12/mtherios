@@ -1,10 +1,11 @@
 import { describe, expect, it } from 'vitest';
 import type { RetrievedMemoryPacket } from '$lib/contracts/memory';
 import type { TurnContext } from './context';
-import { buildServerTurnPrompt, unchapteredDialogueEntries } from './promptPacket';
+import { buildServerTurnPrompt, renderCanonTimeline, unchapteredDialogueEntries } from './promptPacket';
 import { buildArcMemoryFields, buildArcSummary } from '$lib/server/jobs/processor';
 import { applyPromptContextBudget } from './orchestrator';
 import { countTokens } from '$lib/utils/tokens';
+import { MAX_RECENT_DIALOGUE_TOKENS } from '$lib/services/memorySettings';
 import { buildContextSelection } from './promptReceipt';
 import { strategicWorldFrameSchema } from '$lib/services/ai/sdk/schemas/strategicWorldBrain';
 
@@ -292,6 +293,54 @@ describe('server turn prompt character context', () => {
 		expect(next.stableContext).toBe(first.stableContext);
 	});
 
+	it('restarts the append-only dialogue at a planned 20-turn window when its chapter is not written yet', () => {
+		const ctx = context();
+		const exchange = (turn: number) => [
+			row({ id: `window_action_${turn}`, storyId: ctx.story.id, type: 'user_action', content: `Action ${turn}`,
+				position: turn * 2 - 1, parentId: null, branchId: null, metadata: {} }),
+			row({ id: `window_reply_${turn}`, storyId: ctx.story.id, type: 'narration', content: `Narration ${turn}`,
+				position: turn * 2, parentId: `window_action_${turn}`, branchId: null, metadata: {} }),
+		] as TurnContext['recentEntries'];
+		ctx.recentEntries = Array.from({ length: 45 }, (_, index) => exchange(index + 1)).flat();
+		ctx.chapters = [row({ id: 'chapter_1', storyId: ctx.story.id, number: 1, title: 'Boundary', sceneOutcome: 'The study changes.',
+			irreversibleChanges: [], npcKnowledgeChanges: [], promisesDebtsOaths: [], discoveredClues: [],
+			relationshipChanges: [], factionChanges: [], openThreads: [], sourceEntryIds: ['window_reply_20'],
+			sourceEventIds: [], metadata: { endPosition: 40 } })] as TurnContext['chapters'];
+		// Chapter 2 (turns 21-40) is still being summarized; the dialogue restarts after it anyway.
+		ctx.plannedChapterEnd = 80;
+		const options = { appendOnlyDialogue: true };
+		const first = buildServerTurnPrompt(ctx, packet('Look.'), 'entry_current', options);
+		expect(first.messages.map(message => message.content)).toEqual([
+			'Action 39', 'Narration 39', 'Action 40', 'Narration 40',
+			...[41, 42, 43, 44, 45].flatMap(turn => [`Action ${turn}`, `Narration ${turn}`]),
+		]);
+		expect(first.prompt).toContain('Turns after position 40 through position 80 are not in the canon timeline yet');
+		// Every dialogue path restarts at the planned window, so the sliding one is told too.
+		expect(buildServerTurnPrompt(ctx, packet('Look.'), 'entry_current').prompt).toContain('not in the canon timeline yet');
+		ctx.recentEntries.push(...exchange(46));
+		const next = buildServerTurnPrompt(ctx, packet('Look again.'), 'entry_current', options);
+		expect(next.messages.slice(0, first.messages.length)).toEqual(first.messages);
+		// Once chapter 2 commits, the notice goes away and the dialogue is unchanged.
+		ctx.chapters.push(row({ ...ctx.chapters[0], id: 'chapter_2', number: 2, sourceEntryIds: ['window_reply_40'], metadata: { endPosition: 80 } }) as TurnContext['chapters'][number]);
+		const committed = buildServerTurnPrompt(ctx, packet('Look again.'), 'entry_current', options);
+		expect(committed.messages).toEqual(next.messages);
+		expect(committed.prompt).not.toContain('not in the canon timeline yet');
+	});
+
+	it('caps an abnormal append-only window instead of sending it whole', () => {
+		const ctx = context();
+		ctx.recentEntries = Array.from({ length: 3 }, (_, index) => [
+			row({ id: `huge_action_${index}`, storyId: ctx.story.id, type: 'user_action', content: `Action ${index}`,
+				position: index * 2 + 1, parentId: null, branchId: null, metadata: {} }),
+			row({ id: `huge_reply_${index}`, storyId: ctx.story.id, type: 'narration', content: `Narration ${index} ${'word '.repeat(30_000)}`,
+				position: index * 2 + 2, parentId: `huge_action_${index}`, branchId: null, metadata: {} }),
+		]).flat() as TurnContext['recentEntries'];
+		const built = buildServerTurnPrompt(ctx, packet('Look.'), 'entry_current', { appendOnlyDialogue: true });
+		const tokens = built.messages.reduce((sum, message) => sum + countTokens(message.content), 0);
+		expect(tokens).toBeLessThanOrEqual(MAX_RECENT_DIALOGUE_TOKENS);
+		expect(built.messages.at(-1)?.content).toContain('Narration 2');
+	});
+
 	it('keeps an earlier player action paired with its reply after the chapter boundary', () => {
 		const ctx = context();
 		ctx.recentEntries = [
@@ -387,6 +436,32 @@ describe('server turn prompt character context', () => {
 		expect(general.prompt).not.toContain('An empty skiff remains at the customs pier.');
 		const specific = buildServerTurnPrompt(ctx, packet('What happened to the skiff?'), 'entry_current');
 		expect(specific.prompt).toContain('An empty skiff remains at the customs pier.');
+	});
+	it('keeps a fact established since the last chapter out of the cached prefix until that chapter lands', () => {
+		// On The Black Walls a new campaign fact changed the system prompt mid-chapter 14 times in 258 turns, and
+		// gemini-4-argon read nothing from cache on each of those turns.
+		const ctx = context();
+		ctx.recentEntries.at(-1)!.position = 300;
+		ctx.chapters = [row({ id: 'chapter_1', storyId: 'story_test', number: 1, title: 'Before', sceneOutcome: 'The harbor fell quiet.',
+			irreversibleChanges: [], npcKnowledgeChanges: [], promisesDebtsOaths: [], discoveredClues: [],
+			relationshipChanges: [], factionChanges: [], openThreads: [], sourceEntryIds: [], sourceEventIds: [], metadata: { endPosition: 280 } })] as TurnContext['chapters'];
+		const fact = (key: string, statement: string, sourcePosition: number) => ({ key, kind: 'current', statement, evidence: statement, sourceEntryId: `narration_${sourcePosition}`, sourcePosition });
+		const ruler = fact('ruler', 'Aurion rules Volantis as Archon.', 120);
+		ctx.story.metadata = { campaignState: [ruler] };
+		const before = buildServerTurnPrompt(ctx, packet('I walk the quay.'), 'entry_current');
+		expect(before.stableContext).toContain('Aurion rules Volantis as Archon.');
+		// A new fact from this chapter's turns: the prefix is unchanged, and the fact is in the turn's own context.
+		ctx.story.metadata = { campaignState: [ruler, fact('seal', 'Aurion sealed the war-prize attestation.', 296)] };
+		const after = buildServerTurnPrompt(ctx, packet('I walk the quay.'), 'entry_current');
+		expect(after.stableContext).toBe(before.stableContext);
+		expect(after.dynamicPrompt).toContain('Campaign state established since the last chapter');
+		expect(after.dynamicPrompt).toContain('Aurion sealed the war-prize attestation.');
+		expect(after.contextRecords.filter(record => record.kind === 'campaignState').map(record => record.id).sort()).toEqual(['ruler', 'seal']);
+		// Once the chapter that covers it is committed, it joins the settled list in the prefix.
+		ctx.chapters[0].metadata = { endPosition: 298 };
+		const landed = buildServerTurnPrompt(ctx, packet('I walk the quay.'), 'entry_current');
+		expect(landed.stableContext).toContain('Aurion sealed the war-prize attestation.');
+		expect(landed.dynamicPrompt).not.toContain('Campaign state established since the last chapter');
 	});
 	it('delivers NPC intent beside belief limits and retains it within a bounded prompt', () => {
 		const ctx = context();
@@ -508,6 +583,32 @@ describe('server turn prompt character context', () => {
 		expect(prompt.prompt).toContain('The new harbor toll is in force.');
 		expect(prompt.prompt).not.toContain('Covered chapter duplicate.');
 		expect(prompt.contextRecords.filter(record => record.kind === 'chapters').map(record => record.id)).toEqual(['chapter_2']);
+	});
+	it('lists an arc\'s open threads after the timeline entries, so a thread closing leaves the entries as they were', () => {
+		// A prompt cache reads history only up to its first changed character. On The Black Walls an arc's thread line,
+		// near the start of the timeline, changed at six of fourteen chapter boundaries and cost the whole history.
+		const ctx = context();
+		const chapter = (number: number, outcome: string) => row({ id: `chapter_${number}`, storyId: 'story_test', number, title: `Chapter ${number}`, sceneOutcome: outcome,
+			irreversibleChanges: [], npcKnowledgeChanges: [], promisesDebtsOaths: [], discoveredClues: [],
+			relationshipChanges: [], factionChanges: [], openThreads: [], sourceEntryIds: [], sourceEventIds: [], metadata: {} });
+		ctx.chapters = [chapter(1, 'Covered by the arc.'), chapter(2, 'The new harbor toll is in force.')] as TurnContext['chapters'];
+		ctx.arcs = [row({ id: 'arc_1', storyId: 'story_test', number: 1, title: 'Harbor', chapterIds: ['chapter_1'],
+			summary: 'The old toll was abolished.', openThreadIds: ['thread_ledger', 'thread_fleet'], sourceEventIds: [], metadata: {} })] as TurnContext['arcs'];
+		const thread = (id: string, description: string) => row({ id, storyId: 'story_test', description, status: 'open', significance: 'major',
+			relatedFactionIds: [], relatedEntityIds: [], sourceEntryIds: [], sourceEventIds: [], sourcePatchIds: [], closedAt: null, closureReason: null });
+		ctx.threads = [thread('thread_ledger', 'The missing ledger: who took it from the counting house'), thread('thread_fleet', 'The fleet at Moraq')] as TurnContext['threads'];
+		const before = renderCanonTimeline(ctx);
+		const arcEntry = before.slice(before.indexOf('- Arc 1'), before.indexOf('- Chapter 2'));
+		expect(arcEntry).toContain('The old toll was abolished.');
+		expect(arcEntry).not.toContain('missing ledger');
+		const lastEntryEnd = before.indexOf('The new harbor toll is in force.') + 'The new harbor toll is in force.'.length;
+		expect(before.slice(lastEntryEnd)).toMatch(/Threads from these arcs that are still open:\n- Arc 1: The missing ledger; The fleet at Moraq\n\nThe timeline ends with chapter 2/);
+		// One thread closes: everything through the last entry is unchanged.
+		ctx.threads = ctx.threads.slice(1);
+		const after = renderCanonTimeline(ctx);
+		expect(after.slice(0, lastEntryEnd)).toBe(before.slice(0, lastEntryEnd));
+		expect(after.slice(lastEntryEnd)).toContain('- Arc 1: The fleet at Moraq');
+		expect(after).not.toContain('missing ledger');
 	});
 
 	it('sends an oversized arc whole in the cached history, never its covered chapters again', () => {

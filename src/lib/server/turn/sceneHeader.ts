@@ -83,6 +83,8 @@ export async function ensureSceneHeader<Service extends SceneHeaderService>(inpu
 	previousEntries: ReadonlyArray<{ type: string; content: string }>;
 	location: string | null;
 	playerText: string;
+	/** The furthest the header may carry the clock; the usual header limit when omitted. */
+	maxAdvanceMinutes?: number;
 	signal?: AbortSignal;
 }, deps: {
 	resolve: () => Promise<Service>;
@@ -97,7 +99,7 @@ export async function ensureSceneHeader<Service extends SceneHeaderService>(inpu
 	try {
 		const result = await deps.generate(buildSceneHeaderRequest({ previousHeader: latestSceneHeader(input.previousEntries),
 			clockLabel: input.storyLabel, location: input.location, playerText: input.playerText, narration: input.narration }), service);
-		const accepted = acceptSceneHeader(result.text, await deps.loadClock());
+		const accepted = acceptSceneHeader(result.text, await deps.loadClock(), input.maxAdvanceMinutes);
 		if ('rejected' in accepted) return unchanged(`The narration had no time header and the written one was not used (${accepted.rejected}).`);
 		return { narration: `${accepted.header}\n${input.narration}`, receipt: { source: 'server_extracted', model: result.model ?? null }, warning: null };
 	} catch (error) {
@@ -107,12 +109,12 @@ export async function ensureSceneHeader<Service extends SceneHeaderService>(inpu
 }
 
 /** Accept a model-written header only when it parses and the clock would not reject it. */
-export function acceptSceneHeader(output: string, clock: WorldClockState): { header: string } | { rejected: string } {
+export function acceptSceneHeader(output: string, clock: WorldClockState, maxAdvanceMinutes?: number): { header: string } | { rejected: string } {
 	const header = output.split(/\r?\n/).map(line => line.trim()).find(Boolean)?.replace(/^`+|`+$/g, '').trim() ?? '';
 	if (!header.startsWith('[') || !header.endsWith(']') || header.length > MAX_HEADER_CHARS) return { rejected: 'not_a_header_line' };
 	const time = headerTime(header);
 	if (!time) return { rejected: 'no_time_in_header' };
-	const proposal = headerTimeProposal(clock, time);
+	const proposal = headerTimeProposal(clock, time, maxAdvanceMinutes);
 	if (proposal && 'rejected' in proposal) return { rejected: proposal.rejected };
 	return { header };
 }

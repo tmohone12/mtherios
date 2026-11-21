@@ -42,7 +42,8 @@ vi.mock('$lib/server/engine/canonicalSearch', () => ({
 	searchCanonicalWorld: vi.fn().mockResolvedValue({ results: [] }),
 }));
 
-import { assertSyncOpReplayMatches, listBackendShelves, listBackendStories, normalizeBootstrapOptions, restoreBackendStory, revertToContextCheckpoint, updateBackendShelf, upsertBackendArcFromLocal, upsertBackendChapterFromLocal, upsertBackendEntityFromEntry } from './canonical';
+import { getCampaignProjection } from '$lib/server/engine/projections';
+import { assertSyncOpReplayMatches, getBootstrap, listBackendShelves, listBackendStories, normalizeBootstrapOptions, restoreBackendStory, revertToContextCheckpoint, updateBackendShelf, upsertBackendArcFromLocal, upsertBackendChapterFromLocal, upsertBackendEntityFromEntry } from './canonical';
 import { readableMemorySummary, summarizeMtheriosMemoryForRollup } from '$lib/services/ai/context/mtheriosSummaryFormat';
 
 type PatchProposalRow = typeof patchProposals.$inferSelect;
@@ -270,6 +271,25 @@ describe('backend bootstrap projection limits', () => {
 			sagaLimit: 0,
 		}));
 	});
+
+	it('asks the projection for the full cast only when the bootstrap caller did', async () => {
+		// Every query answers with the story row; only the call made to the projection loader is checked.
+		const chain: Record<string, unknown> = {};
+		for (const method of ['select', 'from', 'where', 'orderBy', 'limit']) chain[method] = () => chain;
+		chain.then = (resolve: (rows: unknown[]) => unknown) => resolve([{ id: 'story_1', serverVersion: 3, position: 0, number: 1 }]);
+		dbMocks.getDb.mockReturnValue(chain);
+		const loadProjection = vi.mocked(getCampaignProjection);
+
+		loadProjection.mockClear();
+		await getBootstrap('story_1', { includeFullCast: true });
+		expect(loadProjection).toHaveBeenCalledWith('story_1', { entryLimit: 80, includeFullCast: true });
+
+		for (const options of [{}, { includeFullCast: false }]) {
+			loadProjection.mockClear();
+			await getBootstrap('story_1', options);
+			expect(loadProjection).toHaveBeenCalledWith('story_1', { entryLimit: 80 });
+		}
+	});
 });
 
 describe('backend shelf updates', () => {
@@ -313,6 +333,36 @@ describe('backend canonical entity writes', () => {
 		dbMocks.getDb.mockReturnValue(db);
 		await upsertBackendEntityFromEntry('story_1', { id: 'player', type: 'character', name: 'Mira', state: { playerCapabilities } });
 		expect(insertCalls.find(call => call.table === entities)?.value).toMatchObject({ state: { playerCapabilities } });
+	});
+
+	it('keeps omitted fields on a partial save and accepts a shorter rename of the record itself', async () => {
+		const existing = { id: 'player', storyId: 'story_1', type: 'character', name: 'Torren Sand', description: 'A sellsword from Dorne.', status: 'active', visibility: 'player_known',
+			state: { hiddenInfo: 'Secretly Aegon.', rank: 'Ser', playerCapabilities: { abilities: ['Dragon dreams'], buffs: ['Blessed blade'] } },
+			metadata: { localAliases: ['Young Griff'], localInjection: { mode: 'always' } }, sourceEntryIds: [], sourceEventIds: [], sourcePatchIds: [], createdAt: 'earlier' };
+		const { db, insertCalls } = createDbMock({ entityRows: [existing] });
+		dbMocks.getDb.mockReturnValue(db);
+		await upsertBackendEntityFromEntry('story_1', { id: 'player', type: 'character', name: 'Aegon', state: { rank: 'King', playerCapabilities: { abilities: ['Dragon dreams', 'Fire-blooded'] } } });
+		const saved = insertCalls.find(call => call.table === entities)?.value as Record<string, unknown>;
+		expect(saved).toMatchObject({ name: 'Aegon', description: 'A sellsword from Dorne.',
+			state: { hiddenInfo: 'Secretly Aegon.', rank: 'King', playerCapabilities: { abilities: ['Dragon dreams', 'Fire-blooded'], buffs: ['Blessed blade'] } },
+			metadata: { localAliases: ['Young Griff'], localInjection: { mode: 'always' } } });
+	});
+
+	it('applies a browser edit only to the fields it changed, keeping what turns wrote since the page loaded', async () => {
+		// The server row has moved on: a turn changed the location, memories and description after the browser loaded.
+		const existing = { id: 'mara', storyId: 'story_1', type: 'character', name: 'Mara', description: 'Now a prisoner in the Red Keep.', status: 'active', visibility: 'player_known',
+			state: { traits: ['loyal'], currentLocation: 'Red Keep dungeon', eventMemory: { e1: 'Captured at the gate.' }, hiddenInfo: 'Spy for the Tyrells.' },
+			metadata: { localAliases: ['the Rose'] }, sourceEntryIds: [], sourceEventIds: [], sourcePatchIds: [], createdAt: 'earlier' };
+		const { db, insertCalls } = createDbMock({ entityRows: [existing] });
+		dbMocks.getDb.mockReturnValue(db);
+		// The browser's stale copy, with only the traits edited.
+		await upsertBackendEntityFromEntry('story_1', { id: 'mara', type: 'character', name: 'Mara', description: 'A handmaiden.', hiddenInfo: null, aliases: [],
+			state: { traits: ['loyal', 'cunning'], currentLocation: 'Highgarden' }, metadata: { manualEdit: { fields: [], stateKeys: ['traits'] } } });
+		const saved = insertCalls.find(call => call.table === entities)?.value as Record<string, unknown>;
+		expect(saved).toMatchObject({ name: 'Mara', description: 'Now a prisoner in the Red Keep.',
+			state: { traits: ['loyal', 'cunning'], currentLocation: 'Red Keep dungeon', eventMemory: { e1: 'Captured at the gate.' }, hiddenInfo: 'Spy for the Tyrells.' },
+			metadata: { localAliases: ['the Rose'] } });
+		expect(JSON.stringify(saved.metadata)).not.toContain('manualEdit');
 	});
 
 	it('rejects title-only character names from local canon writes', async () => {

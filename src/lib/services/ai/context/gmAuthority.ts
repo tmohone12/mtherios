@@ -3,6 +3,7 @@ export const GM_OUTCOME_AUTHORITY_BLOCK = [
 	'GM decides feasibility, consequences, and NPC speech, action, consent, refusal, and counteroffers from canon; scripted NPC text is non-canon.',
 	'Adjudicate visibly: established unopposed attempts may work; uncertain ones roll; impossible or unestablished ones fail without a roll and show why.',
 	'GM/OOC corrections address the narrator: check canon/history and retrieve gaps; never invent PC recaps/actions or convert corrections into dialogue.',
+	'Exception: a turn marked TURN MODE: STORY DIRECTION is canon as the player wrote it; no adjudication, roll, or refusal.',
 ].join('\n');
 
 export const GM_TURN_BOUNDARY_BLOCK = [

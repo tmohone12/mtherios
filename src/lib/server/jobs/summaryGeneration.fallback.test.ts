@@ -1,6 +1,6 @@
 import { beforeEach, expect, it, vi } from 'vitest';
 const mocks = vi.hoisted(() => ({ generate: vi.fn(), log: vi.fn(), modelVersion: '', reasoning: 'low', secret: 'test',
-	clearStore: () => {}, resolved: null as unknown }));
+	clearStore: () => {}, resolved: null as unknown, gameMaster: null as unknown, gmLedTask: vi.fn() }));
 vi.mock('./summaryCheckpoints', async importOriginal => {
 	const actual = await importOriginal<typeof import('./summaryCheckpoints')>();
 	const { memorySummaryCheckpointStore } = await import('./summaryCheckpoints.testSupport');
@@ -20,11 +20,17 @@ vi.mock('$lib/server/engine/llmSettings', () => ({
 			fallbacks: ['classifier', 'narrative'].map(model => ({ profileId: `${model}-fallback`, ...service(model) })) };
 	}),
 }));
+// Null outside a GM-led story; a test sets mocks.gameMaster to play one.
+vi.mock('$lib/server/engine/gmLedModels', () => ({ gmLedTaskGeneration: mocks.gmLedTask }));
 vi.mock('$lib/server/engine/generationAccounting', () => ({ recordGenerationApiCalls: mocks.log, generationAttemptResult: (value: unknown) => value }));
 vi.mock('$lib/server/turn/provider', () => ({ generateServerTextWithMetrics: mocks.generate,
 	parseJsonFromGeneratedText: (text: string) => { try { return JSON.parse(text); } catch { return null; } } }));
-import { generateChronologicalMemory, generateReadableNarrative, generateSagaMemory } from './summaryGeneration';
-beforeEach(() => { vi.clearAllMocks(); mocks.generate.mockReset(); mocks.log.mockReset(); mocks.clearStore(); mocks.modelVersion = ''; mocks.reasoning = 'low'; mocks.secret = 'test'; mocks.resolved = null; });
+import { SUMMARY_GENERATION_POLICY, generateChronologicalMemory, generateReadableNarrative, generateSagaMemory } from './summaryGeneration';
+// Fixture sizes were written against a 50k-character prompt budget; scale them with the live budget.
+const BUDGET = SUMMARY_GENERATION_POLICY.maxPromptChars;
+const scaled = (count: number) => Math.ceil(count * BUDGET / 50_000);
+beforeEach(() => { vi.clearAllMocks(); mocks.generate.mockReset(); mocks.log.mockReset(); mocks.clearStore(); mocks.modelVersion = ''; mocks.reasoning = 'low'; mocks.secret = 'test'; mocks.resolved = null;
+	mocks.gameMaster = null; mocks.gmLedTask.mockImplementation(async () => mocks.gameMaster); });
 
 it('keeps a standard backup of the same model behind a flex Summaries model', async () => {
 	const profile = { providerType: 'openrouter', baseUrl: 'https://openrouter.ai/api/v1', apiKey: 'test' };
@@ -92,7 +98,7 @@ it('does not advance a chapter when the accounts fallback misses a source', asyn
 });
 
 it('builds a long chapter from validated smaller account windows without losing source coverage', async () => {
-	const sources = Array.from({ length: 20 }, (_, index) => ({ id: `turn_${index + 1}`, text: `Turn ${index + 1}: ${'source detail '.repeat(250)}` }));
+	const sources = Array.from({ length: 20 }, (_, index) => ({ id: `turn_${index + 1}`, text: `Turn ${index + 1}: ${'source detail '.repeat(scaled(250))}` }));
 	const response = (count: number, label: string) => ({ model: 'same-model', finishReason: 'stop', text: JSON.stringify({
 		title: `${label} chapter`,
 		narrative: `${label} follows the party through all recorded decisions, consequences, and changes in order, ending with their established situation rather than a projected outcome.`,
@@ -112,7 +118,7 @@ it('builds a long chapter from validated smaller account windows without losing 
 });
 
 it('recursively splits an oversized chapter and preserves all validated turn accounts', async () => {
-	const sources = Array.from({ length: 20 }, (_, index) => ({ id: `turn_${index + 1}`, text: `Turn ${index + 1}: ${'evidence '.repeat(670)}` }));
+	const sources = Array.from({ length: 20 }, (_, index) => ({ id: `turn_${index + 1}`, text: `Turn ${index + 1}: ${'evidence '.repeat(scaled(670))}` }));
 	mocks.generate.mockImplementation(async ({ prompt }: { prompt: string }) => {
 		const count = (prompt.match(/^SOURCE \d+ \| sourceId:/gm) ?? []).length;
 		return { model: 'same-model', finishReason: 'stop', text: JSON.stringify({
@@ -125,14 +131,137 @@ it('recursively splits an oversized chapter and preserves all validated turn acc
 	expect(result.accounts.map(account => account.sourceId)).toEqual(sources.map(source => source.id));
 	expect(mocks.generate).toHaveBeenCalledTimes(7);
 	expect(mocks.generate.mock.calls.map(([call]) => (call.prompt.match(/^SOURCE \d+ \| sourceId:/gm) ?? []).length)).toEqual([5, 5, 2, 5, 5, 2, 2]);
-	for (const [call] of mocks.generate.mock.calls) expect(call.prompt.length).toBeLessThanOrEqual(50_000);
+	for (const [call] of mocks.generate.mock.calls) expect(call.prompt.length).toBeLessThanOrEqual(BUDGET);
 });
 
-it('fails safely before inference when one source alone exceeds the chapter prompt budget', async () => {
-	await expect(generateChronologicalMemory({ storyId: 'test', kind: 'chapter',
-		sources: [{ id: 'turn_1', text: 'evidence '.repeat(6000) }] }))
-		.rejects.toThrow('single chapter source exceeds');
-	expect(mocks.generate).not.toHaveBeenCalled();
+it('clips one source larger than the whole budget to its opening and ending instead of blocking history', async () => {
+	mocks.generate.mockImplementation(async ({ prompt }: { prompt: string }) => completeResponse(prompt));
+	const text = `Opening scene. ${'evidence '.repeat(scaled(6000))}Closing scene.`;
+	const result = await generateChronologicalMemory({ storyId: 'test', kind: 'chapter', evidence: 'catalog', sources: [{ id: 'turn_1', text }] });
+	expect(result.accounts.map(account => account.sourceId)).toEqual(['turn_1']);
+	expect(mocks.generate).toHaveBeenCalledTimes(1);
+	const prompt = mocks.generate.mock.calls[0][0].prompt as string;
+	expect(prompt.length).toBeLessThanOrEqual(BUDGET);
+	expect(prompt).toContain('Opening scene.');
+	expect(prompt).toContain('Closing scene.');
+	expect(prompt).toContain('middle of this turn omitted');
+});
+
+it('summarizes a whole 20-turn chapter in one request when it fits the budget', async () => {
+	const sources = Array.from({ length: 20 }, (_, index) => ({ id: `turn_${index + 1}`, text: `Turn ${index + 1}: ${'narration detail '.repeat(330)}` }));
+	mocks.generate.mockImplementation(async ({ prompt }: { prompt: string }) => completeResponse(prompt));
+	const result = await generateChronologicalMemory({ storyId: 'test', kind: 'chapter', sources, evidence: 'thread catalog '.repeat(1300) });
+	expect(result.accounts.map(account => account.sourceId)).toEqual(sources.map(source => source.id));
+	expect(mocks.generate).toHaveBeenCalledTimes(1);
+	expect(mocks.generate.mock.calls[0][0].maxTokens).toBe(SUMMARY_GENERATION_POLICY.summaryTokens);
+});
+
+it('splits a whole chapter whose answer keeps missing accounts instead of failing it for good', async () => {
+	const sources = Array.from({ length: 20 }, (_, index) => ({ id: `turn_${index + 1}`, text: `Turn ${index + 1}: the party acts.` }));
+	mocks.generate.mockImplementation(async ({ prompt }: { prompt: string }) => {
+		const count = (prompt.match(/^SOURCE \d+ \| sourceId:/gm) ?? []).length;
+		if (count < 20) return completeResponse(prompt);
+		// The whole window comes back one account short from every service and the accounts pass.
+		const response = JSON.parse(completeResponse(prompt).text);
+		return { model: 'same-model', finishReason: 'stop', text: JSON.stringify({ ...response, accounts: response.accounts.slice(0, 19) }) };
+	});
+	const input = { storyId: 'test', kind: 'chapter' as const, sources };
+	const result = await generateChronologicalMemory(input);
+	expect(result.accounts.map(account => account.sourceId)).toEqual(sources.map(source => source.id));
+	expect(mocks.generate.mock.calls.map(([call]) => (call.prompt.match(/^SOURCE \d+ \| sourceId:/gm) ?? []).length)).toEqual([20, 20, 20, 20, 10, 10, 2]);
+	// A later job replays the stored whole-window failure and the split without new requests.
+	await expect(generateChronologicalMemory(input)).resolves.toMatchObject({ accounts: result.accounts });
+	expect(mocks.generate).toHaveBeenCalledTimes(7);
+});
+
+it('merges validated halves without a request when no combine fits the budget', async () => {
+	const sources = Array.from({ length: 4 }, (_, index) => ({ id: `turn_${index + 1}`, text: `Turn ${index + 1}: the party acts.` }));
+	let half = 0;
+	mocks.generate.mockImplementation(async ({ prompt }: { prompt: string }) => {
+		const response = JSON.parse(completeResponse(prompt).text);
+		half += 1;
+		return { model: 'same-model', finishReason: 'stop', text: JSON.stringify({ ...response, title: `Half ${half}`, narrative: `${response.narrative} Half ${half} ends here.`,
+			characters: [{ name: 'Mara', bullets: [`Mara acted in half ${half}.`] }], openThreads: [`Thread ${half}`], endingScene: `Scene ${half}` }) };
+	});
+	// Supporting evidence alone fills the budget, so the root splits and the combine cannot be sent.
+	const result = await generateChronologicalMemory({ storyId: 'test', kind: 'chapter', sources, evidence: 'catalog '.repeat(Math.ceil(BUDGET / 8)) });
+	expect(mocks.generate).toHaveBeenCalledTimes(2);
+	expect(result.accounts.map(account => account.sourceId)).toEqual(sources.map(source => source.id));
+	expect(result.title).toBe('Half 1 / Half 2');
+	expect(result.narrative).toContain('Half 1 ends here.');
+	expect(result.narrative).toContain('Half 2 ends here.');
+	expect(result.endingScene).toBe('Scene 2');
+	expect(result.characters).toEqual([{ name: 'Mara', bullets: ['Mara acted in half 1.', 'Mara acted in half 2.'] }]);
+	expect(result.openThreads).toEqual(['Thread 2', 'Thread 1']);
+});
+
+it('merges validated halves when every combine answer is unusable', async () => {
+	const sources = Array.from({ length: 20 }, (_, index) => ({ id: `turn_${index + 1}`, text: `Turn ${index + 1}: ${'narration detail '.repeat(scaled(250))}` }));
+	mocks.generate.mockImplementation(async ({ prompt }: { prompt: string }) => {
+		if (prompt.includes('consecutive chapter subwindows')) return { model: 'same-model', finishReason: 'length', text: '{"accounts":[' };
+		const response = JSON.parse(completeResponse(prompt).text);
+		// Halves never see the thread catalog; their thread directives must not reach the chapter.
+		return { model: 'same-model', finishReason: 'stop', text: JSON.stringify({ ...response, newThreads: [{ title: 'Renamed catalog thread', currentState: 'open', significance: 'minor' }],
+			threadChanges: [{ threadId: 'invented', action: 'advance', currentState: 'moved' }] }) };
+	});
+	const result = await generateChronologicalMemory({ storyId: 'test', kind: 'chapter', sources });
+	expect(result.accounts.map(account => account.sourceId)).toEqual(sources.map(source => source.id));
+	expect(result.narrative).toContain('\n\n');
+	expect(result.newThreads).toEqual([]);
+	expect(result.threadChanges).toEqual([]);
+});
+
+it('splits a whole chapter whose answers come back empty', async () => {
+	const sources = Array.from({ length: 20 }, (_, index) => ({ id: `turn_${index + 1}`, text: `Turn ${index + 1}: the party acts.` }));
+	mocks.generate.mockImplementation(async ({ prompt }: { prompt: string }) => (prompt.match(/^SOURCE \d+ \| sourceId:/gm) ?? []).length === 20
+		? { model: 'same-model', finishReason: 'length', text: '' }
+		: completeResponse(prompt));
+	const result = await generateChronologicalMemory({ storyId: 'test', kind: 'chapter', sources });
+	expect(result.accounts.map(account => account.sourceId)).toEqual(sources.map(source => source.id));
+	expect(mocks.generate.mock.calls.map(([call]) => (call.prompt.match(/^SOURCE \d+ \| sourceId:/gm) ?? []).length)).toEqual([20, 20, 20, 20, 10, 10, 2]);
+});
+
+it('records one turn every model refuses from its own text so the chapter still completes', async () => {
+	const sources = Array.from({ length: 4 }, (_, index) => ({ id: `turn_${index + 1}`, text: `Turn ${index + 1}: the party acts.` }));
+	mocks.generate.mockImplementation(async ({ prompt }: { prompt: string }) => prompt.includes('Turn 3: the party acts.')
+		? { model: 'same-model', finishReason: 'content_filter', text: '' }
+		: completeResponse(prompt));
+	const result = await generateChronologicalMemory({ storyId: 'test', kind: 'chapter', sources });
+	expect(result.accounts.map(account => account.sourceId)).toEqual(sources.map(source => source.id));
+	expect(result.accounts[2].summary).toContain('no usable account');
+	expect(result.accounts[2].summary).toContain('Turn 3: the party acts.');
+});
+
+it('splits a whole chapter that exceeds the model context allowance', async () => {
+	const sources = Array.from({ length: 20 }, (_, index) => ({ id: `turn_${index + 1}`, text: `Turn ${index + 1}: the party acts.` }));
+	mocks.generate.mockImplementation(async ({ prompt }: { prompt: string }) => {
+		if ((prompt.match(/^SOURCE \d+ \| sourceId:/gm) ?? []).length === 20) throw new Error('Request exceeds the model context allowance: approximately 90000 input tokens + 32000 reserved output + 512 framing reserve > 64000.');
+		return completeResponse(prompt);
+	});
+	const result = await generateChronologicalMemory({ storyId: 'test', kind: 'chapter', sources });
+	expect(result.accounts.map(account => account.sourceId)).toEqual(sources.map(source => source.id));
+	expect(mocks.generate.mock.calls.map(([call]) => (call.prompt.match(/^SOURCE \d+ \| sourceId:/gm) ?? []).length)).toEqual([20, 20, 20, 10, 10, 2]);
+});
+
+it('keeps validated whole-chapter accounts when only the readable prose keeps failing', async () => {
+	const sources = Array.from({ length: 20 }, (_, index) => ({ id: `turn_${index + 1}`, text: `Turn ${index + 1}: the party acts.` }));
+	mocks.generate.mockImplementation(async ({ prompt }: { prompt: string }) => {
+		if (prompt.includes('verified chronological accounts')) return { model: 'same-model', finishReason: 'stop', text: JSON.stringify({ narrative: 'Too short.' }) };
+		const { narrative: _narrative, ...accountsOnly } = JSON.parse(completeResponse(prompt).text);
+		return { model: 'same-model', finishReason: 'stop', text: JSON.stringify(accountsOnly) };
+	});
+	const result = await generateChronologicalMemory({ storyId: 'test', kind: 'chapter', sources });
+	expect(result.accounts.map(account => account.sourceId)).toEqual(sources.map(source => source.id));
+	expect(result.narrative).toContain('Readable prose was unavailable');
+	expect(result.narrative).toContain('- Source 20 established a distinct consequence.');
+	// One whole-window summary, then the readable pass on each service; no split re-buys the facts.
+	expect(mocks.generate.mock.calls.filter(([call]) => !call.prompt.includes('verified chronological accounts'))).toHaveLength(1);
+});
+
+it('gives a 32k-token summary request time to finish', async () => {
+	mocks.generate.mockImplementation(async ({ prompt }: { prompt: string }) => completeResponse(prompt));
+	await generateChronologicalMemory({ storyId: 'test', kind: 'chapter', sources: [{ id: 'turn_1', text: 'The party crossed the river.' }] });
+	expect(mocks.generate.mock.calls[0][0].timeoutMs).toBeGreaterThanOrEqual(Math.ceil(SUMMARY_GENERATION_POLICY.summaryTokens / 84) * 1000);
 });
 
 it('rejects a length-limited response even when its JSON happens to parse', async () => {
@@ -176,7 +305,7 @@ it('reuses checkpointed factual accounts after a transient prose-only failure', 
 });
 
 it('splits oversized arcs and carries complete accounts into synthesis', async () => {
-	const sources = Array.from({ length: 10 }, (_, index) => ({ id: `chapter_${index + 1}`, text: `Chapter ${index + 1}: ${'chapter evidence '.repeat(400)}` }));
+	const sources = Array.from({ length: 10 }, (_, index) => ({ id: `chapter_${index + 1}`, text: `Chapter ${index + 1}: ${'chapter evidence '.repeat(scaled(400))}` }));
 	mocks.generate.mockImplementation(async ({ prompt }: { prompt: string }) => {
 		const count = (prompt.match(/^SOURCE \d+ \| sourceId:/gm) ?? []).length;
 		return { model: 'same-model', finishReason: 'stop', text: JSON.stringify({ title: 'An arc',
@@ -187,11 +316,11 @@ it('splits oversized arcs and carries complete accounts into synthesis', async (
 	expect(memory.accounts.map(account => account.sourceId)).toEqual(sources.map(source => source.id));
 	expect(mocks.generate).toHaveBeenCalledTimes(3);
 	expect(mocks.generate.mock.calls[2][0].prompt).toContain('Retained condition 5: passage requires seven coins after boarding.');
-	for (const [call] of mocks.generate.mock.calls) expect(call.prompt.length).toBeLessThanOrEqual(50_000);
+	for (const [call] of mocks.generate.mock.calls) expect(call.prompt.length).toBeLessThanOrEqual(BUDGET);
 });
 
 it('combines arc halves even when the model lists their inner chapter accounts', async () => {
-	const sources = Array.from({ length: 9 }, (_, index) => ({ id: `chapter_${index + 1}`, text: `Chapter ${index + 1}: ${'chapter evidence '.repeat(450)}` }));
+	const sources = Array.from({ length: 9 }, (_, index) => ({ id: `chapter_${index + 1}`, text: `Chapter ${index + 1}: ${'chapter evidence '.repeat(scaled(450))}` }));
 	mocks.generate.mockImplementation(async ({ prompt }: { prompt: string }) => {
 		const count = (prompt.match(/^SOURCE \d+ \| sourceId:/gm) ?? []).length;
 		const combining = prompt.includes('consecutive arc subwindows');
@@ -213,7 +342,7 @@ function completeResponse(prompt: string, model = 'same-model') {
 }
 
 it('reuses validated subwindows after a later transient failure without repurchasing the successful half', async () => {
-	const sources = Array.from({ length: 20 }, (_, index) => ({ id: `turn_${index + 1}`, text: `Turn ${index + 1}: ${'source detail '.repeat(250)}` }));
+	const sources = Array.from({ length: 20 }, (_, index) => ({ id: `turn_${index + 1}`, text: `Turn ${index + 1}: ${'source detail '.repeat(scaled(250))}` }));
 	let recovering = false;
 	mocks.generate.mockImplementation(async ({ prompt }: { prompt: string }) => {
 		if (prompt.includes('Turn 11:') && !recovering) throw new Error('provider unavailable');
@@ -228,13 +357,14 @@ it('reuses validated subwindows after a later transient failure without repurcha
 	expect(mocks.generate).toHaveBeenCalledTimes(6);
 });
 
-it('suppresses the same permanently failed source window across jobs and unrelated supporting-fact changes', async () => {
+it('records a permanently failed source from its own text without rebuying it across jobs or supporting-fact changes', async () => {
 	mocks.generate.mockResolvedValue({ model: 'same-model', text: '{"accounts":[', finishReason: 'length' });
 	const input = { storyId: 'test', kind: 'chapter' as const, sources: [{ id: 'turn_1', text: 'The party crossed the river.' }] };
-	await expect(generateChronologicalMemory(input)).rejects.toMatchObject({ retryable: false });
+	const unsummarized = { model: 'unsummarized', accounts: [{ sourceId: 'turn_1', summary: expect.stringContaining('The party crossed the river.') }] };
+	await expect(generateChronologicalMemory(input)).resolves.toMatchObject(unsummarized);
 	expect(mocks.generate).toHaveBeenCalledTimes(4);
-	await expect(generateChronologicalMemory(input)).rejects.toMatchObject({ retryable: false });
-	await expect(generateChronologicalMemory({ ...input, evidence: 'A new unrelated catalog item.' })).rejects.toMatchObject({ retryable: false });
+	await expect(generateChronologicalMemory(input)).resolves.toMatchObject(unsummarized);
+	await expect(generateChronologicalMemory({ ...input, evidence: 'A new unrelated catalog item.' })).resolves.toMatchObject(unsummarized);
 	expect(mocks.generate).toHaveBeenCalledTimes(4);
 	mocks.generate.mockImplementation(async ({ prompt }) => completeResponse(prompt));
 	mocks.modelVersion = '-corrected';
@@ -297,10 +427,10 @@ it('halts fallbacks for a wrapped transport receipt persistence failure without 
 });
 
 it('combines oversized halves from their summaries and keeps every account', async () => {
-	const big = (label: string) => `${label} ${'Long transcript detail. '.repeat(1300)}`;
+	const big = (label: string) => `${label} ${'Long transcript detail. '.repeat(scaled(1300))}`;
 	const sources = [{ id: 'turn_a', text: big('Mara boards.') }, { id: 'turn_b', text: big('The ship sails.') }];
 	const half = (account: string, narrative: string) => ({ model: 'same-model', finishReason: 'stop', text: JSON.stringify({ title: 'Half', narrative,
-		accounts: [{ sourceId: '1', summary: `${account} ${'Retained detail. '.repeat(1700)}` }] }) });
+		accounts: [{ sourceId: '1', summary: `${account} ${'Retained detail. '.repeat(scaled(1700))}` }] }) });
 	mocks.generate
 		.mockResolvedValueOnce(half('Mara boarded the ship.', 'Mara boards the ship at the harbor after paying the agreed fare to the captain, who promises passage north.'))
 		.mockResolvedValueOnce(half('The ship sailed north.', 'The ship sails north toward Braavos with Mara aboard while the crew watches for the autumn storms ahead.'))
@@ -350,4 +480,40 @@ it('moves a saga to the next service when a provider fails, and fails without wr
 		.rejects.toThrow('Saga summarization failed; the arcs stay in the prompt.');
 	// same-model timed out (no answer, next service); classifier and narrative each rejected twice.
 	expect(mocks.generate.mock.calls.map(([call]) => call.model)).toEqual(['same-model', 'classifier', 'classifier', 'narrative', 'narrative']);
+});
+
+const gmModel = { profile: { id: 'gm', providerType: 'anthropic', baseUrl: 'https://api.anthropic.com', apiKey: 'test' }, generation: { model: 'claude-opus-5-5', reasoningEffort: 'low', temperature: 0.3 } };
+const arcAnswer = (model: string) => ({ model, text: JSON.stringify({ title: 'Crossing', narrative: 'The party crossed the river, negotiated passage, and reached the far bank with their agreement and companions intact.', accounts: [{ sourceId: '1', summary: 'The party crossed the river.' }] }) });
+
+it('has the GameMaster model write a GM-led story\'s history, with the Summaries models behind it', async () => {
+	mocks.gameMaster = gmModel;
+	mocks.generate.mockResolvedValueOnce(arcAnswer('claude-opus-5-5'));
+	const written = await generateChronologicalMemory({ storyId: 'gm-led', kind: 'chapter', sources: [{ id: 'turn-1', text: 'The party crossed the river.' }] });
+	expect(mocks.gmLedTask).toHaveBeenCalledWith('gm-led', 'memory');
+	expect(written.model).toBe('claude-opus-5-5');
+	expect(mocks.generate.mock.calls.map(([call]) => [call.model, call.profile.id])).toEqual([['claude-opus-5-5', 'gm']]);
+	// The request is logged under the task it did, with the model that did it.
+	expect(mocks.log.mock.calls.at(-1)?.[0]).toMatchObject({ serviceId: 'memory', operation: 'chapter.summary', status: 'success', profile: { id: 'gm' } });
+
+	// A GameMaster outage does not stop history: the Summaries model writes the arc.
+	mocks.generate.mockReset();
+	mocks.generate.mockRejectedValueOnce(new Error('Server LLM request failed (529): overloaded')).mockResolvedValueOnce(arcAnswer('same-model'));
+	const backup = await generateChronologicalMemory({ storyId: 'gm-led', kind: 'arc', sources: [{ id: 'chapter-1', text: 'The party crossed the river.' }] });
+	expect(mocks.gmLedTask).toHaveBeenLastCalledWith('gm-led', 'arcCondensation');
+	expect(backup.model).toBe('same-model');
+	expect(mocks.generate.mock.calls.map(([call]) => call.model)).toEqual(['claude-opus-5-5', 'same-model']);
+});
+
+it('has the GameMaster model write sagas too, and needs no Summaries model when it is there', async () => {
+	mocks.gameMaster = gmModel;
+	mocks.resolved = { profile: null, generation: {}, missingReason: 'Model configuration needed: Summaries has no model profile.', provenance: { limits: { maxRequests: 8 } } };
+	const saga = { title: 'The Hidden Dragon', sections: [{ heading: 'The Journey East', text: 'Aurion sailed east with twenty ships and a thousand men, and at Leng Yi a seer foretold a hidden dragon.' }],
+		consequence: 'The expedition ended with the fleet lost and Aegon taken into the Between.' };
+	mocks.generate.mockResolvedValueOnce({ model: 'claude-opus-5-5', text: JSON.stringify(saga), finishReason: 'stop' });
+	await expect(generateSagaMemory({ storyId: 'gm-led', sources: [{ id: 'arc_1', label: 'Arc 1', text: 'Arc overview.' }] })).resolves.toMatchObject({ title: 'The Hidden Dragon', model: 'claude-opus-5-5' });
+	expect(mocks.gmLedTask).toHaveBeenCalledWith('gm-led', 'arcCondensation');
+	expect(mocks.generate.mock.calls.map(([call]) => call.model)).toEqual(['claude-opus-5-5']);
+	// Without either model the job still says what to configure.
+	mocks.gameMaster = null;
+	await expect(generateSagaMemory({ storyId: 'gm-led', sources: [{ id: 'arc_1', label: 'Arc 1', text: 'Arc overview.' }] })).rejects.toThrow('Model configuration needed');
 });

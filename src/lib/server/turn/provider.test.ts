@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { generateServerTextWithMetrics, getProviderCapabilities, renderedTools } from './provider';
+import { generateServerTextWithMetrics, getProviderCapabilities, historyAsMessages, renderedTools, splitSystemHistory, SYSTEM_HISTORY_ACK } from './provider';
 
 const requests: Array<{ url: string; body: Record<string, any>; headers: Record<string, string> }> = [];
 
@@ -334,6 +334,77 @@ describe('server generation provider cache hints', () => {
 			expect(request.body.session_id).toBe('stable-session');
 		}
 		expect(requests[1].body.messages.at(-1).content).toMatch(/Scene 2\.[\s\S]*Act 2\./);
+	});
+
+	it('can send a Gemini request its growing history as leading messages, so the system prompt never changes', async () => {
+		// Live on The Black Walls (258 turns, gemini-4-argon): all 33 turns whose system prompt changed read nothing from
+		// cache. The layout is an experiment behind MTHERIOS_HISTORY_AS_MESSAGES (see historyAsMessages for what it cost).
+		vi.stubEnv('MTHERIOS_HISTORY_AS_MESSAGES', '1');
+		stubFetch({ choices: [{ message: { content: 'Done.' } }] });
+		const rules = 'Narrator rules. <context_data>\nPremise and identity.', tail = '\n</context_data>\nGM instruction.';
+		const arcs = '\n\n<canon_timeline>\n\n- Arc 1: the rise.', chapterNine = '\n\n- Chapter 9: the gate.', chapterTen = '\n\n- Chapter 10: the fleet.';
+		const facts = (list: string) => `\n\nThe timeline ends here.\n\n</canon_timeline>\n\nCurrent campaign state\n${list}`;
+		const build = (chapters: string[], factList: string) => {
+			const history = arcs + chapters.join('') + facts(factList), system = rules + history + tail;
+			let at = rules.length + arcs.length;
+			const splits = chapters.map(chapter => { const start = at; at += chapter.length; return start; });
+			return { system, systemHistory: { start: rules.length, end: rules.length + history.length, splits: [...splits, at] },
+				systemCacheBoundaries: [rules.length, rules.length + history.length] };
+		};
+		const common = { profile: { providerType: 'openrouter', apiKey: 'test-key' } as any, model: 'google/gemini-4-argon',
+			contextAfterDialogue: true, appendPrompt: false, prompt: '', cache: { key: 'stable-session' }, systemDynamic: 'Scene.' };
+		const dialogue = [{ role: 'user' as const, content: 'Earlier action.' }, { role: 'assistant' as const, content: 'Earlier narration.' }, { role: 'user' as const, content: 'Act.' }];
+		await generateServerTextWithMetrics({ ...common, ...build([chapterNine], '- fact one'), messages: dialogue });
+		await generateServerTextWithMetrics({ ...common, ...build([chapterNine], '- fact one\n- fact two'), messages: dialogue });
+		await generateServerTextWithMetrics({ ...common, ...build([chapterNine, chapterTen], '- fact one\n- fact two'), messages: dialogue });
+		const [first, factChanged, chapterAdded] = requests.map(request => request.body.messages as Array<Record<string, any>>);
+		const text = (message: Record<string, any>) => typeof message.content === 'string' ? message.content : message.content.map((block: any) => block.text).join('');
+		// The system prompt is the static part only, identical in all three requests.
+		expect(text(first[0])).toBe(`${rules}${tail}`);
+		expect(factChanged[0]).toEqual(first[0]);
+		expect(chapterAdded[0]).toEqual(first[0]);
+		// History opens the conversation: arcs, each chapter, then what changes most, each a turn of its own.
+		expect(first.slice(1, 7).map(message => [message.role, text(message)])).toEqual([
+			['user', '<canon_timeline>\n\n- Arc 1: the rise.'], ['assistant', SYSTEM_HISTORY_ACK],
+			['user', '- Chapter 9: the gate.'], ['assistant', SYSTEM_HISTORY_ACK],
+			['user', 'The timeline ends here.\n\n</canon_timeline>\n\nCurrent campaign state\n- fact one'], ['assistant', SYSTEM_HISTORY_ACK]]);
+		// A changed fact leaves everything before the facts message as it was; a new chapter leaves the arcs and older chapters.
+		expect(factChanged.slice(0, 5)).toEqual(first.slice(0, 5));
+		expect(text(factChanged[5])).toContain('- fact two');
+		expect(chapterAdded.slice(0, 5)).toEqual(first.slice(0, 5));
+		expect(text(chapterAdded[5])).toBe('- Chapter 10: the fleet.');
+		// The dialogue follows, with the cache marker still on its last narration.
+		expect(first.slice(7).map(message => message.role)).toEqual(['user', 'assistant', 'user']);
+		expect(first[8].content[0]).toMatchObject({ text: 'Earlier narration.', cache_control: { type: 'ephemeral' } });
+		expect(text(first.at(-1)!)).toMatch(/Scene\.[\s\S]*Act\./);
+		// Without the switch the history stays in the system prompt, as before.
+		vi.unstubAllEnvs();
+		await generateServerTextWithMetrics({ ...common, ...build([chapterNine], '- fact one'), messages: dialogue });
+		const plain = requests.at(-1)!.body.messages as Array<Record<string, any>>;
+		expect(text(plain[0])).toContain('- Chapter 9: the gate.');
+		expect(plain.map(message => message.role)).toEqual(['system', 'user', 'assistant', 'user']);
+	});
+
+	it('leaves the history in the system prompt for other models and for a range that does not fit', async () => {
+		stubFetch({ choices: [{ message: { content: 'Done.' } }], content: [{ type: 'text', text: 'Done.' }] });
+		const system = 'Narrator rules. HISTORY. GM instruction.', systemHistory = { start: 16, end: 24, splits: [] };
+		const common = { system, systemHistory, prompt: 'Act.', messages: [], contextAfterDialogue: true, cache: { key: 'k' } };
+		await generateServerTextWithMetrics({ ...common, profile: { providerType: 'openrouter', apiKey: 'test-key' } as any, model: 'z-ai/glm-5.3' });
+		await generateServerTextWithMetrics({ ...common, profile: { providerType: 'anthropic', apiKey: 'test-key' } as any, model: 'claude-opus-5-5' });
+		await generateServerTextWithMetrics({ ...common, profile: { providerType: 'openrouter', apiKey: 'test-key' } as any, model: 'google/gemini-4-argon',
+			systemHistory: { start: 30, end: 999, splits: [] } });
+		expect(JSON.stringify(requests[0].body.messages[0])).toContain('HISTORY');
+		expect(requests[0].body.messages).toHaveLength(2);
+		expect(JSON.stringify(requests[1].body.system)).toContain('HISTORY');
+		expect(JSON.stringify(requests[2].body.messages[0])).toContain('HISTORY');
+		expect(historyAsMessages({ providerType: 'openrouter' } as any, 'google/gemini-4-argon')).toBe(false);
+		vi.stubEnv('MTHERIOS_HISTORY_AS_MESSAGES', '1');
+		expect(historyAsMessages({ providerType: 'openrouter' } as any, 'google/gemini-4-argon')).toBe(true);
+		expect(historyAsMessages({ providerType: 'openrouter' } as any, '~anthropic/claude-opus-latest')).toBe(false);
+		vi.unstubAllEnvs();
+		expect(splitSystemHistory(system, { start: 16, end: 24, splits: [20, 20, 99] })).toMatchObject({ system: 'Narrator rules.  GM instruction.',
+			messages: [{ role: 'user', content: 'HIST' }, { role: 'assistant', content: SYSTEM_HISTORY_ACK }, { role: 'user', content: 'ORY.' }, { role: 'assistant', content: SYSTEM_HISTORY_ACK }] });
+		expect(splitSystemHistory(system, { start: 16, end: 24, splits: [] }, [16, 24, 30], 24)).toMatchObject({ boundaries: [16, 22], boundary: 16 });
 	});
 
 	it('caches a stable Anthropic system even without a dynamic system tail', async () => {

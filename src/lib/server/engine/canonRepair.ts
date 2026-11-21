@@ -27,7 +27,7 @@ import { auditDueFactionProjects, dueFactionProjectFingerprint, evaluateProjectC
 import { isCharacterTitleOnlyName, resolveEntityIdentity, entityResolutionSummary, type EntityIdentityCandidate } from '$lib/server/memory/entityResolver';
 import { characterDraftSourceSnapshot } from './characterDrafts';
 import { boundCharacterIdentity } from './characterContinuity';
-import { appendCharacterDevelopments, foldAuthoredTextIntoDevelopments, readCharacterDevelopments } from '$lib/contracts/automaticCharacterUpdate';
+import { appendCharacterDevelopments, appendKnownFacts, foldAuthoredTextIntoDevelopments, readCharacterDevelopments } from '$lib/contracts/automaticCharacterUpdate';
 import { validateLocationParent } from './locationRecords';
 import { isEffectiveContainment } from '$lib/server/memory/locationLore';
 
@@ -390,9 +390,11 @@ async function applyCharacterContextUpdateProposal(tx: Tx, input: {
 		const sourceRows = input.proposal.sourceEntryIds.length ? await tx.select().from(storyEntries)
 			.where(and(eq(storyEntries.storyId, input.storyId), inArray(storyEntries.id, input.proposal.sourceEntryIds))).for('share') : [];
 		if (!sourceRows.length || sourceRows.length !== new Set(input.proposal.sourceEntryIds).size || sourceRows.some(row => ['user_action', 'system', 'ooc', 'chapter_summary'].includes(row.type) || asRecord(row.metadata).nonCanon || asRecord(row.metadata).non_canon || asRecord(row.metadata).superseded)) {
-			return { ...emptyProposalApplication(), metadata: { forceStatus: 'needs_review', characterUpdateBaseVersion: entity.serverVersion, identityConflicts: Object.entries(proposedState).map(([field, proposed]) => ({ field, previous: asRecord(entity.state)[field] ?? null, proposed, reason: 'Original canonical story evidence is missing or excluded.', sources: [] })) } };
+			// Unsourced automatic changes are dropped, not queued: the author does not review each one.
+			return { ...emptyProposalApplication(), metadata: { forceStatus: 'rejected', rejectionReason: 'Original canonical story evidence is missing or excluded.', characterUpdateBaseVersion: entity.serverVersion, identityConflicts: Object.entries(proposedState).map(([field, proposed]) => ({ field, previous: asRecord(entity.state)[field] ?? null, proposed, reason: 'Original canonical story evidence is missing or excluded.', sources: [] })) } };
 		}
-		const bounded = boundCharacterIdentity({ storyId: input.storyId, entityId: entity.id,
+		// Chapter refreshes are source-checked; what a character learned or went through is added without review.
+		const bounded = boundCharacterIdentity({ storyId: input.storyId, entityId: entity.id, accumulate: true, autoApply: true,
 			names: [entity.name, ...asStringArray(asRecord(entity.state).aliases)], current: asRecord(entity.state), patch: proposedState,
 			sources: sourceRows.map(row => ({ id: row.id, storyId: row.storyId, content: row.content,
 				narrative: !['user_action', 'system', 'ooc'].includes(row.type) && !asRecord(row.metadata).nonCanon && !asRecord(row.metadata).non_canon && !asRecord(row.metadata).superseded })) });
@@ -405,8 +407,14 @@ async function applyCharacterContextUpdateProposal(tx: Tx, input: {
 	const statePatch = { ...proposedState };
 	delete statePatch.description;
 	const state = mergeCharacterReferenceState(asRecord(entity.state), statePatch);
-	// A folded development list is already the complete list (earlier developments plus new ones).
-	if (Array.isArray(statePatch.developments)) state.developments = statePatch.developments;
+	// A folded development list is already the complete list (earlier developments plus new ones);
+	// an automatic refresh carries only additions.
+	if (Array.isArray(statePatch.developments)) state.developments = input.automatic
+		? appendCharacterDevelopments(asRecord(entity.state), readCharacterDevelopments(statePatch), entity.description) : statePatch.developments;
+	if (input.automatic && Array.isArray(statePatch.knownFacts)) state.knownFacts = appendKnownFacts(asRecord(entity.state).knownFacts, asStringArray(statePatch.knownFacts));
+	// The refresh returns the character's whole revised set of durable goals (achieved or abandoned ones
+	// dropped and recorded as developments), so it replaces rather than piles onto the old list.
+	if (input.automatic && Array.isArray(statePatch.motivations) && statePatch.motivations.length) state.motivations = asStringArray(statePatch.motivations);
 	if (typeof proposedState.bio === 'string' && proposedState.bio.trim()) state.background = proposedState.bio.trim();
 	if (input.automatic && isDeepStrictEqual(state, asRecord(entity.state))) return { ...emptyProposalApplication(), metadata: identityConflicts.length ? { forceStatus: 'needs_review', identityConflicts, identitySourceHashes, characterUpdateBaseVersion: entity.serverVersion } : {} };
 	const sourceEntryIds = unique([...(entity.sourceEntryIds ?? []), ...(input.proposal.sourceEntryIds ?? [])]);

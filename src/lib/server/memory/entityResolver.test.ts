@@ -38,6 +38,23 @@ describe('entity resolver identity scoring', () => {
 			candidate: { type: 'character', name: 'Aurion' } });
 		expect(knownAlias.entityId).toBe('aurion');
 	});
+	it('treats a person as new when their name only resembles a house, a place or a thing', async () => {
+		const rows = [
+			{ id: 'house_frey', name: 'Frey of the Crossing', type: 'faction', status: 'active' },
+			{ id: 'riverlands', name: 'The Riverlands', type: 'location', status: 'active' },
+			{ id: 'gulian', name: 'Ser Gulian Swann', type: 'character', status: 'active' },
+			{ id: 'crown', name: 'Emmon Frey', type: 'item', status: 'active' },
+		];
+		const resolve = (name: string, only = rows) => resolveEntityIdentity({ storyId: 'story', includeSemantic: false, candidate: { type: 'character', name },
+			db: { select: () => ({ from: (table: unknown) => ({ where: () => ({ limit: async () => table === entities ? only : [] }) }) }) } as unknown as NonNullable<Parameters<typeof resolveEntityIdentity>[0]['db']> });
+		expect(await resolve('Emmon Frey', rows.slice(0, 3))).toMatchObject({ decision: 'create', entityId: null });
+		expect(await resolve('Osric of the Riverlands')).toMatchObject({ decision: 'create', entityId: null });
+		// Another person with a similar name still needs a human.
+		expect(await resolve('Ser Balon Swann')).toMatchObject({ decision: 'ask', entityId: 'gulian' });
+		// An exact name on a record of another kind is still reported, so the writer can refuse to overwrite it.
+		expect((await resolve('Emmon Frey')).entityId).toBe('crown');
+	});
+
 	it('normalizes names for stable lookup across casing, punctuation, and articles', () => {
 		expect(normalizeEntityName('The Glass-Market Smuggler')).toBe('glass market smuggler');
 		expect(normalizeEntityName('Mira Vey')).toBe('mira vey');

@@ -106,10 +106,27 @@ export function isPlayerNpcBackgroundEvent(
 		&& event.actorEntityIds.includes(playerEntityId);
 }
 
+/**
+ * A due event lapses when this many turns pass without the story realizing it (two chapters). Due events only
+ * leave that state when a narration is judged to have realized them, and most small commitments never are: a long
+ * campaign held over a hundred, and the brief kept handing the narrator matters from years of story time ago as
+ * due now. A lapsed event stays in the record; it is no longer offered as due. An event scheduled by world time
+ * (metadata.dueWorldMinutes) has no due turn and is not judged by this rule.
+ */
+export const DUE_EVENT_LAPSE_TURNS = 40;
+
+/** The turn an event came due: its scheduled turn, or the turn it was written when it was due from the start. */
+export function dueEventHasLapsed(event: Pick<StoryEventRow, 'scheduledTurn' | 'createdTurn' | 'metadata'>, currentTurn: number): boolean {
+	if (event.scheduledTurn === null && Object.hasOwn(record(event.metadata), 'dueWorldMinutes')) return false;
+	const dueTurn = event.scheduledTurn ?? event.createdTurn ?? null;
+	return dueTurn !== null && currentTurn - dueTurn > DUE_EVENT_LAPSE_TURNS;
+}
+
 export function selectDueTimelineEvents(events: StoryEventRow[], currentTurn: number): StoryEventRow[] {
 	return events
 		.filter((event) => {
 			if (!isNarrativeTimelineEvent(event)) return false;
+			if (dueEventHasLapsed(event, currentTurn)) return false;
 			if (event.status === 'due') return true;
 			return event.status === 'scheduled'
 				&& event.scheduledTurn !== null
@@ -432,6 +449,8 @@ export async function loadGmTimelineBrief(input: {
 				eventVisibilityCondition,
 				eventCanonCondition,
 				sql`(${storyEvents.status} = 'due' OR (${storyEvents.status} = 'scheduled' AND ${storyEvents.scheduledTurn} <= ${currentTurn}))`,
+				// Lapsed due events (dueEventHasLapsed) are no longer offered.
+				sql`((${storyEvents.scheduledTurn} is null and ${storyEvents.metadata} ? 'dueWorldMinutes') or coalesce(${storyEvents.scheduledTurn}, ${storyEvents.createdTurn}, ${currentTurn}) >= ${currentTurn - DUE_EVENT_LAPSE_TURNS})`,
 			))
 			.orderBy(
 				dueSceneRank,

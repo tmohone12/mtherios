@@ -11,6 +11,7 @@ import {
 	sourceRefSchema,
 	npcEventLinkSchema,
 	storyEventSchema,
+	storyEventTypeSchema,
 	turnResponseSchema,
 } from './memory';
 
@@ -134,6 +135,14 @@ describe('timeline contracts', () => {
 		});
 
 		expect(event.type).toBe('imported_memory');
+	});
+
+	it('reads secret reveals, and reads an unknown stored type as imported memory instead of failing the story', () => {
+		const base = { id: 'event_x', storyId: 'story_1', title: 'Revealed', body: 'A secret came out.', serverVersion: 1,
+			createdAt: '2026-11-04T00:00:00.000Z', updatedAt: '2026-11-04T00:00:00.000Z' };
+		expect(storyEventSchema.parse({ ...base, type: 'secret_revealed' }).type).toBe('secret_revealed');
+		expect(storyEventSchema.parse({ ...base, type: 'hidden_history' }).type).toBe('imported_memory');
+		expect(storyEventTypeSchema.safeParse('hidden_history').success).toBe(false);
 	});
 
 	it('parses legacy story events with Task 2 defaults', () => {

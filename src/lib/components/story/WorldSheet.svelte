@@ -7,9 +7,8 @@
 	 * GM material lives in WorldDrawer.svelte (GM view).
 	 */
 	import { isCurrentAgreement } from '$lib/contracts/agreements';
-	import { ArrowLeft, Camera, Clock, Database, ImagePlus, Link2, Lock, MapPin, Minus, Package, Pencil, Plus, Save, Sparkles, Trash2, UserMinus, UserPlus, Users } from 'lucide-svelte';
-	import { readBackendPortraitImageStatus, requestBackendPortraitImage, type BackendPortraitJobStatus } from '$lib/services/backendAgentRuns';
-	import { uuid } from '$lib/utils/uuid';
+	import { holdingStrengthScore } from '$lib/contracts/factionHoldings';
+	import { ArrowLeft, Clock, Database, Lock, MapPin, Minus, Package, Pencil, Plus, Save, UserMinus, UserPlus, Users } from 'lucide-svelte';
 	import { displayText } from '$lib/utils/displayText';
 	import { publicCharacterDescription } from '$lib/utils/characterText';
 	import { app } from '$lib/stores/app.svelte';
@@ -18,19 +17,17 @@
 	import type { Character, CharacterEntryState, Entry, FactionEntryState } from '$lib/types';
 	import { DND_ABILITIES, abilityModifier, normalizePlayerSheet, type DndAbility, type PlayerSheet } from '$lib/utils/playerSheet';
 	import { readCharacterConditions } from '$lib/contracts/gameplayEffects';
-	import { Avatar, Button, Disclosure, EmptyState, IconButton, Menu, MenuItem, MenuSeparator, Meter, Notice, Pill, Section, Segmented, StatRow, Tabs, tabElementId, type TabItem } from '$lib/components/ui';
+	import { Avatar, Button, Disclosure, EmptyState, IconButton, Meter, Notice, Pill, Section, Segmented, StatRow, Tabs, media, tabElementId, type TabItem } from '$lib/components/ui';
 	import PlayerCapabilities from './PlayerCapabilities.svelte';
+	import CharacterPortrait from './world/CharacterPortrait.svelte';
+	import FactionCard from './world/FactionCard.svelte';
 	import ListRow from './world/ListRow.svelte';
+	import PortraitMenu from './world/PortraitMenu.svelte';
+	import { looksLikeRecordId, progressPercent, resolvePeople } from './world/factionDisplay';
 	import { knownPlayerSchemes, playerJournalThreads } from './world/playerJournal';
 	import { entityVisibilityIndex, isPlayerVisible } from './world/playerVisibility';
 
 	type Tab = 'scene' | 'character' | 'party' | 'people' | 'places' | 'factions' | 'journal' | 'inventory';
-	interface ProjectedFactionState extends FactionEntryState {
-		canonicalFactionId?: string;
-		operational?: boolean;
-		pressure?: number;
-		projects?: Array<{ id: string; project: string; progress: number; status: string; dueTurn?: number | null }>;
-	}
 
 	let { tab = $bindable('scene') }: { tab?: string } = $props();
 
@@ -38,26 +35,23 @@
 	const TAB_LABELS: Record<Tab, string> = { scene: 'Scene', character: 'Character', party: 'Party', people: 'People', places: 'Places', factions: 'Factions', journal: 'Journal', inventory: 'Inventory' };
 
 	let editingStats = $state(false);
+	let diceStatsOpen = $state(false);
 	let statsDraft = $state<PlayerSheet>(normalizePlayerSheet(null));
 	let savingStats = $state(false);
 	let statsSaveError = $state<string | null>(null);
 	let managingParty = $state(false);
 	let partyBusyId = $state<string | null>(null);
-	let generatingPortraitId = $state<string | null>(null);
+	/** The character whose portrait is being saved or generated (PortraitMenu reports it); party saves wait for it. */
+	let portraitBusyId = $state<string | null>(null);
 	let partyError = $state<string | null>(null);
-	let portraitDrafts = $state<Record<string, string>>({});
-	let portraitJobs = $state<Record<string, BackendPortraitJobStatus | null>>({});
-	let portraitJobGameId = '';
 	let roleDrafts = $state<Record<string, string>>({});
 	let selectedNpcId = $state<string | null>(null);
 	let npcReturnTab = $state<Tab>('people');
 	let npcSection = $state<string>('overview');
 	let npcError = $state<string | null>(null);
-	/** The character whose "Paste image URL" field is open. */
-	let urlEditorId = $state<string | null>(null);
-	/** The character the hidden file input uploads a portrait for. */
-	let uploadTarget: Character | null = null;
-	let fileInput = $state<HTMLInputElement | null>(null);
+	/** Hero portrait: 128 by 171 beside the name, 96 by 128 on a phone. */
+	const heroSize = $derived(media.phone ? 96 : 128);
+	const saveBusy = $derived(partyBusyId !== null || portraitBusyId !== null);
 
 	/** Canonical visibility by entity id; 'gm' and 'secret' records never reach this view. */
 	const visibilityIndex = $derived(entityVisibilityIndex(story.campaignProjection?.entities));
@@ -94,7 +88,11 @@
 	const visibleMeters = $derived((story.currentStory?.meters ?? []).filter(meter => meter.visible));
 	const visiblePlaces = $derived(story.locations.filter(location => location.current || (location.visited && isPlayerVisible(location, visibilityIndex))));
 	const factionReferences = $derived(story.lorebookEntries.filter(entry => entry.type === 'faction' && !entry.deleted && isPlayerVisible(entry, visibilityIndex)));
-	const factionEntries = $derived(factionReferences.filter(entry => factionState(entry).operational === true).slice(0, 20));
+	/** The player's own faction first, then the strongest; the score orders the list and is never shown. */
+	const factionEntries = $derived(factionReferences.filter(entry => factionState(entry).operational === true)
+		.map(entry => { const state = factionState(entry); return { entry, own: Boolean(protagonist && state.leaderEntityId === protagonist.id), strength: state.holdings ? holdingStrengthScore(state.holdings) : 0 }; })
+		.sort((a, b) => Number(b.own) - Number(a.own) || b.strength - a.strength || a.entry.name.localeCompare(b.entry.name))
+		.slice(0, 20).map(item => item.entry));
 	const knownSchemes = $derived(knownPlayerSchemes(story.schemes, { storyMetadata: story.campaignProjection?.story.metadata, threads: story.campaignProjection?.threads }));
 	const activeAgreements = $derived(story.agreements.filter(agreement => isCurrentAgreement(agreement) && agreement.secrecy !== 'secret'));
 	const pastAgreements = $derived(story.agreements.filter(agreement => !isCurrentAgreement(agreement) && agreement.secrecy !== 'secret').sort((a, b) => b.updatedAt - a.updatedAt));
@@ -145,14 +143,55 @@
 		return ownerId && ownerId !== protagonist?.id ? characterNames.get(ownerId) ?? '' : '';
 	}
 
-	function factionState(entry: Entry): ProjectedFactionState {
-		return entry.state as ProjectedFactionState;
+	function factionState(entry: Entry): FactionEntryState {
+		return entry.state as FactionEntryState;
 	}
 
 	function latestFactionMove(name: string) {
 		return [...story.factionActions]
 			.filter(action => action.factionName.toLowerCase() === name.toLowerCase())
 			.sort((a, b) => b.createdAt - a.createdAt)[0] ?? null;
+	}
+
+	/** A record the player may not see: hidden on the record itself or in the projection's visibility index. */
+	function hiddenFromPlayer(id: string): boolean {
+		return !isPlayerVisible({ id }, visibilityIndex);
+	}
+
+	/** The leader's name, unless the leader is a character the player does not know. */
+	function factionLeader(state: FactionEntryState): string {
+		const name = state.leaderName?.trim() ?? '';
+		if (!name) return '';
+		const id = state.leaderEntityId ?? '';
+		const known = story.characters.find(character => (id && character.id === id) || character.name.toLowerCase() === name.toLowerCase());
+		if (known) return known.relationship === 'self' || isPlayerVisible(known, visibilityIndex) ? name : '';
+		// A leader that is not loaded has no visibility to check, so the name is shown only for a record the
+		// projection lists as player-visible.
+		return id && visibilityIndex.has(id) && !hiddenFromPlayer(id) ? name : '';
+	}
+
+	/** Territory as place names. Hidden places and raw record ids are left out. */
+	function factionTerritory(state: FactionEntryState): string[] {
+		const names: string[] = [];
+		for (const value of state.territory ?? []) {
+			const key = value.trim().toLowerCase();
+			if (!key) continue;
+			const place = story.locations.find(location => location.id === value || location.name.toLowerCase() === key)
+				?? story.lorebookEntries.find(entry => !entry.deleted && (entry.id === value || (entry.type === 'location' && entry.name.toLowerCase() === key)));
+			if (place ? !isPlayerVisible(place, visibilityIndex) : hiddenFromPlayer(value) || looksLikeRecordId(value)) continue;
+			const name = place?.name ?? value.trim();
+			if (!names.includes(name)) names.push(name);
+		}
+		return names;
+	}
+
+	/** Known members the player can see; anyone else is dropped, not counted. */
+	function factionPeople(state: FactionEntryState) {
+		return resolvePeople(state.knownMembers, playerCharacters, id => {
+			if (hiddenFromPlayer(id)) return null;
+			const entry = story.lorebookEntries.find(row => row.id === id && row.type === 'character' && !row.deleted);
+			return entry && isPlayerVisible(entry, visibilityIndex) && !story.characters.some(character => character.name.toLowerCase() === entry.name.toLowerCase() && !playerCharacters.includes(character)) ? entry.name : null;
+		});
 	}
 
 	function characterMetadata(character: Character): Record<string, unknown> {
@@ -174,32 +213,9 @@
 		return value.charAt(0).toUpperCase() + value.slice(1);
 	}
 
-	function portraitValue(character: Character): string {
-		return portraitDrafts[character.id] ?? character.portrait ?? '';
-	}
-
-	function portraitJobMessage(characterId: string): string {
-		const job = portraitJobs[characterId];
-		if (!job) return '';
-		if (generatingPortraitId === characterId) return 'Generating image…';
-		if (job.status === 'failed') return job.error || 'Portrait generation failed.';
-		if (job.imageResult?.reason === 'character_changed') return 'The character changed during generation; the newer portrait was kept.';
-		return job.imageResult?.applied ? 'Portrait ready.' : '';
-	}
-
-	function portraitJobPending(characterId: string): boolean {
-		return ['queued', 'retry', 'running'].includes(portraitJobs[characterId]?.status ?? '');
-	}
-
-	async function refreshPortraitJob(characterId: string) {
-		const current = story.currentStory;
-		if (!current?.serverStoryId || !current.shelfId) return;
-		const status = await readBackendPortraitImageStatus({ projectId: current.shelfId, gameId: current.serverStoryId, characterId });
-		if (story.currentStory?.id !== current.id) return;
-		portraitJobs = { ...portraitJobs, [characterId]: status };
-		if (status?.status === 'complete' && status.imageResult?.applied && status.imageResult.url
-			&& story.characters.find(character => character.id === characterId)?.portrait !== status.imageResult.url)
-			await story.refreshCampaignProjection();
+	function setPortraitBusy(busy: boolean, characterId: string) {
+		if (busy) portraitBusyId = characterId;
+		else if (portraitBusyId === characterId) portraitBusyId = null;
 	}
 
 	function metadataString(character: Character, key: string): string {
@@ -222,13 +238,11 @@
 
 	function selectTab(next: string) {
 		selectedNpcId = null;
-		urlEditorId = null;
 		npcError = null;
 		tab = next;
 	}
 
 	function openCharacterSheet(character: Character, returnTab: Tab = currentTab) {
-		urlEditorId = null;
 		if (character.relationship === 'self') {
 			selectedNpcId = null;
 			tab = 'character';
@@ -242,7 +256,6 @@
 
 	function closeNpcSheet() {
 		selectedNpcId = null;
-		urlEditorId = null;
 		npcError = null;
 		tab = npcReturnTab;
 	}
@@ -261,7 +274,7 @@
 	}
 
 	async function setPartyMembership(character: Character, member: boolean) {
-		if (partyBusyId) return;
+		if (saveBusy) return;
 		partyBusyId = character.id;
 		partyError = null;
 		try {
@@ -272,88 +285,18 @@
 		partyBusyId = null;
 	}
 
-	async function savePartyDetails(character: Character, portrait?: string | null) {
-		if (partyBusyId) return;
+	/** Saves the party role only. Portraits are saved by PortraitMenu, which never sends a role. */
+	async function savePartyRole(character: Character) {
+		if (saveBusy) return;
 		partyBusyId = character.id;
 		partyError = null;
 		try {
-			await story.updateCharacterParty(character.id, {
-				role: roleDrafts[character.id] ?? characterPartyRole(character),
-				...(portrait !== undefined ? { portrait } : { portrait: portraitValue(character) }),
-			});
-			portraitDrafts = { ...portraitDrafts, [character.id]: portrait ?? portraitValue(character) };
+			await story.updateCharacterParty(character.id, { role: roleDrafts[character.id] ?? characterPartyRole(character) });
+			const { [character.id]: _saved, ...rest } = roleDrafts;
+			roleDrafts = rest;
 		} catch (error) {
 			partyError = error instanceof Error ? error.message : 'Could not save party details.';
 		}
-		partyBusyId = null;
-	}
-
-	async function loadPortraitFile(event: Event, character: Character) {
-		const input = event.currentTarget as HTMLInputElement;
-		const file = input.files?.[0];
-		input.value = '';
-		if (!file) return;
-		if (!file.type.startsWith('image/')) {
-			partyError = 'Choose an image file.';
-			return;
-		}
-		if (file.size > 3_000_000) {
-			partyError = 'Portrait files must be 3 MB or smaller.';
-			return;
-		}
-		try {
-			const portrait = await new Promise<string>((resolve, reject) => {
-				const reader = new FileReader();
-				reader.onload = () => resolve(String(reader.result ?? ''));
-				reader.onerror = () => reject(new Error('Could not read that portrait.'));
-				reader.readAsDataURL(file);
-			});
-			portraitDrafts = { ...portraitDrafts, [character.id]: portrait };
-			await savePartyDetails(character, portrait);
-		} catch (error) {
-			partyError = error instanceof Error ? error.message : 'Could not read that portrait.';
-		}
-	}
-
-	function chooseUpload(character: Character) {
-		uploadTarget = character;
-		fileInput?.click();
-	}
-
-	function openUrlEditor(character: Character) {
-		urlEditorId = character.id;
-		partyError = null;
-	}
-
-	function cancelUrlEditor(character: Character) {
-		const { [character.id]: _discarded, ...rest } = portraitDrafts;
-		portraitDrafts = rest;
-		urlEditorId = null;
-	}
-
-	async function savePortraitUrl(character: Character) {
-		await savePartyDetails(character);
-		if (!partyError) urlEditorId = null;
-	}
-
-	async function generatePortrait(character: Character) {
-		if (partyBusyId) return;
-		partyBusyId = character.id;
-		generatingPortraitId = character.id;
-		partyError = null;
-		try {
-			const current = story.currentStory;
-			if (!current?.serverStoryId || !current.shelfId) throw new Error('Save this story to the server before generating a portrait.');
-			const generated = await requestBackendPortraitImage({ projectId: current.shelfId, gameId: current.serverStoryId,
-				characterId: character.id, callId: uuid() });
-			if (story.currentStory?.id === current.id) {
-				portraitJobs = { ...portraitJobs, [character.id]: { ...generated, error: null } };
-				if (generated.imageResult.applied) await story.refreshCampaignProjection();
-			}
-		} catch (error) {
-			partyError = error instanceof Error ? error.message : 'Could not generate that portrait.';
-		}
-		generatingPortraitId = null;
 		partyBusyId = null;
 	}
 
@@ -404,50 +347,7 @@
 	}
 
 	$effect(() => { if (!editingStats) statsDraft = normalizePlayerSheet(protagonistMetadata.playerSheet); });
-	$effect(() => { const gameId = story.currentStory?.serverStoryId ?? ''; if (gameId !== portraitJobGameId) { portraitJobGameId = gameId; portraitJobs = {}; } });
-	$effect(() => {
-		const characterId = selectedNpc?.id ?? (currentTab === 'character' ? protagonist?.id : undefined);
-		if (!story.currentStory?.serverStoryId || !characterId) return;
-		void refreshPortraitJob(characterId).catch(() => undefined);
-	});
-	$effect(() => {
-		if (!managingParty || !story.currentStory?.serverStoryId) return;
-		for (const member of partyMembers) void refreshPortraitJob(member.id).catch(() => undefined);
-	});
 </script>
-
-{#snippet portraitActions(character: Character)}
-	<Menu label="{character.name} portrait">
-		{#snippet trigger({ props })}
-			<IconButton label="Change {character.name}'s portrait" icon={ImagePlus} variant="solid" size="sm" {...props} />
-		{/snippet}
-		<MenuItem label="Generate portrait" icon={Sparkles} disabled={partyBusyId !== null || portraitJobPending(character.id)} onselect={() => generatePortrait(character)} />
-		<MenuItem label="Upload image" icon={Camera} hint="Up to 3 MB" disabled={partyBusyId !== null} onselect={() => chooseUpload(character)} />
-		<MenuItem label="Paste image URL" icon={Link2} onselect={() => openUrlEditor(character)} />
-		{#if character.portrait}
-			<MenuSeparator />
-			<MenuItem label="Clear portrait" icon={Trash2} tone="danger" disabled={partyBusyId !== null} onselect={() => savePartyDetails(character, null)} />
-		{/if}
-	</Menu>
-{/snippet}
-
-{#snippet urlEditor(character: Character)}
-	{#if urlEditorId === character.id}
-		<form class="url-editor" onsubmit={(event) => { event.preventDefault(); void savePortraitUrl(character); }}>
-			<input class="ui-input" type="text" inputmode="url" value={portraitValue(character)} oninput={(event) => portraitDrafts = { ...portraitDrafts, [character.id]: event.currentTarget.value }} aria-label="{character.name} portrait URL" placeholder="https://… portrait URL" />
-			<div class="form-actions">
-				<Button type="submit" variant="primary" size="sm" icon={Save} loading={partyBusyId === character.id} disabled={partyBusyId !== null && partyBusyId !== character.id}>Save</Button>
-				<Button variant="ghost" size="sm" onclick={() => cancelUrlEditor(character)}>Cancel</Button>
-			</div>
-		</form>
-	{/if}
-{/snippet}
-
-{#snippet jobStatus(character: Character)}
-	{#if portraitJobMessage(character.id)}<p class="ui-hint" role="status">{portraitJobMessage(character.id)}</p>{/if}
-{/snippet}
-
-<input bind:this={fileInput} class="sr-only" type="file" accept="image/*" tabindex="-1" aria-hidden="true" onchange={(event) => { const target = uploadTarget; uploadTarget = null; if (target) void loadPortraitFile(event, target); }} />
 
 <div class="world-body">
 	<div class="world-tabbar">
@@ -459,18 +359,16 @@
 			<div class="dossier">
 				<div><Button variant="ghost" size="sm" icon={ArrowLeft} onclick={closeNpcSheet}>Back to {TAB_LABELS[npcReturnTab]}</Button></div>
 				<div class="profile">
-					<Avatar name={selectedNpc.name} src={portraitValue(selectedNpc) || null} size={72} shape="portrait" onerror={() => npcError = `Could not load ${selectedNpc.name}'s portrait.`} />
+					<CharacterPortrait name={selectedNpc.name} src={selectedNpc.portrait} size={heroSize} subtitle={relationshipLabel(selectedNpc)} onerror={() => npcError = `Could not load ${selectedNpc.name}'s portrait.`} />
 					<div class="profile-text">
 						<h3 class="profile-name">{selectedNpc.name}</h3>
 						<p class="ui-meta">
 							<span>{relationshipLabel(selectedNpc)}</span>
 							{#if characterMetadata(selectedNpc).partyMember === true}<span>{characterPartyRole(selectedNpc)}</span>{/if}
 						</p>
+						<PortraitMenu character={selectedNpc} disabled={saveBusy} onbusy={setPortraitBusy} />
 					</div>
-					{@render portraitActions(selectedNpc)}
 				</div>
-				{@render urlEditor(selectedNpc)}
-				{@render jobStatus(selectedNpc)}
 
 				<div class="dossier-bar">
 					<Segmented label="Dossier section" size="sm" options={[{ value: 'overview', label: 'Overview' }, { value: 'relationships', label: 'Relations' }]} bind:value={npcSection} />
@@ -549,26 +447,51 @@
 		{:else if currentTab === 'character' && protagonist}
 			<div class="stack">
 				<div class="profile">
-					<Avatar name={protagonist.name} src={portraitValue(protagonist) || null} size={72} shape="portrait" onerror={() => partyError = `Could not load ${protagonist.name}'s portrait.`} />
+					<CharacterPortrait name={protagonist.name} src={protagonist.portrait} size={heroSize} subtitle="Player character" onerror={() => partyError = `Could not load ${protagonist.name}'s portrait.`} />
 					<div class="profile-text">
 						<h3 class="profile-name">{protagonist.name}</h3>
 						<p class="ui-meta"><span>Player character</span></p>
-						{#if protagonist.traits.length}<div class="pill-row">{#each protagonist.traits as trait}<Pill>{trait}</Pill>{/each}</div>{/if}
+						<PortraitMenu character={protagonist} disabled={saveBusy} onbusy={setPortraitBusy} />
 					</div>
-					{@render portraitActions(protagonist)}
 				</div>
-				{@render urlEditor(protagonist)}
-				{@render jobStatus(protagonist)}
+				{#if protagonist.traits.length}<div class="pill-row">{#each protagonist.traits.slice(0, 12) as trait}<Pill>{trait}</Pill>{/each}</div>{/if}
+				{#if protagonist.traits.length > 12}<Disclosure quiet summary="More traits" meta={`${protagonist.traits.length - 12}`}><div class="pill-row">{#each protagonist.traits.slice(12) as trait}<Pill>{trait}</Pill>{/each}</div></Disclosure>{/if}
 				{#if partyError}<Notice tone="danger">{partyError}</Notice>{/if}
 				{#if protagonistDescription}<p class="prose">{protagonistDescription}</p>{/if}
 			</div>
 
-			<Section title="Character sheet" level={3}>
-				{#snippet actions()}
-					{#if !editingStats}<Button variant="ghost" size="sm" icon={Pencil} aria-label="Edit player stats" onclick={beginStatsEdit}>Edit sheet</Button>{/if}
-				{/snippet}
+			{#key protagonist.id}<PlayerCapabilities character={protagonist} />{/key}
+
+			{#if playerConditions.length}
+				<Section title="Conditions" level={3} count={playerConditions.length}>
+					<div class="pill-row">
+						{#each playerConditions as condition}
+							<Pill tone={conditionTone(condition.severity)} title={condition.detail ?? undefined}>{condition.name}{condition.severity ? ` · ${condition.severity}` : ''}</Pill>
+						{/each}
+					</div>
+					{#if playerConditions.some(condition => condition.detail)}
+						<ul class="plain-list conditions">
+							{#each playerConditions.filter(condition => condition.detail) as condition}<li><span class="plain-list-title">{condition.name}</span><span class="ui-hint">{condition.detail}</span></li>{/each}
+						</ul>
+					{/if}
+				</Section>
+			{/if}
+
+			{#if story.currentStory?.playerReputation || playerAssets.length}
+				<Section title="Your standing" level={3}>
+					<div class="stack">
+						{#if story.currentStory?.playerReputation}<p class="prose">{story.currentStory.playerReputation}</p>{/if}
+						{#if playerAssets.length}
+							<div class="block"><h4 class="block-title">Assets</h4><div class="pill-row">{#each playerAssets as asset}<Pill>{asset}</Pill>{/each}</div></div>
+						{/if}
+					</div>
+				</Section>
+			{/if}
+
+			<Disclosure summary="Dice stats" meta={hasSavedPlayerSheet ? 'Fallback only' : 'Not set'} bind:open={diceStatsOpen}>
 				<div class="stack">
-					{#if !hasSavedPlayerSheet}<Notice tone="warning">No ability scores saved. These are default values. Edit and save your stats to apply ability modifiers to GM checks.</Notice>{/if}
+					<p class="ui-hint">Checks are judged from your skills and abilities above. These D&D numbers are used only when no Decisions model answers, as a d20 modifier; leave them unset if you don't roll dice.</p>
+					{#if !editingStats}<div><Button variant="ghost" size="sm" icon={Pencil} aria-label="Edit dice stats" onclick={beginStatsEdit}>Edit dice stats</Button></div>{/if}
 					{#if editingStats}
 						<p class="ui-hint">Use − and +, then save once.</p>
 						<div class="stepper-grid">
@@ -599,7 +522,7 @@
 							<Button variant="ghost" disabled={savingStats} onclick={cancelStats}>Cancel</Button>
 						</div>
 						{#if statsSaveError}<p class="ui-error" role="alert">{statsSaveError}</p>{/if}
-					{:else}
+					{:else if hasSavedPlayerSheet}
 						<StatRow layout="tiles" items={abilityItems} />
 						<StatRow items={[
 							{ label: 'Armor class', value: playerSheet.armorClass },
@@ -609,39 +532,11 @@
 						]} />
 					{/if}
 				</div>
-			</Section>
-
-			{#if playerConditions.length}
-				<Section title="Conditions" level={3} count={playerConditions.length}>
-					<div class="pill-row">
-						{#each playerConditions as condition}
-							<Pill tone={conditionTone(condition.severity)} title={condition.detail ?? undefined}>{condition.name}{condition.severity ? ` · ${condition.severity}` : ''}</Pill>
-						{/each}
-					</div>
-					{#if playerConditions.some(condition => condition.detail)}
-						<ul class="plain-list conditions">
-							{#each playerConditions.filter(condition => condition.detail) as condition}<li><span class="plain-list-title">{condition.name}</span><span class="ui-hint">{condition.detail}</span></li>{/each}
-						</ul>
-					{/if}
-				</Section>
-			{/if}
-
-			{#if story.currentStory?.playerReputation || playerAssets.length}
-				<Section title="Your standing" level={3}>
-					<div class="stack">
-						{#if story.currentStory?.playerReputation}<p class="prose">{story.currentStory.playerReputation}</p>{/if}
-						{#if playerAssets.length}
-							<div class="block"><h4 class="block-title">Assets</h4><div class="pill-row">{#each playerAssets as asset}<Pill>{asset}</Pill>{/each}</div></div>
-						{/if}
-					</div>
-				</Section>
-			{/if}
-
-			{#key protagonist.id}<PlayerCapabilities character={protagonist} />{/key}
+			</Disclosure>
 		{:else if currentTab === 'party'}
 			<Section title="Traveling company" level={3} count={partyMembers.length} description="The GM keeps these companions in working memory.">
 				{#snippet actions()}
-					<Button variant={managingParty ? 'secondary' : 'ghost'} size="sm" icon={Users} aria-expanded={managingParty} onclick={() => { managingParty = !managingParty; urlEditorId = null; }}>{managingParty ? 'Done' : 'Manage party'}</Button>
+					<Button variant={managingParty ? 'secondary' : 'ghost'} size="sm" icon={Users} aria-expanded={managingParty} onclick={() => managingParty = !managingParty}>{managingParty ? 'Done' : 'Manage party'}</Button>
 				{/snippet}
 				{#if !partyMembers.length}
 					<EmptyState compact icon={Users} title="No one is traveling with you yet." />
@@ -650,18 +545,20 @@
 					<div class="row-list">
 						{#each partyMembers as member (member.id)}
 							<div class="manage-row">
-								<Avatar name={member.name} src={portraitValue(member) || null} size={40} />
+								<Avatar name={member.name} src={member.portrait} size={56} shape="portrait" />
 								<div class="manage-main">
 									<p class="manage-name">{member.name}{#if member.relationship === 'self'}<Pill tone="accent">You</Pill>{/if}</p>
-									<input class="ui-input" value={roleDrafts[member.id] ?? characterPartyRole(member)} oninput={(event) => roleDrafts = { ...roleDrafts, [member.id]: event.currentTarget.value }} aria-label="{member.name} party role" placeholder="Party role" />
-									{@render urlEditor(member)}
-									{@render jobStatus(member)}
+									<div class="manage-role">
+										<input class="ui-input" value={roleDrafts[member.id] ?? characterPartyRole(member)} oninput={(event) => roleDrafts = { ...roleDrafts, [member.id]: event.currentTarget.value }} aria-label="{member.name} party role" placeholder="Party role" />
+										<Button variant="secondary" size="sm" aria-label="Save {member.name}'s role" loading={partyBusyId === member.id} disabled={saveBusy && partyBusyId !== member.id} onclick={() => savePartyRole(member)}>Save</Button>
+									</div>
+									<PortraitMenu character={member} disabled={saveBusy} onbusy={setPortraitBusy} />
 								</div>
-								<div class="manage-actions">
-									{@render portraitActions(member)}
-									<Button variant="secondary" size="sm" loading={partyBusyId === member.id && generatingPortraitId !== member.id} disabled={partyBusyId !== null && partyBusyId !== member.id} onclick={() => savePartyDetails(member)}>Save</Button>
-									{#if member.relationship !== 'self'}<IconButton label="Remove {member.name} from the party" icon={UserMinus} size="sm" disabled={partyBusyId !== null} onclick={() => setPartyMembership(member, false)} />{/if}
-								</div>
+								{#if member.relationship !== 'self'}
+									<div class="manage-actions">
+										<IconButton label="Remove {member.name} from the party" icon={UserMinus} size="sm" disabled={saveBusy} onclick={() => setPartyMembership(member, false)} />
+									</div>
+								{/if}
 							</div>
 						{/each}
 					</div>
@@ -669,7 +566,7 @@
 					<div class="row-list">
 						{#each partyMembers as member (member.id)}
 							<ListRow title={member.name} label="Open {member.name}" meta={characterPartyRole(member)} onclick={() => openCharacterSheet(member, 'party')}>
-								{#snippet leading()}<Avatar name={member.name} src={portraitValue(member) || null} size={40} />{/snippet}
+								{#snippet leading()}<Avatar name={member.name} src={member.portrait} size={56} shape="portrait" />{/snippet}
 							</ListRow>
 						{/each}
 					</div>
@@ -681,9 +578,9 @@
 						<div class="row-list">
 							{#each availablePartyCharacters as character (character.id)}
 								<ListRow title={character.name} meta={relationshipLabel(character)}>
-									{#snippet leading()}<Avatar name={character.name} src={character.portrait} size={40} />{/snippet}
+									{#snippet leading()}<Avatar name={character.name} src={character.portrait} size={56} shape="portrait" />{/snippet}
 									{#snippet trailing()}
-										<Button variant="secondary" size="sm" icon={UserPlus} loading={partyBusyId === character.id} disabled={partyBusyId !== null && partyBusyId !== character.id} onclick={() => setPartyMembership(character, true)}>Add</Button>
+										<Button variant="secondary" size="sm" icon={UserPlus} loading={partyBusyId === character.id} disabled={saveBusy && partyBusyId !== character.id} onclick={() => setPartyMembership(character, true)}>Add</Button>
 									{/snippet}
 								</ListRow>
 							{/each}
@@ -699,7 +596,7 @@
 				<div class="row-list">
 					{#each activePeople as character (character.id)}
 						<ListRow title={character.name} label="Open {character.name}" onclick={() => openCharacterSheet(character, 'people')}>
-							{#snippet leading()}<Avatar name={character.name} src={character.portrait} size={40} />{/snippet}
+							{#snippet leading()}<Avatar name={character.name} src={character.portrait} size={56} shape="portrait" />{/snippet}
 							{#snippet trailing()}<Pill tone={character.relationship === 'self' || characterMetadata(character).partyMember === true ? 'accent' : 'neutral'}>{relationshipLabel(character)}</Pill>{/snippet}
 							{#if publicCharacterDescription(character)}<p class="line-clamp-2">{displayText(publicCharacterDescription(character))}</p>{/if}
 						</ListRow>
@@ -725,27 +622,30 @@
 			{#if factionEntries.length === 0}
 				<EmptyState title="No active faction engines yet" description="{factionReferences.length} faction-like lore references remain available in Lore, but they will not make background moves until they have a tracked goal, project, member, territory or resource, or are explicitly enabled." />
 			{:else}
-				<div class="row-list spaced">
+				<div class="faction-list">
 					{#each factionEntries as entry (entry.id)}
 						{@const state = factionState(entry)}
 						{@const move = latestFactionMove(entry.name)}
-						<article class="faction">
-							<div class="faction-head">
-								<h4 class="faction-name">{entry.name}</h4>
-								<Pill>{state.disposition ?? state.status ?? 'tracked'}</Pill>
-								<IconButton label="Open {entry.name} in Lore" icon={Database} size="sm" onclick={() => openInLore('factions', entry)} />
-							</div>
-							{#if state.goals?.[0]}<p class="prose">Goal: {state.goals[0].description}</p>{:else if entry.description}<p class="prose line-clamp-3">{entry.description}</p>{/if}
-							{#if typeof state.pressure === 'number'}<Meter label="World pressure" value={state.pressure} max={100} tone="accent" />{/if}
-							{#if state.projects?.[0]}<p class="ui-meta"><span>Project: {state.projects[0].project}</span><span>{Math.round(state.projects[0].progress * 100)}%</span></p>{/if}
-							{#if move}
-								<div class="latest-move">
-									<p class="ui-label">Latest background move</p>
-									<p class="prose">{move.action}</p>
-									{#if move.motivation}<p class="ui-hint">Why: {move.motivation}</p>{/if}
-								</div>
-							{/if}
-						</article>
+						{@const project = state.projects?.[0]}
+						<!-- Player-safe fields only: no holding notes, named assets, unresolved members or goal progress. -->
+						<FactionCard
+							name={entry.name}
+							status={state.status}
+							disposition={state.disposition}
+							description={entry.description}
+							leader={factionLeader(state)}
+							territory={factionTerritory(state)}
+							holdings={state.holdings}
+							resources={state.resources}
+							standing={state.playerStanding}
+							goal={state.goals?.[0] ? { text: state.goals[0].description } : null}
+							project={project ? { text: project.project, progress: progressPercent(project.progress, 'fraction') } : null}
+							pressure={state.pressure}
+							people={factionPeople(state)}
+							move={move ? { action: move.action, motivation: move.motivation } : null}
+						>
+							{#snippet actions()}<IconButton label="Open {entry.name} in Lore" icon={Database} size="sm" onclick={() => openInLore('factions', entry)} />{/snippet}
+						</FactionCard>
 					{/each}
 				</div>
 			{/if}
@@ -819,7 +719,7 @@
 						<div class="present-list">
 							{#each presentCharacters as character (character.id)}
 								<button type="button" class="present-person" aria-label="Open {character.name}" onclick={() => openCharacterSheet(character, 'scene')}>
-									<Avatar name={character.name} src={character.portrait} size={32} />
+									<Avatar name={character.name} src={character.portrait} size={40} />
 									<span>{character.name}</span>
 								</button>
 							{/each}
@@ -853,15 +753,15 @@
 	.prose { color: var(--text-secondary); font-size: var(--fs-14); line-height: 1.6; white-space: pre-line; overflow-wrap: anywhere; }
 	.pill-row { display: flex; flex-wrap: wrap; gap: 6px; }
 	.row-list { display: grid; gap: var(--space-1); min-width: 0; }
-	.row-list.spaced { gap: var(--space-6); }
+	.faction-list { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--space-3); min-width: 0; }
 	.panel-footer { display: flex; justify-content: flex-start; }
 	.form-actions { display: flex; flex-wrap: wrap; gap: var(--space-2); }
 
 	.profile { display: flex; align-items: flex-start; gap: var(--space-4); min-width: 0; }
-	.profile-text { display: grid; flex: 1 1 auto; gap: var(--space-1); min-width: 0; padding-top: 2px; }
+	.profile-text { display: grid; flex: 1 1 auto; align-content: start; gap: var(--space-1); min-width: 0; padding-top: 2px; }
+	.profile-text > :global(.portrait-menu) { margin-top: var(--space-2); }
 	.profile-name, .scene-title { color: var(--text-primary); font: var(--weight-medium) 1.25rem / var(--lh-tight) var(--font-display); letter-spacing: -0.01em; overflow-wrap: anywhere; }
 	.relationship { color: var(--text-primary); font: var(--weight-medium) var(--fs-18) / var(--lh-tight) var(--font-display); text-transform: capitalize; }
-	.url-editor { display: grid; gap: var(--space-2); min-width: 0; }
 	.dossier-bar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--space-2); }
 	.dossier-links { display: flex; align-items: center; gap: var(--space-1); }
 
@@ -880,12 +780,9 @@
 	.manage-row { display: flex; align-items: flex-start; gap: var(--space-3); padding: var(--space-2) 0; }
 	.manage-main { display: grid; flex: 1 1 auto; gap: var(--space-2); min-width: 0; }
 	.manage-name { display: flex; align-items: center; gap: var(--space-2); color: var(--text-primary); font: var(--weight-medium) var(--fs-14) / var(--lh-tight) var(--font-ui); }
+	.manage-role { display: flex; align-items: center; gap: var(--space-2); min-width: 0; }
+	.manage-role .ui-input { flex: 1 1 auto; min-width: 0; }
 	.manage-actions { display: flex; flex-shrink: 0; align-items: center; gap: var(--space-1); }
-
-	.faction { display: grid; gap: var(--space-2); min-width: 0; }
-	.faction-head { display: flex; align-items: center; gap: var(--space-2); min-width: 0; }
-	.faction-name { flex: 1 1 auto; min-width: 0; color: var(--text-primary); font: var(--weight-medium) var(--fs-16) / var(--lh-tight) var(--font-display); overflow-wrap: anywhere; }
-	.latest-move { display: grid; gap: 2px; padding-left: var(--space-3); box-shadow: inset 2px 0 0 var(--border-primary); }
 
 	.journal-list { display: grid; gap: var(--space-4); }
 	.journal-list li { display: grid; gap: 2px; }
@@ -893,14 +790,12 @@
 	.scene { display: grid; gap: var(--space-2); }
 	.scene-time { display: inline-flex; align-items: center; gap: 6px; color: var(--text-muted); font-size: var(--fs-13); }
 	.present-list { display: flex; flex-wrap: wrap; gap: var(--space-2); }
-	.present-person { display: inline-flex; align-items: center; gap: var(--space-2); min-height: 40px; padding: 4px 12px 4px 4px; border-radius: var(--r-full); background: var(--tint-1); color: var(--text-primary); font-size: var(--fs-13); transition: background-color var(--dur-1) var(--ease-out); }
+	.present-person { display: inline-flex; align-items: center; gap: var(--space-2); min-height: 48px; padding: 4px 14px 4px 4px; border-radius: var(--r-full); background: var(--tint-1); color: var(--text-primary); font-size: var(--fs-13); transition: background-color var(--dur-1) var(--ease-out); }
 	.present-person:hover { background: var(--tint-2); }
 	.meters { display: grid; gap: var(--space-3); }
 
 	@media (max-width: 639px) {
 		.world-tabbar { margin-inline: calc(var(--space-4) * -1); padding-inline: var(--space-4); }
-		.manage-row { flex-wrap: wrap; }
-		.manage-actions { width: 100%; justify-content: flex-end; }
-		.present-person { min-height: 44px; }
+		.profile { gap: var(--space-3); }
 	}
 </style>

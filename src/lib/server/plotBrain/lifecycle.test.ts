@@ -81,6 +81,11 @@ describe('Plot Director lifecycle', () => {
 		expect(playerRequestsPlotRetirement('Quit repeating this pressure and move on.')).toBe(true);
 		expect(playerRequestsPlotRetirement('I ask Mara how she plans to stop the coup.')).toBe(false);
 		expect(playerRequestsPlotRetirement('The plot thickens when the bell rings.')).toBe(false);
+		// The player character's own actions and speech are not requests to the Director.
+		expect(playerRequestsPlotRetirement('I stop pushing the cart and catch my breath.')).toBe(false);
+		expect(playerRequestsPlotRetirement('We skip the tavern business and ride north.')).toBe(false);
+		expect(playerRequestsPlotRetirement('I shout, "Stop pushing the prisoners!"')).toBe(false);
+		expect(playerRequestsPlotRetirement('OOC: stop pushing the coup.')).toBe(true);
 	});
 
 	it('replans an imported frame whose active ids match no card or durable thread', () => {
