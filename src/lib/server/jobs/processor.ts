@@ -4,7 +4,7 @@ import { validateProjectAgentSettings } from '$lib/server/engine/agentSettings';
 import { processImageJob } from '$lib/server/engine/imageJobs';
 import { processAssistantBatchJob } from '$lib/server/engine/assistantBatchWorker';
 import { createHash } from 'node:crypto';
-import { and, asc, desc, eq, gt, inArray, isNull, lt, lte, sql } from 'drizzle-orm';
+import { and, asc, desc, eq, gt, inArray, isNull, lt, lte, notInArray, sql } from 'drizzle-orm';
 import { z } from 'zod';
 import { getDb } from '$lib/server/db/client';
 import { agreements, arcs, backendJobs, chapters, continuityWarnings, entities, factionGoals, factionProjects, factionResources, factions, memoryNodes, npcBeliefs, npcEventLinks, patchProposals, relationships, sagas, stories, storyEntries, storyEvents, storyThreads } from '$lib/server/db/schema';
@@ -24,7 +24,7 @@ import {
 import { getMtheriosAppConfig } from '$lib/server/app/config';
 import { getStoryVaultStatus, materializeStoryVault, type StoryVaultStatus } from '$lib/server/wiki/storyVault';
 import { indexWiki } from '$lib/server/wiki/wikiCore';
-import { claimBackendJobs, enqueueBackendJob, enqueueChapterSummaryJob, enqueuePlotBrainJob, enqueueStoryVaultSyncJob, enqueueTurnProjectionJobs, enqueueTurnStateExtractionJob, markBackendJobComplete, markBackendJobFailed, turnStateSourceFingerprint, type BackendJobType } from './outbox';
+import { claimBackendJobs, enqueueBackendJob, enqueueChapterSummaryJob, enqueuePlotBrainJob, enqueueStoryVaultSyncJob, enqueueTurnProjectionJobs, backendJobFailureIsRetryable, enqueueTurnStateExtractionJob, markBackendJobComplete, markBackendJobFailed, turnStateSourceFingerprint, type BackendJobType } from './outbox';
 import { refreshSceneCheckpoint } from '$lib/server/memory/sceneCheckpoint';
 import { indexCanonicalRecords } from '$lib/server/engine/canonicalSearch';
 import { recordApiCallLog } from '$lib/server/engine/apiCallLogs';
@@ -44,6 +44,8 @@ import { applyValidatedTurnUpdate, turnUpdateOperationCount, type ApplyTurnUpdat
 import { gameplayEffectSummarySchema, summarizeGameplayEffect, type GameplayEffectSummary } from '$lib/contracts/gameplayEffects';
 import type { WorldStateUpdate } from '$lib/services/ai/tools/schemas';
 import { decideExtractionJudgments, verifyExtractedChanges } from '$lib/server/turn/classifierDecisions';
+import { sceneBasicsFallback } from '$lib/server/turn/sceneBasics';
+import { narratorChangesFromMetadata } from '$lib/server/turn/narratorChanges';
 import { resolveDecisionService, type DecisionService } from '$lib/server/turn/decisionService';
 import { buildStateExtractionPrompt, isPlayerCorrectionEntry, type AgreementContextRecord, type GameplayItemRecord, type LocationIdentityRecord } from '$lib/server/turn/promptPacket';
 import {
@@ -58,6 +60,7 @@ import {
 } from '$lib/server/turn/orchestrator';
 import { applyChapterScribeCharacterContextProposals } from '$lib/server/engine/canonRepair';
 import { refineChapterCharacterUpdates } from '$lib/server/engine/characterDrafts';
+import { ACTOR_KNOWLEDGE_LINK_ROLES } from '$lib/server/engine/gmTools';
 import { isCharacterTitleOnlyName, resolveEntityIdentity, shouldReuseResolvedEntity } from '$lib/server/memory/entityResolver';
 import { deriveMemoryCoverage, findMemoryCoverageGaps, type MemoryCoverage } from './memoryCoverage';
 import {
@@ -66,6 +69,7 @@ import {
 	getProviderCapabilities,
 	getProviderCooldownRemainingMs,
 	parseJsonFromGeneratedText,
+	emptyServerGenerationUsage,
 	type ServerGenerationResult,
 	type ServerGenerationAttempt,
 } from '$lib/server/turn/provider';
@@ -375,6 +379,11 @@ export interface BackendJobPreview {
 	metadata?: Record<string, unknown>;
 	failureCause?: BackendJobFailureCause | null;
 	sourceVersion?: number | null;
+	/**
+	 * How many finished jobs this row stands for. getBackendJobStats sends finished (complete or cancelled) jobs as one
+	 * row per story, type and status, carrying the newest createdAt/updatedAt and the newest job's source version.
+	 */
+	count?: number;
 }
 
 export interface BackendJobStats {
@@ -788,10 +797,11 @@ export function buildDeferredStateExtractionPrompt(input: {
 	factions?: LocationIdentityRecord[];
 	dueEventCandidates?: DueEventCandidate[];
 	items?: GameplayItemRecord[];
+	narratorChanges?: readonly string[];
 }): { prompt: string; compactRecovery: boolean } {
 	if (input.attemptCount <= 1) {
 		return {
-			prompt: buildStateExtractionPrompt(input.playerText, input.narration, input.responseSchema, input.characters, input.agreements, input.locations, input.factions, input.campaignMetadata, input.dueEventCandidates, input.items),
+			prompt: buildStateExtractionPrompt(input.playerText, input.narration, input.responseSchema, input.characters, input.agreements, input.locations, input.factions, input.campaignMetadata, input.dueEventCandidates, input.items, input.narratorChanges),
 			compactRecovery: false,
 		};
 	}
@@ -804,6 +814,7 @@ export function buildDeferredStateExtractionPrompt(input: {
 			locations: input.locations,
 			factions: input.factions,
 			items: input.items,
+			narratorChanges: input.narratorChanges,
 			playerText: input.playerText,
 			narration: input.narration,
 			validationError: input.lastError,
@@ -1188,6 +1199,9 @@ function eventMentionsFaction(row: StoryEventRow, faction: FactionRow): boolean 
 	return factionAliases(faction).some((alias) => nameMentioned(text, alias));
 }
 
+/** Share of a faction's pressure kept per completed turn. */
+const FACTION_PRESSURE_RETENTION = 0.85;
+
 function pressureBase(row: StoryEventRow): number {
 	switch (row.type) {
 		case 'betrayal':
@@ -1376,6 +1390,16 @@ async function scoreFactionPressure(job: BackendJobRow, recorder?: TimingRecorde
 	}
 
 	const now = nowIso();
+	// Pressure is recent intensity, not a lifetime total: it cools by 15% per completed turn. Without this
+	// every power in a long story sat at 100 (eight of them in The Silver Tiger by turn 1126), so ranking by
+	// pressure and the "high pressure" world tick meant nothing.
+	const [pressureStory] = await getDb().select({ currentTurn: stories.currentTurn }).from(stories).where(eq(stories.id, job.storyId)).limit(1);
+	const pressureTurn = pressureStory?.currentTurn ?? 0;
+	const turnsSince = (faction: FactionRow) => {
+		const last = asRecord(faction.metadata).pressureTurn;
+		return typeof last === 'number' && Number.isFinite(last) ? Math.max(0, pressureTurn - last) : 0;
+	};
+	const cooledPressure = (faction: FactionRow) => Math.round(faction.pressure * FACTION_PRESSURE_RETENTION ** turnsSince(faction));
 	const changedFactions = timePhaseSync(recorder, 'job.update_faction_pressure.match_factions', {
 		events: rows.length,
 		factions: factionRows.length,
@@ -1393,8 +1417,9 @@ async function scoreFactionPressure(job: BackendJobRow, recorder?: TimingRecorde
 		const metadata = asRecord(faction.metadata);
 		const recentReasons = [...recentPressureReasons(metadata), ...reasons].slice(-12);
 		const delta = reasons.reduce((total, reason) => total + reason.delta, 0);
-		const pressure = clamp(faction.pressure + delta, 0, 100);
-		const sourceEventIds = uniqueStrings([...existingSourceEventIds, ...reasons.map((reason) => reason.eventId)]);
+		const pressure = clamp(cooledPressure(faction) + delta, 0, 100);
+		// Seen-event ids only stop one event counting twice; the newest few hundred are enough.
+		const sourceEventIds = uniqueStrings([...existingSourceEventIds, ...reasons.map((reason) => reason.eventId)]).slice(-300);
 		return { faction, metadata, recentReasons, reasons, delta, pressure, sourceEventIds };
 	}).filter((item): item is {
 		faction: FactionRow;
@@ -1429,6 +1454,7 @@ async function scoreFactionPressure(job: BackendJobRow, recorder?: TimingRecorde
 				metadata: {
 					...metadata,
 					pressureUpdatedAt: now,
+					pressureTurn,
 					pressureJobId: job.id,
 					pressureReasons: recentReasons,
 				},
@@ -1456,6 +1482,18 @@ async function scoreFactionPressure(job: BackendJobRow, recorder?: TimingRecorde
 			reasons: reasons.map((reason) => reason.reason),
 		};
 	}));
+	// Powers this turn's events did not touch cool too, once they are a few turns stale.
+	const touched = new Set(changedFactions.map((change) => change.faction.id));
+	const cooling = allFactionRows.filter((faction) => !touched.has(faction.id) && faction.pressure > 0
+		&& (turnsSince(faction) >= 3 || typeof asRecord(faction.metadata).pressureTurn !== 'number'));
+	for (const faction of cooling) {
+		await getDb().update(factions).set({
+			pressure: cooledPressure(faction),
+			metadata: { ...asRecord(faction.metadata), pressureTurn },
+			serverVersion,
+			updatedAt: now,
+		}).where(and(eq(factions.storyId, job.storyId), eq(factions.id, faction.id)));
+	}
 	const highestPressure = Math.max(...changes.map((change) => change.pressure));
 	const [currentStory] = highestPressure >= 70 && payload.deferWorldTick !== true
 		? await getDb().select({ currentTurn: stories.currentTurn }).from(stories).where(eq(stories.id, job.storyId)).limit(1)
@@ -2160,7 +2198,7 @@ export function chapterMemoryInput(
 		evidence: [
 			// Extracted/Director event prose can be wrong or describe future intent. It is not transcript history.
 			events.filter(isNarrativeChapterEvent).map(event => JSON.stringify({ eventId: event.id, sourceEntryIds: event.sourceEntryIds, threadIds: event.threadIds })).join('\n'),
-			`Existing thread catalog:\n${formatChapterThreadCatalog(existingThreads)}\nOptional threadChanges: [{threadId, action: advance|hold|stall|resolve|abandon, currentState, evidenceEventIds}]. Exact catalog IDs only. Resolve/abandon only with source event proof in this window. Optional newThreads: [{title,currentState,significance:minor|moderate|major|critical,evidenceEventIds}]. Never recreate a catalog thread. Accounts remain the priority.`,
+			`Existing thread catalog:\n${formatChapterThreadCatalog(existingThreads)}\nUse these exact IDs in threadChanges. Resolve only with source event proof in this window; abandon a stalled thread without it. Never recreate a catalog thread as a newThread. Accounts remain the priority.`,
 		].filter(Boolean).join('\n\n'),
 	};
 }
@@ -2491,6 +2529,26 @@ export async function createChapterCharacterReferenceProposals(input: {
 	return { candidates: candidates.length, created, updated, skipped };
 }
 
+/** Events from these chapter sources each character acted in, witnessed or was told about. */
+async function chapterLearnedEvents(storyId: string, entityIds: string[], chapterSourceEntryIds: string[]): Promise<Map<string, string[]>> {
+	const learned = new Map<string, string[]>();
+	if (!entityIds.length || !chapterSourceEntryIds.length) return learned;
+	const db = getDb();
+	const links = await db.select({ npcEntityId: npcEventLinks.npcEntityId, role: npcEventLinks.role, eventId: npcEventLinks.eventId }).from(npcEventLinks)
+		.where(and(eq(npcEventLinks.storyId, storyId), inArray(npcEventLinks.npcEntityId, entityIds), inArray(npcEventLinks.role, [...ACTOR_KNOWLEDGE_LINK_ROLES])));
+	const eventIds = uniqueStrings(links.map(link => link.eventId));
+	if (!eventIds.length) return learned;
+	const chapterSources = new Set(chapterSourceEntryIds);
+	const events = new Map((await db.select({ id: storyEvents.id, status: storyEvents.status, title: storyEvents.title, body: storyEvents.body, sourceEntryIds: storyEvents.sourceEntryIds })
+		.from(storyEvents).where(and(eq(storyEvents.storyId, storyId), inArray(storyEvents.id, eventIds))))
+		.filter(event => event.status !== 'cancelled' && event.sourceEntryIds.some(id => chapterSources.has(id))).map(event => [event.id, event]));
+	for (const link of links) {
+		const event = events.get(link.eventId);
+		if (event) learned.set(link.npcEntityId, uniqueStrings([...(learned.get(link.npcEntityId) ?? []), `(${link.role}) ${event.title}: ${event.body}`]));
+	}
+	return learned;
+}
+
 export async function createChapterCharacterContextUpdateProposals(input: {
 	storyId: string;
 	chapter: typeof chapters.$inferSelect;
@@ -2728,6 +2786,11 @@ export async function autoApplyChapterCharacterContextUpdates(input: {
 			const sourceEvidence = selectChapterCharacterSourceEvidence({
 				entries: [...sourceRows, ...parentRows], chapterSourceEntryIds, proposalSourceEntryIds, canonicalSourceEntryIds,
 			});
+			// What each character took part in, saw or was told during these chapters becomes evidence for what
+			// they now know; witness and knower links were otherwise never folded into the character.
+			// Extra evidence only: a failed lookup must not cost the chapter its refresh.
+			const learned = await chapterLearnedEvents(input.storyId, candidates.map(candidate => candidate.entityId), chapterSourceEntryIds)
+				.catch(error => { console.warn('[jobs] witnessed-event lookup failed; refreshing without it:', error); return new Map<string, string[]>(); });
 			const refinement = await refineChapterCharacterUpdates({
 				sourceEvidence,
 				storyId: input.storyId,
@@ -2743,7 +2806,7 @@ export async function autoApplyChapterCharacterContextUpdates(input: {
 						JSON.stringify(chapter.npcKnowledgeChanges),
 					].filter(Boolean).join('\n'),
 				})),
-				candidates,
+				candidates: candidates.map(candidate => ({ ...candidate, learned: learned.get(candidate.entityId) ?? [] })),
 			});
 			const proposalsByEntityId = new Map(
 				eligibleProposals
@@ -3708,6 +3771,8 @@ export async function extractTurnState(job: BackendJobRow, recorder?: TimingReco
 	if (initialSources.error) {
 		return { status: 'skipped_source_invalid', reason: initialSources.error, operationCount: 0 };
 	}
+	// The narrator's own list of what this passage changed, saved with the narration.
+	const narratorChanges = narratorChangesFromMetadata(initialSources.entries.find(entry => entry.id === assistantEntryId)?.metadata);
 	const memorySettingsPayload = asRecord(payload.memorySettings);
 	const memorySettings = {
 		chapterThreshold: asOptionalInt(memorySettingsPayload.chapterThreshold, 5, 200),
@@ -3769,6 +3834,7 @@ export async function extractTurnState(job: BackendJobRow, recorder?: TimingReco
 		factions: classifierFactions,
 		items: classifierItems,
 		dueEventCandidates,
+		narratorChanges,
 		playerText,
 		narration,
 		responseSchema: stateExtractionResponseSchema.schema,
@@ -3858,7 +3924,23 @@ export async function extractTurnState(job: BackendJobRow, recorder?: TimingReco
 				},
 			}));
 		}
-		throw error;
+		// No retry is coming (the provider refused the request, or the attempts are spent): rather than record
+		// nothing for this turn, let the Decisions model settle where the player is and who is present.
+		const lastChance = job.attemptCount >= job.maxAttempts || !backendJobFailureIsRetryable(error);
+		const basics = lastChance ? await timePhase(recorder, 'job.extract_turn_state.scene_basics_fallback', {}, async () => {
+			const [scene] = await getDb().select({ currentLocationId: stories.currentLocationId, settings: stories.settings }).from(stories).where(eq(stories.id, job.storyId)).limit(1);
+			const playerEntityId = typeof asRecord(scene?.settings).playerEntityId === 'string' ? String(asRecord(scene?.settings).playerEntityId)
+				: classifierCharacters.find(row => asRecord(row.state).isProtagonist === true)?.id ?? null;
+			return sceneBasicsFallback({
+				service: await classifierDecisionService(), narration, playerText, storyId: job.storyId,
+				characters: classifierCharacters.filter(row => row.status === 'active').map(row => { const state = asRecord(row.state);
+					return { id: row.id, name: row.name, aliases: asStringArray(state.aliases), present: state.isPresent === true || state.present === true }; }),
+				locations: classifierLocations, currentLocationId: scene?.currentLocationId ?? null, playerEntityId,
+			});
+		}).catch(() => null) : null;
+		if (!basics) throw error;
+		Object.assign(logMetadata, { classifierFailed: describeBackendJobError(error).slice(0, 300), fallback: 'decisions_scene_basics', fallbackModel: basics.model });
+		extractionResult = { text: basics.text, model: basics.model, endpoint: '', durationMs: 0, promptChars: 0, responseChars: basics.text.length, usage: emptyServerGenerationUsage() };
 	}
 	const postGenerationSources = await timePhase(recorder, 'job.extract_turn_state.revalidate_sources_after_generation', {}, validateSources);
 	if (postGenerationSources.error) {
@@ -3901,6 +3983,7 @@ export async function extractTurnState(job: BackendJobRow, recorder?: TimingReco
 					locations: classifierLocations,
 					factions: classifierFactions,
 					items: classifierItems,
+					narratorChanges,
 					playerText,
 					narration,
 					attemptedOutput: extractionResult.text,
@@ -4475,11 +4558,34 @@ export async function runBackendJobNow(jobId: string, workerId = `manual_${Date.
 	};
 }
 
+/** Finished jobs are only counted and dated by the stats; they never run again. */
+const FINISHED_JOB_STATUSES = ['complete', 'cancelled'] as const;
+/** The keys backendJobSourceVersion reads: all a finished job's payload or metadata contributes to the stats. */
+const JOB_SOURCE_VERSION_KEYS = ['sourceVersion', 'serverVersion', 'source_version', 'server_version'] as const;
+
+/** Only the source-version keys of a job's payload or metadata. */
+function jobSourceVersionJson(column: typeof backendJobs.payload | typeof backendJobs.metadata) {
+	const versionKeys = sql.join(JOB_SOURCE_VERSION_KEYS.map((key) => sql`${key}::text, ${column}->${key}::text`), sql`, `);
+	return sql<Record<string, unknown>>`jsonb_strip_nulls(jsonb_build_object(${versionKeys}))`;
+}
+
+const finishedGroupKey = (row: { storyId: string | null; projectId: string; type: string; status: string }) =>
+	`${row.storyId ?? ''}\u0000${row.projectId}\u0000${row.type}\u0000${row.status}`;
+
+/**
+ * Every page load reads these stats, and the jobs table keeps every job ever run (61k rows and 72 MB of JSON in a
+ * long campaign). Reading all of it took most of a second and held up the story load running beside it. Jobs that
+ * are still waiting, running, retrying or failed come back whole; finished ones come back as one row per story, type
+ * and status with their count, newest dates and, for memory-stage types, the newest job's source version, which is
+ * everything summarizeBackendJobs reads from them.
+ */
 export async function getBackendJobStats(storyId?: string | null, projectId?: string): Promise<BackendJobStats> {
 	const filters = storyId ? [eq(backendJobs.storyId, storyId)] : [];
 	if (projectId) filters.push(eq(backendJobs.projectId, projectId));
+	const finished = and(...filters, inArray(backendJobs.status, [...FINISHED_JOB_STATUSES]));
+	const stageTypes = Object.values(MEMORY_STAGE_JOB_TYPES).flat();
 	const db = getDb();
-	const [rows, storyRows] = await Promise.all([db
+	const [openRows, finishedGroups, finishedVersions, storyRows] = await Promise.all([db
 		.select({
 			id: backendJobs.id,
 			storyId: backendJobs.storyId,
@@ -4498,11 +4604,47 @@ export async function getBackendJobStats(storyId?: string | null, projectId?: st
 			updatedAt: backendJobs.updatedAt,
 		})
 		.from(backendJobs)
-		.where(filters.length > 0 ? and(...filters) : undefined),
+		.where(and(...filters, notInArray(backendJobs.status, [...FINISHED_JOB_STATUSES]))),
+		db.select({
+			storyId: backendJobs.storyId,
+			projectId: backendJobs.projectId,
+			type: backendJobs.type,
+			status: backendJobs.status,
+			count: sql<number>`count(*)::int`,
+			createdAt: sql<string>`max(${backendJobs.createdAt})`.mapWith(backendJobs.createdAt),
+			updatedAt: sql<string>`max(${backendJobs.updatedAt})`.mapWith(backendJobs.updatedAt),
+		})
+			.from(backendJobs)
+			.where(finished)
+			.groupBy(backendJobs.storyId, backendJobs.projectId, backendJobs.type, backendJobs.status),
+		db.selectDistinctOn([backendJobs.storyId, backendJobs.projectId, backendJobs.type, backendJobs.status], {
+			storyId: backendJobs.storyId,
+			projectId: backendJobs.projectId,
+			type: backendJobs.type,
+			status: backendJobs.status,
+			payload: jobSourceVersionJson(backendJobs.payload),
+			metadata: jobSourceVersionJson(backendJobs.metadata),
+		})
+			.from(backendJobs)
+			.where(and(finished, inArray(backendJobs.type, stageTypes)))
+			.orderBy(backendJobs.storyId, backendJobs.projectId, backendJobs.type, backendJobs.status, desc(backendJobs.updatedAt)),
 		db.select({ id: stories.id, metadata: stories.metadata })
 			.from(stories)
 			.where(storyId ? eq(stories.id, storyId) : projectId ? eq(stories.shelfId, projectId) : undefined),
 	]);
+	const newestVersions = new Map(finishedVersions.map((row) => [finishedGroupKey(row), row]));
+	const rows: BackendJobPreview[] = [
+		...openRows,
+		...finishedGroups.map((group): BackendJobPreview => {
+			const newest = newestVersions.get(finishedGroupKey(group));
+			return {
+				id: `finished:${finishedGroupKey(group)}`, storyId: group.storyId, projectId: group.projectId, type: group.type, status: group.status,
+				attemptCount: 0, maxAttempts: 0, runAfter: group.updatedAt, lockedAt: null, lockedBy: null, lastError: null,
+				payload: newest?.payload ?? {}, metadata: newest?.metadata ?? {},
+				createdAt: group.createdAt, updatedAt: group.updatedAt, count: group.count,
+			};
+		}),
+	];
 	const latestSuccessfulAt = new Map<string, string>();
 	for (const story of storyRows) {
 		const lastPlanAt = asRecord(asRecord(story.metadata).plotBrain).lastPlanAt;
@@ -4630,16 +4772,18 @@ export function summarizeMemoryStageFreshness(
 		let completedCount = 0;
 		let activeCount = 0;
 		let failedCount = 0;
+		let jobCount = 0;
 		let latestRow: BackendJobPreview | null = null;
 		for (const row of stageRows) {
+			jobCount += jobWeight(row);
 			if (!latestRow || row.updatedAt > latestRow.updatedAt) latestRow = row;
-			if (row.status === 'complete') completedCount++;
+			if (row.status === 'complete') completedCount += jobWeight(row);
 			if (row.status === 'running' || row.status === 'queued' || row.status === 'retry') activeCount++;
 			if (row.status === 'failed' && !isSupersededJobFailure(row, latestCompletedCreatedAt)) failedCount++;
 		}
 		return {
 			status: failedCount > 0 ? 'attention' : activeCount > 0 ? 'updating' : completedCount > 0 ? 'current' : 'unknown',
-			jobCount: stageRows.length,
+			jobCount,
 			completedCount,
 			activeCount,
 			failedCount,
@@ -4682,11 +4826,14 @@ export function summarizeBackendJobs(
 		}
 	}
 
+	let total = 0;
 	for (const row of rows) {
-		byStatus[row.status] = (byStatus[row.status] ?? 0) + 1;
-		byType[row.type] = (byType[row.type] ?? 0) + 1;
+		const weight = jobWeight(row);
+		total += weight;
+		byStatus[row.status] = (byStatus[row.status] ?? 0) + weight;
+		byType[row.type] = (byType[row.type] ?? 0) + weight;
 		if (row.type === 'extract_turn_state') {
-			if (row.status === 'complete') memoryProcessing.complete++;
+			if (row.status === 'complete') memoryProcessing.complete += weight;
 			else if (row.status === 'failed') memoryProcessing.failed++;
 			else if (row.status === 'running') memoryProcessing.running++;
 			else if (row.status === 'queued' || row.status === 'retry') memoryProcessing.waiting++;
@@ -4741,7 +4888,7 @@ export function summarizeBackendJobs(
 	recentFailures.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
 
 	return {
-		total: rows.length,
+		total,
 		memoryProcessing,
 		memoryStageFreshness: summarizeMemoryStageFreshness(rows, latestSuccessfulAt),
 		queued: byStatus.queued ?? 0,
@@ -4786,6 +4933,11 @@ function compactJobPreview(row: BackendJobPreview): BackendJobPreview {
 			: null,
 		sourceVersion: backendJobSourceVersion(row),
 	};
+}
+
+/** A row's job count: 1, or the number of finished jobs an aggregated row stands for. */
+function jobWeight(row: Pick<BackendJobPreview, 'count'>): number {
+	return typeof row.count === 'number' && Number.isFinite(row.count) && row.count > 0 ? Math.trunc(row.count) : 1;
 }
 
 function jobFamilyKey(row: Pick<BackendJobPreview, 'storyId' | 'type' | 'projectId'>): string {

@@ -11,6 +11,7 @@ import {
 	type PromptPresetDocument,
 	type PromptVariable,
 } from '$lib/contracts/promptPresets';
+import type { SituationalRule } from './situationalRules';
 
 /** Story fields a narrative preset can read. */
 export interface NarrativePresetStory {
@@ -36,7 +37,7 @@ export const CONTEXT_PRIORITY_BLOCK = [
 ].join('\n');
 export const FEUDAL_PROMPT_PACK_ID = 'feudal-dark-gritty-asoiaf';
 export const NARRATIVE_TURN_HEADER_INSTRUCTION = 'Start each complete turn with exactly one header line: [ 🕰️ Time HH:MM | 🗓️ Day, Month DD, Year | 📍 Location - Specific Area | [Weather] Weather, Temp ]. Use best-known canon and infer unknown time consistently. A server-appended post-roll continuation belongs to that turn and does not repeat the header.';
-export const DICE_ROLL_INSTRUCTION = 'Skill checks: for meaningful uncertainty, end before the outcome at {{check:ABILITY:DIFFICULTY:attempt}}, e.g. {{check:DEX:hard:Leap the gap}}. DIFFICULTY is easy, moderate, hard or very hard, judged from this scene; no default. The server weighs the character\'s skill, draws success, success at a cost, failure or failure with a complication, and resumes narration in the same turn. Never check trivial, impossible, or settled actions.';
+export const DICE_ROLL_INSTRUCTION = 'Skill checks: for meaningful uncertainty, end before the outcome at {{check:SKILL:DIFFICULTY:attempt}}, e.g. {{check:Swordsmanship:hard:Disarm the knight}}. Name SKILL as on the player\'s [Skills] list when one fits. DIFFICULTY is easy, moderate, hard or very hard, judged from this scene; no default. The server weighs the character\'s sheet and the scene, draws success, success at a cost, failure or failure with a complication, and resumes narration in the same turn. Never check trivial, impossible, or settled actions.';
 
 function asRecord(value: unknown): Record<string, unknown> {
 	return value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {};
@@ -151,12 +152,17 @@ export interface CompiledPresetSection {
 	omittedReason: 'disabled' | 'empty' | null;
 	text: string;
 	tokens: number;
+	/** Set on a situational section: it is not part of `system` and is sent only when its moment comes up. */
+	trigger: string | null;
 }
 
 export interface CompiledNarrativePreset {
+	/** The standing instructions, sent every turn. Situational sections are not in it. */
 	system: string;
 	sections: CompiledPresetSection[];
+	/** Tokens of `system` alone. */
 	totalTokens: number;
+	situationalRules: SituationalRule[];
 }
 
 function renderTemplate(template: string, variables: Record<string, string>): string {
@@ -169,9 +175,10 @@ export function compileNarrativePreset(document: PromptPresetDocument, story: Na
 	const variables = narrativePresetVariables(story);
 	const sections = document.sections.map((section): CompiledPresetSection => {
 		const sectionVariables = section.kind === 'text' && !section.literal ? promptTemplateVariables(section.template) : [];
+		const trigger = section.kind === 'text' ? section.trigger?.trim() || null : null;
 		if (!section.enabled) {
 			return { id: section.id, label: section.label, kind: section.kind, source: section.kind === 'engine' ? 'engine' : 'preset',
-				...(section.kind === 'engine' ? { engineBlock: section.engineBlock } : {}), variables: sectionVariables, included: false, omittedReason: 'disabled', text: '', tokens: 0 };
+				...(section.kind === 'engine' ? { engineBlock: section.engineBlock } : {}), variables: sectionVariables, included: false, omittedReason: 'disabled', text: '', tokens: 0, trigger };
 		}
 		const rendered = section.kind === 'engine' ? engineBlockText(section.engineBlock, story)
 			: section.literal ? section.template
@@ -181,10 +188,12 @@ export function compileNarrativePreset(document: PromptPresetDocument, story: Na
 		const included = Boolean(rendered);
 		return { id: section.id, label: section.label, kind: section.kind, source: section.kind === 'engine' ? 'engine' : 'preset',
 			...(section.kind === 'engine' ? { engineBlock: section.engineBlock } : {}), variables: sectionVariables,
-			included, omittedReason: included ? null : 'empty', text: rendered, tokens: included ? countTokens(rendered) : 0 };
+			included, omittedReason: included ? null : 'empty', text: rendered, tokens: included ? countTokens(rendered) : 0, trigger };
 	});
-	const system = sections.filter(section => section.included).map(section => section.text).join('\n\n');
-	return { system, sections, totalTokens: countTokens(system) };
+	const system = sections.filter(section => section.included && !section.trigger).map(section => section.text).join('\n\n');
+	const situationalRules = sections.filter(section => section.included && section.trigger)
+		.map(section => ({ id: section.id, label: section.label, trigger: section.trigger!, text: section.text }));
+	return { system, sections, totalTokens: countTokens(system), situationalRules };
 }
 
 export function narrativePresetContentHash(document: PromptPresetDocument): string {

@@ -48,6 +48,15 @@ describe('complete chronological summaries', () => {
 		const summary = 'Aegon takes the Twins and moves on Riverrun.\n- At the Twins: Emmon Frey yields the crossing.\n- At Riverrun: Lord Tully refuses entry.\nNow: Aegon waits at Riverrun.';
 		expect(normalizeReadableNarrative(summary)).toBe(summary);
 	});
+	it('asks chapters, not arcs, for thread changes in the output shape itself', () => {
+		const shape = (prompt: string) => prompt.slice(prompt.indexOf('Return JSON with accounts first:'), prompt.indexOf('Only the numbered SOURCE blocks'));
+		const chapter = chronologicalMemoryPrompt('chapter', [{ id: 'turn_1', text: 'The king rides to Riverrun.' }]);
+		expect(shape(chapter)).toContain('"threadChanges":[{"threadId":"exact catalog id"');
+		expect(shape(chapter)).toContain('"newThreads":[{"title"');
+		expect(chapter).toContain('Leave both arrays empty only when the chapter changed no thread');
+		const arc = chronologicalMemoryPrompt('arc', [{ id: 'chapter_1', text: 'The king took Riverrun.' }]);
+		expect(arc).not.toContain('threadChanges');
+	});
 	 it('splits a model-produced wall of prose into readable paragraphs without changing its sentences', () => {
 		const wall = Array.from({ length: 32 }, (_, index) => `Sentence ${index + 1}.`).join(' ');
 		const normalized = normalizeReadableNarrative(wall);

@@ -14,6 +14,7 @@ import { sceneEvidenceExcerpt } from '$lib/utils/sceneEvidence';
 import { filterNarrativeContextEntries } from '$lib/server/turn/context';
 import { recordGenerationApiCalls } from './generationAccounting';
 import { resolveServiceGeneration } from './llmSettings';
+import { gmLedTaskGeneration } from './gmLedModels';
 import {
 	ServerGenerationError,
 	generateServerTextWithMetrics,
@@ -67,6 +68,8 @@ export const characterSourceDraftArgsSchema = z.object({
 export type CharacterSourceDraftArgs = z.infer<typeof characterSourceDraftArgsSchema>;
 
 export interface ChapterCharacterUpdateCandidate {
+	/** Events in this chapter the character took part in, witnessed or was told about (npc_event_links). */
+	learned?: string[];
 	entityId: string;
 	name: string;
 	state: JsonRecord;
@@ -200,7 +203,8 @@ async function generateCharacterUpdateText(input: {
 			maxTokens: Math.max(512, Math.min(resolved.generation.maxTokens ?? input.maxTokens, input.maxTokens)),
 			reasoningEffort: input.operation === 'chapter.character_update' ? resolved.generation.reasoningEffort ?? 'off' : 'off',
 			...serviceTierOption(resolved.generation),
-			timeoutMs: 90000,
+			// The chapter refresh reads up to 16 characters with their evidence; a reasoning GameMaster model needs longer.
+			timeoutMs: input.operation === 'chapter.character_update' ? 180000 : 90000,
 			system: input.systemPrompt?.trim() || resolved.systemPromptOverride?.trim() || CHARACTER_UPDATE_SYSTEM_PROMPT,
 			prompt: input.prompt,
 			responseFormat: 'json_object',
@@ -378,6 +382,23 @@ function characterDraftStatePatch(currentState: JsonRecord, draft: JsonRecord): 
 	return next;
 }
 
+/**
+ * A chapter refresh returns the whole revised goal set, not additions: goals it drops leave the list and
+ * are remembered as developments ("Achieved: ..."), so the character's history keeps what they gave up.
+ */
+function revisedMotivations(currentState: JsonRecord, draft: JsonRecord, retired: unknown): JsonRecord {
+	const revised = [...new Map(stringArray(draft.motivations).map(goal => [goal.toLowerCase(), goal])).values()].slice(0, 6);
+	const current = stringArray(currentState.motivations);
+	if (!revised.length || (revised.length === current.length && revised.every((goal, index) => goal.toLowerCase() === current[index]?.toLowerCase()))) return {};
+	const outcomes: Record<string, string> = { achieved: 'Achieved', abandoned: 'Gave up', failed: 'Failed', moot: 'No longer pursues' };
+	const kept = new Set(revised.map(goal => goal.toLowerCase()));
+	const retiredLines = (Array.isArray(retired) ? retired : []).flatMap(value => {
+		const item = asRecord(value), goal = typeof item.goal === 'string' ? item.goal.trim() : '';
+		return goal && !kept.has(goal.toLowerCase()) ? [`${outcomes[String(item.outcome)] ?? 'No longer pursues'}: ${goal}`] : [];
+	});
+	return { motivations: revised, ...(retiredLines.length ? { developments: retiredLines } : {}) };
+}
+
 function currentStateWithMetadataSeed(state: JsonRecord, metadata: JsonRecord): JsonRecord {
 	const seed = metadataStateSeed(metadata);
 	const merged = characterStateView({ ...seed, ...state });
@@ -464,8 +485,15 @@ export async function refineChapterCharacterUpdates(
 		};
 	}
 
-	const service = await resolveCharacterUpdateService();
-	if (!service.serviceId || !service.resolved) {
+	// In a GM-led story the GameMaster's model does the refresh, and the configured model is its backup.
+	const [service, gameMaster] = await Promise.all([resolveCharacterUpdateService(), gmLedTaskGeneration(args.storyId, CHARACTER_UPDATE_SERVICE_ID)]);
+	const configured = service.serviceId && service.resolved ? { ...service, serviceId: service.serviceId, resolved: service.resolved } : null;
+	const sameModel = gameMaster && configured && gameMaster.profile.id === configured.resolved.profile.id && gameMaster.generation.model === configured.resolved.generation.model;
+	const services = [
+		...(gameMaster ? [{ serviceId: CHARACTER_UPDATE_SERVICE_ID, resolved: gameMaster, reason: null }] : []),
+		...(configured && !sameModel ? [configured] : []),
+	];
+	if (!services.length) {
 		return {
 			status: 'skipped',
 			reason: service.reason ?? 'Character Update service is unavailable.',
@@ -477,12 +505,12 @@ export async function refineChapterCharacterUpdates(
 			updates: [],
 		};
 	}
-	const availableService = { ...service, serviceId: service.serviceId, resolved: service.resolved };
 	const candidatePayload = candidates.map((candidate) => ({
 		entityId: candidate.entityId,
 		name: candidate.name,
 		stateAndChapterEvidence: chapterCharacterPromptState(candidate.state),
 		description: compact(candidate.description ?? '', 1200),
+		...(candidate.learned?.length ? { witnessedOrToldThisChapter: candidate.learned.slice(0, 8).map(text => compact(text, 400)) } : {}),
 	}));
 	const chapterEvidence = (args.chapterEvidence ?? []).slice(-2).map((chapter) => ({
 		number: chapter.number,
@@ -496,28 +524,30 @@ export async function refineChapterCharacterUpdates(
 		`Known character candidates JSON: ${JSON.stringify(candidatePayload)}`,
 		`Source passages JSON: ${JSON.stringify(sourceEvidence)}`,
 		'Return exactly {"updates":[{"entityId":"known id","patch":{...},"evidence":["short supplied fact"],"confidence":0.0}]}',
-		'Allowed patch keys only: developments, presentation, rank, currentDisposition, affinity, motivations, factionTags, knownFacts.',
+		'Allowed patch keys only: developments, presentation, rank, currentDisposition, affinity, motivations, retiredMotivations, factionTags, knownFacts.',
 		'Every update needs confidence >= 0.75 and evidence containing exact quotes from the supplied material. Unsupported or uncertain changes must be omitted. Never rewrite bio, personality, appearance or voice: the author owns them. developments is a list of short new facts the story established about this character (an event, a lasting change of body, temperament or standing), each one sentence that is not already in their bio or developments. presentation is current clothing, grooming, or injuries.',
-		'Use affinity only for a clearly evidenced -100..100 relationship shift. Use motivations for durable goals.',
+		'Use affinity only for a clearly evidenced -100..100 relationship shift.',
+		'Characters change with what happens to them. motivations is the complete revised list (at most 6) of this character’s durable goals as of the end of this window: keep goals still pursued, drop goals the evidence shows achieved, abandoned, failed or made moot, and add durable goals the events gave them (a new ambition, a vow, revenge, protecting someone). Not a single scene’s errand. Return motivations only when the set changed, and list every dropped goal in retiredMotivations as {"goal": "the old goal", "outcome": "achieved|abandoned|failed|moot"}.',
+		'knownFacts lists what this character now knows that will matter later (a secret, an identity, a death, a betrayal, a promise made to them, what they saw happen), one sentence each, drawn from their eventMemory and witnessedOrToldThisChapter and not already in their knownFacts. Only what this character could know; never GM-only truth they did not witness or hear.',
 		'Do not return currentAction, currentLocation, emotionalState, relationship objects, eventMemory, aliases, status, or presence; deterministic extraction owns those fields.',
 		'Only use an entityId from the candidate list. Omit unchanged characters and unsupported or uncertain claims.',
 		'Developments and rank require explicit supplied evidence about this exact character, never a relative, namesake or rumor; never infer them from genre or names.',
 	].join('\n\n');
-	const result = await generateCharacterUpdateText({
-		storyId: args.storyId,
-		operation: 'chapter.character_update',
-		service: availableService,
-		prompt,
-		maxTokens: 8192,
-		metadata: { chapterWindow: args.chapterWindow, candidateCount: candidates.length },
-	});
-	const parsed = asRecord(await parseCharacterUpdateResult({
-		storyId: args.storyId,
-		operation: 'chapter.character_update',
-		service: availableService,
-		result,
-		metadata: { chapterWindow: args.chapterWindow, candidateCount: candidates.length },
-	}));
+	const metadata = { chapterWindow: args.chapterWindow, candidateCount: candidates.length };
+	let answered: { result: ServerGenerationResult; parsed: JsonRecord } | null = null;
+	let failure: unknown;
+	for (const availableService of services) {
+		try {
+			const result = await generateCharacterUpdateText({ storyId: args.storyId, operation: 'chapter.character_update', service: availableService, prompt, maxTokens: 8192, metadata });
+			answered = { result, parsed: asRecord(await parseCharacterUpdateResult({ storyId: args.storyId, operation: 'chapter.character_update', service: availableService, result, metadata })) };
+			break;
+		} catch (error) {
+			// Both the failed request and an unreadable answer are already on the call log; the next model gets its turn.
+			failure = error;
+		}
+	}
+	if (!answered) throw failure;
+	const { result, parsed } = answered;
 	const known = new Map(candidates.map((candidate) => [candidate.entityId, candidate]));
 	const updates: ChapterCharacterUpdateBatchResult['updates'] = [];
 	const seen = new Set<string>();
@@ -529,6 +559,9 @@ export async function refineChapterCharacterUpdates(
 		const draft = coerceDraft(update.patch);
 		if (!hasUsefulDraft(draft)) continue;
 		const state = characterDraftStatePatch(candidate.state, draft);
+		const goals = revisedMotivations(candidate.state, draft, asRecord(update.patch).retiredMotivations);
+		if (goals.motivations) state.motivations = goals.motivations;
+		if (goals.developments) state.developments = [...stringArray(state.developments), ...stringArray(goals.developments)];
 		if (!Object.keys(state).length) continue;
 		const evidence = stringArray(update.evidence);
 		const normalizeEvidence = (text: string) => text.replace(/\s+/g, ' ').toLowerCase();

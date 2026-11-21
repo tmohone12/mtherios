@@ -77,6 +77,10 @@ describe('faction provider accounting', () => {
    metadata: { providerRequestId: 'provider-request', providerCostUsd: 0.005 } });
   expect(await reviewGardener(state.story.id)).toMatchObject({ status: 'skipped', reason: 'unchanged_context' });
   expect(state.calls).toBe(1);
+  // Once the 8-turn review window passes, the same evidence is tried again instead of staying empty.
+  state.story.currentTurn += 8;
+  await reviewGardener(state.story.id);
+  expect(state.calls).toBe(2);
  });
  it('keeps unavailable usage unknown rather than inventing a zero cost', async () => {
   state.mode = 'missing';

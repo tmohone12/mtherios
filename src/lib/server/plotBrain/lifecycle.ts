@@ -82,8 +82,12 @@ export function plotBrainLifecycleState(
 }
 
 export function playerRequestsPlotRetirement(text: string): boolean {
-	const normalized = text.normalize('NFKC').replace(/[\u2018\u2019]/g, "'").replace(/\s+/g, ' ').trim();
+	// Quoted speech is the character talking ("Stop pushing!"), never a request to the Director.
+	const normalized = text.normalize('NFKC').replace(/[\u2018\u2019]/g, "'").replace(/["\u201c][^"\u201d]*["\u201d]/g, ' ').replace(/\s+/g, ' ').trim();
 	if (!normalized) return false;
+	// The loose complaints below name no plot, so they count only as an imperative to the GM (sentence
+	// start, or after please/just/OOC), not as the player character's action ("I stop pushing the cart").
+	const imperative = '(?:^|[.!?;:]\\s+|\\b(?:please|just|ooc)\\s*:?\\s+)';
 	const plotTarget = '(?:plot(?:line)?|story[ -]?line|story thread|plot director(?: plan| thread| pressure)?)';
 	const specifier = '(?:this|that|the(?: current)?|current)?';
 	return [
@@ -91,9 +95,9 @@ export function playerRequestsPlotRetirement(text: string): boolean {
 		new RegExp(`\\b(?:do not|don't|dont)\\s+(?:continue|use|push|follow)\\s+${specifier}\\s*${plotTarget}s?\\b`, 'i'),
 		new RegExp(`\\b(?:i am|i'm|im)\\s+not interested in\\s+${specifier}\\s*${plotTarget}s?\\b`, 'i'),
 		new RegExp(`\\b(?:this|that|the current)\\s+${plotTarget}\\s+(?:is lame|is not working|isn't working|needs to stop)\\b`, 'i'),
-		/\b(?:skip|drop|ditch|scrap)\s+(?:the\s+)?[\p{L}\p{N}' -]{1,40}\s+(?:nonsense|business|thread|arc|plot|storyline)\b/iu,
+		new RegExp(`${imperative}(?:skip|drop|ditch|scrap)\\s+(?:the\\s+)?[\\p{L}\\p{N}' -]{1,40}\\s+(?:nonsense|business|thread|arc|plot|storyline)\\b`, 'iu'),
 		/\b(?:this|that|the current)\s+(?:bit|business|thread|arc|plot|storyline|nonsense)\s+(?:is\s+)?(?:done|finished|over|going in circles)\b/i,
-		/\b(?:stop|quit)\s+(?:bringing|circling|looping|repeating|pushing)\b/i,
+		new RegExp(`${imperative}(?:stop|quit)\\s+(?:bringing|circling|looping|repeating|pushing)\\b`, 'i'),
 	].some(pattern => pattern.test(normalized));
 }
 

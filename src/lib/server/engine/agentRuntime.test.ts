@@ -1,4 +1,4 @@
-import { afterEach, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 vi.mock('$env/dynamic/private',()=>({env:process.env}));
 import { compactAgentRuntimeMessages, createAgentRuntimeBudget, runAgentRuntime, withAgentRuntimeBudget, type AgentRuntimeOptions, type AgentRuntimeState } from './agentRuntime';
 import { generateServerTextWithMetrics, type NativeToolCall, type ServerGenerationMessage } from '$lib/server/turn/provider';
@@ -111,6 +111,43 @@ it('token and unknown-price cost ceilings stop before HTTP', async () => {
   expect(tokens.budget.modelRequests).toBe(0);
   const cost = await runAgentRuntime(options({ limits: { maxCostUsd: 0.1 } }));
   expect(cost.reason).toBe('cost_reservation_unknown'); expect(requests).toEqual([]);
+});
+
+describe('time reserved for the completion', () => {
+  const admit = (generation: any) => generation.onBeforeRequest?.({ body: {}, serializedBody: '{}', inputTokens: 100, reservedOutputTokens: 100, contextWindowTokens: 1048576 });
+  const answered = (toolCalls?: NativeToolCall[]) => ({ text: '', model: 'fixture', endpoint: 'fixture', durationMs: 1, promptChars: 10,
+    finishReason: toolCalls ? 'tool_calls' : 'stop', ...(toolCalls ? { toolCalls } : {}), usage: { totalTokens: 200, providerCostUsd: 0.001 } }) as any;
+
+  it('cuts a slow investigation request off at the reserve and hands off instead of failing', async () => {
+    const timeouts: number[] = [];
+    const transport = vi.fn(async (generation: any) => {
+      await admit(generation);
+      timeouts.push(generation.timeoutMs);
+      await new Promise((_, reject) => setTimeout(() => reject(new Error('Server LLM request timed out')), generation.timeoutMs));
+      return answered();
+    });
+    const started = Date.now();
+    const result = await runAgentRuntime(options({ transport, limits: { timeoutMs: 1500 }, completionReserve: () => ({ tokens: 1000, requests: 1, timeMs: 1000 }) }));
+    expect(result).toMatchObject({ status: 'completed', reason: 'completion_budget_reserved', budget: { reservedTokens: 0, unknownUsage: true } });
+    expect(result.budget.stopReason).toBeUndefined();
+    expect(timeouts[0]).toBeLessThanOrEqual(500);
+    expect(Date.now() - started).toBeLessThan(1400);
+  });
+
+  it('does not start another round too close to the reserve', async () => {
+    let now = 1_000_000;
+    vi.spyOn(Date, 'now').mockImplementation(() => now);
+    const transport = vi.fn(async (generation: any) => { await admit(generation); now += 30_000; return answered([call('bridge')]); });
+    const result = await runAgentRuntime(options({ transport, limits: { timeoutMs: 100_000 }, completionReserve: () => ({ tokens: 1000, requests: 1, timeMs: 60_000 }) }));
+    // Round one ends at 30 s; the cutoff is 40 s, and a second round needs 15 s before it.
+    expect(result).toMatchObject({ status: 'completed', reason: 'completion_budget_reserved', budget: { modelRequests: 1, toolCalls: 1 } });
+    expect(transport).toHaveBeenCalledTimes(2);
+    vi.restoreAllMocks();
+  });
+
+  it('gives a run three minutes by default', () => {
+    expect(createAgentRuntimeBudget({}).deadlineAt - Date.now()).toBeGreaterThan(170_000);
+  });
 });
 
 it.each(['tokens', 'requests'])('hands completed tools to narration before spending its reserved %s budget', async ceiling => {

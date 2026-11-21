@@ -5,6 +5,7 @@ export interface ChapterThreadChange {
 	action: ChapterThreadAction;
 	currentState?: string;
 	evidenceEventIds: string[];
+	closureReason?: string;
 }
 
 export interface ChapterNewThread {
@@ -31,6 +32,8 @@ export interface ChapterCanonicalThread {
 	sourcePatchIds: string[];
 	/** Snapshot revision; a deferred plan only updates a thread still at this revision. */
 	serverVersion?: number;
+	/** Chapters committed since the thread last moved; see chapterThreadQuietness. */
+	quietChapters?: number;
 }
 
 export interface ChapterThreadEvent {
@@ -43,6 +46,20 @@ export interface ChapterThreadPlan {
 	inserts: Array<Record<string, unknown> & { id: string; description: string }>;
 	eventUpdates: Array<{ eventId: string; threadIds: string[]; previousThreadIds?: string[] }>;
 	openThreadIds: string[];
+}
+
+/** A thread no chapter has moved for this many chapters is stalled, and a stalled one left this long
+ * again is abandoned: chapters add threads every window but rarely resolve them, so without this the
+ * catalog only grew (Silver Tiger, 2026-11-02: 37 threads, 3 automatic closures in 14 chapters). */
+export const QUIET_THREAD_CHAPTERS = 3;
+
+/** Chapters committed after each thread last changed (its updatedAt). */
+export function chapterThreadQuietness<T extends { updatedAt?: string | null }>(threads: T[], chapterTimes: string[]): Array<T & { quietChapters: number }> {
+	const times = chapterTimes.map((time) => Date.parse(time)).filter(Number.isFinite);
+	return threads.map((thread) => {
+		const moved = Date.parse(thread.updatedAt ?? '');
+		return { ...thread, quietChapters: Number.isFinite(moved) ? times.filter((time) => time > moved).length : 0 };
+	});
 }
 
 const ACTIONS = new Set<ChapterThreadAction>(['advance', 'hold', 'stall', 'resolve', 'abandon']);
@@ -123,6 +140,7 @@ export function formatChapterThreadCatalog(threads: ChapterCanonicalThread[]): s
 		id: thread.id,
 		status: thread.status,
 		significance: thread.significance,
+		...(thread.quietChapters ? { quietChapters: thread.quietChapters } : {}),
 		description: concise(thread.description, 320),
 	})));
 }
@@ -174,7 +192,9 @@ export function buildChapterThreadPlan(input: {
 	const planExistingUpdate = (thread: ChapterCanonicalThread, change: ChapterThreadChange) => {
 		if (closedIds.has(thread.id)) return;
 		const evidenceEventIds = change.evidenceEventIds.filter((eventId) => eventById.has(eventId));
-		if ((change.action === 'resolve' || change.action === 'abandon') && evidenceEventIds.length === 0) return;
+		// A stalled thread is abandoned on the summarizer's word: going quiet has no event to cite.
+		if ((change.action === 'resolve' || change.action === 'abandon') && evidenceEventIds.length === 0
+			&& !(change.action === 'abandon' && thread.status === 'stalled')) return;
 		if ((thread.status === 'closed' || thread.status === 'abandoned')
 			&& change.action !== 'resolve'
 			&& change.action !== 'abandon') return;
@@ -191,7 +211,7 @@ export function buildChapterThreadPlan(input: {
 		if (change.action === 'resolve' || change.action === 'abandon') {
 			values.status = 'closed';
 			values.closedAt = input.now;
-			values.closureReason = `${change.action === 'resolve' ? 'Resolved' : 'Abandoned'} by chapter ${input.chapterId}.`;
+			values.closureReason = change.closureReason ?? `${change.action === 'resolve' ? 'Resolved' : 'Abandoned'} by chapter ${input.chapterId}.`;
 			closedIds.add(thread.id);
 		} else {
 			openIds.push(thread.id);
@@ -210,6 +230,13 @@ export function buildChapterThreadPlan(input: {
 	for (const change of input.directives.threadChanges) {
 		const thread = existingById.get(change.threadId);
 		if (thread) planExistingUpdate(thread, change);
+	}
+	for (const thread of input.existingThreads) {
+		if (updates.has(thread.id) || (thread.quietChapters ?? 0) < QUIET_THREAD_CHAPTERS) continue;
+		if (thread.status === 'open') planExistingUpdate(thread, { threadId: thread.id, action: 'stall', evidenceEventIds: [] });
+		// Critical threads stay in view however long they wait.
+		else if (thread.status === 'stalled' && thread.significance !== 'critical') planExistingUpdate(thread, { threadId: thread.id, action: 'abandon', evidenceEventIds: [],
+			closureReason: `Abandoned by chapter ${input.chapterId}: no story movement for ${thread.quietChapters} chapters.` });
 	}
 
 	const inserts: ChapterThreadPlan['inserts'] = [];

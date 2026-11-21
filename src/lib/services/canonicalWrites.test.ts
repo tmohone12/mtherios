@@ -154,13 +154,26 @@ describe('canonical character writes', () => {
 	});
 
 	it('preserves existing capabilities on unrelated edits and commits explicit clears', async () => {
-		const capabilities = { abilities: ['Keen senses'], buffs: ['Cold ward until dawn'] };
+		const capabilities = { skills: [], abilities: ['Keen senses'], buffs: ['Cold ward until dawn'], limits: [] };
 		mocks.database.getLorebookEntry.mockResolvedValue({ id: 'char_mira', type: 'character', state: { type: 'character', playerCapabilities: capabilities } });
 		const character = { id: 'char_mira', storyId: 'local-story-1', branchId: null, name: 'Mira', description: 'A scout.', traits: [], relationship: 'self', status: 'active', visualDescriptors: {}, portrait: null, metadata: {} } satisfies Character;
 		expect((await saveCanonicalCharacter(character)).entry.state).toMatchObject({ playerCapabilities: capabilities });
-		const cleared = { abilities: [], buffs: [] };
+		const cleared = { skills: [], abilities: [], buffs: [], limits: [] };
 		await saveCanonicalCharacter({ ...character, metadata: { playerCapabilities: cleared } });
 		expect(mocks.serverStories.upsertBackendLorebookEntry).toHaveBeenLastCalledWith('server-story-1', expect.objectContaining({ state: expect.objectContaining({ playerCapabilities: cleared }) }));
+	});
+
+	it('tells the server which fields an edit changed, so a stale local copy cannot revert newer turn state', async () => {
+		const character = { id: 'char_mira', storyId: 'local-story-1', branchId: null, name: 'Mira', description: 'A scout.', traits: ['quiet'], relationship: 'ally', status: 'active', visualDescriptors: {}, portrait: null,
+			metadata: { lastSeenLocation: 'Black Quay' } } satisfies Character;
+		const local = { ...(await saveCanonicalCharacter(character, 'create')).entry, id: 'char_mira', name: 'Mira' };
+		mocks.database.getLorebookEntry.mockResolvedValue(local);
+		await saveCanonicalCharacter({ ...character, traits: ['quiet', 'cunning'] });
+		expect(mocks.serverStories.upsertBackendLorebookEntry).toHaveBeenLastCalledWith('server-story-1', expect.objectContaining({
+			metadata: expect.objectContaining({ manualEdit: { fields: [], stateKeys: ['traits'] } }) }));
+		await saveCanonicalCharacter({ ...character, name: 'Mira Vance', description: 'A veteran scout.' });
+		expect(mocks.serverStories.upsertBackendLorebookEntry).toHaveBeenLastCalledWith('server-story-1', expect.objectContaining({
+			metadata: expect.objectContaining({ manualEdit: expect.objectContaining({ fields: ['name', 'description'] }) }) }));
 	});
 
 	it('adopts the backend-resolved character id before updating local canon projections', async () => {

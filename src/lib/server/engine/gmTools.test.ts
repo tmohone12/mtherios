@@ -129,7 +129,7 @@ describe('deterministic GM tools', () => {
 		player.metadata = { originalMetadata: { playerCapabilities: { abilities: ['Old ability'], buffs: ['Old ward'] } } };
 		player.state = { ...player.state, playerCapabilities: { abilities: ['Keen senses'], buffs: [] } };
 		const brief = buildActorBrief(data, { actorId: player.id, eventLimit: 4 }).data as any;
-		expect(brief.actor.state.playerCapabilities).toEqual({ abilities: ['Keen senses'], buffs: [] });
+		expect(brief.actor.state.playerCapabilities).toEqual({ skills: [], abilities: ['Keen senses'], buffs: [], limits: [] });
 	});
 
 	it('loads complete actor and resource sets instead of silently clipping resolvable canon', async () => {

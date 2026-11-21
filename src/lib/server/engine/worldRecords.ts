@@ -3,7 +3,8 @@ import { MutationError, assertExpectedRevision, mergeJsonUpdate, validateRecordF
 import { recordPatchRequestSchema } from '$lib/contracts/engine';
 import { and, eq, inArray, sql } from 'drizzle-orm';
 import { getDb } from '$lib/server/db/client';
-import { patchProposals, sourceRefs, statePatches, storyEntries, storyEvents } from '$lib/server/db/schema';
+import { entities, factionResources, patchProposals, sourceRefs, statePatches, storyEntries, storyEvents } from '$lib/server/db/schema';
+import { readFactionHoldings, summarizeFactionHoldings } from '$lib/contracts/factionHoldings';
 import { enqueueBackendJob, enqueueStoryVaultSyncJob } from '$lib/server/jobs/outbox';
 import type { RecordPatchRequest } from '$lib/contracts/engine';
 import { memoryImportanceSchema, memoryNodeTypeSchema, memoryVisibilitySchema } from '$lib/contracts/memory';
@@ -737,7 +738,8 @@ export async function listWorldRecords(
 		limit ${limit + 1}
 		offset ${offset}
 	`);
-	const page = rows.slice(0, limit) as JsonRecord[];
+	let page = rows.slice(0, limit) as JsonRecord[];
+	if (type === 'factions') page = await withFactionListDetails(storyId, page);
 	return {
 		storyId,
 		type,
@@ -745,6 +747,35 @@ export async function listWorldRecords(
 		nextCursor: rows.length > limit ? String(offset + limit) : null,
 		limit,
 	};
+}
+
+/**
+ * Faction rows hold no description or status of their own; those live on the linked faction entity. The Lore list
+ * shows them with a strength line, live factions first. A link to a character (an older leader save) is not the
+ * faction's own record, so it lends neither description nor status.
+ */
+async function withFactionListDetails(storyId: string, page: JsonRecord[]): Promise<JsonRecord[]> {
+	if (!page.length) return page;
+	const factionIds = page.map((row) => String(row.id));
+	const entityIds = [...new Set(page.map((row) => row.entity_id).filter((id): id is string => typeof id === 'string' && Boolean(id)))];
+	const [linked, resources] = await Promise.all([
+		entityIds.length ? getDb().select({ id: entities.id, type: entities.type, description: entities.description, status: entities.status })
+			.from(entities).where(and(eq(entities.storyId, storyId), inArray(entities.id, entityIds))) : [],
+		getDb().select().from(factionResources).where(and(eq(factionResources.storyId, storyId), inArray(factionResources.factionId, factionIds))),
+	]);
+	const entityById = new Map(linked.map((row) => [row.id, row]));
+	const enriched = page.map((row) => {
+		const entity = typeof row.entity_id === 'string' ? entityById.get(row.entity_id) : undefined;
+		const own = entity && entity.type !== 'character' ? entity : undefined;
+		const holdings = readFactionHoldings(resources.filter((resource) => resource.factionId === row.id));
+		return {
+			...row,
+			description: own?.description ?? null,
+			status: asObject(row.metadata).historical === true ? 'inactive' : own?.status ?? 'active',
+			holdingsSummary: summarizeFactionHoldings(holdings) || null,
+		};
+	});
+	return enriched.sort((left, right) => Number(left.status !== 'active') - Number(right.status !== 'active'));
 }
 
 export async function getWorldRecord(storyId: string, type: string, recordId: string) {

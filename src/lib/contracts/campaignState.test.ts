@@ -27,13 +27,20 @@ describe('campaign continuity state', () => {
 			expect(result.warnings).toHaveLength(1);
 		}
 	});
-	it('validates persisted shape and never silently evicts facts when full', () => {
+	it('validates persisted shape and, when full, replaces the oldest non-milestone fact with a warning', () => {
 		expect(readCampaignState({ campaignState: [{ statement: 'unsupported' }] })).toEqual([]);
 		expect(campaignStateChangeSchema.safeParse({ ...change, key: '../bad' }).success).toBe(false);
-		const full = Array.from({ length: 32 }, (_, i) => ({ ...change, key: `fact_${i}`, sourceEntryId: source.id, sourcePosition: 20 }));
+		const full = Array.from({ length: 32 }, (_, i) => ({ ...change, kind: i < 2 ? 'milestone' as const : 'current' as const,
+			key: `fact_${i}`, sourceEntryId: 'entry_old', sourcePosition: 5 + i }));
 		const result = mergeCampaignState(full, [change], source);
 		expect(result.facts).toHaveLength(32);
-		expect(result.warnings[0]).toContain('brief is full');
+		expect(result.accepted.map(fact => fact.key)).toEqual([change.key]);
+		// Milestones fact_0 and fact_1 are older but kept; the oldest current fact goes.
+		expect(result.facts.map(fact => fact.key)).not.toContain('fact_2');
+		expect(result.facts.map(fact => fact.key)).toEqual(expect.arrayContaining(['fact_0', 'fact_1', 'fact_3']));
+		expect(result.warnings[0]).toContain('replaced the oldest current fact_2');
+		const allMilestones = full.map(fact => ({ ...fact, kind: 'milestone' as const }));
+		expect(mergeCampaignState(allMilestones, [change], source).facts.map(fact => fact.key)).not.toContain('fact_0');
 	});
 	it('refreshes a chapter fact only from exact primary narration and rejects stale or parallel evidence', () => {
 		const current = mergeCampaignState([], [change], source).facts;

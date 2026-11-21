@@ -383,6 +383,22 @@ describe('loadTurnContext', () => {
 		expect(ctx.recentEntries.at(-1)?.position).toBe(NARRATOR_RECENT_ENTRY_LIMIT + 8);
 	});
 
+	it('plans the dialogue restart from raw rows, counting /pov turns the narrator filter removes', async () => {
+		const { db, recentEntriesDesc } = createDbMock();
+		dbMocks.getDb.mockReturnValue(db);
+		const pov = { narrativeMode: 'parallel_pov', parallelPov: { character: 'Captain' } };
+		recentEntriesDesc.splice(0, recentEntriesDesc.length, ...Array.from({ length: 24 }, (_, index) => [
+			{ id: `act_${index + 1}`, storyId: 'story_1', type: 'user_action', content: index === 2 ? '/pov Captain | Read the letter' : `Action ${index + 1}.`,
+				position: index * 2 + 1, parentId: null, metadata: {} },
+			{ id: `nar_${index + 1}`, storyId: 'story_1', type: 'narration', content: `Narration ${index + 1}.`,
+				position: index * 2 + 2, parentId: `act_${index + 1}`, metadata: index === 2 ? pov : {} },
+		]).flat().reverse());
+		const ctx = await loadTurnContext('story_1');
+		expect(ctx.recentEntries.map(entry => entry.id)).not.toContain('act_3');
+		// Turn 20 (the /pov turn counts, as it does for the chapter job) ends at position 40.
+		expect(ctx.plannedChapterEnd).toBe(40);
+	});
+
 	it('keeps repair/audit proposal rows out of normal turn context', async () => {
 		const { db, patchProposalConditions, continuityWarningConditions } = createDbMock();
 		dbMocks.getDb.mockReturnValue(db);

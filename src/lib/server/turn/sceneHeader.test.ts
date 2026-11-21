@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { DEFAULT_WORLD_CALENDAR, parseWorldTimeLabel, type WorldClockState } from '$lib/server/events/worldClock';
+import { DEFAULT_WORLD_CALENDAR, parseWorldTimeLabel, WORLD_CLOCK_MAX_POV_HEADER_ADVANCE_MINUTES, type WorldClockState } from '$lib/server/events/worldClock';
 import { parseNarrationSceneAnchor } from './patchValidator';
 import { acceptSceneHeader, buildSceneHeaderRequest, ensureSceneHeader, latestSceneHeader, narrationHasSceneHeader } from './sceneHeader';
 
@@ -14,6 +14,8 @@ const veilHeader = "[ 🕰️ 09:50 | 🗓️ Day Eighth Moon 11, 301 AC | 📍 
 describe('scene headers', () => {
 	it('reads unlabelled headers by content instead of field position', () => {
 		expect(parseNarrationSceneAnchor('[Day 3 | 09:42 | Harbor]\nThe ferry docks.')).toEqual({ currentWorldTime: 'Day 3 | 09:42', location: 'Harbor' });
+		// An ordinal date keeps its day number (it was cut to "Day of the Fourth Moon" before).
+		expect(parseNarrationSceneAnchor('[ 🕰️ 09:15 | 🗓️ 23rd Day of the Fourth Moon, 299 AC | 📍 Meereen ]\nDawn.')?.currentWorldTime).toBe('Day 23rd Day of the Fourth Moon, 299 AC | 09:15');
 		expect(parseNarrationSceneAnchor(`${veilHeader}\nThe yard is busy.`)).toEqual({
 			currentWorldTime: 'Day Eighth Moon 11, 301 AC | 09:50', location: "The Crownlands — King's Landing, the Outer Yard" });
 	});
@@ -102,5 +104,9 @@ describe('scene headers', () => {
 		expect(acceptSceneHeader('[ Dragonstone | the Dragonmont | Wind ]', current)).toEqual({ rejected: 'no_time_in_header' });
 		// An unchanged time is still a valid header; it just moves nothing.
 		expect(acceptSceneHeader(veilHeader, current)).toEqual({ header: veilHeader });
+		// More than a week ahead is refused unless the turn may travel further (a story direction).
+		const voyage = '[ 🕰️ Time 09:00 | 🗓️ Day 24 | 📍 Location - Open sea ]';
+		expect(acceptSceneHeader(voyage, clock('Day 3 | 06:15'))).toEqual({ rejected: 'header_jump_exceeds_limit' });
+		expect(acceptSceneHeader(voyage, clock('Day 3 | 06:15'), WORLD_CLOCK_MAX_POV_HEADER_ADVANCE_MINUTES)).toEqual({ header: voyage });
 	});
 });

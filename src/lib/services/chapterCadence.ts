@@ -78,6 +78,23 @@ export function selectCompletedChapterTurns<T extends ChapterSourceEntry>(entrie
 	return [...byPlayer.values()].sort((a, b) => a.narration.position - b.narration.position);
 }
 
+/** End position of the last complete 20-turn window after `afterPosition`: where the chapter job will
+ * close each pending chapter, whether or not its summary has been written yet. Like the job, each
+ * window reads the rows after the previous one plus the earlier actions its responses answer
+ * (an interleaved action belongs to its later turn). Pass raw rows; filtering can sever /pov pairs. */
+export function plannedChapterWindowEnd<T extends ChapterSourceEntry>(entries: T[], afterPosition: number,
+	coveredIds: Iterable<string> = [], branchId: string | null = null): number {
+	const consumed = new Set(coveredIds);
+	let boundary = afterPosition;
+	for (;;) {
+		const parentIds = new Set(entries.flatMap(entry => entry.position > boundary && entry.type === 'narration' && entry.parentId ? [entry.parentId] : []));
+		const window = selectNextChapterWindow(entries.filter(entry => entry.position > boundary || (parentIds.has(entry.id) && !consumed.has(entry.id))), branchId);
+		if (!window) return boundary;
+		for (const entry of window.entries) consumed.add(entry.id);
+		boundary = window.endPosition;
+	}
+}
+
 /** Pass every source row after the previous chapter; filtering first can sever /pov pairs. */
 export function selectNextChapterWindow<T extends ChapterSourceEntry>(entries: T[], branchId: string | null = null) {
 	const turns = selectCompletedChapterTurns(entries, branchId).slice(0, CHAPTER_TURN_COUNT);

@@ -43,7 +43,9 @@ async function backgroundJson(storyId: string, role: string, system: string, inp
  let generated: ServerGenerationResult | null = null;
  try {
   generated = await generateServerTextWithMetrics({ profile, model: resolved.generation.model,
-   system, prompt: JSON.stringify(input), temperature: 0.45, maxTokens: 1600, timeoutMs: 30_000,
+   // A reasoning model spends its thinking from the same budget: at 1,600 tokens every DeepSeek planner and
+   // gardener call ended truncated after ~27 s (10 of 10, 2026-11). Thinking models get room and time.
+   system, prompt: JSON.stringify(input), temperature: 0.45, ...((resolved.generation.reasoningEffort ?? 'off') === 'off' ? { maxTokens: 1600, timeoutMs: 30_000 } : { maxTokens: 6000, timeoutMs: 75_000 }),
    maxRetries: 0, reasoningEffort: resolved.generation.reasoningEffort ?? 'off', ...serviceTierOption(resolved.generation), responseFormat: 'json_object', signal,
    onAttempt: attempt => recordGenerationApiCalls({ storyId, serviceId: 'strategicWorldBrain', operation: role,
     profile, result: generationAttemptResult(attempt), status: attempt.status, error: attempt.error ?? undefined,
@@ -137,7 +139,11 @@ export async function reviewFactionIntentions(storyId: string, triggerId: string
    const timeWake=next!==null&&now!==null&&now>=next&&(then===null||then<next);
    if(prior.fingerprint!==packetHash(packet)||timeWake)candidates.push({faction,packet});
   }
-  const packets=selectFactionReviews(candidates,reviews,materialFactionIds.length?2:1);
+  // Factions that can decide go first: 30 of 40 Silver Tiger reviews were spent recording "no leader" for
+  // leaderless factions while ones with a leader waited their turn. A leaderless one is noted only when no
+  // other review is due.
+  const decidable=candidates.filter(c=>c.packet.actor.authority.status==='ready');
+  const packets=decidable.length?selectFactionReviews(decidable,reviews,2):selectFactionReviews(candidates,reviews,1);
   let decisionService: Awaited<ReturnType<typeof resolveServiceGeneration>> | null = null;
   try { decisionService = await resolveServiceGeneration('actorDecision'); } catch { /* explicit held receipt below */ }
   for (const { faction, packet } of packets) {
@@ -184,7 +190,7 @@ export async function reviewGardener(storyId: string) {
  return withFactionLane(async () => {
   const story = await storySnapshot(storyId);
   const workflow = record(record(story.metadata).factionWorkflow);
-  const threads = await getDb().select().from(storyThreads).where(and(eq(storyThreads.storyId, storyId), inArray(storyThreads.status, ['open', 'active', 'stalled'])))
+  const threads = await getDb().select().from(storyThreads).where(and(eq(storyThreads.storyId, storyId), inArray(storyThreads.status, ['open', 'imminent', 'stalled'])))
    .orderBy(desc(storyThreads.updatedAt)).limit(8);
   // Gardener has history, but never receives private actor planner packets or motives.
   const events = await getDb().select().from(storyEvents).where(and(eq(storyEvents.storyId, storyId), eq(storyEvents.status, 'committed'), inArray(storyEvents.visibility, ['public', 'player_known']))).orderBy(desc(storyEvents.createdTurn)).limit(3);
@@ -197,7 +203,11 @@ export async function reviewGardener(storyId: string) {
    unresolved: threads.map(row => ({ id: row.id, description: row.description.slice(0, 360), status: row.status, lastUpdated: String(row.updatedAt).slice(0, 10) })),
    evidence: events.map(row => ({ id: row.id, body: row.body.slice(0, 360) })) };
   const hash = fingerprint({ ...input, modelRevision: await modelSettingsRevision(['strategicWorldBrain']) });
-  if (record(workflow.gardener).fingerprint === hash) return { status: 'skipped', reason: 'unchanged_context' };
+  // A held (failed) review of the same evidence is retried once the normal 8-turn window has passed;
+  // otherwise one timeout left forecasts empty until a new chapter or event changed the evidence.
+  const gardener = record(workflow.gardener);
+  if (gardener.fingerprint === hash && (gardener.status !== 'held' || typeof gardener.lastTurn !== 'number' || story.currentTurn - gardener.lastTurn < 8))
+   return { status: 'skipped', reason: 'unchanged_context' };
   let forecasts: z.infer<typeof forecastsSchema> = [];
   let reason: string | null = null;
   try {
@@ -205,10 +215,23 @@ export async function reviewGardener(storyId: string) {
    const sources = [...threads.map(row => row.id), ...events.map(row => row.id), ...recentChapters.map(row => row.id)];
    forecasts = validateForecasts(record(raw).forecasts, sources);
   } catch (error) { reason = error instanceof Error ? error.message.slice(0, 240) : 'gardener_failed'; }
-  const saved = await saveWorkflow(storyId, story.serverVersion, { ...workflow, version: 1,
+  const saved = await saveGardener(storyId, {
    // Changed evidence invalidates old forecasts even if the model is unavailable.
    forecasts, gardener: { fingerprint: hash, lastTurn: story.currentTurn, nextReviewTurn: story.currentTurn + 8, status: reason ? 'held' : 'reviewed', reason } });
   return { status: saved ? (reason ? 'held' : 'reviewed') : 'held', reason: saved ? reason : 'stale_snapshot', forecastCount: saved ? forecasts.length : 0, eventCount: 0 };
+ });
+}
+
+/** The gardener owns only its forecasts and review record, so it merges them into the current workflow
+ * under the row lock instead of discarding a paid review whenever an unrelated story write lands during its model call. */
+async function saveGardener(storyId: string, patch: Record<string, unknown>) {
+ return getDb().transaction(async tx => {
+  const [story] = await tx.select().from(stories).where(eq(stories.id, storyId)).for('update').limit(1);
+  if (!story) return false;
+  const workflow = record(record(story.metadata).factionWorkflow);
+  await tx.update(stories).set({ metadata: { ...record(story.metadata), factionWorkflow: { ...workflow, version: 1, ...patch } },
+   serverVersion: story.serverVersion + 1, updatedAt: new Date().toISOString() }).where(eq(stories.id, storyId));
+  return true;
  });
 }
 

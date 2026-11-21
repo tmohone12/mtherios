@@ -7,6 +7,7 @@ import {
 	openEngineEventStream,
 	parseEngineStreamEvent,
 	shouldRefreshCampaignProjection,
+	streamEventAlreadyLoaded,
 } from './engineStream';
 
 const projection = {
@@ -349,5 +350,26 @@ describe('engine stream client helpers', () => {
 
 		subscription.close();
 		expect(source.closed).toBe(true);
+	});
+});
+
+describe('stream refreshes the loaded projection already covers', () => {
+	const servedAt = Date.parse('2026-06-05T12:00:00.000Z');
+	const at = (type: string, createdAt: string, data: Record<string, unknown> = {}) => ({ ...event(type, data), createdAt });
+	const counts = { entries: 10, entities: 4, events: 3, memoryNodes: 2, chapters: 1, arcs: 0, sagas: 0 };
+
+	it('skips events replayed from before the projection was served', () => {
+		expect(streamEventAlreadyLoaded(at('state.changed', '2026-06-05T11:59:59.000Z'), { servedAt, counts })).toBe(true);
+		expect(streamEventAlreadyLoaded(at('state.changed', '2026-06-05T12:00:01.000Z'), { servedAt, counts })).toBe(false);
+		// Without a served time nothing is assumed loaded.
+		expect(streamEventAlreadyLoaded(at('state.changed', '2026-06-05T11:59:59.000Z'), { servedAt: null, counts })).toBe(false);
+	});
+
+	it('skips the connect status when its counts match and refreshes when any count moved', () => {
+		const later = '2026-06-05T12:00:05.000Z';
+		expect(streamEventAlreadyLoaded(at('campaign.status', later, { counts }), { servedAt, counts })).toBe(true);
+		expect(streamEventAlreadyLoaded(at('campaign.status', later, { counts: { ...counts, entries: 11 } }), { servedAt, counts })).toBe(false);
+		expect(streamEventAlreadyLoaded(at('campaign.status', later, {}), { servedAt, counts })).toBe(false);
+		expect(streamEventAlreadyLoaded(at('campaign.status', later, { counts }), { servedAt, counts: null })).toBe(false);
 	});
 });

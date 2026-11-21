@@ -1,7 +1,8 @@
 import {migrateGame} from './gameMigration';
 import { getLocationMap, listLocationMapHistory, restoreLocationMap, saveLocationMap } from './locationMaps';
-import { addFactionDetail, readFactionProfile, saveFactionMembers, saveFactionStanding } from '$lib/server/factions/authoring';
+import { addFactionDetail, readFactionProfile, saveFactionHoldings, saveFactionLeader, saveFactionMembers, saveFactionStanding } from '$lib/server/factions/authoring';
 import { listStorySecrets, revealSecretNow, saveSecretLeak } from '$lib/server/turn/secretLeaks';
+import { rewriteLastTurn } from '$lib/server/turn/turnUndo';
 import { engineFactionStandingSaveArgsSchema, engineSecretListArgsSchema, engineSecretRevealArgsSchema, engineSecretSaveArgsSchema } from '$lib/contracts/engine';
 import { contentCommand } from './content';
 import { selectContentCover } from './imageAssets';
@@ -95,6 +96,7 @@ import {
 	type ChapterDeleteResponse,
 	contextCheckpointCreateRequestSchema,
 	contextCheckpointRevertRequestSchema,
+	turnRewriteRequestSchema,
 	type ContextCheckpointCommandResponse,
 	type ContextCheckpointListResponse,
 	type ContextCheckpointRevertResponse,
@@ -244,6 +246,7 @@ import { importWorldDatabaseBundle } from '$lib/server/db/worldDatabaseImport';
 import { TERMINAL_WORLD_DATABASE_SCHEMA } from '$lib/server/db/worldDatabaseSchema';
 import { listGoogleAgentModels } from './googleAgentProxy';
 import { listSavedAnthropicModels } from './anthropicModels';
+import { runStoryShellCommand } from './storyShellFiles';
 import {
 	archiveWikiStoryVault,
 	getWikiRuntimeStatus,
@@ -1294,6 +1297,8 @@ export async function executeEngineCommand(
 					chapterLimit: args.chapterLimit,
 					arcLimit: args.arcLimit,
 					sagaLimit: args.sagaLimit,
+					...(args.includeFullCast ? { includeFullCast: true } : {}),
+					...(args.browserView ? { browserView: true } : {}),
 				});
 				const response = {
 					...base,
@@ -1342,6 +1347,20 @@ export async function executeEngineCommand(
 						projectionChanges: response.projectionChanges,
 					},
 				});
+				return response;
+			}
+			case 'campaign.shell': {
+				// Read-only shell over the story's records (storyShell.ts): grep, cat, ls and pipes on a virtual tree.
+				const args = z.object({ command: z.string().trim().min(1).max(2000), branchId: z.string().min(1).nullable().optional() }).strict().parse(request.args ?? {});
+				const result = await runStoryShellCommand(request.storyId, args.command, args.branchId);
+				const response = {
+					...base,
+					status: 'succeeded',
+					result,
+					projectionChanges: { shell: { exitCode: result.exitCode, truncated: result.truncated, outputChars: result.output.length } },
+					updatedAt: nowIso(),
+				} satisfies EngineCommandResponse;
+				publishSucceededEvent(response);
 				return response;
 			}
 			case 'campaign.entriesAround': {
@@ -1593,12 +1612,18 @@ export async function executeEngineCommand(
 			}
 			case 'world.faction.profile.get':
 			case 'world.faction.profile.add':
-			case 'world.faction.profile.saveMembers': {
+			case 'world.faction.profile.saveMembers':
+			case 'world.faction.profile.saveLeader':
+			case 'world.faction.holdings.save': {
 				const result = request.command === 'world.faction.profile.get'
 					? await readFactionProfile(request.storyId, request.args)
 					: request.command === 'world.faction.profile.add'
 						? await addFactionDetail(request.storyId, request.args)
-						: await saveFactionMembers(request.storyId, request.args);
+						: request.command === 'world.faction.profile.saveMembers'
+							? await saveFactionMembers(request.storyId, request.args)
+							: request.command === 'world.faction.holdings.save'
+								? await saveFactionHoldings(request.storyId, request.args)
+								: await saveFactionLeader(request.storyId, request.args);
 				const response = { ...base, status: 'succeeded', result, projectionChanges: { worldRecord: { type: 'factions', recordId: result.factionId, storyId: request.storyId, serverVersion: result.version } }, updatedAt: nowIso() } satisfies EngineCommandResponse;
 				if (request.command !== 'world.faction.profile.get') publishEngineEvent({ storyId: request.storyId, type: 'state.changed', data: response.projectionChanges });
 				publishSucceededEvent(response);
@@ -2246,6 +2271,20 @@ export async function executeEngineCommand(
 						},
 						serverVersion: result.serverVersion,
 					},
+					updatedAt: nowIso(),
+				} satisfies EngineCommandResponse;
+				publishEngineEvent({ storyId: request.storyId, type: 'state.changed', data: response.projectionChanges });
+				publishSucceededEvent(response);
+				return response;
+			}
+			case 'turn.rewrite': {
+				const args = turnRewriteRequestSchema.parse(request.args ?? {});
+				const result = await rewriteLastTurn(request.storyId, args);
+				const response = {
+					...base,
+					status: 'succeeded',
+					result,
+					projectionChanges: { removedEntryIds: result.removedEntryIds, serverVersion: result.serverVersion },
 					updatedAt: nowIso(),
 				} satisfies EngineCommandResponse;
 				publishEngineEvent({ storyId: request.storyId, type: 'state.changed', data: response.projectionChanges });

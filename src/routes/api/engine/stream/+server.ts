@@ -65,7 +65,8 @@ export const GET: RequestHandler = async ({ request, url }) => {
 			if (storyId) {
 				try {
 				const [projection, cache] = await Promise.all([
-					getCampaignProjection(storyId),
+					// Only counts, vault and cache are sent; the smallest windows keep the hello from loading the whole story.
+					getCampaignProjection(storyId, { entryLimit: 1, entityLimit: 0, chapterLimit: 1, arcLimit: 1, sagaLimit: 1 }),
 					getEngineCacheStatus(storyId),
 				]);
 				publishEngineEvent({

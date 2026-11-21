@@ -18,9 +18,12 @@ import {
 	getAgreements, putAgreement,
 	getFactionActions, getRumors, putConversationMemory, bulkPutFactionActions, bulkPutRumors, bulkPutSchemes,
 	getSchemes,
-	putChapter, putArc, putSaga, putWorldEvent, putStoryThread, deleteChapter, deleteArc, deleteSaga,
+	putChapter, putArc, putSaga, putWorldEvent, putStoryThread,
 	getSyncOpsForStory, updateSyncOp, deleteSyncOp,
+	bulkPutStoryEntries, bulkPutStoryThreads, bulkPutLorebookEntries, bulkPutCharacters, bulkPutLocations, bulkPutItems,
+	bulkPutAgreements, bulkPutWorldEvents, bulkPutConversationMemory, bulkPutChapters, bulkPutArcs, bulkPutSagas, bulkDeleteMemoryRecords,
 } from '$lib/services/database';
+import { mergeProjectedById } from './projectedMerge';
 import {
 	patchCanonicalLorebookEntry,
 	saveCanonicalCharacter,
@@ -28,14 +31,14 @@ import {
 import { uuid } from '$lib/utils/uuid';
 import type { PlayerSheet } from '$lib/utils/playerSheet';
 import { projectItemState } from '$lib/utils/itemProjection';
-import { playerCapabilitiesSchema, readPlayerCapabilities, type PlayerCapabilities } from '$lib/contracts/playerCapabilities';
+import { playerCapabilitiesSchema, readPlayerCapabilities, type PlayerCapabilities, type PlayerCapabilitiesInput } from '$lib/contracts/playerCapabilities';
 import { readableMemorySummary } from '$lib/services/ai/context/mtheriosSummaryFormat';
 import type { Story, StoryEntry, Character, Location, Item, Entry, EntryRelationship, ConversationMemoryEntry, WorldEvent, FactionEntryState, CharacterEntryState, LocationEntryState, ItemEntryState, EmbeddedImage, Agreement, FactionActionRecord, RumorRecord, Arc, Saga, Chapter, Scheme, StoryThread } from '$lib/types';
 import { projectionReconciliationPlan } from './backendProjectionSync';
 import { latestStoredContextReceipt } from '$lib/services/backendTurnContext';
 import { importLocalStoryToBackend, pullBackendChanges, pushPendingBackendOps, queueBackendSyncOp } from '$lib/services/backendMemory';
-import { openEngineEventStream, type EngineStreamEvent, type EngineStreamSubscription } from '$lib/services/engineStream';
-import { cacheBackendStoryFromBootstrap, fetchBackendStoryBootstrap, fetchBackendStoryEntriesPage, fetchBackendStoryProjection, isRetryableEngineCommandFailure, resolveBackendStoryBootstrap } from '$lib/services/serverStories';
+import { openEngineEventStream, streamEventAlreadyLoaded, type EngineStreamEvent, type EngineStreamSubscription } from '$lib/services/engineStream';
+import { cacheBackendStoryFromBootstrap, fetchBackendStoryBootstrap, type Served, fetchBackendStoryEntriesPage, fetchBackendStoryProjection, isRetryableEngineCommandFailure, resolveBackendStoryBootstrap, rewriteBackendTurn } from '$lib/services/serverStories';
 import type { BootstrapResponse, SyncChange, TurnContextReceipt, TurnPerformanceSummary, TurnResponse } from '$lib/contracts/memory';
 import type { CampaignProjection } from '$lib/contracts/engine';
 import {
@@ -182,7 +185,10 @@ function entityStatus(value: unknown): Character['status'] {
 	return value === 'inactive' || value === 'deceased' ? value : 'active';
 }
 
-function defaultEntryState(type: Entry['type'], state: JsonRecord): Entry['state'] {
+const FACTION_DISPOSITIONS = new Set(['aggressive', 'defensive', 'scheming', 'neutral', 'desperate']);
+
+/** Maps a server entity row's `state` to the browser entry state for its type. Exported for tests. */
+export function defaultEntryState(type: Entry['type'], state: JsonRecord): Entry['state'] {
 	switch (type) {
 		case 'character':
 			return {
@@ -225,9 +231,22 @@ function defaultEntryState(type: Entry['type'], state: JsonRecord): Entry['state
 				playerStanding: asNumber(state.playerStanding, 0),
 				status: state.status === 'allied' || state.status === 'neutral' || state.status === 'hostile' || state.status === 'unknown' ? state.status : 'unknown',
 				knownMembers: asStringArray(state.knownMembers),
+				...(asString(state.leaderEntityId) ? { leaderEntityId: asString(state.leaderEntityId) } : {}),
+				...(asString(state.leaderName).trim() ? { leaderName: asString(state.leaderName).trim() } : {}),
 				goals: Array.isArray(state.goals) ? state.goals as FactionEntryState['goals'] : [],
 				resources: asRecord(state.resources) as unknown as FactionEntryState['resources'],
+				// Counted holdings arrive whole from the server projection; anything without the asset list is not that shape.
+				...(Array.isArray(asRecord(state.holdings).assets) ? { holdings: state.holdings as FactionEntryState['holdings'] } : {}),
 				territory: asStringArray(state.territory ?? state.territories),
+				// The rest of what the server projection writes (engine/projections.ts enrichFactionEntities), kept only when present.
+				...(asString(state.canonicalFactionId) ? { canonicalFactionId: asString(state.canonicalFactionId) } : {}),
+				...(typeof state.operational === 'boolean' ? { operational: state.operational } : {}),
+				...(typeof state.pressure === 'number' && Number.isFinite(state.pressure) ? { pressure: state.pressure } : {}),
+				...(Array.isArray(state.projects) ? { projects: state.projects as FactionEntryState['projects'] } : {}),
+				...(typeof state.disposition === 'string' && FACTION_DISPOSITIONS.has(state.disposition) ? { disposition: state.disposition as FactionEntryState['disposition'] } : {}),
+				...(asStringArray(state.unresolvedKnownMembers).length > 0 ? { unresolvedKnownMembers: asStringArray(state.unresolvedKnownMembers) } : {}),
+				...(Object.keys(asRecord(state.interFactionRelations)).length > 0 ? { interFactionRelations: state.interFactionRelations as FactionEntryState['interFactionRelations'] } : {}),
+				...(typeof state.lastActionChapter === 'number' && Number.isFinite(state.lastActionChapter) ? { lastActionChapter: state.lastActionChapter } : {}),
 			};
 		case 'event':
 			return {
@@ -277,6 +296,8 @@ class StoryStore {
 	private _engineStream: EngineStreamSubscription | null = null;
 	private _engineProjectionRefreshTimer: ReturnType<typeof setTimeout> | null = null;
 	private _engineProjectionRefreshInFlight = false;
+	/** Server time (ms) the loaded projection was read; stream events from before then are already in it. */
+	private _projectionServedAt: number | null = null;
 	lastTurnPerformance = $state<TurnPerformanceSummary | null>(null);
 	lastContextReceipt = $state<TurnContextReceipt | null>(null);
 
@@ -443,11 +464,13 @@ class StoryStore {
 
 		try {
 			this.campaignProjection = bootstrap.projection ?? null;
+			this._projectionServedAt = null;
+			if (bootstrap.projection) this.noteProjectionServedAt((bootstrap as Served<BootstrapResponse>).servedAt);
 			const projectionEntryRows = bootstrap.projection?.entries?.length ? bootstrap.projection.entries : bootstrap.entries;
 			const entries = projectionEntryRows
 				.map((row) => this.serverEntryToLocal(row))
 				.filter((entry): entry is StoryEntry => Boolean(entry));
-			for (const entry of entries) await putStoryEntry(entry);
+			await bulkPutStoryEntries(entries);
 			if (!this.isCurrentLoad(localStory.id, generation)) return;
 
 			this.entries = sortPromptEntries(entries);
@@ -502,23 +525,22 @@ class StoryStore {
 				.filter((scheme): scheme is Scheme => Boolean(scheme))
 				.sort((a, b) => a.createdAt - b.createdAt);
 			this.entryRelationships = [];
-			await Promise.all([
-				...this.lorebookEntries.map((entry) => putLorebookEntry(entry)),
-				...this.characters.map((character) => putCharacter(character)),
-				...this.locations.map((location) => putLocation(location)),
-				...this.items.map((item) => putItem(item)),
-				...this.agreements.map((agreement) => putAgreement(agreement)),
-				...this.worldEvents.map((event) => putWorldEvent(event)),
-				...this.conversationMemories.map((memory) => putConversationMemory(memory)),
-				bulkPutFactionActions(this.factionActions),
-				bulkPutRumors(this.rumors),
-				bulkPutSchemes(this.schemes),
-			]);
-
 			const localThreads = bootstrap.threads
 				.map((row) => this.serverThreadToLocal(row))
 				.filter((thread): thread is StoryThread => Boolean(thread));
-			for (const thread of localThreads) await putStoryThread(thread);
+			await Promise.all([
+				bulkPutLorebookEntries(this.lorebookEntries),
+				bulkPutCharacters(this.characters),
+				bulkPutLocations(this.locations),
+				bulkPutItems(this.items),
+				bulkPutAgreements(this.agreements),
+				bulkPutWorldEvents(this.worldEvents),
+				bulkPutConversationMemory(this.conversationMemories),
+				bulkPutFactionActions(this.factionActions),
+				bulkPutRumors(this.rumors),
+				bulkPutSchemes(this.schemes),
+				bulkPutStoryThreads(localThreads),
+			]);
 
 			const localChapters = bootstrap.chapters
 				.map((row) => this.serverChapterToLocal(asRecord(row)))
@@ -555,12 +577,10 @@ class StoryStore {
 				bootstrap.projection?.counts.sagas ?? localSagas.length,
 			);
 			await Promise.all([
-				...chapterPlan.deleteIds.map((id) => deleteChapter(id)),
-				...arcPlan.deleteIds.map((id) => deleteArc(id)),
-				...sagaPlan.deleteIds.map((id) => deleteSaga(id)),
-				...chapterPlan.upserts.map((chapter) => putChapter(chapter)),
-				...arcPlan.upserts.map((arc) => putArc(arc)),
-				...sagaPlan.upserts.map((saga) => putSaga(saga)),
+				bulkDeleteMemoryRecords({ chapters: chapterPlan.deleteIds, arcs: arcPlan.deleteIds, sagas: sagaPlan.deleteIds }),
+				bulkPutChapters(chapterPlan.upserts),
+				bulkPutArcs(arcPlan.upserts),
+				bulkPutSagas(sagaPlan.upserts),
 			]);
 
 			await updateStory(localStory.id, {
@@ -593,7 +613,7 @@ class StoryStore {
 		const entries = projection.entries
 			.map((row) => this.serverEntryToLocal(row))
 			.filter((entry): entry is StoryEntry => Boolean(entry));
-		for (const entry of entries) await putStoryEntry(entry);
+		await bulkPutStoryEntries(entries);
 		this.entries = mergeControlSurfaceEntryWindow(this.entries, entries, {
 			limit: DEFAULT_CONTROL_SURFACE_ENTRY_WINDOW,
 			anchor: 'newest',
@@ -619,15 +639,16 @@ class StoryStore {
 				.map((row) => this.serverEntityToItem(row))
 				.filter((item): item is Item => Boolean(item));
 			await Promise.all([
-				...projectedLoreEntries.map((entry) => putLorebookEntry(entry)),
-				...projectedCharacters.map((character) => putCharacter(character)),
-				...projectedLocations.map((location) => putLocation(location)),
-				...projectedItems.map((item) => putItem(item)),
+				bulkPutLorebookEntries(projectedLoreEntries),
+				bulkPutCharacters(projectedCharacters),
+				bulkPutLocations(projectedLocations),
+				bulkPutItems(projectedItems),
 			]);
-			for (const entry of projectedLoreEntries) this.upsertProjectedLoreEntry(entry);
-			for (const character of projectedCharacters) this.upsertProjectedCharacter(character.id, character);
-			for (const location of projectedLocations) this.upsertProjectedLocation(location);
-			for (const item of projectedItems) this.upsertProjectedItem(item);
+			// One merge per list: replacing a reactive list once per record cost ~n² proxied reads for the whole cast.
+			this.lorebookEntries = mergeProjectedById(this.lorebookEntries, projectedLoreEntries);
+			this.characters = mergeProjectedById(this.characters, projectedCharacters);
+			this.locations = mergeProjectedById(this.locations, projectedLocations);
+			this.items = mergeProjectedById(this.items, projectedItems);
 		}
 		const chapters = projection.chapters
 			.map((row) => this.serverChapterToLocal(row))
@@ -647,12 +668,10 @@ class StoryStore {
 		const arcPlan = projectionReconciliationPlan(localArcs, arcs, projection.counts.arcs);
 		const sagaPlan = projectionReconciliationPlan(localSagas, sagas, projection.counts.sagas);
 		await Promise.all([
-			...chapterPlan.deleteIds.map((id) => deleteChapter(id)),
-			...arcPlan.deleteIds.map((id) => deleteArc(id)),
-			...sagaPlan.deleteIds.map((id) => deleteSaga(id)),
-			...chapterPlan.upserts.map((chapter) => putChapter(chapter)),
-			...arcPlan.upserts.map((arc) => putArc(arc)),
-			...sagaPlan.upserts.map((saga) => putSaga(saga)),
+			bulkDeleteMemoryRecords({ chapters: chapterPlan.deleteIds, arcs: arcPlan.deleteIds, sagas: sagaPlan.deleteIds }),
+			bulkPutChapters(chapterPlan.upserts),
+			bulkPutArcs(arcPlan.upserts),
+			bulkPutSagas(sagaPlan.upserts),
 		]);
 		const serverVersion = asNumber(projection.story.serverVersion, this.currentStory.serverVersion ?? 1);
 		const projectedMetadata = asRecord(storyRow.metadata);
@@ -703,6 +722,7 @@ class StoryStore {
 		const projection = await fetchBackendStoryProjection(current.serverStoryId, limit);
 		if (this.currentStory?.id !== current.id) return null;
 		await this.applyCampaignProjection(projection);
+		this.noteProjectionServedAt(projection.servedAt);
 		return projection;
 	}
 
@@ -747,7 +767,10 @@ class StoryStore {
 					if (!this.isCurrentLoad(localStoryId, generation)) return;
 					this.lastContextReceipt = receipt;
 				},
-				onRefreshRequested: () => this.queueEngineProjectionRefresh(localStoryId, generation),
+				onRefreshRequested: (event) => {
+					if (this.projectionAlreadyCovers(event)) return;
+					this.queueEngineProjectionRefresh(localStoryId, generation);
+				},
 				onError: (error) => this.recordEngineStreamError(error, localStoryId, generation),
 			});
 			this.engineStreamStatus = {
@@ -816,6 +839,15 @@ class StoryStore {
 			connected: false,
 			error: errorMessage(error),
 		};
+	}
+
+	private noteProjectionServedAt(servedAt: string | null | undefined): void {
+		const time = servedAt ? Date.parse(servedAt) : Number.NaN;
+		if (Number.isFinite(time)) this._projectionServedAt = time;
+	}
+
+	private projectionAlreadyCovers(event: EngineStreamEvent): boolean {
+		return streamEventAlreadyLoaded(event, { servedAt: this._projectionServedAt, counts: this.campaignProjection?.counts ?? null });
 	}
 
 	private queueEngineProjectionRefresh(localStoryId: string, generation: number): void {
@@ -2008,6 +2040,30 @@ class StoryStore {
 		}
 	}
 
+	/**
+	 * Takes the latest turn back so it can be sent again: the server restores the story's records
+	 * and removes the turn's entries, then this view drops them and reloads the records.
+	 */
+	async rewriteLastTurn(narrationEntryId: string): Promise<void> {
+		const current = this.currentStory;
+		if (!current?.serverStoryId) throw new Error('This story is not on the story server.');
+		const result = await rewriteBackendTurn(current.serverStoryId, narrationEntryId);
+		const removedIds = new Set(result.removedEntryIds);
+		const positions = this.entries.filter((entry) => removedIds.has(entry.id)).map((entry) => entry.position);
+		if (positions.length) {
+			const from = Math.min(...positions);
+			await deleteStoryEntriesFromPosition(current.id, from);
+			this.entries = this.entries.filter((entry) => entry.position < from);
+			this.promptEntries = removePromptEntriesFromPosition(this.promptEntries, from);
+			this.entryCount = await countStoryEntries(current.id, current.currentBranchId ?? null);
+			this.oldestLoadedEntryPosition = this.entries[0]?.position ?? null;
+		}
+		if (this.currentStory?.id === current.id) {
+			this.currentStory = { ...this.currentStory, serverVersion: Math.max(result.serverVersion, this.currentStory.serverVersion ?? 0) };
+			await this.pullBackendProjection();
+		}
+	}
+
 	private applyCanonicalVersion(serverVersion: number | null): void {
 		if (serverVersion !== null && this.currentStory) {
 			this.currentStory = { ...this.currentStory, serverVersion, syncStatus: 'synced' };
@@ -2203,7 +2259,7 @@ class StoryStore {
 		}
 	}
 
-	async saveProtagonist(updates: { name: string; description?: string | null; traits?: string[]; assets?: string[]; prompt?: string | null; playerSheet?: PlayerSheet; playerCapabilities?: PlayerCapabilities }): Promise<void> {
+	async saveProtagonist(updates: { name: string; description?: string | null; traits?: string[]; assets?: string[]; prompt?: string | null; playerSheet?: PlayerSheet; playerCapabilities?: PlayerCapabilitiesInput }): Promise<void> {
 		const name = updates.name.trim();
 		if (!this.currentStory || !name) return;
 		const playerCapabilities = updates.playerCapabilities === undefined ? undefined : playerCapabilitiesSchema.parse(updates.playerCapabilities);
@@ -2333,21 +2389,26 @@ class StoryStore {
 		const storyId = current?.serverStoryId;
 		if (!current || !storyId) return;
 		const normalizedUpdates = { ...updates };
+		// The server refuses a story patch without the revision it applies to, so read the record first:
+		// turns and background jobs advance the story's server_version, and a cached version would conflict.
+		const currentRecord = await fetch(`/api/records/stories/${encodeURIComponent(storyId)}`);
+		const currentBody = await currentRecord.json().catch(() => ({}));
+		const record = currentRecord.ok && currentBody?.record && typeof currentBody.record === 'object' ? currentBody.record as Record<string, unknown> : null;
+		const expectedVersion = record && Number.isSafeInteger(Number(record.server_version)) ? Number(record.server_version) : undefined;
+		if (expectedVersion === undefined) {
+			const message = typeof currentBody?.error === 'string' ? currentBody.error : `Could not read the story before saving: ${currentRecord.status}`;
+			throw new Error(message);
+		}
 		if (updates.metadata && typeof updates.metadata === 'object' && !Array.isArray(updates.metadata)) {
-			const currentRecord = await fetch(`/api/records/stories/${encodeURIComponent(storyId)}`);
-			const currentBody = await currentRecord.json().catch(() => ({}));
-			if (currentRecord.ok) {
-				const record = currentBody?.record && typeof currentBody.record === 'object' ? currentBody.record as Record<string, unknown> : {};
-				const metadata = record.metadata && typeof record.metadata === 'object' && !Array.isArray(record.metadata)
-					? record.metadata as Record<string, unknown>
-					: {};
-				normalizedUpdates.metadata = { ...metadata, ...(updates.metadata as Record<string, unknown>) };
-			}
+			const metadata = record?.metadata && typeof record.metadata === 'object' && !Array.isArray(record.metadata)
+				? record.metadata as Record<string, unknown>
+				: {};
+			normalizedUpdates.metadata = { ...metadata, ...(updates.metadata as Record<string, unknown>) };
 		}
 		const response = await fetch(`/api/records/stories/${encodeURIComponent(storyId)}`, {
 			method: 'PATCH',
 			headers: { 'Content-Type': 'application/json' },
-			body: JSON.stringify({ updates: normalizedUpdates, reason }),
+			body: JSON.stringify({ updates: normalizedUpdates, reason, expectedVersion }),
 		});
 		const body = await response.json().catch(() => ({}));
 		if (!response.ok) {

@@ -95,6 +95,17 @@ integration('World Clock in disposable PostgreSQL', () => {
 		});
 	}, 30_000);
 
+	it('lets a story direction carry the clock past the one-week header limit', async () => {
+		await fixture('Day 3 | 06:15', async storyId => {
+			const voyage = '[ 🕰️ Time 09:00 | 🗓️ Day 24 | 📍 Location - Open sea ]\nThree weeks out, the storm breaks.';
+			const ordinary = await turn(storyId, { narration: voyage });
+			expect(ordinary.warnings.join(' ')).toContain('header_jump_exceeds_limit');
+			expect((await story(storyId)).currentWorldTime).toBe('Day 3 | 06:15');
+			await turn(storyId, { narration: voyage, playerMetadata: { actionType: 'story' } });
+			expect((await story(storyId)).currentWorldTime).toBe('Day 24 | 09:00');
+		});
+	}, 30_000);
+
 	it('anchors an unknown clock from the first usable header and re-anchors on the record after an external label change', async () => {
 		await fixture('Twilight of Ashes', async storyId => {
 			await turn(storyId, { narration: 'No header here.', timeDelta: 'one hour' });

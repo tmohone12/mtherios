@@ -34,14 +34,14 @@ describe('protagonist saves', () => {
 	it('saves and clears player capabilities without changing biography or numeric scores', async () => {
 		const playerSheet = normalizePlayerSheet({ abilities: { cha: 16 } });
 		story.characters = [{ ...player, metadata: { playerSheet } }];
-		for (const playerCapabilities of [{ abilities: ['Keen senses'], buffs: ['Cold ward until dawn'] }, { abilities: [], buffs: [] }]) {
+		for (const playerCapabilities of [{ skills: [{ name: 'Swordsmanship', level: 'master' as const, note: '' }], abilities: ['Keen senses'], buffs: ['Cold ward until dawn'], limits: [] }, { skills: [], abilities: [], buffs: [], limits: [] }]) {
 			await story.saveProtagonist({ name: player.name, playerCapabilities });
 			expect(story.protagonist?.description).toBe(player.description);
 			expect(story.protagonist?.metadata).toMatchObject({ playerSheet, playerCapabilities });
 		}
 		const projection = story as unknown as { serverEntityToCharacter(value: Record<string, unknown>): Character };
 		const reloaded = projection.serverEntityToCharacter({ id: player.id, name: player.name, type: 'character', state: { relationship: 'self', playerCapabilities: { abilities: [], buffs: [] } }, metadata: { originalMetadata: { playerCapabilities: { abilities: ['Old ability'], buffs: ['Expired ward'] } } } });
-		expect(reloaded.metadata?.playerCapabilities).toEqual({ abilities: [], buffs: [] });
+		expect(reloaded.metadata?.playerCapabilities).toEqual({ skills: [], abilities: [], buffs: [], limits: [] });
 	});
 
 	it.each([

@@ -36,7 +36,7 @@ import {
 } from '$lib/server/db/schema';
 import { enqueueImportProjectionJobs, enqueueStoryVaultSyncJob } from '$lib/server/jobs/outbox';
 import { deleteStoryVaultArtifacts } from '$lib/server/wiki/storyVault';
-import { memoryImportanceSchema, memoryNodeTypeSchema } from '$lib/contracts/memory';
+import { memoryImportanceSchema, memoryNodeTypeSchema, storyEventTypeSchema } from '$lib/contracts/memory';
 import { locationMapAssetExportSchema, TERMINAL_WORLD_DATABASE_SCHEMA_VERSION, worldDatabaseImportRequestSchema } from '$lib/contracts/worldDatabase';
 import { locationMapBodySchema, type LocationMapBody } from '$lib/contracts/locationMap';
 import { agentSettingsDocumentSchema } from '$lib/contracts/agentTools';
@@ -359,6 +359,19 @@ function assertUniqueEntryPositions(rows: JsonRecord[]): void {
 	}
 }
 
+// The story payload parses every event against the shared enum, so one
+// unknown type would make the whole game unloadable after import.
+function assertKnownEventTypes(rows: JsonRecord[]): void {
+	const invalid = rows.filter(row => !storyEventTypeSchema.safeParse(asString(row.type, 'imported_memory')).success)
+		.map(row => `${asString(row.id, '(no id)')}: ${String(row.type)}`);
+	if (invalid.length > 0) {
+		throw new Error(
+			`World database import contains unknown event types (${invalid.slice(0, 5).join(', ')}`
+			+ `${invalid.length > 5 ? `, +${invalid.length - 5} more` : ''}). Repair the export before importing it.`,
+		);
+	}
+}
+
 function entityValue(row: JsonRecord, storyId: string, importedAt: string): typeof entities.$inferInsert {
 	return {
 		id: asString(row.id, id('entity')),
@@ -595,7 +608,7 @@ function eventValue(row: JsonRecord, storyId: string, importedAt: string): typeo
 	return {
 		id: asString(row.id, id('event')),
 		storyId,
-		type: asString(row.type, 'imported_memory'),
+		type: storyEventTypeSchema.parse(asString(row.type, 'imported_memory')),
 		status,
 		title: asString(row.title, 'Imported Event'),
 		body: asString(row.body),
@@ -995,6 +1008,7 @@ export async function importWorldDatabaseBundle(input: unknown) {
   const originalCanonical=tables.canonicalContent;
 	if (!request.options.preserveIds) tables = remapImportedRecordIds(tables);
 	assertUniqueEntryPositions(tables.entries);
+	assertKnownEventTypes(tables.events);
 	const storyRow = storyValue(tables.story, importedAt);
 	const storyId = storyRow.id;
 	validateImportedLocationLore(tables, storyId, storyRow.currentTurn ?? 0);

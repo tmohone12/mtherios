@@ -13,6 +13,8 @@ import {
 	promoteDueTimelineEvents,
 	scheduleTimelineEvent,
 	selectDueTimelineEvents,
+	DUE_EVENT_LAPSE_TURNS,
+	dueEventHasLapsed,
 } from './timeline';
 
 const dbMocks = vi.hoisted(() => ({
@@ -148,6 +150,20 @@ describe('timeline selection helpers', () => {
 		], 5);
 
 		expect(selected.map(item => item.id)).toEqual(['current', 'already_due']);
+	});
+
+	it('stops offering a due event two chapters after it came due, except one scheduled by world time', () => {
+		const selected = selectDueTimelineEvents([
+			event({ id: 'fresh', status: 'due', scheduledTurn: 960 }),
+			event({ id: 'on_the_line', status: 'due', scheduledTurn: 1000 - DUE_EVENT_LAPSE_TURNS }),
+			event({ id: 'lapsed', status: 'due', scheduledTurn: 132 }),
+			event({ id: 'lapsed_overdue_schedule', status: 'scheduled', scheduledTurn: 200 }),
+			event({ id: 'lapsed_cue', status: 'due', scheduledTurn: null, createdTurn: 100 }),
+			event({ id: 'world_time', status: 'due', scheduledTurn: null, createdTurn: 100, metadata: { dueWorldMinutes: 5000 } }),
+		], 1000);
+		expect(selected.map(item => item.id).sort()).toEqual(['fresh', 'on_the_line', 'world_time']);
+		expect(dueEventHasLapsed({ scheduledTurn: 959, createdTurn: 0, metadata: {} }, 1000)).toBe(true);
+		expect(dueEventHasLapsed({ scheduledTurn: null, createdTurn: 990, metadata: {} }, 1000)).toBe(false);
 	});
 
 	it('keeps rows already marked due selected', () => {

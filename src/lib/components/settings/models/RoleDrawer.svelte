@@ -50,7 +50,7 @@
 		presencePenalty: 'Presence penalty', reasoningEffort: 'Reasoning', serviceTier: 'Service tier', contextWindowTokens: 'Context window',
 	};
 	/** The engine's limits when a run sets none (agentRuntime DEFAULT_AGENT_RUNTIME_LIMITS; that module is server-only). */
-	const AGENT_DEFAULT_PLACEHOLDERS: Record<AgentBudgetKey, string> = { maxRequests: '8', maxToolCalls: '16', maxTokens: '120,000', timeoutMs: '120', maxCostUsd: 'none' };
+	const AGENT_DEFAULT_PLACEHOLDERS: Record<AgentBudgetKey, string> = { maxRequests: '8', maxToolCalls: '16', maxTokens: '120,000', timeoutMs: '180', maxCostUsd: 'none' };
 	const AGENT_FIELDS: Array<{ key: AgentBudgetKey; label: string; step: string }> = [
 		{ key: 'maxRequests', label: 'Max model requests', step: '1' },
 		{ key: 'maxToolCalls', label: 'Max tool calls', step: '1' },

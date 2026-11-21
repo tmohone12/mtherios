@@ -25,6 +25,8 @@ import {
 	contextCheckpointCommandResponseSchema,
 	contextCheckpointListResponseSchema,
 	contextCheckpointRevertResponseSchema,
+	turnRewriteResponseSchema,
+	type TurnRewriteResponse,
 	createStoryResponseSchema,
 	storyDeleteResponseSchema,
 	storyRestoreResultSchema,
@@ -143,6 +145,10 @@ export const CONTROL_SURFACE_BOOTSTRAP_LIMITS = {
 	eventLimit: 80,
 	patchLimit: 80,
 	memoryNodeLimit: 80,
+	// The World panel lists the whole cast: every character and faction, not only the most recently updated entities.
+	includeFullCast: true,
+	// Send each list once and leave out fields the browser never reads (projections.ts browserProjectionView).
+	browserView: true,
 } as const;
 
 const ENGINE_COMMAND_MAX_ATTEMPTS = 3;
@@ -248,15 +254,16 @@ export async function createBackendStoryShell(input: CreateBackendStoryInput): P
 	return sendStoryEngineCommandResult('__app__', 'story.create', { ...input }, createStoryResponseSchema);
 }
 
-export async function fetchBackendStoryBootstrap(serverStoryId: string): Promise<BootstrapResponse> {
-	return sendStoryEngineCommandResult(serverStoryId, 'campaign.bootstrap', CONTROL_SURFACE_BOOTSTRAP_LIMITS, bootstrapResponseSchema);
+export async function fetchBackendStoryBootstrap(serverStoryId: string): Promise<Served<BootstrapResponse>> {
+	const { result, servedAt } = await sendStoryEngineCommandServed(serverStoryId, 'campaign.bootstrap', CONTROL_SURFACE_BOOTSTRAP_LIMITS, bootstrapResponseSchema);
+	return { ...result, servedAt };
 }
 
-export async function resolveBackendStoryBootstrap(story: Pick<Story, 'id' | 'serverStoryId' | 'title'>): Promise<BootstrapResponse> {
+export async function resolveBackendStoryBootstrap(story: Pick<Story, 'id' | 'serverStoryId' | 'title'>): Promise<Served<BootstrapResponse>> {
 	const attempted = new Set<string>();
 	let firstError: unknown = null;
 	let lastError: unknown = null;
-	const tryBootstrap = async (candidateId?: string | null): Promise<BootstrapResponse | null> => {
+	const tryBootstrap = async (candidateId?: string | null): Promise<Served<BootstrapResponse> | null> => {
 		const id = String(candidateId ?? '').trim();
 		if (!id || attempted.has(id)) return null;
 		attempted.add(id);
@@ -294,11 +301,14 @@ export async function resolveBackendStoryBootstrap(story: Pick<Story, 'id' | 'se
 	throw firstError ?? lastError ?? new Error('Terminal world database story could not be resolved.');
 }
 
-export async function fetchBackendStoryProjection(serverStoryId: string, limit = 80): Promise<CampaignProjection> {
-	return sendStoryEngineCommandResult(serverStoryId, 'campaign.status', {
+export async function fetchBackendStoryProjection(serverStoryId: string, limit = 80): Promise<Served<CampaignProjection>> {
+	const { result, servedAt } = await sendStoryEngineCommandServed(serverStoryId, 'campaign.status', {
 		entryLimit: Math.max(1, Math.trunc(limit)),
 		entityLimit: 200,
+		includeFullCast: true,
+		browserView: true,
 	}, campaignProjectionSchema);
+	return { ...result, servedAt };
 }
 
 export async function fetchEngineCacheStatus(
@@ -372,12 +382,25 @@ async function sendStoryEngineCommandResult<T>(
 	args: Record<string, unknown>,
 	schema: ZodType<T>,
 ): Promise<T> {
+	return (await sendStoryEngineCommandServed(storyId, command, args, schema)).result;
+}
+
+/** The parsed result plus the server time the command started, so later stream events can be compared with it. */
+async function sendStoryEngineCommandServed<T>(
+	storyId: string,
+	command: string,
+	args: Record<string, unknown>,
+	schema: ZodType<T>,
+): Promise<{ result: T; servedAt: string | null }> {
 	const response = await sendEngineCommand({ storyId, command, args });
 	if (response.status !== 'succeeded') {
 		throw new Error(response.error ?? `Engine command failed: ${command}`);
 	}
-	return schema.parse(response.result);
+	return { result: schema.parse(response.result), servedAt: typeof response.createdAt === 'string' ? response.createdAt : null };
 }
+
+/** Story data as of `servedAt`, the server time its command started: stream events created before then are already in it. */
+export type Served<T> = T & { servedAt?: string | null };
 
 export async function fetchBackendStoryEntriesPage(
 	serverStoryId: string,
@@ -447,6 +470,11 @@ export async function revertToContextCheckpoint(
 	reason?: string | null,
 ): Promise<ContextCheckpointRevertResponse> {
 	return sendStoryEngineCommandResult(serverStoryId, 'context.checkpoint.revert', { checkpointId, reason }, contextCheckpointRevertResponseSchema);
+}
+
+/** Takes the story's latest turn back on the server: its records return to how they were and its two entries are removed. */
+export async function rewriteBackendTurn(serverStoryId: string, entryId: string): Promise<TurnRewriteResponse> {
+	return sendStoryEngineCommandResult(serverStoryId, 'turn.rewrite', { entryId }, turnRewriteResponseSchema);
 }
 
 export async function upsertBackendSaga(serverStoryId: string, saga: Saga): Promise<SagaCommandResponse> {

@@ -22,6 +22,8 @@ export const WORLD_CLOCK_BRANCH = 'primary';
 /** A single explicit duration may not exceed a year; a header-derived step may not exceed a week. */
 export const WORLD_CLOCK_MAX_ADVANCE_MINUTES = 366 * 24 * 60;
 export const WORLD_CLOCK_MAX_HEADER_ADVANCE_MINUTES = 7 * 24 * 60;
+/** A parallel-POV scene may carry the world months ahead in one header (the player asked for it). */
+export const WORLD_CLOCK_MAX_POV_HEADER_ADVANCE_MINUTES = WORLD_CLOCK_MAX_ADVANCE_MINUTES;
 
 export type WorldCalendar = {
 	hoursPerDay: number;
@@ -59,7 +61,7 @@ export type WorldTimeProposal =
 	| { kind: 'set'; label: string };
 
 /** `world_chronicle`: an author-requested World Chronicle span (server/jobs/worldChronicle.ts). */
-export type WorldTimeProposer = 'gm_header' | 'classifier' | 'operator' | 'external_label' | 'migration' | 'world_chronicle';
+export type WorldTimeProposer = 'gm_header' | 'classifier' | 'operator' | 'external_label' | 'migration' | 'world_chronicle' | 'parallel_pov';
 
 export interface WorldTimeChangeResult {
 	status: 'applied' | 'duplicate' | 'rejected';
@@ -121,6 +123,15 @@ function monthsOf(calendar: WorldCalendar) {
 	return calendar.months?.length ? calendar.months : null;
 }
 
+function escapeRegExp(value: string): string {
+	return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+/**
+ * A calendar date in any of the orders narrators write: "Silver Moon 12, 299 AC", "12, Silver Moon,
+ * 299 AC", "23rd Day of the Fourth Moon, 299 AC", "the 4th of Silver Moon 299". The month is matched
+ * by name; the day is the first other number (an ordinal suffix is fine) and the year the last.
+ */
 function parseCalendarDate(text: string, calendar: WorldCalendar): Extract<WorldClockAnchor, { kind: 'calendar-date' }> | null {
 	const months = monthsOf(calendar);
 	if (!months) return null;
@@ -129,13 +140,19 @@ function parseCalendarDate(text: string, calendar: WorldCalendar): Extract<World
 	const weekdays = calendar.weekdays ?? [];
 	const weekday = weekdays.findIndex(day => rest.toLowerCase().startsWith(day.toLowerCase()));
 	if (weekday >= 0) { weekdayIndex = weekday; rest = rest.slice(weekdays[weekday].length).replace(/^\s*,?\s*/, ''); }
-	const monthIndex = months.findIndex(month => rest.toLowerCase().startsWith(month.name.toLowerCase()));
-	if (monthIndex < 0) return null;
-	const date = rest.slice(months[monthIndex].name.length).match(/^\s*(\d{1,3})\s*,\s*(-?\d{1,6})\b/);
-	if (!date) return null;
-	const day = Number(date[1]);
+	// Longest names first, so "Moon" alone never shadows "First Moon".
+	const byLength = months.map((month, index) => ({ month, index })).sort((left, right) => right.month.name.length - left.month.name.length);
+	const found = byLength.map(({ month, index }) => ({ index, match: new RegExp(`(^|[^\\p{L}])${escapeRegExp(month.name)}(?![\\p{L}])`, 'iu').exec(rest) })).find(item => item.match);
+	if (!found?.match) return null;
+	const monthIndex = found.index;
+	const at = found.match.index + found.match[1].length;
+	const before = rest.slice(0, at), after = rest.slice(at + months[monthIndex].name.length);
+	const yearMatch = after.match(/(-?\d{1,6})(?!.*\d)/);
+	const dayMatch = before.match(/(\d{1,3})(?:st|nd|rd|th)?\b(?!.*\d)/i) ?? after.match(/^\s*(\d{1,3})(?:st|nd|rd|th)?\s*,/i);
+	if (!yearMatch || !dayMatch) return null;
+	const day = Number(dayMatch[1]);
 	if (day < 1 || day > months[monthIndex].days) return null;
-	return { kind: 'calendar-date', year: Number(date[2]), monthIndex, day, weekdayIndex };
+	return { kind: 'calendar-date', year: Number(yearMatch[1]), monthIndex, day, weekdayIndex };
 }
 
 /** Parse a stored or narrated label ("Day 3 | 06:15", "Day Sunday, Silver Moon 12, 299 AC | 15:05"). */
@@ -241,7 +258,7 @@ export function parseWorldDuration(text: string | null | undefined): { minutes: 
 }
 
 /** What a narrator header proposes relative to the clock. Never a rewind. */
-export function headerTimeProposal(state: WorldClockState, header: string | null | undefined): WorldTimeProposal | { rejected: string } | null {
+export function headerTimeProposal(state: WorldClockState, header: string | null | undefined, maxAdvanceMinutes = WORLD_CLOCK_MAX_HEADER_ADVANCE_MINUTES): WorldTimeProposal | { rejected: string } | null {
 	if (!header) return null;
 	const parsed = parseWorldTimeLabel(header, state.calendar);
 	if (parsed.precision === 'unknown') return null;
@@ -267,8 +284,31 @@ export function headerTimeProposal(state: WorldClockState, header: string | null
 	}
 	if (delta < 0) return { rejected: 'header_time_earlier_than_clock' };
 	if (delta === 0) return null;
-	if (delta > WORLD_CLOCK_MAX_HEADER_ADVANCE_MINUTES) return { rejected: 'header_jump_exceeds_limit' };
+	if (delta > maxAdvanceMinutes) return { rejected: 'header_jump_exceeds_limit' };
 	return { kind: 'advance', minutes: delta, text: header, precision: parsed.precision };
+}
+
+/**
+ * Which time change a turn proposes, from the narration header and the stated elapsed time.
+ * An exact stated duration outranks the header; the header outranks a vague estimate. When one model wrote both
+ * (a GameMaster-authored update), a header that reads as a time settles it: the duration is used only when the
+ * header is missing or unreadable, or jumps further than a header may. Otherwise a header that already matches the
+ * clock, or sits behind it, would have the same elapsed time counted a second time.
+ */
+export function turnTimeProposal(state: WorldClockState, input: { header: string | null | undefined; duration: string | null | undefined; maxHeaderAdvanceMinutes?: number; sameAuthor?: boolean }): {
+	proposal: WorldTimeProposal | null; proposer: 'gm_header' | 'classifier'; headerRejected: string | null;
+} {
+	const duration = parseWorldDuration(input.duration);
+	const fromHeader = headerTimeProposal(state, input.header, input.maxHeaderAdvanceMinutes);
+	const headerRejected = fromHeader && 'rejected' in fromHeader ? fromHeader.rejected : null;
+	const headerProposal = fromHeader && !('rejected' in fromHeader) ? fromHeader : null;
+	const durationProposal: WorldTimeProposal | null = duration && duration.minutes > 0
+		? { kind: 'advance', minutes: duration.minutes, text: input.duration?.trim() || null } : null;
+	if (input.sameAuthor && input.header && parseWorldTimeLabel(input.header, state.calendar).precision !== 'unknown' && headerRejected !== 'header_jump_exceeds_limit') {
+		return { proposal: headerProposal, proposer: 'gm_header', headerRejected };
+	}
+	if (durationProposal && duration?.exact) return { proposal: durationProposal, proposer: 'classifier', headerRejected };
+	return headerProposal ? { proposal: headerProposal, proposer: 'gm_header', headerRejected } : { proposal: durationProposal, proposer: 'classifier', headerRejected };
 }
 
 function stateFromRow(storyId: string, row: typeof worldClocks.$inferSelect): WorldClockState {

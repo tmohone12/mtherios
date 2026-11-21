@@ -43,3 +43,25 @@ describe('extraction salvage', () => {
 		expect(() => parseRepairedStateExtraction(repairedBroken, repairedBroken)).toThrow('invalid state extraction response');
 	});
 });
+
+describe('characters named by entityId alone', () => {
+	it('validates them with an empty name for apply to fill in, and still rejects a character with neither', () => {
+		const parsed = parseStateExtractionResult(JSON.stringify({ update: { characters: [{ entityId: 't298_char_aegon_targaryen', currentAction: 'Questioning the Merreq woman.' }] }, dueEventFeedback: {} }));
+		expect(parsed.update.characters).toMatchObject([{ name: '', entityId: 't298_char_aegon_targaryen', currentAction: 'Questioning the Merreq woman.' }]);
+		expect(() => parseStateExtractionResult(JSON.stringify({ update: { characters: [{ currentAction: 'Nobody.' }] } }))).toThrow(/characters\.0\.name/);
+	});
+
+	it('keeps an answer whose only fault is an incomplete gameplay effect, without a second Classifier call', () => {
+		const parsed = parseStateExtractionResult(JSON.stringify({ update: {
+			characters: [mara],
+			effects: [{ op: 'item_transfer', target: 'Mara', item: 'the seal', source: 'She hands the seal over.' }],
+		}, dueEventFeedback: [] }));
+		expect(parsed.update.characters?.[0]).toMatchObject(mara);
+		expect(parsed.update.effects ?? []).toEqual([]);
+		expect(parsed.warnings).toContain('Dropped 1 incomplete gameplay effect.');
+	});
+
+	it('still sends an answer with a malformed non-effect item to repair', () => {
+		expect(() => parseStateExtractionResult(JSON.stringify({ update: { conversations: [{ topicSummary: 'No speaker named' }] } }))).toThrow('invalid state extraction response');
+	});
+});

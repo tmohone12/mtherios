@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
-import { DEFAULT_WORLD_CALENDAR, formatWorldTime, headerTimeProposal, normalizeWorldCalendar, parseTimeOfDay, parseWorldDuration, parseWorldTimeLabel,
-	worldClockDayText, type WorldClockState } from './worldClock';
+import { DEFAULT_WORLD_CALENDAR, formatWorldTime, headerTimeProposal, normalizeWorldCalendar, parseTimeOfDay, parseWorldDuration, parseWorldTimeLabel, turnTimeProposal,
+	worldClockDayText, WORLD_CLOCK_MAX_POV_HEADER_ADVANCE_MINUTES, type WorldClockState } from './worldClock';
 
 const harvest = normalizeWorldCalendar({ hoursPerDay: 24, era: 'AC',
 	months: [{ name: 'Silver Moon', days: 30 }, { name: 'Ember Moon', days: 30 }, { name: 'Frost Moon', days: 28 }],
@@ -10,6 +10,26 @@ function clock(label: string | null, minutesAfter = 0, calendar = DEFAULT_WORLD_
 	const parsed = parseWorldTimeLabel(label, calendar);
 	return { storyId: 's', branch: 'primary', minutes: parsed.minutes + minutesAfter, precision: parsed.precision, calendar, anchor: parsed.anchor, label, revision: 1, persisted: true };
 }
+
+const moons = normalizeWorldCalendar({ hoursPerDay: 24, era: 'AC', months: ['First', 'Second', 'Third', 'Fourth', 'Fifth', 'Sixth', 'Seventh', 'Eighth', 'Ninth', 'Tenth', 'Eleventh', 'Twelfth']
+	.map((name, index) => ({ name: `${name} Moon`, days: [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31][index] })) });
+
+describe('calendar dates in narrator order', () => {
+	it('reads ordinal, day-first and month-first dates against the story calendar', () => {
+		expect(parseWorldTimeLabel('Day 23rd Day of the Fourth Moon, 299 AC | 09:15', moons)).toMatchObject({ anchor: { kind: 'calendar-date', year: 299, monthIndex: 3, day: 23 }, minutes: 555 });
+		expect(parseWorldTimeLabel('Day 15, Fifth Moon, 298 AC | 06:00', moons)).toMatchObject({ anchor: { kind: 'calendar-date', year: 298, monthIndex: 4, day: 15 } });
+		expect(parseWorldTimeLabel('Day Fifth Moon 15, 298 AC | 06:00', moons)).toMatchObject({ anchor: { kind: 'calendar-date', year: 298, monthIndex: 4, day: 15 } });
+		// "Eleventh Moon" is not read as "First Moon"; a day past the month's length is not a calendar date.
+		expect(parseWorldTimeLabel('Day 2nd Day of the Eleventh Moon, 298 AC | 10:00', moons)).toMatchObject({ anchor: { kind: 'calendar-date', monthIndex: 10, day: 2 } });
+		expect(parseWorldTimeLabel('Day 59, Seventh Moon, 298 AC | 12:40', moons).anchor.kind).toBe('named-day');
+	});
+
+	it('measures a three-month jump between ordinal headers instead of calling it the next day', () => {
+		const state = clock('Day 19th Day of the First Moon, 299 AC | 18:25', 0, moons);
+		expect(headerTimeProposal(state, 'Day 23rd Day of the Fourth Moon, 299 AC | 09:15', WORLD_CLOCK_MAX_POV_HEADER_ADVANCE_MINUTES))
+			.toMatchObject({ kind: 'advance', minutes: (12 + 28 + 31 + 23) * 1440 + 555 - (18 * 60 + 25) });
+	});
+});
 
 describe('world clock labels', () => {
 	it('parses narrated labels conservatively and keeps unknown text as an unanchored label', () => {
@@ -53,11 +73,28 @@ describe('world clock proposals', () => {
 		expect(parseWorldDuration('no time')).toEqual({ minutes: 0, exact: true });
 	});
 
+	it('does not count a stated duration on top of a header the same author wrote', () => {
+		const at = clock('Day 3 | 06:15');
+		// Another model's exact duration still outranks the header; a vague one does not.
+		expect(turnTimeProposal(at, { header: 'Day 3 | 06:45', duration: '2 hours' })).toMatchObject({ proposer: 'classifier', proposal: { minutes: 120 } });
+		expect(turnTimeProposal(at, { header: 'Day 3 | 06:45', duration: 'a few hours' })).toMatchObject({ proposer: 'gm_header', proposal: { minutes: 30 } });
+		// The GameMaster's own header settles it: ahead moves the clock, equal or behind leaves it alone.
+		expect(turnTimeProposal(at, { header: 'Day 3 | 06:45', duration: '2 hours', sameAuthor: true })).toMatchObject({ proposer: 'gm_header', proposal: { minutes: 30 } });
+		expect(turnTimeProposal(at, { header: 'Day 3 | 06:15', duration: '12 days', sameAuthor: true })).toMatchObject({ proposal: null, headerRejected: null });
+		expect(turnTimeProposal(at, { header: 'Day 3 | 05:00', duration: '12 days', sameAuthor: true })).toMatchObject({ proposal: null, headerRejected: 'header_time_earlier_than_clock' });
+		// With no readable header, or one that jumps too far, the stated duration is what is left.
+		expect(turnTimeProposal(at, { header: null, duration: '2 hours', sameAuthor: true })).toMatchObject({ proposer: 'classifier', proposal: { minutes: 120 } });
+		expect(turnTimeProposal(at, { header: 'Day 30 | 06:15', duration: '27 days', sameAuthor: true })).toMatchObject({ proposer: 'classifier', proposal: { minutes: 27 * 1440 }, headerRejected: 'header_jump_exceeds_limit' });
+	});
+
 	it('turns a narration header into a forward duration, never a rewind or an unbounded jump', () => {
 		expect(headerTimeProposal(clock('Day 3 | 06:15'), 'Day 3 | 06:45')).toMatchObject({ kind: 'advance', minutes: 30 });
 		expect(headerTimeProposal(clock('Day 3 | 06:15'), 'Day 4 | 06:00')).toMatchObject({ kind: 'advance', minutes: 1425 });
 		expect(headerTimeProposal(clock('Day 3 | 06:15'), 'Day 3 | 05:00')).toEqual({ rejected: 'header_time_earlier_than_clock' });
 		expect(headerTimeProposal(clock('Day 3 | 06:15'), 'Day 30 | 06:15')).toEqual({ rejected: 'header_jump_exceeds_limit' });
+		// A parallel-POV scene may carry the world months ahead; never past a year.
+		expect(headerTimeProposal(clock('Day 3 | 06:15'), 'Day 93 | 06:15', WORLD_CLOCK_MAX_POV_HEADER_ADVANCE_MINUTES)).toMatchObject({ kind: 'advance', minutes: 90 * 1440 });
+		expect(headerTimeProposal(clock('Day 3 | 06:15'), 'Day 400 | 06:15', WORLD_CLOCK_MAX_POV_HEADER_ADVANCE_MINUTES)).toEqual({ rejected: 'header_jump_exceeds_limit' });
 		expect(headerTimeProposal(clock('Day 3 | 06:15'), 'Day 3 | 06:15')).toBeNull();
 		expect(headerTimeProposal(clock('Day 3 | 06:15'), 'Day unknown | dusk-ish')).toBeNull();
 		// A differently named day without a calendar is the next day, never more.

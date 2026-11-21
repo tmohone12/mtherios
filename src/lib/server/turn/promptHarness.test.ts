@@ -420,7 +420,8 @@ describe('turn prompt harness', () => {
 		expect(report.system).not.toContain('three consequence clocks');
 		expect(report.system).not.toContain('Aegon/Aurion Targaryen-Belaerys');
 		expect(report.system).not.toContain('Dream Team');
-		expect(report.tokens.system).toBeLessThan(1250);
+		// Includes the one-line exception for story-direction turns (the composer's Story selection).
+		expect(report.tokens.system).toBeLessThan(1300);
 	});
 
 	it('builds the same genre and story system prompt without turn context', () => {
@@ -569,7 +570,7 @@ describe('turn prompt harness', () => {
 				'Iron Bank lending scale reaches roughly 83 million honors',
 				'200+ ships',
 				'Skill checks:',
-				'{{check:DEX:hard:Leap the gap}}',
+				'{{check:Swordsmanship:hard:Disarm the knight}}',
 				'ROLEPLAY AUTHORITY',
 				'Never replay an old beat under a new title',
 				'296 AC',
@@ -919,7 +920,7 @@ describe('turn prompt harness', () => {
 				'action: watching the family benches for weakness',
 			],
 			promptExcludes: ['Character pc_balaerys / Balaerys Heir'],
-			maxTotalBeforeGenerationTokens: 2650,
+			maxTotalBeforeGenerationTokens: 2700,
 		});
 
 		expect(failedLabels(findings)).toEqual([]);
@@ -2293,6 +2294,38 @@ describe('turn prompt harness', () => {
 		expect(factionCanon).not.toContain('House Flint:');
 	});
 
+	it('rebuilds the world state from every live faction record, including ones the scene does not touch', () => {
+		const ctx = baseContext({
+			entities: [
+				entity('entity_faction_crown', 'faction', 'The Crown', 'King Tommen reigns under his grandfather Tywin as Hand.'),
+				entity('entity_faction_far_isles', 'faction', 'Far Isles League', 'A distant league no scene has touched.'),
+				{ ...entity('entity_faction_gone', 'faction', 'Broken Pact', 'Dissolved long ago.'), status: 'inactive' },
+			],
+			factions: [faction('faction_crown', 'The Crown'), faction('faction_far_isles', 'Far Isles League'), faction('faction_gone', 'Broken Pact')],
+			factionMemberships: [],
+		});
+		const report = buildPromptHarnessReport({ name: 'world-state', playerText: 'I wait.', ctx });
+		const worldState = report.prompt.split('World state —')[1]?.split('\n\n')[0] ?? '';
+		expect(worldState).toContain('- Far Isles League: A distant league no scene has touched.');
+		expect(worldState).toContain('- The Crown: King Tommen reigns');
+		expect(worldState).not.toContain('Broken Pact');
+	});
+
+	it('lists a faction whose record a retired duplicate row also points at, with its strength', () => {
+		const ctx = baseContext({
+			entities: [entity('entity_council', 'faction', 'The Thirteen', 'The merchant council of Qarth.')],
+			factions: [
+				faction('faction_copy', 'The Thirteen', { entityId: 'entity_council', metadata: { historical: true } }),
+				faction('faction_council', 'The Thirteen', { entityId: 'entity_council' }),
+			],
+			factionResources: [{ id: 'r1', storyId: 'story_1', factionId: 'faction_council', kind: 'ships', name: 'Ships', amount: 40, status: 'available', locationId: null, visibility: 'player_known', metadata: { holding: true }, sourceEntryIds: [], sourceEventIds: [], sourcePatchIds: [], serverVersion: 1, createdAt: new Date(), updatedAt: new Date() }],
+			factionMemberships: [],
+		} as never);
+		const report = buildPromptHarnessReport({ name: 'world-state-duplicate', playerText: 'I wait.', ctx });
+		const worldState = report.prompt.split('World state —')[1]?.split('\n\n')[0] ?? '';
+		expect(worldState).toContain('- The Thirteen: The merchant council of Qarth. Strength: 40 ships.');
+	});
+
 	it('carries named and local faction background through a scene transition with a generic action', () => {
 		const ctx = baseContext({
 			entities: [
@@ -2311,9 +2344,10 @@ describe('turn prompt harness', () => {
 		ctx.recentEntries[1].content = '[Salt Quay — morning]\nThe Quay Watch lifts the barrier. The cranes creak overhead.';
 		const report = buildPromptHarnessReport({ name: 'faction-scene-transition', playerText: 'I nod and continue.', ctx });
 		const factionCanon = report.prompt.split('Faction canon:')[1] ?? '';
-		expect(factionCanon).toContain('Gate Wardens: background: An elected watch');
-		expect(factionCanon).toContain('Dockhands Union: background: Families who maintain the cranes');
-		expect(factionCanon).toContain('territory: Salt Quay');
+		// The description rides once, in the cached World state line; the per-turn sheet no longer repeats it.
+		expect(report.prompt).toContain('- Gate Wardens: An elected watch');
+		expect(factionCanon).not.toContain('An elected watch');
+		expect(report.prompt).toContain('- Dockhands Union (holds Salt Quay): Families who maintain the cranes');
 		expect(factionCanon).not.toContain('Old Court');
 	});
 
@@ -2334,7 +2368,7 @@ describe('turn prompt harness', () => {
 		ctx.recentEntries[1].content = 'Captain Mara waits for your answer beside the bollard.';
 		const report = buildPromptHarnessReport({ name: 'faction-affiliation-recall', playerText: 'I agree.', ctx });
 		const factionCanon = report.prompt.split('Faction canon:')[1] ?? '';
-		expect(factionCanon).toContain('Gate Wardens: background: An elected civic watch.');
+		expect(report.prompt).toContain('- Gate Wardens: An elected civic watch.');
 		expect(factionCanon).toContain('Pilot Brotherhood:');
 		expect(factionCanon).not.toContain('Mountain Court:');
 	});
@@ -2363,7 +2397,8 @@ describe('turn prompt harness', () => {
 		ctx.recentEntries[1].content = 'The guard quietly nods.';
 		const report = buildPromptHarnessReport({ name: 'faction-public-background', playerText: 'I wait.', ctx });
 		const factionCanon = report.prompt.split('Faction canon:')[1] ?? '';
-		expect(factionCanon).toContain('Public civic watch. Chosen by the quay assembly.');
+		expect(report.prompt).toContain('Public civic watch.');
+		expect(factionCanon).toContain('Chosen by the quay assembly.');
 		expect(factionCanon).toContain('Maintain safe passage.');
 		for (const hidden of ['Hidden Cabal', 'secret captive', 'treasury is poisoned', 'Recover the stolen charter', 'Poison the rival factor']) {
 			expect(factionCanon).not.toContain(hidden);

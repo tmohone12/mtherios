@@ -8,12 +8,13 @@ import { loadLocationLore } from '$lib/server/memory/locationLore';
 import type { LocationLoreContext } from '$lib/contracts/locationLore';
 import { latestNarrationForPov, parseParallelPovCommand, type ParallelPovRequest } from '$lib/services/ai/context/parallelPov';
 import { isNarrativeCommandInput, isNarrativeControlInput } from '$lib/services/ai/context/controlInput';
+import { plannedChapterWindowEnd } from '$lib/services/chapterCadence';
 import { containsSceneActorMention } from '$lib/services/ai/context/sceneActorMention';
 import { characterAliases, selectRelevantCharacters } from '$lib/utils/characterState';
 import { sceneEvidenceExcerpt } from '$lib/utils/sceneEvidence';
 import { memoryQueryTokens, normalizeLookup } from '$lib/server/memory/ranking';
 import { selectProtagonistEntity } from './promptPacket';
-import { pendingTimeSkip, type PendingTimeSkip } from './timeSkip';
+import { pendingTimeSkip, TIME_SKIP_PROPOSERS, type PendingTimeSkip } from './timeSkip';
 import {
 	agreements,
 	arcs,
@@ -46,6 +47,9 @@ export interface TurnContext {
 	recentEntries: Array<typeof storyEntries.$inferSelect>;
 	recentControlEntries?: Array<typeof storyEntries.$inferSelect>;
 	sceneCheckpoint?: SceneCheckpoint | null;
+	/** End of the last complete 20-turn chapter window, committed or still being summarized. The GM
+	 * dialogue restarts after it, so a late or failing chapter cannot grow the transcript without bound. */
+	plannedChapterEnd?: number;
 	locationLore?: LocationLoreContext;
 	scenePov?: ParallelPovRequest | null;
 	sceneLocationId?: string | null;
@@ -203,7 +207,7 @@ export async function loadTurnContext(storyId: string, presentNpcIds: string[] =
 		db.select().from(sagas).where(eq(sagas.storyId, storyId)).orderBy(asc(sagas.number)),
 		db.select().from(entityAliases).where(eq(entityAliases.storyId, storyId)).limit(500),
 		db.select().from(worldTimeChanges).where(and(eq(worldTimeChanges.storyId, storyId), eq(worldTimeChanges.branch, 'primary'),
-			eq(worldTimeChanges.status, 'applied'), eq(worldTimeChanges.proposer, 'world_chronicle'))).orderBy(desc(worldTimeChanges.createdAt)).limit(1),
+			eq(worldTimeChanges.status, 'applied'), inArray(worldTimeChanges.proposer, [...TIME_SKIP_PROPOSERS]))).orderBy(desc(worldTimeChanges.createdAt)).limit(12),
 	]);
 
 	// The initial bounded read is only an optimization. It must not become a
@@ -224,6 +228,13 @@ export async function loadTurnContext(storyId: string, presentNpcIds: string[] =
 	const requestedSet = new Set(requestedEntityIds);
 	const canonicalEntities = attachEntityAliases(mergedEntityRows, aliasRows);
 	const recentEntries = filterNarrativeContextEntries([...recentEntriesDesc].reverse());
+	// Plan the pending chapter windows from the raw rows the chapter job reads, before /pov filtering.
+	const lastChapterSourceIds = new Set(chapterRows.at(-1)?.sourceEntryIds ?? []);
+	const committedChapterEnd = recentEntriesDesc.reduce((end, entry) => lastChapterSourceIds.has(entry.id) ? Math.max(end, entry.position) : end,
+		typeof lastChapterEnd === 'number' && Number.isFinite(lastChapterEnd) ? lastChapterEnd : -1);
+	// Like the job's loader, an earlier action already in any chapter is not pulled into a later window.
+	const chapteredIds = chapterRows.flatMap(chapter => chapter.sourceEntryIds ?? []);
+	const plannedChapterEnd = plannedChapterWindowEnd([...recentEntriesDesc].reverse(), committedChapterEnd, chapteredIds);
 	const latestPosition = recentEntriesDesc[0]?.position ?? 0;
 	const recentControlEntries = [...recentEntriesDesc].reverse().filter(entry => entry.type === 'user_action'
 		&& entry.position >= latestPosition - 60
@@ -293,6 +304,7 @@ export async function loadTurnContext(storyId: string, presentNpcIds: string[] =
 		story,
 		recentEntries,
 		recentControlEntries,
+		plannedChapterEnd,
 		scenePov,
 		sceneLocationId,
 		locationLore: await loadLocationLore({ storyId, locationId: sceneLocationId, atTurn: story.currentTurn, db }),
@@ -315,6 +327,6 @@ export async function loadTurnContext(storyId: string, presentNpcIds: string[] =
 		arcs: arcRows,
 		sagas: sagaRows,
 		gmBrief: null,
-		timeSkip: pendingTimeSkip(clockChangeRows[0] ?? null, recentEntries),
+		timeSkip: pendingTimeSkip(clockChangeRows, recentEntries),
 	};
 }

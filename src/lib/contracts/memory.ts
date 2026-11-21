@@ -157,10 +157,20 @@ const storyEventTypeEnumSchema = z.enum([
 	'alliance',
 	// Off-screen World Chronicle happening (server/jobs/worldChronicle.ts).
 	'world_happening',
+	// A secret fact that became player knowledge (server/turn/secretLeaks.ts).
+	'secret_revealed',
 ]);
 
 export const storyEventTypeSchema = z.preprocess(
 	(value) => value === 'imported_lore_event' ? 'imported_memory' : value,
+	storyEventTypeEnumSchema,
+);
+
+/** Stored events are read leniently: one row with a type this build does not know (a seed's
+ * `hidden_history`, an older writer) reads as imported memory instead of failing the whole story
+ * payload, which left the browser with no memory at all (Silver Tiger, Nov 2026). Writes stay strict. */
+const storedStoryEventTypeSchema = z.preprocess(
+	(value) => storyEventTypeEnumSchema.safeParse(value).success ? value : 'imported_memory',
 	storyEventTypeEnumSchema,
 );
 
@@ -249,7 +259,7 @@ export const statePatchSchema = z.object({
 export const storyEventSchema = z.object({
 	id: z.string(),
 	storyId: z.string(),
-	type: storyEventTypeSchema,
+	type: storedStoryEventTypeSchema,
 	status: storyEventStatusSchema.default('committed'),
 	title: z.string(),
 	body: z.string(),
@@ -292,7 +302,7 @@ export const npcEventLinkSchema = z.object({
 
 export const gmTimelineBriefEventSchema = z.object({
 	id: z.string(),
-	type: storyEventTypeSchema,
+	type: storedStoryEventTypeSchema,
 	status: storyEventStatusSchema,
 	title: z.string(),
 	body: z.string(),
@@ -783,7 +793,20 @@ export const turnRequestSchema = z.object({
 		chaptersPerArc: z.number().int().min(2).max(50).optional(),
 		deferStateExtraction: z.boolean().optional(),
 	}).optional(),
+	/** Set when this move replaces a reply the player asked to have rewritten; the player's note to the narrator. */
+	rewriteFeedback: z.string().trim().max(1000).optional(),
 });
+
+export const turnRewriteRequestSchema = z.object({ entryId: z.string().trim().min(1).max(200) }).strict();
+export const turnRewriteResponseSchema = z.object({
+	storyId: z.string(),
+	serverVersion: z.number().int().nonnegative(),
+	removedEntryIds: z.array(z.string()),
+	playerText: z.string(),
+	actionType: z.string().nullable(),
+	restored: z.object({ updated: z.number().int().nonnegative(), removed: z.number().int().nonnegative(), recreated: z.number().int().nonnegative() }),
+});
+export type TurnRewriteResponse = z.infer<typeof turnRewriteResponseSchema>;
 
 export const turnPerformanceSummarySchema = z.object({
 	preparedCacheHit: z.boolean().default(false),
@@ -1070,6 +1093,12 @@ export const gmTurnReceiptSchema = z.object({
 			confidence: z.number().nullable(), reason: z.string().nullable(), heldBack: z.boolean() }).strict()).max(8),
 		adherence: z.object({ spoke: z.array(z.string()), unexpected: z.array(z.string()), missing: z.array(z.string()) }).strict().nullable(),
 	}).strict().nullable().default(null),
+	/**
+	 * The preset's situational sections this turn: ids sent to the narrator, ids held back, and whether the
+	 * Decisions model chose (false means every section was sent because nothing was decided). Null when the
+	 * preset has none.
+	 */
+	situationalRules: z.object({ decided: z.boolean(), sent: z.array(z.string()).max(64), held: z.array(z.string()).max(64) }).strict().nullable().default(null),
 	stateExtractionMode: z.enum(['deferred', 'sync', 'none']),
 	stateExtractionStatus: z.enum(['skipped', 'queued', 'running', 'succeeded', 'failed']).default('skipped'),
 	stateExtractionJobId: z.string().nullable().default(null),

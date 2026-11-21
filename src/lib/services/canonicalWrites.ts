@@ -207,7 +207,23 @@ function characterToEntry(character: Character, existing?: Entry | null): Entry 
 	};
 }
 
-async function writeCanonicalLorebookEntry(entry: Entry, mode: CanonicalWriteMode = 'update'): Promise<CanonicalLorebookWriteResult> {
+const EDITABLE_ENTRY_FIELDS = ['name', 'description', 'hiddenInfo', 'aliases', 'injection', 'adventureState', 'creativeState', 'loreManagementBlacklisted'] as const;
+const sameValue = (a: unknown, b: unknown) => JSON.stringify(a ?? null) === JSON.stringify(b ?? null);
+
+/**
+ * The fields and state keys this save changes relative to the local copy it was edited from. The local
+ * copy can be older than the server (a turn moved the character since this page loaded), so the server
+ * applies only these onto its current row instead of reverting everything else to the stale copy.
+ */
+export function manualEditScope(entry: Entry, base: Entry): { fields: string[]; stateKeys: string[] } {
+	const before = record(base.state), after = record(entry.state);
+	return {
+		fields: EDITABLE_ENTRY_FIELDS.filter(field => !sameValue(entry[field], base[field])),
+		stateKeys: [...new Set([...Object.keys(before), ...Object.keys(after)])].filter(key => !sameValue(after[key], before[key])),
+	};
+}
+
+async function writeCanonicalLorebookEntry(entry: Entry, mode: CanonicalWriteMode = 'update', base?: Entry | null): Promise<CanonicalLorebookWriteResult> {
 	const owner = await getStory(entry.storyId);
 	let result: {
 		serverVersion: number;
@@ -215,9 +231,12 @@ async function writeCanonicalLorebookEntry(entry: Entry, mode: CanonicalWriteMod
 		resolvedCharacterReferences?: ResolvedCharacterReference[];
 	} | null = null;
 	if (owner?.serverStoryId) {
+		const scoped = mode === 'update' && base && !record(entry.metadata).automaticCharacterUpdate
+			? { ...entry, metadata: { ...record(entry.metadata), manualEdit: manualEditScope(entry, base) } } as Entry
+			: entry;
 		result = mode === 'create'
 			? await createBackendLorebookEntry(owner.serverStoryId, entry)
-			: await upsertBackendLorebookEntry(owner.serverStoryId, entry);
+			: await upsertBackendLorebookEntry(owner.serverStoryId, scoped);
 		await applyBackendVersion(owner, result.serverVersion);
 	}
 	const canonicalEntry = entryWithResolvedEntity(entry, result?.entity);
@@ -248,7 +267,7 @@ export async function patchCanonicalLorebookEntry(id: string, updates: Partial<E
 		...updates,
 		updatedAt: updates.updatedAt ?? Date.now(),
 	};
-	const result = await writeCanonicalLorebookEntry(entry, 'update');
+	const result = await writeCanonicalLorebookEntry(entry, 'update', existing);
 	return { entry: result.entry, serverVersion: result.serverVersion };
 }
 
@@ -275,7 +294,7 @@ export async function saveCanonicalCharacter(character: Character, mode: Canonic
 		entry.description = existing.description;
 		entry.metadata = { ...existing.metadata, automaticCharacterUpdate: automaticCharacterUpdate(baseline, { ...baseline, ...automatic.changes }, automatic.sourceEntryIds) };
 	}
-	const result = await writeCanonicalLorebookEntry(entry, mode);
+	const result = await writeCanonicalLorebookEntry(entry, mode, existing);
 	const canonicalCharacter = characterWithResolvedEntry(character, result.entry);
 	await putCharacter(canonicalCharacter);
 	return {

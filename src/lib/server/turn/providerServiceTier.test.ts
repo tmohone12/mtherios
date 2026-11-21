@@ -148,6 +148,62 @@ describe('busy flex pool', () => {
 		expect(seen).toEqual([{ flexResend: false, tier: 'flex', replaces: undefined }, { flexResend: true, tier: undefined, replaces: completions[0] }]);
 	});
 
+	// 2026-11-07: a flex gemini-4-argon call came back 200 with finish_reason "error" and no tokens, and failed the turn.
+	const upstreamError = { id: 'gen-e', choices: [{ finish_reason: 'error', message: { content: '' }, error: { code: 502, message: 'Upstream error from Google' } }],
+		usage: { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 }, service_tier: 'flex' };
+
+	it('resends a flex request that came back 200 with finish_reason error at standard', async () => {
+		stubReplies([{ body: upstreamError }, { body: completion('Standard reply.', { service_tier: 'default' }) }]);
+		const result = await generateServerTextWithMetrics({ profile: openRouter(), model: 'google/gemini-4-argon', system: 'S.', prompt: 'P.', serviceTier: 'flex', maxRetries: 0 });
+		expect(result.text).toBe('Standard reply.');
+		expect(sent.map(body => body.service_tier ?? 'standard')).toEqual(['flex', 'standard']);
+		expect(result.attempts?.map(attempt => [attempt.status, attempt.finishReason])).toEqual([['error', 'error'], ['success', 'stop']]);
+		expect(result.attempts?.[0].error).toContain('Upstream error from Google');
+	});
+
+	it('accepts text from a flex request when finish_reason is error but tokens were generated (e.g. recitation stop)', async () => {
+		const recitationReply = { id: 'gen-r', choices: [{ finish_reason: 'error', native_finish_reason: 'RECITATION', message: { content: 'Daenerys whispers softly.' } }],
+			usage: { prompt_tokens: 100, completion_tokens: 5, total_tokens: 105 }, service_tier: 'flex' };
+		stubReplies([{ body: recitationReply }]);
+		const result = await generateServerTextWithMetrics({ profile: openRouter(), model: 'google/gemini-4-argon', system: 'S.', prompt: 'P.', serviceTier: 'flex', maxRetries: 0 });
+		expect(result.text).toBe('Daenerys whispers softly.');
+		expect(sent).toHaveLength(1);
+		expect(sent[0].service_tier).toBe('flex');
+		expect(result.servedServiceTier).toBe('flex');
+		expect(result.finishReason).toBe('stop');
+		expect(result.attempts?.[0].status).toBe('success');
+	});
+
+	it('accepts text from a streaming flex request that finishes on error (e.g. recitation stop)', async () => {
+		const encoder = new TextEncoder();
+		vi.stubGlobal('fetch', vi.fn(async (_url: string, init: RequestInit) => {
+			sent.push(JSON.parse(String(init.body)));
+			return new Response(new ReadableStream({ start(controller) {
+				controller.enqueue(encoder.encode('data: {"id":"gen-stream-r","service_tier":"flex","choices":[{"delta":{"content":"When the sun rises in the west..."}}]}\n\n'));
+				controller.enqueue(encoder.encode('data: {"id":"gen-stream-r","service_tier":"flex","choices":[{"delta":{},"finish_reason":"error","native_finish_reason":"RECITATION"}]}\n\ndata: [DONE]\n\n'));
+				controller.close();
+			} }), { status: 200, headers: { 'Content-Type': 'text/event-stream' } });
+		}));
+		const result = await generateServerTextWithMetrics({ profile: openRouter(), model: 'google/gemini-4-argon', system: 'S.', prompt: 'P.', serviceTier: 'flex', onTextDelta: () => {}, maxRetries: 0 });
+		expect(result.text).toBe('When the sun rises in the west...');
+		expect(sent).toHaveLength(1);
+		expect(sent[0].service_tier).toBe('flex');
+		expect(result.servedServiceTier).toBe('flex');
+		expect(result.finishReason).toBe('stop');
+		expect(result.attempts?.[0].status).toBe('success');
+	});
+
+	it('retries a standard request that came back 200 with finish_reason error, like an upstream 502', async () => {
+		stubReplies([{ body: upstreamError }, { body: completion('Retried.') }]);
+		const result = await generateServerTextWithMetrics({ profile: openRouter(), model: 'google/gemini-4-argon', system: 'S.', prompt: 'P.', maxRetries: 1 });
+		expect(result.text).toBe('Retried.');
+		expect(sent).toHaveLength(2);
+		stubReplies([{ body: upstreamError }]);
+		sent.length = 0;
+		await expect(generateServerTextWithMetrics({ profile: openRouter(), model: 'google/gemini-4-argon', system: 'S.', prompt: 'P.', maxRetries: 0 }))
+			.rejects.toThrow('failed upstream (502): Upstream error from Google');
+	});
+
 	it('does not resend a flex request that failed for another reason', async () => {
 		stubReplies([{ status: 400, text: '{"error":{"message":"Invalid request: unknown parameter"}}' }]);
 		await expect(generateServerTextWithMetrics({ profile: openRouter(), model: 'google/gemini-4-argon', system: 'S.', prompt: 'P.', serviceTier: 'flex', maxRetries: 0 }))

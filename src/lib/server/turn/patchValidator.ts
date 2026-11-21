@@ -3,6 +3,7 @@ import { mergeCampaignState, readCampaignState } from '$lib/contracts/campaignSt
 import { createHash } from 'node:crypto';
 import { NPC_AGENCY_FIELDS, readNpcAgency } from '$lib/contracts/npcAgency';
 import { readFactionStanding, shiftFactionStanding } from '$lib/contracts/factionStanding';
+import { holdingRowId, influenceTierFromKey, type FactionHoldingKind } from '$lib/contracts/factionHoldings';
 import { AGREEMENT_ACTION_STATUS, agreementPartiesKey, isCurrentAgreement, resolveAgreementTarget } from '$lib/contracts/agreements';
 import { z } from 'zod';
 import { getDb } from '$lib/server/db/client';
@@ -25,15 +26,17 @@ import {
 	storyEvents,
 } from '$lib/server/db/schema';
 import { buildNpcEventLinksForEvent } from '$lib/server/events/timeline';
-import { applyWorldTimeChange, headerTimeProposal, loadWorldClock, parseTimeOfDay, parseWorldDuration, type WorldTimeChangeResult, type WorldTimeProposal, type WorldTimeProposer } from '$lib/server/events/worldClock';
+import { applyWorldTimeChange, headerTimeProposal, loadWorldClock, parseTimeOfDay, turnTimeProposal, WORLD_CLOCK_MAX_POV_HEADER_ADVANCE_MINUTES, type WorldTimeChangeResult, type WorldTimeProposal, type WorldTimeProposer } from '$lib/server/events/worldClock';
 import { enqueueFactionCadenceJob, enqueueTurnProjectionJobs } from '$lib/server/jobs/outbox';
 import { entityResolutionSummary, isCharacterTitleOnlyName, resolveEntityIdentity, shouldReuseResolvedEntity } from '$lib/server/memory/entityResolver';
 import { worldStateUpdateSchema, worldStateTimelineEventSchema, type WorldStateTimelineEvent, type WorldStateUpdate } from '$lib/services/ai/tools/schemas';
 import { isParallelPovEntry } from '$lib/services/ai/context/parallelPov';
 import { durableCharacterEventMemoryList } from './characterEventMemory';
+import { knownPlaceForHeader, newLocationNameForHeader } from './locationHeader';
 import { applyGameplayEffects, hasGameplayEffects } from './gameplayEffects';
-import { removeMisplacedMechanics, type GameplayEffectReceipt } from '$lib/contracts/gameplayEffects';
+import { isPlayerCharacterRecord, removeMisplacedMechanics, type GameplayEffectReceipt } from '$lib/contracts/gameplayEffects';
 import { boundCharacterIdentity } from '$lib/server/engine/characterContinuity';
+import { appendCharacterDevelopments, readCharacterDevelopments } from '$lib/contracts/automaticCharacterUpdate';
 
 type TurnPersistenceDb = Pick<ReturnType<typeof getDb>, 'delete' | 'insert' | 'select' | 'update'>;
 
@@ -96,7 +99,14 @@ function characterEventMemoryPatch(value: unknown): Record<string, string[]> | u
 	return Object.keys(patch).length > 0 ? patch : undefined;
 }
 
-function buildCharacterStatePatch(character: WorldStateUpdate['characters'][number]): Record<string, unknown> {
+/** The lasting changes a GameMaster update records for one person in one turn: short sentences, three at most. */
+function characterDevelopmentAdditions(value: unknown): string[] | undefined {
+	const additions = stringList(value).map(item => item.replace(/\s+/g, ' ').trim()).filter(item => item.length >= 8)
+		.map(item => item.length > 300 ? `${item.slice(0, 299).trimEnd()}…` : item).slice(0, 3);
+	return additions.length ? additions : undefined;
+}
+
+function buildCharacterStatePatch(character: WorldStateUpdate['characters'][number], options: { developments?: boolean } = {}): Record<string, unknown> {
 	const eventMemory = characterEventMemoryPatch(character.eventMemory);
 	const aliases = nonEmptyList(character.aliases);
 	const isPresent = typeof character.present === 'boolean' ? character.present : undefined;
@@ -128,6 +138,7 @@ function buildCharacterStatePatch(character: WorldStateUpdate['characters'][numb
 		background: bio,
 		motivations,
 		goals: motivations,
+		developments: options.developments ? characterDevelopmentAdditions(character.developments) : undefined,
 		speechStyle: stringValue(character.speechStyle ?? character.speech_style),
 		eventMemory,
 	}).filter(([, value]) => value !== undefined));
@@ -138,6 +149,47 @@ function supportedCharacterQuote(quote: string | undefined, name: string, narrat
 	return Boolean(quote && clean(narration).includes(clean(quote))
 		&& ` ${normalizeName(quote)} `.includes(` ${normalizeName(name)} `)
 		&& normalizeName(quote).length >= normalizeName(name).length + 12);
+}
+
+/**
+ * Whether a new character's creation quote is in the narration and names them.
+ *
+ * The exact form (supportedCharacterQuote) refused most real introductions for the way the quote was copied,
+ * not for what it said: curly quotes, dashes and emphasis marks that differ from the narration, two passages
+ * joined with an ellipsis, or a faithful opening followed by a shortened tail. Here letters and digits are
+ * compared, and it is enough that one passage of the quote (a part between ellipses, or a single sentence)
+ * appears in the narration, contains the full name and says something more than the name.
+ */
+export function supportedCreationQuote(quote: string | undefined, name: string, narration: string): boolean {
+	const normalizedName = normalizeName(name);
+	if (!quote?.trim() || !normalizedName) return false;
+	const source = ` ${normalizeName(narration)} `;
+	const supports = (passage: string): boolean => {
+		const normalized = normalizeName(passage);
+		return normalized.length >= normalizedName.length + 12 && ` ${normalized} `.includes(` ${normalizedName} `) && source.includes(` ${normalized} `);
+	};
+	if (supports(quote)) return true;
+	const parts = quote.split(/\s*(?:\.{3,}|…)\s*/).filter(Boolean);
+	if (parts.length > 1 && parts.some(supports)) return true;
+	return parts.flatMap(part => part.split(/(?<=[.!?]["'”’)]?)\s+/)).some(supports);
+}
+
+/**
+ * Whether the narration names this character: two or more words, or one word of five letters or more, anywhere;
+ * a shorter single name (Ziri, Bran) only when it stands alone with its capital at least twice, so one stray word
+ * or the first half of a longer name does not make a person.
+ */
+export function namedInNarration(name: string, narration: string): boolean {
+	const normalized = normalizeName(name);
+	if (!normalized) return false;
+	if (!normalized.includes(' ') && normalized.length < 5) {
+		const written = name.trim();
+		// Letters only, so the name can go into the pattern as written.
+		if (written.length < 3 || !/^\p{Lu}\p{L}+$/u.test(written)) return false;
+		const alone = new RegExp(`(?<![\\p{L}\\p{N}])${written}(?![\\p{L}\\p{N}])(?!\\s+\\p{Lu})`, 'gu');
+		return (narration.match(alone) ?? []).length >= 2;
+	}
+	return ` ${normalizeName(narration)} `.includes(` ${normalized} `);
 }
 
 function normalizedRelationshipStrength(value: number): number {
@@ -547,6 +599,9 @@ async function upsertEntity(
 	let aliases = Array.isArray(state.aliases)
 		? state.aliases.filter((alias): alias is string => typeof alias === 'string' && alias.trim().length > 0)
 		: [];
+	// A turn adds to a character's developments and never replaces the list; they are merged in below.
+	const developmentAdditions = type === 'character' ? stringList(state.developments) : [];
+	if (Object.hasOwn(state, 'developments')) { state = { ...state }; delete state.developments; }
 	if (type === 'character' && isCharacterTitleOnlyName(name)) return null;
 	const resolution = await resolveEntityIdentity({
 		storyId,
@@ -604,27 +659,52 @@ async function upsertEntity(
 		});
 		return null;
 	}
-	const canonicalName = existing && (type === 'character' || normalizeName(existing.name) !== normalizeName(name) && existing.name.length >= name.length)
+	let canonicalName = existing && (type === 'character' || normalizeName(existing.name) !== normalizeName(name) && existing.name.length >= name.length)
 		? existing.name
 		: name;
+	// An entry that reached a lore record only through an alias (or a loose match) is about something else:
+	// "Dragon feeding needs of five dragons", aliased to House Targaryen, renamed that record's faction and
+	// replaced its description (2026-11). The record keeps its name and description. A faction's description is
+	// its World state line, written for the whole power; one scene's sentence never replaces it.
+	if (existing && type !== 'character') {
+		const known = [existing.name, ...stringList(recordValue(existing.state).aliases)].map(normalizeName);
+		if (!known.includes(normalizeName(name))) { canonicalName = existing.name; description = existing.description; }
+		else if (type === 'faction' && existing.description?.trim()) description = existing.description;
+	}
+	// A turn never retires a character. "inactive" drops the record from the narrator's context (isUsableEntity),
+	// and the classifier used it for "not in this scene": by 302 AC in The Silver Tiger it had removed Daenerys,
+	// Tyrion, Cersei, Jon Snow and Maekar from play (2026-11). Leaving for good is "departed" and dying is
+	// "deceased", both verified; "inactive" is the author's.
+	if (type === 'character' && (state.status === 'inactive' || state.status === 'archived')) delete state.status;
 	if (existing && type === 'character') {
+		// Identity changes apply without review (the author does not review each one): new aliases and traits
+		// are added, titles and allegiances update, and authored prose is left as written (autoAppliedIdentityValue).
 		const bounded = boundCharacterIdentity({ storyId, entityId, names: [existing.name, name, ...stringList(recordValue(existing.state).aliases)],
 			current: { ...recordValue(existing.state), description: existing.description }, patch: { ...state, ...(description ? { description } : {}) },
-			sources: sourceEntryIds.map(id => ({ id, storyId, content: options.narration ?? '' })),
-		});
-		const proposed = Object.fromEntries(bounded.conflicts.map(conflict => [conflict.field, conflict.proposed]));
-		if (Object.keys(proposed).length) queueTurnContinuityProposal(continuityLedger, {
-			storyId, proposalType: 'character_context_update', targetTable: 'entities', targetRecordId: entityId,
-			operations: [{ op: 'replace', path: `/characters/${entityId}/state`, value: proposed }],
-			reason: 'Extracted identity changes need source and namesake review.', suggestion: 'Preserve authored identity; review each original passage before accepting a revelation or retcon.',
-			affectedEntityIds: [entityId], confidence: 0, sourceEntryIds, sourcePatchIds, sourceField: 'characters', serverVersion, now: createdAt,
-			metadata: { sourceType: 'character_identity_conflict', identityConflicts: bounded.conflicts, characterUpdateBaseVersion: serverVersion,
-				identitySourceHashes: sourceEntryIds.map(id => ({ id, sha256: createHash('sha256').update(options.originalNarration ?? options.narration ?? '').digest('hex') })) },
+			sources: sourceEntryIds.map(id => ({ id, storyId, content: options.narration ?? '' })), autoApply: true,
 		});
 		state = bounded.patch;
 		delete state.description;
 		description = existing.description;
-		aliases = stringList(recordValue(existing.state).aliases);
+		aliases = stringList(state.aliases ?? recordValue(existing.state).aliases);
+		// Extraction never takes the player character out of play: an inactive record is dropped from the
+		// narrator's player block (a drowning turn did this in Rise of The Tiger, Oct 2026). Authors set it.
+		// Nor rewrites what marks the record as the player: a disposition ("determined") replaced the 'self'
+		// markers, and state_overrides could clear isProtagonist or playerPrompt.
+		if (isPlayerCharacterRecord(existing)) for (const key of ['status', 'relationship', 'currentDisposition', 'isProtagonist', 'playerPrompt']) delete state[key];
+		// A turn's goals are the scene's aims. Durable motivations are revised once per chapter, from the
+		// whole chapter; a turn may seed them for a character who has none but never overwrites them.
+		if (stringList(recordValue(existing.state).motivations).length) delete state.motivations;
+		// Traits are durable too. Per-turn moods and deeds ("in the saddle", "destroyed the last forty-two
+		// scorpions") were appended every turn, leaving Tyrion 389 "traits" by 302 AC (2026-11).
+		if (stringList(recordValue(existing.state).traits).length) delete state.traits;
+	}
+	if (developmentAdditions.length) {
+		// What the record already says (biography, personality, earlier developments) is not added again, and the
+		// list keeps its newest 40. This is how a character grows between the chapter refreshes.
+		const known = recordValue(existing?.state);
+		const developments = appendCharacterDevelopments(known, developmentAdditions, existing?.description ?? description);
+		if (JSON.stringify(developments) !== JSON.stringify(readCharacterDevelopments(known))) state = { ...state, developments };
 	}
 	const nextState = mergeEntityState(existing?.state as Record<string, unknown> | null ?? {}, state, {
 		sourceEntryId: sourceEntryIds[0],
@@ -856,7 +936,8 @@ export function parseNarrationSceneAnchor(narration: string): { currentWorldTime
 	const dayField = marked(/(?:🗓️|\b(?:Day|Date)\b)/iu) ?? fields.find(part => part !== timeField) ?? '';
 	const locationField = marked(/(?:📍|\bLocation\b)/iu) ?? fields.find(part => part !== timeField && part !== dayField) ?? '';
 	const time = cleanMarker(/\bTime\b/i.test(timeField) ? timeField.replace(/^[\s\S]*?\bTime\b\s*/i, '') : timeField);
-	const day = cleanMarker(/\b(?:Day|Date)\b/i.test(dayField) ? dayField.replace(/^[\s\S]*?\b(?:Day|Date)\b\s*/i, '') : dayField);
+	// Only a leading "Day:"/"Date,"-style label is dropped: "23rd Day of the Fourth Moon" keeps its day number.
+	const day = cleanMarker(dayField).replace(/^(?:Day|Date)\s*[:,]\s*/i, '');
 	const rawLocation = cleanMarker(/\bLocation\b/i.test(locationField) ? locationField.replace(/^[\s\S]*?\bLocation\b\s*/i, '') : locationField);
 	const unknown = new Set([
 		'unknown', 'time unknown', 'unknown time', 'day unknown', 'unknown day',
@@ -913,6 +994,12 @@ export interface ApplyTurnUpdateInput {
 	mode?: 'turn' | 'supplemental';
 	timelineTurn?: number | null;
 	suppressCurrentNpcAgency?: boolean;
+	/**
+	 * The update was written by the GameMaster that wrote the narration (a GM-led turn), not read out of
+	 * the prose by another model. A new character then needs no creation quote: being named in full in
+	 * the narration is enough, since the author is saying whom it introduced. Every other check still applies.
+	 */
+	authoredByGm?: boolean;
 	memorySettings?: {
 		chapterThreshold?: number;
 		postChapterBuffer?: number;
@@ -1007,23 +1094,32 @@ export async function applyValidatedTurnUpdate(
 			: currentTurn;
 		// World time belongs to the clock. The narration header and the classifier's
 		// time_delta are proposals, applied once per turn (op key) and never as a rewind.
-		// OOC, non-canon, thought and parallel-POV turns propose nothing.
+		// OOC, non-canon and thought turns propose nothing. A parallel-POV scene is the same world
+		// on the same clock: a header later than the clock carries every character forward with it,
+		// and one at or before it (a flashback or a concurrent scene) leaves the clock alone.
 		const playerSource = sourceEntries.find(entry => entry.id === input.playerEntryId);
-		const timeExempt = !primaryScene
-			|| sourceEntries.some(entry => recordValue(entry.metadata).nonCanon === true || recordValue(entry.metadata).actionType === 'ooc')
+		const timeExempt = sourceEntries.some(entry => recordValue(entry.metadata).nonCanon === true || recordValue(entry.metadata).actionType === 'ooc')
 			|| ['think', 'thought'].includes(String(recordValue(playerSource?.metadata).actionType ?? recordValue(playerSource?.metadata).narrativeMode ?? ''));
 		let clockChange: WorldTimeChangeResult | null = null;
-		if (!timeExempt) {
+		if (!timeExempt && !primaryScene) {
 			const clock = await loadWorldClock(input.storyId, tx, currentWorldTime);
-			const duration = parseWorldDuration(stringValue(input.update.time_delta));
-			const fromHeader = headerTimeProposal(clock, narrationAnchor?.currentWorldTime ?? null);
-			if (fromHeader && 'rejected' in fromHeader) warnings.push(`World clock kept ${clock.label ?? 'its time'}: the narration header was not applied (${fromHeader.rejected}).`);
-			const durationProposal: WorldTimeProposal | null = duration && duration.minutes > 0
-				? { kind: 'advance', minutes: duration.minutes, text: stringValue(input.update.time_delta) ?? null } : null;
-			// An exact stated duration outranks the header; the header outranks a vague estimate.
-			const [proposal, proposer]: [WorldTimeProposal | null, WorldTimeProposer] = durationProposal && duration?.exact
-				? [durationProposal, 'classifier']
-				: fromHeader && !('rejected' in fromHeader) ? [fromHeader, 'gm_header'] : [durationProposal, 'classifier'];
+			const fromHeader = headerTimeProposal(clock, narrationAnchor?.currentWorldTime ?? null, WORLD_CLOCK_MAX_POV_HEADER_ADVANCE_MINUTES);
+			if (fromHeader && !('rejected' in fromHeader) && fromHeader.kind === 'advance') {
+				clockChange = await applyWorldTimeChange(tx, { storyId: input.storyId, opKey: `turn:${input.assistantEntryId}`, proposal: fromHeader, proposer: 'parallel_pov',
+					reason: 'Parallel POV scene moved world time forward.', sourceEntryId: input.assistantEntryId, sourceTurn: isSupplemental ? timelineTurn : currentTurn,
+					storyLabel: currentWorldTime, writeStoryLabel: false, serverVersion: input.serverVersion });
+				if (clockChange.status === 'rejected') warnings.push(`World clock rejected the POV scene's time change: ${clockChange.reason}.`);
+				if (clockChange.interrupted) warnings.push(`World clock stopped at ${clockChange.label}: ${clockChange.dueEventIds.length} scheduled event(s) became due.`);
+			} else if (fromHeader && 'rejected' in fromHeader && fromHeader.rejected === 'header_jump_exceeds_limit') {
+				warnings.push(`World clock kept ${clock.label ?? 'its time'}: the POV scene's header jumped more than a year.`);
+			}
+		} else if (!timeExempt) {
+			const clock = await loadWorldClock(input.storyId, tx, currentWorldTime);
+			// A story direction (the composer's Story selection) may carry the scene as far as a POV scene can; other turns keep the week limit.
+			const storyDirection = recordValue(playerSource?.metadata).actionType === 'story';
+			const { proposal, proposer, headerRejected } = turnTimeProposal(clock, { header: narrationAnchor?.currentWorldTime ?? null, duration: stringValue(input.update.time_delta),
+				maxHeaderAdvanceMinutes: storyDirection ? WORLD_CLOCK_MAX_POV_HEADER_ADVANCE_MINUTES : undefined, sameAuthor: input.authoredByGm === true });
+			if (headerRejected) warnings.push(`World clock kept ${clock.label ?? 'its time'}: the narration header was not applied (${headerRejected}).`);
 			if (proposal) {
 				clockChange = await applyWorldTimeChange(tx, { storyId: input.storyId, opKey: `turn:${input.assistantEntryId}`, proposal, proposer,
 					reason: proposer === 'gm_header' ? 'Narration header time for this turn.' : 'Classifier elapsed time for this turn.',
@@ -1033,7 +1129,7 @@ export async function applyValidatedTurnUpdate(
 				if (clockChange.interrupted) warnings.push(`World clock stopped at ${clockChange.label}: ${clockChange.dueEventIds.length} scheduled event(s) became due.`);
 			}
 		}
-		// The parallel-POV header still labels its own events; the main clock never moves for it.
+		// The parallel-POV header labels its own events, whether it moved the clock or sits before it.
 		const nextWorldTime = primaryScene
 			? (clockChange && clockChange.status === 'applied' ? clockChange.label : currentWorldTime)
 			: narrationAnchor?.currentWorldTime ?? currentWorldTime;
@@ -1200,10 +1296,19 @@ export async function applyValidatedTurnUpdate(
 		const timelineEvents: Array<{ event: WorldStateTimelineEvent; npcActionEntityId?: string }> = input.update.timeline_events.map(event => ({ event }));
 		const affiliationUpdates: Array<{ entityId: string; character: WorldStateUpdate['characters'][number] }> = [];
 		const explicitlyPresentEntityIds = new Set<string>();
-		for (const character of input.update.characters) {
-			const allowCreate = supportedCharacterQuote(character.creation_evidence, character.name, canonicalNarration)
+		// The classifier may name a known character by entityId alone; its canonical name fills the gap.
+		const unnamedIds = input.update.characters.flatMap(character => !character.name.trim() && character.entityId ? [character.entityId] : []);
+		const knownNames = new Map(unnamedIds.length ? (await tx.select({ id: entities.id, name: entities.name }).from(entities)
+			.where(and(eq(entities.storyId, input.storyId), inArray(entities.id, unnamedIds)))).map(row => [row.id, row.name]) : []);
+		for (const extracted of input.update.characters) {
+			const name = extracted.name.trim() || (extracted.entityId ? knownNames.get(extracted.entityId) : undefined);
+			if (!name) continue;
+			const character = name === extracted.name ? extracted : { ...extracted, name };
+			const namedByAuthor = input.authoredByGm === true && namedInNarration(character.name, canonicalNarration);
+			const allowCreate = (namedByAuthor || supportedCreationQuote(character.creation_evidence, character.name, canonicalNarration))
 				&& Boolean(character.description?.trim() || character.background?.trim());
-			const state = buildCharacterStatePatch(character);
+			// Only the GameMaster's own update records how a person changed; the Classifier is not asked for it.
+			const state = buildCharacterStatePatch(character, { developments: input.authoredByGm === true });
 			const normalizeQuote = (value: string) => value.replace(/\s+/g, ' ').trim();
 			const independentMove = character.lastIndependentAction
 				&& character.independentActionEvidence
@@ -1222,7 +1327,7 @@ export async function applyValidatedTurnUpdate(
 			if (character.creation_evidence || character.faction_evidence) delete state.factionTags;
 			const entityId = await upsertEntity(tx, input.storyId, 'character', character.name, character.description, state, [input.assistantEntryId], [], patchIds, input.serverVersion, createdAt, continuityLedger, warnings.length > 0, {
 				allowCreate,
-				creationEvidence: character.creation_evidence,
+				creationEvidence: character.creation_evidence ?? (namedByAuthor ? `Named by the GameMaster in this turn's narration: ${character.name}` : undefined),
 				narration: canonicalNarration,
 				originalNarration: narrationSource?.content ?? input.narration,
 				sourceField: 'characters',
@@ -1269,6 +1374,18 @@ export async function applyValidatedTurnUpdate(
 			});
 		}
 
+		// The story's places, so a scene header resolves onto the place it stands in instead of becoming a new,
+		// empty record for every spot (locationHeader.ts).
+		const knownLocations = input.update.locations.length || narrationAnchor?.location
+			? (await tx.select({ id: entities.id, storyId: entities.storyId, type: entities.type, name: entities.name, description: entities.description, status: entities.status })
+				.from(entities).where(and(eq(entities.storyId, input.storyId), eq(entities.type, 'location'))).limit(3000))
+				.filter(row => row.type === 'location' && (row.storyId ?? input.storyId) === input.storyId && row.status !== 'inactive' && row.status !== 'archived')
+			: [];
+		const knownPlace = (name: string) => knownPlaceForHeader(name, knownLocations);
+		const samePlaceName = (left: string, right: string) => normalizeName(left) === normalizeName(right)
+			|| (knownPlace(left) !== null && knownPlace(left)?.id === knownPlace(right)?.id)
+			|| normalizeName(newLocationNameForHeader(left)) === normalizeName(newLocationNameForHeader(right));
+
 		let currentLocationIndex = -1;
 		let extractedCurrentLocationCount = 0;
 		for (const [index, location] of input.update.locations.entries()) {
@@ -1282,7 +1399,7 @@ export async function applyValidatedTurnUpdate(
 		}
 		if (currentLocationIndex < 0 && narrationAnchor?.location) {
 			for (const [index, location] of input.update.locations.entries()) {
-				if (normalizeName(location.name) === normalizeName(narrationAnchor.location)) currentLocationIndex = index;
+				if (samePlaceName(location.name, narrationAnchor.location)) currentLocationIndex = index;
 			}
 		}
 
@@ -1295,10 +1412,14 @@ export async function applyValidatedTurnUpdate(
 				region: location.region,
 				connections: location.connections,
 			};
-			const entityId = await upsertEntity(tx, input.storyId, 'location', location.name, location.description, {
+			// A known place keeps its own name and description; a scene's spot does not rename or redescribe it.
+			const known = location.entityId ? null : knownPlace(location.name);
+			const entityId = await upsertEntity(tx, input.storyId, 'location',
+				known?.name ?? (location.entityId ? location.name : newLocationNameForHeader(location.name)),
+				known ? known.description : location.description, {
 				...locationState,
 			}, [input.assistantEntryId], [], patchIds, input.serverVersion, createdAt, continuityLedger, warnings.length > 0, {
-				entityId: location.entityId,
+				entityId: known?.id ?? location.entityId,
 				sourceField: 'locations',
 				primaryScene,
 			});
@@ -1310,9 +1431,11 @@ export async function applyValidatedTurnUpdate(
 			}
 		}
 		if (currentLocationIndex < 0 && narrationAnchor?.location) {
-			const entityId = await upsertEntity(tx, input.storyId, 'location', narrationAnchor.location, null, {
+			const known = knownPlace(narrationAnchor.location);
+			const entityId = await upsertEntity(tx, input.storyId, 'location', known?.name ?? newLocationNameForHeader(narrationAnchor.location), known ? known.description : null, {
 				...(primaryScene ? { current: true } : {}),
-			}, [input.assistantEntryId], [], patchIds, input.serverVersion, createdAt, continuityLedger, warnings.length > 0, { primaryScene, sourceField: 'narration_header' });
+			}, [input.assistantEntryId], [], patchIds, input.serverVersion, createdAt, continuityLedger, warnings.length > 0,
+			{ primaryScene, sourceField: 'narration_header', ...(known ? { entityId: known.id } : {}) });
 			if (entityId) {
 				affectedEntityIds.push(entityId);
 				sceneLocationId = entityId;
@@ -1379,7 +1502,13 @@ export async function applyValidatedTurnUpdate(
 			if (entityId) affectedEntityIds.push(entityId);
 		}
 
-		for (const entry of input.update.lorebook_entries) {
+		for (const rawEntry of input.update.lorebook_entries) {
+			// A "faction" with no members, goals, territory, strength or projects, and no faction of that name,
+			// is a piece of lore (a letter, a magic principle, a property of a castle): it is saved as a concept.
+			const substantiveFaction = rawEntry.known_members.length > 0 || rawEntry.faction_goals.length > 0 || rawEntry.faction_projects.length > 0
+				|| rawEntry.territory.length > 0 || Boolean(rawEntry.faction_strength);
+			const entry = rawEntry.type === 'faction' && !substantiveFaction && !(await findFactionByName(tx, input.storyId, rawEntry.name))
+				? { ...rawEntry, type: 'concept' as const } : rawEntry;
 			const entityId = await upsertEntity(tx, input.storyId, entry.type, entry.name, entry.description, {
 				hiddenInfo: entry.hidden_info,
 				aliases: entry.aliases,
@@ -1396,11 +1525,18 @@ export async function applyValidatedTurnUpdate(
 			}
 			affectedEntityIds.push(entityId);
 			if (entry.type === 'faction') {
-				const factionId = `faction_${entityId}`;
-				const [existingFaction] = await tx.select().from(factions).where(and(
+				// The faction that already owns this record, whatever its id (seeded rows are not named after
+				// their entity); a retired row is never revived or duplicated.
+				const linkedFactions = (await tx.select().from(factions).where(and(eq(factions.storyId, input.storyId), eq(factions.entityId, entityId))).limit(8))
+					.filter(row => row.entityId === entityId);
+				const liveLinked = linkedFactions.find(row => recordValue(row.metadata).historical !== true);
+				if (!liveLinked && linkedFactions.length) continue;
+				const factionId = liveLinked?.id ?? `faction_${entityId}`;
+				const [existingFaction] = liveLinked ? [liveLinked] : await tx.select().from(factions).where(and(
 					eq(factions.storyId, input.storyId),
 					eq(factions.id, factionId),
 				)).limit(1);
+				const factionName = existingFaction?.name ?? entry.name;
 				const knownMemberRefs: Array<{ name: string; entityId: string | null; role: string }> = [];
 				for (const [idx, member] of entry.known_members.entries()) {
 					const memberName = member.trim();
@@ -1441,7 +1577,6 @@ export async function applyValidatedTurnUpdate(
 				}
 				const knownMemberEntityIds = sourceIds(...knownMemberRefs.map((member) => member.entityId ?? undefined));
 				const incomingGoals = entry.faction_goals.map((goal) => goal.description);
-				const incomingResources = entry.faction_resources ?? {};
 				const incomingTerritory = entry.territory;
 				const mergedMetadata = {
 					...recordValue(existingFaction?.metadata),
@@ -1452,9 +1587,9 @@ export async function applyValidatedTurnUpdate(
 					id: factionId,
 					storyId: input.storyId,
 					entityId,
-					name: entry.name,
+					name: factionName,
 					goals: incomingGoals,
-					resources: incomingResources,
+					resources: {},
 					memberEntityIds: knownMemberEntityIds,
 					territoryIds: incomingTerritory,
 					allies: [],
@@ -1470,10 +1605,9 @@ export async function applyValidatedTurnUpdate(
 				}).onConflictDoUpdate({
 					target: factions.id,
 					set: {
-						name: entry.name,
+						name: factionName,
 						entityId,
 						goals: incomingGoals.length > 0 ? incomingGoals : existingFaction?.goals ?? [],
-						resources: Object.keys(incomingResources).length > 0 ? incomingResources : existingFaction?.resources ?? {},
 						memberEntityIds: knownMemberEntityIds.length > 0 ? knownMemberEntityIds : existingFaction?.memberEntityIds ?? [],
 						territoryIds: incomingTerritory.length > 0 ? incomingTerritory : existingFaction?.territoryIds ?? [],
 						metadata: mergedMetadata,
@@ -1507,19 +1641,29 @@ export async function applyValidatedTurnUpdate(
 						set: { status: 'active', sourcePatchIds: patchIds, serverVersion: input.serverVersion, updatedAt: createdAt },
 					});
 				}
-				if (entry.faction_resources) {
-					for (const [kind, amount] of Object.entries(entry.faction_resources)) {
+				// Stated totals only: each one present updates that holding row (the same row the faction editor
+				// writes), and anything left out keeps its value. Notes the author wrote are kept.
+				const strength = entry.faction_strength;
+				if (strength) {
+					const stated: Array<{ kind: FactionHoldingKind; amount: number; metadata: Record<string, unknown> }> = [];
+					if (typeof strength.soldiers === 'number') stated.push({ kind: 'soldiers', amount: strength.soldiers, metadata: {} });
+					if (typeof strength.ships === 'number') stated.push({ kind: 'ships', amount: strength.ships, metadata: {} });
+					if (typeof strength.gold === 'number') stated.push({ kind: 'gold', amount: strength.gold, metadata: strength.gold_unit?.trim() ? { unit: strength.gold_unit.trim() } : {} });
+					const influenceTier = influenceTierFromKey(strength.influence);
+					if (influenceTier !== null) stated.push({ kind: 'influence', amount: influenceTier, metadata: {} });
+					for (const holding of stated) {
+						const metadata = { ...holding.metadata, holding: true, sourceType: 'turn_extraction' };
 						await tx.insert(factionResources).values({
-							id: `${factionId}_resource_${kind}`,
+							id: holdingRowId(factionId, holding.kind),
 							storyId: input.storyId,
 							factionId,
-							kind,
-							name: kind,
-							amount: typeof amount === 'number' ? amount : null,
+							kind: holding.kind,
+							name: `${holding.kind[0].toUpperCase()}${holding.kind.slice(1)}`,
+							amount: holding.amount,
 							status: 'available',
 							locationId: null,
 							visibility: 'player_known',
-							metadata: {},
+							metadata,
 							sourceEntryIds: [input.assistantEntryId],
 							sourceEventIds: [],
 							sourcePatchIds: patchIds,
@@ -1528,7 +1672,15 @@ export async function applyValidatedTurnUpdate(
 							updatedAt: createdAt,
 						}).onConflictDoUpdate({
 							target: factionResources.id,
-							set: { amount: typeof amount === 'number' ? amount : null, sourcePatchIds: patchIds, serverVersion: input.serverVersion, updatedAt: createdAt },
+							set: {
+								amount: holding.amount,
+								status: 'available',
+								metadata: sql`${factionResources.metadata} || ${JSON.stringify(metadata)}::jsonb`,
+								sourceEntryIds: sql`${factionResources.sourceEntryIds} || ${JSON.stringify([input.assistantEntryId])}::jsonb`,
+								sourcePatchIds: patchIds,
+								serverVersion: input.serverVersion,
+								updatedAt: createdAt,
+							},
 						});
 					}
 				}
@@ -2473,17 +2625,19 @@ export async function applyValidatedTurnUpdate(
 			await tx.insert(patchProposals).values(continuityBundleCombined.patchProposals).onConflictDoNothing();
 		}
 
+		// The story label follows the clock: a POV scene that moved it moves the story's time too.
+		const storyWorldTime = clockChange?.status === 'applied' ? clockChange.label : primaryScene ? nextWorldTime : currentWorldTime;
 		if (!isSupplemental) {
 			await tx.update(stories).set({
 				currentTurn: currentTurn + 1,
-				currentWorldTime: primaryScene ? nextWorldTime : currentWorldTime,
+				currentWorldTime: storyWorldTime,
 				currentLocationId: nextCurrentLocationId,
 				serverVersion: input.serverVersion,
 				updatedAt: createdAt,
 			}).where(eq(stories.id, input.storyId));
-		} else if (primaryScene && (nextWorldTime !== currentWorldTime || nextCurrentLocationId !== currentLocationId)) {
+		} else if (storyWorldTime !== currentWorldTime || (primaryScene && nextCurrentLocationId !== currentLocationId)) {
 			await tx.update(stories).set({
-				currentWorldTime: nextWorldTime,
+				currentWorldTime: storyWorldTime,
 				currentLocationId: nextCurrentLocationId,
 				serverVersion: input.serverVersion,
 				updatedAt: createdAt,

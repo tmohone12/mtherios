@@ -88,9 +88,9 @@ describe('deciding the floor for a turn', () => {
 
 	it('is skipped when off or without Decisions, and never fails the turn', async () => {
 		mocks.resolveServiceGeneration.mockResolvedValue(service({ floorMode: 'off' }));
-		expect(await decideTurnSceneFloor({ request: { storyId: 'story', playerText: 'x' }, cast, ctx, location: null, warnings: [] })).toEqual({ floor: null, requestsUsed: 0 });
+		expect(await decideTurnSceneFloor({ request: { storyId: 'story', playerText: 'x' }, cast, ctx, location: null, warnings: [] })).toEqual({ floor: null, check: null, requestsUsed: 0 });
 		mocks.resolveServiceGeneration.mockResolvedValue({ ...service(), provenance: { enabled: false } });
-		expect(await decideTurnSceneFloor({ request: { storyId: 'story', playerText: 'x' }, cast, ctx, location: null, warnings: [] })).toEqual({ floor: null, requestsUsed: 0 });
+		expect(await decideTurnSceneFloor({ request: { storyId: 'story', playerText: 'x' }, cast, ctx, location: null, warnings: [] })).toEqual({ floor: null, check: null, requestsUsed: 0 });
 		mocks.resolveServiceGeneration.mockResolvedValue(service({ floorMode: 'shadow' }));
 		mocks.requestSceneFloorDecision.mockRejectedValue(new Error('Jev provider cooling down; retry in 30 seconds.'));
 		const warnings: string[] = [];
@@ -99,5 +99,78 @@ describe('deciding the floor for a turn', () => {
 		expect(warnings[0]).toContain('Scene floor unavailable');
 		mocks.requestSceneFloorDecision.mockResolvedValue({ durationMs: 1, json: { answers: 'wrong' } });
 		expect((await decideTurnSceneFloor({ request: { storyId: 'story', playerText: 'x' }, cast, ctx, location: null, warnings: [] })).floor?.status).toBe('invalid');
+	});
+
+	const player = { actor: { name: 'Aurion', record: '[Skills]:\n- Swordsmanship (Expert)', modifier: 5 }, skills: ['Swordsmanship'] };
+	const outcome = { type: 'choice', choice: 'success', confidence: 0.6, probabilities: { success: 0.6, success_cost: 0.2, failure: 0.15, failure_complication: 0.05 } };
+
+	it('asks about the player\'s attempt in the same request and draws its outcome', async () => {
+		mocks.resolveServiceGeneration.mockResolvedValue(service());
+		mocks.requestSceneFloorDecision.mockResolvedValue({ durationMs: 10, json: { model: 'typesafe/jev-1.13', answers: {
+			addressee: choice('none'), floor_a0: choice('gesture'), floor_a1: choice('silent'), floor_a2: choice('silent'),
+			action_risk: choice('uncertain'), action_skill: choice('k0'), action_difficulty: choice('hard'), action_outcome: outcome } } });
+		const result = await decideTurnSceneFloor({ request: { storyId: 'story', playerText: 'I cut at the raider.' }, cast, ctx, location: 'Throne room', warnings: [], player });
+		expect(result.requestsUsed).toBe(1);
+		expect(mocks.requestSceneFloorDecision).toHaveBeenCalledTimes(1);
+		expect(result.floor?.status).toBe('decided');
+		expect(result.check).toMatchObject({ skill: 'Swordsmanship', difficulty: 'hard', attempt: 'I cut at the raider.' });
+		const sent = mocks.requestSceneFloorDecision.mock.calls[0][0];
+		expect(Object.keys(sent.questions)).toEqual(expect.arrayContaining(['addressee', 'floor_a0', 'action_risk', 'action_skill', 'action_difficulty', 'action_outcome']));
+		expect(sent.state.playerCharacter).toEqual({ name: 'Aurion', record: player.actor.record });
+	});
+
+	it('still checks a solo action when nobody else is present', async () => {
+		mocks.resolveServiceGeneration.mockResolvedValue(service());
+		mocks.requestSceneFloorDecision.mockResolvedValue({ durationMs: 10, json: { model: 'typesafe/jev-1.13', answers: {
+			action_risk: choice('uncertain'), action_difficulty: choice('moderate'), action_outcome: outcome } } });
+		const result = await decideTurnSceneFloor({ request: { storyId: 'story', playerText: 'I climb the wall.' }, cast: [], ctx, location: null, warnings: [], player });
+		expect(result.floor).toBeNull();
+		expect(result.check?.attempt).toBe('I climb the wall.');
+		expect(Object.keys(mocks.requestSceneFloorDecision.mock.calls[0][0].questions)).not.toContain('addressee');
+	});
+
+	it('draws nothing for a routine action, in shadow mode, or when switched off', async () => {
+		const routine = { durationMs: 10, json: { model: 'typesafe/jev-1.13', answers: { addressee: choice('a0'), floor_a0: choice('answer'), floor_a1: choice('silent'), floor_a2: choice('silent'),
+			action_risk: choice('routine'), action_outcome: outcome } } };
+		mocks.resolveServiceGeneration.mockResolvedValue(service());
+		mocks.requestSceneFloorDecision.mockResolvedValue(routine);
+		expect((await decideTurnSceneFloor({ request: { storyId: 'story', playerText: 'I ask her name.' }, cast, ctx, location: null, warnings: [], player })).check).toBeNull();
+		for (const metadata of [{ floorMode: 'shadow' }, { actionCheck: 'off' }]) {
+			mocks.requestSceneFloorDecision.mockClear();
+			mocks.resolveServiceGeneration.mockResolvedValue(service(metadata));
+			const result = await decideTurnSceneFloor({ request: { storyId: 'story', playerText: 'I cut at him.' }, cast, ctx, location: null, warnings: [], player });
+			expect(result.check).toBeNull();
+			expect(Object.keys(mocks.requestSceneFloorDecision.mock.calls[0][0].questions)).not.toContain('action_risk');
+		}
+	});
+
+	const rules = [
+		{ id: 'war', label: 'War', trigger: 'When a battle or a duel is fought', text: 'Battles cost men.' },
+		{ id: 'coin', label: 'Coin', trigger: 'When money changes hands', text: 'A dragon is 210 stags.' },
+	];
+
+	it('asks which situational rules the turn calls for in the same request', async () => {
+		mocks.requestSceneFloorDecision.mockClear();
+		mocks.resolveServiceGeneration.mockResolvedValue(service());
+		mocks.requestSceneFloorDecision.mockResolvedValue({ durationMs: 10, json: { model: 'typesafe/jev-1.13', answers: {
+			rule_0: choice('applies'), rule_1: choice('not_now') } } });
+		const result = await decideTurnSceneFloor({ request: { storyId: 'story', playerText: 'I charge the line.' }, cast: [], ctx, location: null, warnings: [], rules });
+		expect(mocks.requestSceneFloorDecision).toHaveBeenCalledTimes(1);
+		expect(Object.keys(mocks.requestSceneFloorDecision.mock.calls[0][0].questions)).toEqual(['rule_0', 'rule_1']);
+		expect(result).toMatchObject({ floor: null, check: null, requestsUsed: 1, ruleIds: ['war'] });
+	});
+
+	it('leaves the rules undecided when the request fails or Decisions is off', async () => {
+		mocks.resolveServiceGeneration.mockResolvedValue(service());
+		mocks.requestSceneFloorDecision.mockRejectedValue(new Error('provider down'));
+		expect((await decideTurnSceneFloor({ request: { storyId: 'story', playerText: 'x' }, cast: [], ctx, location: null, warnings: [], rules })).ruleIds).toBeUndefined();
+		mocks.resolveServiceGeneration.mockResolvedValue(service({ floorMode: 'off' }));
+		expect((await decideTurnSceneFloor({ request: { storyId: 'story', playerText: 'x' }, cast: [], ctx, location: null, warnings: [], rules })).ruleIds).toBeUndefined();
+		// Shadow mode records the floor but guides nothing, so the rules are not asked about either.
+		mocks.requestSceneFloorDecision.mockClear();
+		mocks.requestSceneFloorDecision.mockResolvedValue({ durationMs: 10, json: { model: 'typesafe/jev-1.13', answers: { rule_0: choice('not_now'), rule_1: choice('not_now') } } });
+		mocks.resolveServiceGeneration.mockResolvedValue(service({ floorMode: 'shadow' }));
+		expect((await decideTurnSceneFloor({ request: { storyId: 'story', playerText: 'x' }, cast: [], ctx, location: null, warnings: [], rules })).ruleIds).toBeUndefined();
+		expect(mocks.requestSceneFloorDecision).not.toHaveBeenCalled();
 	});
 });

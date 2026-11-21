@@ -44,6 +44,20 @@ const STOPWORDS = new Set([
 	'after', 'before', 'again', 'just', 'like', 'tell', 'ask', 'said', 'says',
 	'him', 'his', 'her', 'hers', 'its', 'who', 'whom', 'whose', 'did', 'does',
 	'ooc', 'meta', 'not', 'never', 'no', 'dont', 'didnt', 'isnt', 'arent', 'wasnt', 'werent',
+	// Function words and roleplay filler. Recall once ranked on these: "I ask Sansa what she wants to do
+	// now, and whether she wishes to go home to Winterfell" matched passages on she/wants/now/whether/home,
+	// and "I continue" returned seven earlier "Continue" messages (The Silver Tiger, 2026-11).
+	'she', 'he', 'our', 'ours', 'mine', 'myself', 'yourself', 'himself', 'herself', 'itself', 'themselves', 'these', 'those',
+	'some', 'any', 'all', 'each', 'every', 'both', 'few', 'more', 'most', 'other', 'another', 'such', 'only', 'own', 'same', 'very', 'too', 'also',
+	'can', 'cant', 'may', 'might', 'must', 'shall', 'wont', 'wouldnt', 'couldnt', 'shouldnt', 'has', 'had', 'hasnt', 'havent', 'having', 'been', 'being', 'doing', 'done',
+	'how', 'why', 'which', 'while', 'whether', 'because', 'but', 'though', 'although', 'unless', 'until', 'since', 'here', 'now', 'still', 'yet', 'already', 'soon', 'once',
+	'out', 'off', 'over', 'under', 'onto', 'upon', 'through', 'between', 'toward', 'towards', 'back', 'down', 'away', 'around', 'along', 'across',
+	'want', 'wants', 'wanted', 'wish', 'wishes', 'wished', 'need', 'needs', 'needed', 'let', 'lets', 'get', 'gets', 'got', 'make', 'makes', 'made', 'take', 'takes', 'took',
+	'say', 'saying', 'asks', 'asked', 'asking', 'tells', 'told', 'telling', 'reply', 'replies', 'answer', 'answers', 'speak', 'speaks', 'talk', 'talks',
+	'look', 'looks', 'looking', 'see', 'sees', 'saw', 'turn', 'turns', 'walk', 'walks', 'goes', 'going', 'went', 'come', 'comes', 'came', 'give', 'gives', 'gave',
+	'think', 'thinks', 'know', 'knows', 'knew', 'feel', 'feels', 'seem', 'seems', 'try', 'tries', 'begin', 'begins', 'start', 'starts',
+	'continue', 'continues', 'continued', 'continuing', 'proceed', 'next', 'scene', 'pov', 'move', 'wait', 'well', 'yes', 'okay', 'please', 'thing', 'things', 'something', 'anything', 'nothing', 'everything',
+	'one', 'two', 'first', 'last', 'new', 'old', 'time', 'way', 'much', 'many', 'little', 'long', 'good', 'great',
 ]);
 
 const NEGATION_TOKENS = new Set(['not', 'never', 'no', 'dont', 'didnt', 'isnt', 'arent', 'wasnt', 'werent']);
@@ -113,6 +127,21 @@ export function memoryQueryTokens(text: string, max = 36): string[] {
 		normalizedTokens
 			.filter((token) => token.length > 2 && !STOPWORDS.has(token) && !negatedTokens.has(token)),
 	)].slice(0, max);
+}
+
+/**
+ * The names a query mentions: capitalised words that are not ordinary sentence words ("What did Tyrion tell
+ * me about Tysha" gives tyrion, tysha). A passage that names who the player asked about outranks one that
+ * merely shares a verb.
+ */
+export function memoryQueryNameTokens(text: string, max = 8): string[] {
+	const names = new Set<string>();
+	for (const match of text.matchAll(/\p{Lu}[\p{L}'’-]{2,}/gu)) {
+		for (const token of normalizeLookup(match[0]).split(/\s+/)) {
+			if (token.length > 2 && !STOPWORDS.has(token)) names.add(token);
+		}
+	}
+	return [...names].slice(0, max);
 }
 
 export function estimateTokens(text: string): number {
@@ -377,6 +406,11 @@ function scoreExplanation(node: MemoryNode, request: MemoryRetrieveRequest): Mem
 	const historicalEvidenceScore = historicalQuery && metadata.temporalState === 'historical' ? 2.25 : 0;
 	const revisionEvidenceScore = !request.includeHistorical && revisionQuery && hasRevisionMetadata(node) ? 2.5 : 0;
 	const keywordRarity = Number(retrieval.keywordRarityScore ?? 0);
+	// Search runs on a lower-cased token list; the names come from the query as the player typed it.
+	const nameTokens = memoryQueryNameTokens((request as { rawQuery?: string }).rawQuery ?? request.query);
+	const nodeTokens = nameTokens.length ? new Set(normalizedTokens(`${node.title} ${node.summary ?? ''} ${node.content}`)) : null;
+	const namesMatched = nodeTokens ? nameTokens.filter((name) => nodeTokens.has(name)) : [];
+	const nameScore = Math.min(7, namesMatched.length * 3.5);
 	const scratchPenalty = metadata.scratchSeed === true || retrieval.scratchEntityMatch === true ? 3.5 : 0;
 	const secretPenalty = node.visibility === 'secret' && !request.includeSecret ? 100 : 0;
 	const importanceScore = node.importance * 4;
@@ -403,6 +437,7 @@ function scoreExplanation(node: MemoryNode, request: MemoryRetrieveRequest): Mem
 		+ historicalEvidenceScore
 		+ revisionEvidenceScore
 		+ keywordRarity
+		+ nameScore
 		- scratchPenalty
 		- secretPenalty;
 	const sceneEntities = overlapValues(node.entityIds, request.sceneEntityIds);
@@ -428,6 +463,7 @@ function scoreExplanation(node: MemoryNode, request: MemoryRetrieveRequest): Mem
 		historicalEvidenceScore > 0 ? `historical query ${historicalEvidenceScore.toFixed(2)}` : '',
 		revisionEvidenceScore > 0 ? `revision query ${revisionEvidenceScore.toFixed(2)}` : '',
 		keywordRarity > 0 ? `keyword rarity ${keywordRarity.toFixed(2)}` : '',
+		nameScore > 0 ? `names ${nameScore.toFixed(2)} (${namesMatched.join(', ')})` : '',
 		scratchPenalty > 0 ? `scratch entity -${scratchPenalty.toFixed(2)}` : '',
 		secretPenalty > 0 ? 'secret excluded' : '',
 	].filter(Boolean);
@@ -486,6 +522,9 @@ function retrievalTraceItem(
 		signals: traceSignals(node, request, queryTokens),
 	};
 }
+
+/** Score signals that tie a memory to the current scene rather than to the words of the query. */
+const SCENE_SIGNALS = ['same location', 'scene entity', 'thread ', 'current faction', 'present npc', 'due soon', 'overdue', 'correction'];
 
 export function scoreMemoryNode(node: MemoryNode, request: MemoryRetrieveRequest): number {
 	return scoreExplanation(node, request).total;
@@ -568,6 +607,8 @@ export function buildMemoryPacket(
 	const topScore = scored.find((node) => (node.score ?? 0) > 0)?.score ?? 0;
 	const strongScoreFloor = Math.max(3.5, topScore * 0.35);
 	const maxNodes = Math.min(8, Math.max(4, Math.ceil(request.tokenBudget / 190)));
+	const rawQuery = (request as { rawQuery?: string }).rawQuery ?? request.query;
+	const contentlessQuery = Boolean(rawQuery.trim()) && queryTokens.length === 0 && memoryQueryNameTokens(rawQuery).length === 0;
 	let droppedLowScore = 0;
 	let droppedOverBudget = 0;
 	let droppedRedundant = 0;
@@ -590,6 +631,11 @@ export function buildMemoryPacket(
 			reason = 'budget_exhausted';
 			droppedOverBudget += 1;
 		} else if (score <= 0) {
+			reason = 'low_score';
+			droppedLowScore += 1;
+		} else if (contentlessQuery && !scoreExplanation(node, request).signals.some((signal) => SCENE_SIGNALS.some((prefix) => signal.startsWith(prefix)))) {
+			// "Continue" names nothing to recall. Only memory tied to this scene (its people, place, threads,
+			// something falling due) is worth sending; otherwise importance and age alone picked seven records.
 			reason = 'low_score';
 			droppedLowScore += 1;
 		} else if (selected.length >= 4 && score < strongScoreFloor) {

@@ -45,6 +45,7 @@ export const OPEN_CHAPTER_WINDOW_STATES: readonly ChapterWindowState[] = CHAPTER
 export const CHAPTER_WINDOW_EXTRACTION_WAITS = 8;
 export const CHAPTER_WINDOW_EXTRACTION_WAIT_MS = 45_000;
 export const CHAPTER_WINDOW_LEASE_MS = 10 * 60_000;
+export const CHAPTER_WINDOW_LEASE_RENEW_MS = 60_000;
 
 type Db = ReturnType<typeof getDb>;
 type Tx = Parameters<Parameters<Db['transaction']>[0]>[0];
@@ -195,6 +196,16 @@ export async function markChapterWindowCommitted(tx: ChapterWindowDb, attempt: P
 export async function invalidateChapterWindow(db: ChapterWindowDb, attempt: Pick<ChapterWindowAttempt, 'windowId' | 'revision'>,
 	invalidation: { reason: 'source_changed' | 'boundary_changed' | 'draft_invalid' | 'summary_rebuild' | 'operator'; changedEntryIds?: string[]; detail?: string }) {
 	return transitionChapterWindow(db, attempt, 'invalidated', { invalidation: { ...invalidation, at: nowIso() }, ownerJobId: null, leaseUntil: null });
+}
+
+/** Extends the owner's lease while its generation is still running; false once another job owns the window. */
+export async function renewChapterWindowLease(db: ChapterWindowDb, attempt: Pick<ChapterWindowAttempt, 'windowId' | 'revision'>,
+	ownerJobId: string, leaseMs = CHAPTER_WINDOW_LEASE_MS): Promise<boolean> {
+	const rows = await db.update(chapterWindowAttempts).set({ leaseUntil: new Date(Date.now() + leaseMs).toISOString(), updatedAt: nowIso() })
+		.where(and(eq(chapterWindowAttempts.windowId, attempt.windowId), eq(chapterWindowAttempts.revision, attempt.revision),
+			eq(chapterWindowAttempts.state, 'generating'), eq(chapterWindowAttempts.ownerJobId, ownerJobId)))
+		.returning({ revision: chapterWindowAttempts.revision });
+	return rows.length > 0;
 }
 
 /** One generator per window. Freezes the generation inputs on first claim (first write wins). */

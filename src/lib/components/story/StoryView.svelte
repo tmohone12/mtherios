@@ -14,9 +14,11 @@
 	import ResearchEvidenceCard from './ResearchEvidenceCard.svelte';
 	import { agentHistoryNarrationEntries, getBackendAgentHistory, narrationTurnId, readBackendDiceRoll, requestBackendSceneImage, visibleRollPortrait, type BackendAgentHistory, type BackendDiceRoll, type BackendImageJob, type BackendResearchTool } from '$lib/services/backendAgentRuns';
 	import TurnDetails from './TurnDetails.svelte';
+	import { stateTrackingNotice } from './stateTrackingNotice';
 	import MessageActions from './MessageActions.svelte';
 	import SceneImage, { imageJobState } from './SceneImage.svelte';
 	import WorldPanel from './WorldPanel.svelte';
+	import WorldClockChip from './WorldClockChip.svelte';
 	import StoryMemoryPanel from '$lib/components/memory/StoryMemoryPanel.svelte';
 	import WorldExplorer from '$lib/components/database/WorldExplorer.svelte';
 	import { exportChapterMemory, exportStoryJson, exportWikiVault } from './storyExports';
@@ -216,6 +218,24 @@
 		pendingTranscriptDelete = { entry, scope: 'one' };
 	}
 
+	/** The latest reply, when a player move sits directly before it on a server story: the one reply Rewrite can replace. */
+	const rewritableEntryId = $derived.by(() => {
+		const narration = story.entries.at(-1);
+		const move = story.entries.at(-2);
+		return story.currentStory?.serverStoryId && narration?.type === 'narration' && move?.type === 'user_action' ? narration.id : null;
+	});
+
+	/** Hands the move behind a reply to the composer, which sends it again in place of that reply. */
+	function handleRewriteEntry(entry: StoryEntry) {
+		const move = story.entries.at(-2);
+		if (entry.id !== rewritableEntryId || !move) return;
+		messageControlError = null;
+		const recorded = (entry.metadata as Record<string, unknown> | null | undefined)?.actionType;
+		window.dispatchEvent(new CustomEvent('mtherios:inject-input', { detail: {
+			text: move.content, actionType: typeof recorded === 'string' ? recorded : undefined, rewrite: { entryId: entry.id },
+		} }));
+	}
+
 	function handleDeleteFromEntry(entry: StoryEntry) {
 		messageControlError = null;
 		transcriptDeleteScope = 'from';
@@ -383,6 +403,8 @@
 		? agentNarrationEntries.get(storyUi.lastRun.clientTurnId) ?? null
 		: null);
 	const newestNarrationId = $derived(story.entries.findLast(entry => entry.type === 'narration')?.id ?? null);
+	// Shown above the story when the newest turns all failed to save their state (stateTrackingNotice.ts).
+	const stateTracking = $derived(stateTrackingNotice(story.entries.filter(entry => entry.type === 'narration').slice(-12).map(getGmTurnReceipt)));
 
 	/**
 	 * Older passages load as the reader scrolls toward the top: one request at a time. The reading position is kept
@@ -734,8 +756,9 @@
 		{/if}
 	{/if}
 
-	{#if navigationNotice || storyActionError}
+	{#if navigationNotice || storyActionError || stateTracking}
 		<div class="story-notices">
+			{#if stateTracking}<Notice tone="warning">{stateTracking.message}</Notice>{/if}
 			{#if navigationNotice}<Notice tone="warning">{navigationNotice}</Notice>{/if}
 			{#if storyActionError}<Notice tone="danger" onDismiss={() => { storyActionError = ''; }}>{storyActionError}</Notice>{/if}
 		</div>
@@ -832,7 +855,7 @@
 										bind:open={() => turnDetailsOpen[entry.id] ?? false, (open) => { turnDetailsOpen[entry.id] = open; }}
 									/>
 								{:else}<span class="passage-footer-spacer"></span>{/if}
-								<MessageActions {entry} ondelete={handleDeleteEntry} ondeletefrom={handleDeleteFromEntry} />
+								<MessageActions {entry} ondelete={handleDeleteEntry} ondeletefrom={handleDeleteFromEntry} onrewrite={entry.id === rewritableEntryId ? handleRewriteEntry : undefined} />
 							</div>
 						</div>
 					{:else if entry.type === 'system'}
@@ -865,6 +888,7 @@
 			</div>
 		{/if}
 	</div>
+	{#if !story.loading && story.currentStory?.serverStoryId}<WorldClockChip time={worldTime} location={currentLocation?.name ?? null} />{/if}
 	{#if showLatestButton && !story.loading && story.entries.length > 0}
 		<button type="button" class="latest-pill" onclick={() => scrollToBottom('smooth', true)} aria-label="Jump to latest story entry">
 			<ArrowDown size={14} aria-hidden="true" />Latest

@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { formatQuantity, hasCountedHoldings, holdingStrengthScore } from '$lib/contracts/factionHoldings';
 	/**
 	 * World panel, GM view. Everything here may include hidden plot information: campaign facts, secrets,
 	 * NPC belief seeds, the Director, raw character and protagonist text, character creation, presence
@@ -22,11 +23,17 @@
 	import CommitmentManager from './CommitmentManager.svelte';
 	import WorldChroniclePanel from './WorldChroniclePanel.svelte';
 	import MemoryProcessingStatus from './MemoryProcessingStatus.svelte';
+	import CharacterPortrait from './world/CharacterPortrait.svelte';
+	import FactionCard from './world/FactionCard.svelte';
+	import FactionEmblem from './world/FactionEmblem.svelte';
+	import StandingBar from './world/StandingBar.svelte';
+	import { looksLikeRecordId, progressPercent, relationLabel, resolvePeople, signedStanding, standingTone } from './world/factionDisplay';
 	import ListRow from './world/ListRow.svelte';
+	import PortraitMenu from './world/PortraitMenu.svelte';
 	import NpcEditor from './world/NpcEditor.svelte';
 	import NewCharacterForm from './world/NewCharacterForm.svelte';
 	import ProtagonistProfile from './world/ProtagonistProfile.svelte';
-	import { Avatar, Button, EmptyState, IconButton, Notice, Pill, SearchInput, Section, StatRow, StatusDot, Tabs, tabElementId, type TabItem } from '$lib/components/ui';
+	import { Avatar, Button, EmptyState, IconButton, Notice, Pill, SearchInput, Section, StatRow, StatusDot, Tabs, media, tabElementId, type TabItem } from '$lib/components/ui';
 	import type { EngineCacheSegmentDiagnostics } from '$lib/contracts/engine';
 	import type { Character, ConversationMemoryEntry, Entry, FactionActionRecord, FactionEntryState, SyncOutboxOp } from '$lib/types';
 
@@ -51,10 +58,6 @@
 	const tabItems = $derived<TabItem[]>(GM_TABS.map(item => ({ ...item, count: item.id === 'cast' && story.characters.length ? story.characters.length : undefined })));
 	const currentTab = $derived((GM_TABS.some(item => item.id === tab) ? tab : 'brief') as GmTab);
 	const diagnosticsActive = $derived(open && currentTab === 'diagnostics');
-
-	function signed(value: number): string {
-		return `${value > 0 ? '+' : ''}${value}`;
-	}
 
 	function openInLore(section: string, record: { id: string; name: string }) {
 		storyUi.closeWorld();
@@ -93,7 +96,8 @@
 	let castSearch = $state('');
 	let profileOpen = $state(false);
 	let creatingCharacter = $state(false);
-	let editingCharacterId = $state<string | null>(null);
+	// Starts on the focused character so the first paint is already its editor; the effect below does the rest.
+	let editingCharacterId = $state<string | null>(untrack(() => focus?.characterId ?? null));
 	let castNotice = $state('');
 	let castError = $state('');
 	let presenceBusy = $state<string | null>(null);
@@ -195,7 +199,21 @@
 		return entry.state as FactionEntryState;
 	}
 
+	/** Known members as people chips: story characters first (for portraits), then the lore entry's name. */
+	function factionPeople(state: FactionEntryState) {
+		return resolvePeople(state.knownMembers, story.characters, id => story.lorebookEntries.find(entry => entry.id === id)?.name ?? (looksLikeRecordId(id) ? null : id));
+	}
+
+	/** Territory as place names where the id resolves to a location or lore entry. */
+	function factionTerritory(state: FactionEntryState): string[] {
+		return [...new Set((state.territory ?? []).map(value => story.locations.find(location => location.id === value)?.name
+			?? story.lorebookEntries.find(entry => entry.id === value)?.name
+			?? value))].filter(value => value.trim() && !looksLikeRecordId(value));
+	}
+
+	/** Sort order only (holdingStrengthScore is a sorting figure); never rendered. */
 	function factionResourceAverage(state: FactionEntryState): number {
+		if (state.holdings && hasCountedHoldings(state.holdings)) return holdingStrengthScore(state.holdings);
 		const r = state.resources;
 		if (!r) return 0;
 		return Math.round((r.military + r.wealth + r.influence + r.information + r.morale) / 5);
@@ -281,10 +299,6 @@
 		resetFactionRosterLimit();
 	}
 
-	function factionStatusTone(status: FactionEntryState['status'] | undefined): 'neutral' | 'success' | 'danger' {
-		return status === 'allied' ? 'success' : status === 'hostile' ? 'danger' : 'neutral';
-	}
-
 	const allFactionEntries = $derived(
 		story.lorebookEntries
 			.filter(e => e.type === 'faction' && !e.deleted)
@@ -348,10 +362,6 @@
 			.sort((x, y) => (Math.abs(y.standing) + Math.abs(y.affinity)) - (Math.abs(x.standing) + Math.abs(x.affinity)))
 			.slice(0, 12);
 	});
-
-	function standingClass(standing: number): string {
-		return standing >= 30 ? 'tone-success' : standing <= -50 ? 'tone-danger' : standing <= -30 ? 'tone-warning' : '';
-	}
 
 	// ── World: one chronological Living World feed ──
 	type FeedKind = 'faction' | 'rumor' | 'event' | 'lore';
@@ -657,9 +667,15 @@
 				<div class="detail">
 					<div><Button variant="ghost" size="sm" icon={ArrowLeft} onclick={closeCharacterDetail}>Back to characters</Button></div>
 					<div class="detail-head">
-						<Avatar name={editingCharacter.name} src={editingCharacter.portrait} size={40} />
-						<h3 bind:this={detailHeading} class="detail-title" tabindex="-1">Edit {editingCharacter.name}</h3>
-						<IconButton label="Open {editingCharacter.name} in Lore" icon={Database} size="sm" onclick={() => editingCharacter && openInLore('characters', editingCharacter)} />
+						<CharacterPortrait name={editingCharacter.name} src={editingCharacter.portrait} size={media.phone ? 96 : 128} subtitle={characterMeta(editingCharacter)} />
+						<div class="detail-head-text">
+							<div class="detail-head-row">
+								<h3 bind:this={detailHeading} class="detail-title" tabindex="-1">Edit {editingCharacter.name}</h3>
+								<IconButton label="Open {editingCharacter.name} in Lore" icon={Database} size="sm" onclick={() => editingCharacter && openInLore('characters', editingCharacter)} />
+							</div>
+							<p class="ui-meta"><span>{characterMeta(editingCharacter)}</span></p>
+							<PortraitMenu character={editingCharacter} />
+						</div>
 					</div>
 					{#key editingCharacter.id}<NpcEditor character={editingCharacter} onDone={closeCharacterDetail} />{/key}
 				</div>
@@ -675,7 +691,7 @@
 						<div class="row-list">
 							{#each castCharacters as character (character.id)}
 								<ListRow title={character.name} label={character.relationship === 'self' ? 'Edit protagonist profile' : `Edit ${character.name}`} meta={characterMeta(character)} onclick={() => editCharacter(character)}>
-									{#snippet leading()}<Avatar name={character.name} src={character.portrait} size={40} />{/snippet}
+									{#snippet leading()}<Avatar name={character.name} src={character.portrait} size={56} shape="portrait" />{/snippet}
 									{#snippet trailing()}<IconButton label="Open {character.name} in Lore" icon={Database} size="sm" onclick={() => openInLore('characters', character)} />{/snippet}
 									{#if character.description}
 										<p class="line-clamp-3 whitespace-pre-line">{displayText(character.description)}</p>
@@ -697,8 +713,9 @@
 									<div class="pill-row">
 										{#each charNames as name}
 											{@const char = activeChars.find(c => c.name === name)}
-											<span class="presence-chip">
-												{name}
+											<span class="presence-chip" class:has-avatar={Boolean(char)}>
+												{#if char}<span class="presence-face" aria-hidden="true"><Avatar name={char.name} src={char.portrait} size={24} /></span>{/if}
+												<span>{name}</span>
 												{#if char}<IconButton label="Remove {name}'s presence" icon={X} size="sm" disabled={presenceBusy !== null} onclick={() => removePresence(char)} />{/if}
 											</span>
 										{/each}
@@ -775,41 +792,54 @@
 						<div class="faction-list">
 							{#each visibleFactionEntries as faction (faction.id)}
 								{@const fs = faction.state as FactionEntryState}
-								{@const members = (fs.knownMembers ?? []).map(id => story.lorebookEntries.find(e => e.id === id)?.name ?? id).slice(0, 5)}
-								{@const unresolvedMembers = (fs.unresolvedKnownMembers ?? []).slice(0, 5)}
+								{@const unresolvedMembers = fs.unresolvedKnownMembers ?? []}
 								{@const topGoal = (fs.goals ?? []).filter(g => (g.progress ?? 0) < 100).sort((a, b) => (b.priority ?? 0) - (a.priority ?? 0))[0]}
+								{@const project = fs.projects?.[0]}
 								{@const lastMove = latestFactionAction(faction.name)}
-								<article class="faction">
-									<div class="faction-head">
-										<h4 class="faction-name">{faction.name}</h4>
-										<Pill tone={factionStatusTone(fs.status)}>{fs.status ?? 'unknown'}</Pill>
-										<span class="faction-standing {standingClass(fs.playerStanding ?? 0)}" title="Player standing">Standing {signed(fs.playerStanding ?? 0)}</span>
-										<IconButton label="Open {faction.name} in Lore" icon={Database} size="sm" onclick={() => openInLore('factions', faction)} />
-									</div>
-									{#if topGoal}
-										<p class="faction-text line-clamp-2">Goal: {topGoal.description} ({topGoal.progress ?? 0}%)</p>
-									{/if}
-									{#if fs.resources}
-										<StatRow items={[
-											{ label: 'Military', value: fs.resources.military },
-											{ label: 'Wealth', value: fs.resources.wealth },
-											{ label: 'Influence', value: fs.resources.influence },
-											{ label: 'Espionage', value: fs.resources.information },
-											{ label: 'Morale', value: fs.resources.morale },
-										]} />
-									{/if}
-									{#if members.length > 0}
-										<p class="ui-hint line-clamp-1">Members: {members.join(', ')}</p>
-									{/if}
+								{@const moveChapter = lastMove?.chapterNumber ?? fs.lastActionChapter ?? null}
+								{@const assets = fs.holdings?.assets ?? []}
+								{#snippet gmExtras()}
 									{#if unresolvedMembers.length > 0}
-										<p class="unresolved line-clamp-1" title="Mentioned by evidence, not approved as character canon">
-											Unresolved members: {unresolvedMembers.join(', ')}
-										</p>
+										<Notice tone="warning" variant="inline">
+											Unresolved members: {unresolvedMembers.slice(0, 5).join(', ')}{unresolvedMembers.length > 5 ? ` and ${unresolvedMembers.length - 5} more` : ''}. Named in evidence, not approved as characters.
+										</Notice>
 									{/if}
-									{#if lastMove}
-										<p class="ui-hint line-clamp-2">Last move: {lastMove.action}</p>
+									{#if assets.length > 0}
+										<div class="gm-block">
+											<h5 class="gm-label">Named assets</h5>
+											<ul class="asset-list">
+												{#each assets.slice(0, 8) as asset (asset.id)}
+													<li>
+														<span class="asset-name">{asset.name}{#if asset.amount !== null && asset.amount !== 1}<span class="asset-count"> × {formatQuantity(asset.amount)}</span>{/if}</span>
+														{#if asset.note}<span class="asset-note">{asset.note}</span>{/if}
+													</li>
+												{/each}
+											</ul>
+											{#if assets.length > 8}<p class="ui-hint">+{assets.length - 8} more in Lore</p>{/if}
+										</div>
 									{/if}
-								</article>
+									{#if moveChapter !== null}<p class="ui-hint">Last moved in chapter {moveChapter}</p>{/if}
+								{/snippet}
+								<FactionCard
+									name={faction.name}
+									status={fs.status ?? 'unknown'}
+									disposition={fs.disposition}
+									description={faction.description}
+									leader={fs.leaderName}
+									territory={factionTerritory(fs)}
+									holdings={fs.holdings}
+									resources={fs.resources}
+									showNotes
+									standing={fs.playerStanding}
+									goal={topGoal ? { text: topGoal.description, progress: topGoal.progress ?? 0 } : null}
+									project={project ? { text: project.project, progress: progressPercent(project.progress, 'fraction') } : null}
+									pressure={fs.pressure}
+									people={factionPeople(fs)}
+									move={lastMove ? { action: lastMove.action, motivation: lastMove.motivation } : null}
+									gm={unresolvedMembers.length > 0 || assets.length > 0 || moveChapter !== null ? gmExtras : undefined}
+								>
+									{#snippet actions()}<IconButton label="Open {faction.name} in Lore" icon={Database} size="sm" onclick={() => openInLore('factions', faction)} />{/snippet}
+								</FactionCard>
 							{/each}
 						</div>
 
@@ -837,8 +867,13 @@
 					<ul class="alliances">
 						{#each alliances as r (`${r.a}|${r.b}`)}
 							<li class="alliance">
-								<p class="alliance-pair">{r.a} <span class="alliance-and">and</span> {r.b}</p>
-								<p class="ui-meta"><span class={standingClass(r.standing)}>Standing {signed(r.standing)}</span><span>Affinity {signed(r.affinity)}</span></p>
+								<div class="alliance-head">
+									<span class="alliance-emblems"><FactionEmblem name={r.a} size={24} /><FactionEmblem name={r.b} size={24} /></span>
+									<p class="alliance-pair">{r.a} <span class="alliance-and">and</span> {r.b}</p>
+									<Pill tone={standingTone(r.standing)}>{relationLabel(r.standing)}</Pill>
+								</div>
+								<StandingBar label="Standing between them" value={r.standing} />
+								<p class="ui-hint">Affinity {signedStanding(r.affinity)}</p>
 								{#if r.recent}<p class="ui-hint line-clamp-1">Chapter {r.recent.chapter}: {r.recent.event}</p>{/if}
 							</li>
 						{/each}
@@ -1078,7 +1113,9 @@
 	.row-actions { display: flex; flex-wrap: wrap; gap: var(--space-1); }
 
 	.detail { display: grid; gap: var(--space-4); min-width: 0; }
-	.detail-head { display: flex; align-items: center; gap: var(--space-3); min-width: 0; }
+	.detail-head { display: flex; align-items: flex-start; gap: var(--space-4); min-width: 0; }
+	.detail-head-text { display: grid; flex: 1 1 auto; align-content: start; gap: var(--space-2); min-width: 0; }
+	.detail-head-row { display: flex; align-items: flex-start; gap: var(--space-2); min-width: 0; }
 	.detail-title { flex: 1 1 auto; min-width: 0; color: var(--text-primary); font: var(--weight-medium) 1.25rem / var(--lh-tight) var(--font-display); overflow-wrap: anywhere; }
 	.detail-title:focus { outline: none; }
 	.detail-title:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 2px; }
@@ -1086,6 +1123,8 @@
 	.presence { display: grid; gap: var(--space-2); }
 	.presence-place { display: flex; align-items: center; gap: 6px; color: var(--text-primary); font: var(--weight-medium) var(--fs-13) / var(--lh-tight) var(--font-ui); }
 	.presence-chip { display: inline-flex; align-items: center; gap: 2px; min-height: 32px; padding: 0 2px 0 10px; border-radius: var(--r-full); background: var(--tint-1); color: var(--text-secondary); font-size: var(--fs-13); }
+	.presence-chip.has-avatar { gap: 6px; padding-left: 4px; }
+	.presence-face { display: inline-flex; flex-shrink: 0; }
 
 	.living-world { display: grid; gap: var(--space-3); min-width: 0; }
 	.living-world-head { display: flex; align-items: center; min-height: 28px; }
@@ -1105,18 +1144,21 @@
 	.roster-select { width: auto; flex: 0 1 10rem; }
 	.roster-matches { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--space-2); }
 	.roster-paging { display: flex; flex-wrap: wrap; gap: var(--space-1); }
-	.faction-list { display: grid; gap: var(--space-5); }
-	.faction { display: grid; gap: var(--space-1); min-width: 0; }
-	.faction-head { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); min-width: 0; }
-	.faction-name { flex: 1 1 10rem; min-width: 0; color: var(--text-primary); font: var(--weight-medium) var(--fs-16) / var(--lh-tight) var(--font-display); overflow-wrap: anywhere; }
-	.faction-standing { color: var(--text-muted); font-size: var(--fs-12); font-variant-numeric: tabular-nums; }
-	.faction-text { color: var(--text-secondary); font-size: var(--fs-13); line-height: var(--lh-ui); }
-	.unresolved { color: var(--warning); font-size: var(--fs-12); line-height: var(--lh-ui); }
+	.faction-list { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--space-3); min-width: 0; }
+	.gm-block { display: grid; gap: var(--space-2); min-width: 0; }
+	.gm-label { color: var(--text-muted); font: var(--weight-medium) var(--fs-12) / var(--lh-ui) var(--font-ui); }
+	.asset-list { display: grid; gap: var(--space-1); min-width: 0; }
+	.asset-list li { display: grid; gap: 2px; min-width: 0; overflow-wrap: anywhere; }
+	.asset-name { color: var(--text-primary); font-size: var(--fs-13); line-height: var(--lh-ui); }
+	.asset-count { color: var(--text-secondary); font-variant-numeric: tabular-nums; }
+	.asset-note { color: var(--text-muted); font-size: var(--fs-12); line-height: var(--lh-ui); }
 
-	.alliances { display: grid; gap: var(--space-3); }
-	.alliance { display: grid; gap: 2px; min-width: 0; }
-	.alliance-pair { color: var(--text-primary); font-size: var(--fs-14); overflow-wrap: anywhere; }
-	.alliance-and { color: var(--text-muted); }
+	.alliances { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--space-3); min-width: 0; }
+	.alliance { display: grid; gap: var(--space-2); min-width: 0; padding: var(--space-3) var(--space-4); border: 1px solid var(--border-secondary); border-radius: var(--r-lg); background: var(--tint-1); }
+	.alliance-head { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); min-width: 0; }
+	.alliance-emblems { display: inline-flex; flex-shrink: 0; gap: var(--space-1); }
+	.alliance-pair { flex: 1 1 8rem; min-width: 0; color: var(--text-primary); font: var(--weight-medium) var(--fs-14) / var(--lh-tight) var(--font-ui); overflow-wrap: anywhere; }
+	.alliance-and { color: var(--text-muted); font-weight: var(--weight-regular); }
 
 	.receipt-group { display: grid; gap: 6px; }
 	.segments { display: grid; gap: var(--space-2); }
@@ -1129,13 +1171,12 @@
 	.repair-title { color: var(--danger); font-weight: var(--weight-medium); }
 	.repair-reason { color: var(--text-secondary); font-size: var(--fs-13); line-height: var(--lh-ui); }
 
-	.tone-success { color: var(--success); }
 	.tone-warning { color: var(--warning); }
-	.tone-danger { color: var(--danger); }
 
 	@media (max-width: 639px) {
 		.world-tabbar { margin-inline: calc(var(--space-4) * -1); padding-inline: var(--space-4); }
 		.roster-select { flex: 1 1 8rem; }
 		.presence-chip { min-height: 44px; }
+		.detail-head { gap: var(--space-3); }
 	}
 </style>

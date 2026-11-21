@@ -413,6 +413,10 @@ export const engineCampaignStatusArgsSchema = z.object({
 	chapterLimit: z.number().int().min(1).max(200).optional(),
 	arcLimit: z.number().int().min(1).max(200).optional(),
 	sagaLimit: z.number().int().min(1).max(200).optional(),
+	/** Every character and faction of the story, with entityLimit bounding only the other entity types. */
+	includeFullCast: z.boolean().optional(),
+	/** Leave out fields the browser never reads (projections.ts browserProjectionView). */
+	browserView: z.boolean().optional(),
 });
 
 export const engineCacheStatusArgsSchema = z.object({
@@ -463,6 +467,14 @@ export const engineCampaignBootstrapArgsSchema = z.object({
 	eventLimit: z.number().int().min(0).max(200).optional(),
 	patchLimit: z.number().int().min(0).max(200).optional(),
 	memoryNodeLimit: z.number().int().min(0).max(200).optional(),
+	/** The bootstrap's projection carries every character and faction of the story (see engineCampaignStatusArgsSchema). */
+	includeFullCast: z.boolean().optional(),
+	/**
+	 * The browser's story load: lists it takes from the projection (entries, entities) or never reads (relationships,
+	 * faction tables, patches) are not sent at the top level, the projection does not repeat the chapters, arcs, sagas
+	 * and events sent at the top level, and rows leave out fields the browser never reads.
+	 */
+	browserView: z.boolean().optional(),
 });
 
 export const engineTranscriptPageArgsSchema = z.object({

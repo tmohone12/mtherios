@@ -173,11 +173,37 @@ describe('provider model request ownership', () => {
 
  describe('portrait upload boundary', () => {
 	it.each([3_000_000, 3_000_001])('handles a %i-byte portrait at the 3 MB boundary', async size => {
-		const savePartyDetails = vi.fn();
+		const savePortrait = vi.fn(async () => true);
 		class FileReader { result = 'data:image/png;base64,portrait'; onload = () => {}; readAsDataURL() { this.onload(); } }
-		const page = handlers('story/WorldSheet', ['loadPortraitFile'], { FileReader, portraitDrafts: {}, partyError: '', savePartyDetails });
-		await page.loadPortraitFile({ currentTarget: { files: [{ type: 'image/png', size }], value: 'portrait.png' } }, { id: 'npc' });
-		expect(savePartyDetails).toHaveBeenCalledTimes(size === 3_000_000 ? 1 : 0);
-		if (size > 3_000_000) expect(page.partyError).toContain('3 MB');
+		const page = handlers('story/world/PortraitMenu', ['loadPortraitFile'], { FileReader, portraitError: '', savePortrait });
+		const input = { files: [{ type: 'image/png', size }], value: 'portrait.png' };
+		await page.loadPortraitFile({ currentTarget: input });
+		// The input is cleared either way, so choosing the same file again fires a new change event.
+		expect(input.value).toBe('');
+		if (size === 3_000_000) {
+			// The file's data URL is saved as the portrait, and nothing else is sent with it.
+			expect(savePortrait).toHaveBeenCalledExactlyOnceWith('data:image/png;base64,portrait');
+			expect(page.portraitError).toBe('');
+		} else {
+			expect(savePortrait).not.toHaveBeenCalled();
+			expect(page.portraitError).toBe('Portrait files must be 3 MB or smaller.');
+		}
+	});
+	it('rejects a file that is not an image without saving', async () => {
+		const savePortrait = vi.fn(async () => true);
+		const page = handlers('story/world/PortraitMenu', ['loadPortraitFile'], { portraitError: '', savePortrait });
+		await page.loadPortraitFile({ currentTarget: { files: [{ type: 'application/pdf', size: 10 }], value: 'notes.pdf' } });
+		expect(savePortrait).not.toHaveBeenCalled();
+		expect(page.portraitError).toBe('Choose an image file.');
+	});
+	it('saves the portrait alone, so the party role is never rewritten', async () => {
+		const story = { updateCharacterParty: vi.fn(async () => undefined) };
+		const page = handlers('story/world/PortraitMenu', ['savePortrait', 'setBusy'], { story, character: { id: 'npc' }, blocked: false, saving: false, generating: false, portraitError: '', onbusy: vi.fn() });
+		expect(await page.savePortrait(null)).toBe(true);
+		expect(story.updateCharacterParty).toHaveBeenCalledExactlyOnceWith('npc', { portrait: null });
+		expect(page.onbusy.mock.calls).toEqual([[true, 'npc'], [false, 'npc']]);
+		story.updateCharacterParty = vi.fn(async () => { throw new Error('Version conflict'); });
+		expect(await page.savePortrait('https://example.test/a.png')).toBe(false);
+		expect(page.portraitError).toBe('Version conflict'); expect(page.saving).toBe(false);
 	});
  });

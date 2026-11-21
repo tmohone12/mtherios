@@ -52,4 +52,16 @@ describe('NanoGPT usage and billing correlation',()=>{
   expect(error.result.attempts).toMatchObject([{billingRequestId:'retain-on-failure',completionId:null,statusCode:503,status:'error'}]);
   expect(read).not.toHaveBeenCalled();expect(fetch).toHaveBeenCalledTimes(1);
  });
+ it('resends a reply cut off far below max_tokens once with a fresh seed, and no more',async()=>{
+  const bodies:Record<string,unknown>[]=[];
+  const reply=(content:string,finish:string,tokens:number)=>new Response(JSON.stringify({choices:[{message:{content},finish_reason:finish}],usage:{prompt_tokens:8,completion_tokens:tokens}}));
+  vi.stubGlobal('fetch',vi.fn(async(_url:unknown,init?:RequestInit)=>{bodies.push(JSON.parse(String(init?.body)));return bodies.length===1?reply('If we wake it here, on this','length',496):reply('The whole reply.','stop',900);}));
+  const result=await generateServerTextWithMetrics({...options,maxTokens:8192});
+  expect(result).toMatchObject({text:'The whole reply.',finishReason:'stop'});expect(result.attempts).toHaveLength(2);
+  expect(bodies[0]).not.toHaveProperty('seed');expect(bodies[1].seed).toEqual(expect.any(Number));
+  bodies.length=0;vi.stubGlobal('fetch',vi.fn(async(_url:unknown,init?:RequestInit)=>{bodies.push(JSON.parse(String(init?.body)));return reply('Cut','length',300);}));
+  expect((await generateServerTextWithMetrics({...options,maxTokens:8192})).finishReason).toBe('length');expect(bodies).toHaveLength(2);
+  bodies.length=0;vi.stubGlobal('fetch',vi.fn(async(_url:unknown,init?:RequestInit)=>{bodies.push(JSON.parse(String(init?.body)));return reply('Long','length',8000);}));
+  expect((await generateServerTextWithMetrics({...options,maxTokens:8192})).finishReason).toBe('length');expect(bodies).toHaveLength(1);
+ });
 });

@@ -56,6 +56,8 @@ export function isWorldSimEligibleFaction(
 	if (inactiveEraValue(faction.status)
 		|| (typeof factionMetadata.mergedInto === 'string' && Boolean(factionMetadata.mergedInto.trim()))) return false;
 	if (inactiveEraValue(linkedEntity?.status)) return false;
+	// A faction retired as junk or a duplicate (metadata.historical) is kept for its history and never acts or lists.
+	if (factionMetadata.historical === true || factionMetadata.historical === 'true') return false;
 	if (factionMetadata.activeEra === false || entityState.activeEra === false || entityMetadata.activeEra === false) return false;
 	if ([factionMetadata.lifeStatus, entityState.lifeStatus, entityMetadata.lifeStatus].some(inactiveEraValue)) return false;
 

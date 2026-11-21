@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { Send, Hand, MessageSquare, Brain, PenLine, Eye, Drama, Dices, Square, Loader2, ChevronDown, ScanSearch } from 'lucide-svelte';
+	import { Send, Hand, MessageSquare, Brain, PenLine, Eye, Drama, Dices, Square, Loader2, ChevronDown, ScanSearch, RotateCcw } from 'lucide-svelte';
 	import { onMount } from 'svelte';
 	import { story } from '$lib/stores/story.svelte';
 	import { settings } from '$lib/stores/settings.svelte';
@@ -19,7 +19,8 @@
 	import SceneImage, { imageJobState } from './SceneImage.svelte';
 	import { agentActivityLabel, buildActionContent, decodeActionDraft, encodeActionDraft, failedDraftRestoreTarget, stackComposerNotices, startServerTurn, turnActionTypeForInput, turnStatusKind, type ActionType, type ComposerNoticeTone } from './actionInput';
 
-	type InjectedInput = string | { text: string; actionType?: ActionType };
+	type InjectedInput = string | { text: string; actionType?: string; rewrite?: { entryId: string } };
+	const COMPOSER_ACTION_TYPES: readonly ActionType[] = ['do', 'say', 'think', 'story', 'pov', 'free'];
 
 	interface Props {
 		/** A turn request is being sent to the server. */
@@ -46,6 +47,10 @@
 	/** A run started or answered here; its completion runs the post-turn suggestions and images. */
 	let followedAgentRunId = '';
 	/** The move behind a run started here, returned to the composer if the run ends without a turn; the status line quotes it (display only). */
+	/** Rewrite mode: the next send replaces this reply. The draft is the move as it was sent, and goes out unchanged. */
+	let rewriteTarget = $state<{ entryId: string; storyId: string } | null>(null);
+	/** The player's note to the GM for the rewritten reply; kept until a rewritten move is on its way. */
+	let rewriteNote = $state('');
 	let pendingSubmission = $state.raw<{ runId: string; storyId: string; revision: number; text: string; actionType: ActionType } | null>(null);
 	let modeSheetOpen = $state(false);
 	/** The phone composer rests as one row while empty and unfocused; the blur is deferred so a tap lands before the row collapses. */
@@ -160,6 +165,8 @@
 		inputValue = '';
 		actionType = 'do';
 		importError = null;
+		rewriteTarget = null;
+		rewriteNote = '';
 		if (!storyId) return;
 		getSetting(draftKey(storyId)).then(value => {
 			if (loadVersion === draftLoadVersion && !draftEdited) {
@@ -198,7 +205,14 @@
 			const detail = (e as CustomEvent<InjectedInput>).detail;
 			const text = typeof detail === 'string' ? detail : detail?.text;
 			if (!text) return;
-			if (typeof detail === 'object' && detail.actionType) actionType = detail.actionType;
+			const injectedType = typeof detail === 'object' ? COMPOSER_ACTION_TYPES.find(type => type === detail.actionType) : undefined;
+			if (typeof detail === 'object' && detail.rewrite) {
+				// The stored move already carries its mode's wording; Roleplay sends it as written when the mode is not one of the composer's.
+				actionType = injectedType ?? 'free';
+				rewriteTarget = { entryId: detail.rewrite.entryId, storyId: draftStoryId };
+				rewriteNote = '';
+				turnError = null;
+			} else if (injectedType) actionType = injectedType;
 			setInputDraft(text);
 			requestAnimationFrame(() => inputElement?.focus());
 		}
@@ -510,7 +524,7 @@
 			icon: Brain, label: 'Think', placeholder: 'Private thought — NPCs cannot hear it',
 		},
 		story: {
-			icon: PenLine, label: 'Story', placeholder: 'Describe what happens...',
+			icon: PenLine, label: 'Story', placeholder: 'Write what happens. The GM narrates it as written, no checks',
 		},
 		pov: {
 			icon: Eye, label: 'POV', placeholder: 'Character name | optional focus for the interlude',
@@ -559,12 +573,38 @@
 			return;
 		}
 
-		await submitServerTurn(buildSubmittedContent(rawInput, submittedActionType), submittedInput, submittedActionType, submittedStoryId, submittedDraftRevision);
+		const rewriting = rewriteTarget?.storyId === submittedStoryId ? rewriteTarget : null;
+		if (rewriting) {
+			// Take the old reply back first; if that fails nothing has changed and the draft returns.
+			startingTurn = true;
+			try {
+				await story.rewriteLastTurn(rewriting.entryId);
+			} catch (error) {
+				await restoreDraft();
+				turnError = `The reply was not replaced: ${error instanceof Error ? error.message : String(error)}`;
+				return;
+			} finally {
+				startingTurn = false;
+			}
+			rewriteTarget = null;
+		}
+		const feedback = rewriteNote.trim();
+		// A rewritten move goes out exactly as it was first sent; a new one gets its mode's wording.
+		const content = rewriting ? rawInput : buildSubmittedContent(rawInput, submittedActionType);
+		const started = await submitServerTurn(content, submittedInput, submittedActionType, submittedStoryId, submittedDraftRevision, feedback || undefined);
+		if (started) rewriteNote = '';
 	}
 
-	async function submitServerTurn(content: string, submittedInput: string, submittedActionType: ActionType, submittedStoryId: string, submittedDraftRevision: number): Promise<void> {
+	function cancelRewrite(): void {
+		rewriteTarget = null;
+		rewriteNote = '';
+		setInputDraft('');
+	}
+
+	/** True once a run for this move exists; false leaves the draft (and any rewrite note) with the player. */
+	async function submitServerTurn(content: string, submittedInput: string, submittedActionType: ActionType, submittedStoryId: string, submittedDraftRevision: number, rewriteFeedback?: string): Promise<boolean> {
 		const serverStoryId = backendStoryId;
-		if (!serverStoryId) return;
+		if (!serverStoryId) return false;
 		const clientContext = buildBackendClientContext(content);
 		const clientTurnId = crypto.randomUUID();
 
@@ -584,6 +624,7 @@
 					playerText: content,
 					actionType: turnActionTypeForInput(submittedInput, submittedActionType),
 					clientContext,
+					...(rewriteFeedback ? { rewriteFeedback } : {}),
 				}),
 				current: currentBackendAgentRun,
 			});
@@ -597,7 +638,7 @@
 				}
 				await acceptAgentRun(outcome.run, submittedStoryId);
 				if (!completedBackendAgentTurn(outcome.run)) onTurnEnd?.('');
-				return;
+				return !outcome.restoreDraft;
 			}
 			if (outcome.kind === 'run') {
 				// The player switched stories; keep the run discoverable for that story's composer.
@@ -619,6 +660,7 @@
 			}
 			onTurnClear?.();
 			onTurnEnd?.('');
+			return outcome.kind === 'run' && !outcome.restoreDraft;
 		} finally {
 			startingTurn = false;
 		}
@@ -831,6 +873,17 @@
 	</div>
 	{/if}
 
+	{#if rewriteTarget || rewriteNote}
+		<div class="rewrite-bar">
+			<p class="rewrite-title"><RotateCcw size={14} aria-hidden="true" /><span>{rewriteTarget ? 'Rewriting the last reply' : 'Note for the rewritten reply'}</span></p>
+			{#if rewriteTarget}<p class="ui-hint">Sending replaces that reply and takes back everything changed since it, including edits you made by hand.</p>{/if}
+			<div class="rewrite-row">
+				<input class="ui-input" type="text" maxlength="1000" bind:value={rewriteNote} placeholder="Note for the GM (optional): shorter, don't refuse this, keep her in the room…" aria-label="Note for the GM" onkeydown={(event) => { if (event.key === 'Enter' && !event.isComposing) { event.preventDefault(); void handleSubmit(); } }} />
+				<Button variant="ghost" size="sm" onclick={cancelRewrite}>Cancel</Button>
+			</div>
+		</div>
+	{/if}
+
 	<div class="action-composer" class:is-resting={resting}>
 		<textarea
 			bind:this={inputElement}
@@ -914,6 +967,12 @@
 	.question-actions { margin-top: var(--space-2); }
 	.question-answer { color: var(--text-secondary); font: var(--weight-regular) var(--fs-13) / var(--lh-ui) var(--font-ui); }
 	.question-closed { color: var(--text-muted); font: var(--weight-regular) var(--fs-12) / var(--lh-ui) var(--font-ui); }
+	/* Rewrite mode: the next send replaces the latest reply. */
+	.rewrite-bar { display: grid; flex-shrink: 0; gap: var(--space-1); padding: var(--space-1) var(--space-1) var(--space-1) var(--space-3); box-shadow: inset 2px 0 0 var(--accent-line); }
+	.rewrite-bar p { margin: 0; }
+	.rewrite-title { display: flex; align-items: center; gap: var(--space-2); color: var(--text-secondary); font: var(--weight-medium) var(--fs-12) / var(--lh-ui) var(--font-ui); }
+	.rewrite-row { display: flex; align-items: center; gap: var(--space-2); }
+	.rewrite-row .ui-input { flex: 1 1 auto; min-width: 0; }
 	.composer-notices { display: grid; gap: var(--space-2); }
 	.composer-notices :global(.notice-run-details) { width: 100%; }
 	.composer-notices :global(.notices-toggle) { justify-self: start; }

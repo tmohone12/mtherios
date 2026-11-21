@@ -1,7 +1,7 @@
 <script lang="ts">
 	import { ArrowDown, ArrowUp, Copy, Download, Plus, Save, Trash2, Upload } from 'lucide-svelte';
 	import { Button, Disclosure, IconButton, Notice, Pill } from '$lib/components/ui';
-	import { PROMPT_VARIABLES, REQUIRED_PROMPT_ENGINE_BLOCKS, type PromptPresetDocument, type PromptPresetSection, type PromptPresetSummary, type PromptPresetUse } from '$lib/contracts/promptPresets';
+	import { PROMPT_SECTION_TRIGGER_MAX, PROMPT_VARIABLES, REQUIRED_PROMPT_ENGINE_BLOCKS, type PromptPresetDocument, type PromptPresetSection, type PromptPresetSummary, type PromptPresetUse } from '$lib/contracts/promptPresets';
 
 	interface Props { storyId: string | null; storyTitle?: string | null }
 	let { storyId, storyTitle = null }: Props = $props();
@@ -205,7 +205,7 @@
 						<input type="checkbox" class="preset-check" aria-label="Include {section.label}" checked={section.enabled} disabled={busy || locked}
 							onchange={(event) => { updateSection(index, { enabled: (event.target as HTMLInputElement).checked }); void refreshPreview(); }} />
 						<span class="preset-section-label">{section.label}</span>
-						<Pill>{section.kind === 'engine' ? (locked ? 'engine · required' : 'engine') : section.kind === 'text' && section.literal ? 'text · literal' : 'style'}</Pill>
+						<Pill>{section.kind === 'engine' ? (locked ? 'engine · required' : 'engine') : section.kind === 'text' && section.literal ? 'text · literal' : section.kind === 'text' && section.trigger ? 'style · situational' : 'style'}</Pill>
 						<span class="preset-section-tokens">{rendered ? (rendered.included ? `${rendered.tokens} tokens` : `omitted (${rendered.omittedReason})`) : ''}</span>
 						<IconButton size="sm" icon={ArrowUp} label="Move {section.label} up" disabled={busy || index === 0} onclick={() => moveSection(index, -1)} />
 						<IconButton size="sm" icon={ArrowDown} label="Move {section.label} down" disabled={busy || index === draft.sections.length - 1} onclick={() => moveSection(index, 1)} />
@@ -215,6 +215,13 @@
 						<textarea class="ui-code preset-template"
 							value={section.template} spellcheck={false} disabled={busy}
 							oninput={(event) => updateSection(index, { template: (event.target as HTMLTextAreaElement).value })} onchange={() => void refreshPreview()}></textarea>
+						{#if !section.literal}
+							<label class="presets-field"><span class="ui-label">Only when (leave empty to send every turn)</span>
+								<input class="ui-input" maxlength={PROMPT_SECTION_TRIGGER_MAX} placeholder="When a battle or a duel is fought" disabled={busy}
+									value={section.trigger ?? ''}
+									oninput={(event) => updateSection(index, { trigger: (event.target as HTMLInputElement).value.trim() ? (event.target as HTMLInputElement).value : undefined })}
+									onchange={() => void refreshPreview()} /></label>
+						{/if}
 					{:else if rendered?.text}
 						<Disclosure summary="Show engine text" quiet><pre class="ui-code">{rendered.text}</pre></Disclosure>
 					{/if}

@@ -7,10 +7,9 @@ const mocks = vi.hoisted(() => ({
 	pullBackendChanges: vi.fn(),
 	pushPendingBackendOps: vi.fn(),
 	putStoryEntry: vi.fn(),
-	putChapter: vi.fn(),
-	deleteChapter: vi.fn(),
-	deleteArc: vi.fn(),
-	deleteSaga: vi.fn(),
+	bulkPutStoryEntries: vi.fn(),
+	bulkPutChapters: vi.fn(),
+	bulkDeleteMemoryRecords: vi.fn(),
 	updateStory: vi.fn(),
 	getStory: vi.fn(),
 }));
@@ -25,10 +24,9 @@ vi.mock('$lib/services/backendMemory', async (importOriginal) => ({
 vi.mock('$lib/services/database', async (importOriginal) => ({
 	...await importOriginal<typeof import('$lib/services/database')>(),
 	putStoryEntry: mocks.putStoryEntry,
-	putChapter: mocks.putChapter,
-	deleteChapter: mocks.deleteChapter,
-	deleteArc: mocks.deleteArc,
-	deleteSaga: mocks.deleteSaga,
+	bulkPutStoryEntries: mocks.bulkPutStoryEntries,
+	bulkPutChapters: mocks.bulkPutChapters,
+	bulkDeleteMemoryRecords: mocks.bulkDeleteMemoryRecords,
 	updateStory: mocks.updateStory,
 	getStory: mocks.getStory,
 	getChapters: vi.fn().mockResolvedValue([]),
@@ -184,6 +182,9 @@ describe('backend turn local mirroring', () => {
 	it('restores saved narration receipts after bootstrap and a later projection refresh', async () => {
 		vi.useFakeTimers();
 		mocks.putStoryEntry.mockReset().mockResolvedValue(undefined);
+		mocks.bulkPutStoryEntries.mockReset().mockResolvedValue(undefined);
+		mocks.bulkPutChapters.mockReset().mockResolvedValue(undefined);
+		mocks.bulkDeleteMemoryRecords.mockReset().mockResolvedValue(undefined);
 		const internal = story as unknown as {
 			_loadGeneration: number;
 			applyBackendBootstrap(local: Story, bootstrap: unknown, generation: number): Promise<void>;
@@ -212,6 +213,9 @@ describe('backend turn local mirroring', () => {
 	it('removes stale local chapter rows during bootstrap when the terminal projection is complete', async () => {
 		vi.useFakeTimers();
 		mocks.putStoryEntry.mockReset().mockResolvedValue(undefined);
+		mocks.bulkPutStoryEntries.mockReset().mockResolvedValue(undefined);
+		mocks.bulkPutChapters.mockReset().mockResolvedValue(undefined);
+		mocks.bulkDeleteMemoryRecords.mockReset().mockResolvedValue(undefined);
 		const database = await import('$lib/services/database');
 		vi.mocked(database.getChapters).mockResolvedValue([{ id: 'chapter_stale' }] as never);
 		vi.mocked(database.getArcs).mockResolvedValue([]);
@@ -230,8 +234,8 @@ describe('backend turn local mirroring', () => {
 			chapters: [{ id: 'chapter_current', number: 1, summary: 'Authoritative chapter.', sourceEntryIds: [] }], arcs: [], sagas: [],
 			projection: { mode: 'control_surface', story: { id: 'story_server' }, entries: [], entities: [], threads: [], recentEvents: [], chapters: [{ id: 'chapter_current', number: 1, sceneOutcome: 'Authoritative chapter.', sourceEntryIds: [] }], arcs: [], sagas: [], counts: { entries: 0, entities: 0, events: 0, memoryNodes: 0, chapters: 1, arcs: 0, sagas: 0 }, vault: { vaultPath: '', fileCount: 0, lastIndexedVersion: 0 }, cache: { storyId: null, entryCount: 0, hitCount: 0, missCount: 0, tokenEstimate: 0, byKind: [] } },
 		}, internal._loadGeneration);
-		expect(mocks.deleteChapter).toHaveBeenCalledWith('chapter_stale');
-		expect(mocks.putChapter).toHaveBeenCalledWith(expect.objectContaining({ id: 'chapter_current', summary: 'Authoritative chapter.' }));
+		expect(mocks.bulkDeleteMemoryRecords).toHaveBeenCalledWith({ chapters: ['chapter_stale'], arcs: [], sagas: [] });
+		expect(mocks.bulkPutChapters).toHaveBeenCalledWith([expect.objectContaining({ id: 'chapter_current', summary: 'Authoritative chapter.' })]);
 	});
 
 	it('keeps a committed narration when the local IndexedDB mirror fails', async () => {

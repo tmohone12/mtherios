@@ -16,7 +16,8 @@ export function resolveDecisionAuthority(faction:Record<string,unknown>, members
  const active = (id:unknown) => actors.some(a=>a.id===id && a.type==='character' && (!a.status || a.status==='active') && record(a.state).isProtagonist!==true && record(a.state).relationship!=='self' && record(record(a.state).relationship).status!=='player_character');
  const own = members.filter(m=>m.factionId===faction.id && m.status==='active');
  const leaders = [...new Set(own.filter(m=>m.role==='leader' && active(m.entityId)).map(m=>String(m.entityId)))];
- const principal = active(faction.entityId) ? String(faction.entityId) : leaders.length===1 ? leaders[0] : null;
+ const savedLeader = record(faction.metadata).leaderEntityId;
+ const principal = active(faction.entityId) ? String(faction.entityId) : leaders.length===1 ? leaders[0] : active(savedLeader) ? String(savedLeader) : null;
  const held = (reason:string):DecisionAuthority => ({status:'held',reason,ownerEntityId:null,principalEntityId:principal,sourceIds:[],scope:'faction_intentions'});
  const explicit = record(faction.metadata).decisionOwnerEntityId;
  const declarations = own.filter(m=>record(record(m.metadata).decisionAuthority).scope==='faction_intentions');

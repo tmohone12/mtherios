@@ -135,7 +135,7 @@ const legacyTools = [
 	},
 	{
 		name: 'mtherios_get_player_capabilities',
-		description: 'Read saved player buffs and abilities from the same canonical data shown in the Character tab. Use the exact player character ID.',
+		description: 'Read the player character sheet the Decisions model weighs for checks: skills with levels, abilities, active buffs and limits, from the same canonical data shown in the Character tab. Use the exact player character ID.',
 		annotations: { readOnlyHint: true },
 		inputSchema: {
 			type: 'object', required: ['storyId', 'characterId'], additionalProperties: false,
@@ -144,17 +144,19 @@ const legacyTools = [
 	},
 	{
 		name: 'mtherios_update_player_capabilities',
-		description: 'Save established player ability and active-buff notes. Each supplied list replaces that list; [] clears it; omitted lists are preserved. Keeps numeric stats and other character data intact. Buff durations are notes, not automatic timers or numeric roll bonuses.',
+		description: 'Save the established player sheet: skills (name, level novice|trained|expert|master|legendary, note), abilities, active buffs and limits. Each supplied list replaces that list; [] clears it; omitted lists are preserved. Keeps numeric stats and other character data intact. Buff durations are notes, not automatic timers.',
 		annotations: { readOnlyHint: false, destructiveHint: false },
 		inputSchema: {
 			type: 'object', additionalProperties: false,
-			anyOf: [{ required: ['abilities'] }, { required: ['buffs'] }],
+			anyOf: [{ required: ['skills'] }, { required: ['abilities'] }, { required: ['buffs'] }, { required: ['limits'] }],
 			required: ['storyId', 'characterId', 'expectedVersion'],
 			properties: {
 				storyId: { type: 'string', minLength: 1 }, characterId: { type: 'string', minLength: 1 },
 				expectedVersion: { type: 'integer', minimum: 0 },
 				abilities: { type: 'array', maxItems: 12, items: { type: 'string', minLength: 1, maxLength: 300 } },
 				buffs: { type: 'array', maxItems: 12, items: { type: 'string', minLength: 1, maxLength: 300 } },
+				limits: { type: 'array', maxItems: 12, items: { type: 'string', minLength: 1, maxLength: 300 } },
+				skills: { type: 'array', maxItems: 16, items: { type: 'object', additionalProperties: false, required: ['name', 'level'], properties: { name: { type: 'string', minLength: 1, maxLength: 60 }, level: { type: 'string', enum: ['novice', 'trained', 'expert', 'master', 'legendary'] }, note: { type: 'string', maxLength: 200 } } } },
 				reason: { type: 'string' }, clientCommandId: { type: 'string', minLength: 1 },
 			},
 		},
@@ -805,10 +807,10 @@ export async function callTool(name, args = {}, options = {}) {
 		if (args.storyId === '__app__') throw new Error('A concrete story ID is required for player capabilities.');
 		const update = name === 'mtherios_update_player_capabilities';
 		const changes = {};
-		for (const field of ['abilities', 'buffs']) {
+		for (const field of ['skills', 'abilities', 'buffs', 'limits']) {
 			if (Object.hasOwn(args, field)) changes[field] = args[field];
 		}
-		if (update && Object.keys(changes).length === 0) throw new Error('Supply abilities or buffs; [] clears that list.');
+		if (update && Object.keys(changes).length === 0) throw new Error('Supply skills, abilities, buffs or limits; [] clears that list.');
 		const response = asRecord(await requestJson('/api/engine/command', {
 			method: 'POST', timeoutMs: 60_000,
 			body: JSON.stringify(engineCommandPayload(args, update ? 'world.record.patch' : 'world.record.get', {
@@ -823,7 +825,7 @@ export async function callTool(name, args = {}, options = {}) {
 		const metadata = { ...asRecord(asRecord(record.metadata).originalMetadata), ...asRecord(record.metadata) };
 		const capabilities = asRecord(asRecord(record.state).playerCapabilities ?? metadata.playerCapabilities);
 		return { storyId: args.storyId, characterId: record.id, name: record.name,
-			playerCapabilities: { abilities: capabilities.abilities ?? [], buffs: capabilities.buffs ?? [] },
+			playerCapabilities: { skills: capabilities.skills ?? [], abilities: capabilities.abilities ?? [], buffs: capabilities.buffs ?? [], limits: capabilities.limits ?? [] },
 			serverVersion: result.serverVersion ?? record.server_version ?? record.serverVersion,
 			...(result.patchId ? { patchId: result.patchId } : {}),
 		};

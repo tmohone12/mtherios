@@ -188,6 +188,147 @@ describe('World panel visibility', () => {
 		if (tab === 'diagnostics') expect(body).toContain('Memory processing');
 	});
 
+	it('offers the full-size portrait on the Character tab only when the character has one', () => {
+		const without = render(WorldSheet, { props: { tab: 'character' } }).body;
+		expect(without).not.toContain('portrait-button');
+		expect(without).not.toMatch(/aria-label="View [^"]*portrait"/);
+		// The menu that sets a portrait is there either way.
+		expect(without).toMatch(/aria-label="Change Torren Sand(?:'|&#39;|&apos;)s portrait"/);
+		expect(without).toMatch(/--avatar-size:\s*128px/);
+
+		story.characters = story.characters.map(row => row.id === 'pc' ? { ...row, portrait: '/api/assets/portraits/torren.png' } : row);
+		const withPortrait = render(WorldSheet, { props: { tab: 'character' } }).body;
+		expect(withPortrait).toMatch(/<button type="button" class="portrait-button[^>]*aria-label="View Torren Sand(?:'|&#39;|&apos;)s portrait"/);
+		expect(withPortrait).toContain('src="/api/assets/portraits/torren.png"');
+		expect(withPortrait).toMatch(/--avatar-size:\s*128px/);
+		// The viewer dialog is closed on first paint.
+		expect(withPortrait).not.toContain('Portrait of Torren Sand');
+	});
+
+	it('keeps list portraits non-interactive in People and Party', () => {
+		story.characters = story.characters.map(row => row.id === 'npc' ? { ...row, portrait: 'data:image/png;base64,MIRA' } : row);
+		for (const tab of ['people', 'party']) {
+			const body = render(WorldSheet, { props: { tab } }).body;
+			expect(body).toContain('src="data:image/png;base64,MIRA"');
+			expect(body).toMatch(/avatar--portrait[^>]*--avatar-size:\s*56px/);
+			expect(body).not.toContain('portrait-button');
+		}
+	});
+
+	it('shows large portraits in the GM cast list and a full-size one in the character editor', () => {
+		story.characters = story.characters.map(row => row.id === 'npc_secret' ? { ...row, portrait: '/api/assets/portraits/secret.png' } : row);
+		const cast = render(WorldDrawer, { props: { open: true, tab: 'cast' } }).body;
+		expect(cast).toContain('src="/api/assets/portraits/secret.png"');
+		expect(cast).toMatch(/avatar--portrait[^>]*--avatar-size:\s*56px/);
+		expect(cast).not.toContain('portrait-button');
+
+		// "Edit in GM view" opens the editor: the GM can view and set the portrait of a secret character.
+		const editor = render(WorldDrawer, { props: { open: true, tab: 'cast', focus: { characterId: 'npc_secret' } } }).body;
+		expect(editor).toMatch(/aria-label="View SECRET_NPC(?:'|&#39;|&apos;)s portrait"/);
+		expect(editor).toMatch(/aria-label="Change SECRET_NPC(?:'|&#39;|&apos;)s portrait"/);
+		expect(editor).toMatch(/--avatar-size:\s*128px/);
+		const bare = render(WorldDrawer, { props: { open: true, tab: 'cast', focus: { characterId: 'npc_gm' } } }).body;
+		expect(bare).not.toContain('portrait-button');
+		expect(bare).toMatch(/aria-label="Change GM_ONLY_NPC(?:'|&#39;|&apos;)s portrait"/);
+	});
+
+	it('renders a sparse faction as a clean card in both views', () => {
+		const player = render(WorldSheet, { props: { tab: 'factions' } }).body;
+		expect(player).toMatch(/<article class="faction-card[^>]*aria-label="Harbor Watch"/);
+		expect(player).toContain('Harbor Watch');
+		expect(player).toContain('Latest move');
+		expect(player).toContain('Doubles the night patrols.');
+		for (const marker of SECRET_MARKERS) expect(player).not.toContain(marker);
+		const gm = render(WorldDrawer, { props: { open: true, tab: 'factions' } }).body;
+		expect(gm).toMatch(/<article class="faction-card[^>]*aria-label="Harbor Watch"/);
+		for (const body of [player, gm]) {
+			expect(body).not.toContain('undefined');
+			expect(body).not.toContain('NaN');
+			expect(body).not.toContain('null');
+		}
+		// No status, standing, pressure or holdings: no strength tiles and no bars.
+		expect(player).not.toContain('Strength');
+		expect(player).not.toContain('role="meter"');
+		expect(player).not.toContain('Standing with the player');
+		expect(gm.split('SECRET_FACTION')[0]).not.toContain('role="meter"');
+	});
+
+	it('shows strength tiles, the standing bar and GM-only extras for a faction with holdings', () => {
+		const holdings = {
+			soldiers: { id: 'h1', amount: 20000, note: 'HOLDING_NOTE_GM' },
+			ships: { id: 'h2', amount: 140, note: '' },
+			gold: { id: 'h3', amount: 2_500_000, note: '', unit: 'gold dragons' },
+			influence: { id: 'h4', tier: 3, note: '' },
+			assets: [{ id: 'a1', name: 'ASSET_NAME_GM', amount: 3, note: 'ASSET_NOTE_GM' }],
+			legacyScores: {},
+		};
+		story.lorebookEntries = [...story.lorebookEntries, {
+			id: 'faction_company', storyId: 'story_local', name: 'The Golden Company', type: 'faction', description: '', deleted: false,
+			state: {
+				type: 'faction', operational: true, status: 'allied', disposition: 'scheming', playerStanding: 40, pressure: 55, leaderName: 'Mira', leaderEntityId: 'npc',
+				territory: ['loc', 'loc_gm'], knownMembers: ['npc', 'npc_gm'], unresolvedKnownMembers: ['UNRESOLVED_GHOST'], holdings,
+				goals: [{ description: 'Take the harbor.', priority: 8, progress: 40, type: 'military' }],
+				projects: [{ id: 'p1', project: 'Hire river pilots.', progress: 0.65, status: 'active' }],
+			},
+		} as unknown as Entry];
+
+		const gm = render(WorldDrawer, { props: { open: true, tab: 'factions' } }).body;
+		for (const text of ['The Golden Company', 'Allied', 'Scheming', 'Soldiers', '20,000', 'Ships', '140', 'Gold', 'gold dragons', '2.5 million', 'Influence', 'Realm']) expect(gm).toContain(text);
+		expect(gm).toMatch(/role="meter" aria-label="Standing with the player" aria-valuemin="-100" aria-valuemax="100" aria-valuenow="40"/);
+		expect(gm).toContain('+40');
+		expect(gm).toMatch(/left:\s*50%;\s*width:\s*20%/);
+		expect(gm).toContain('Take the harbor.');
+		expect(gm).toMatch(/aria-label="Goal progress" aria-valuenow="40"/);
+		// A project's progress is stored as a 0 to 1 fraction.
+		expect(gm).toMatch(/aria-label="Project progress" aria-valuenow="65"/);
+		expect(gm).toContain('Under pressure');
+		expect(gm).toMatch(/Led by<\/span>\s*Mira/);
+		expect(gm).toContain('GM_ONLY_NPC');
+		expect(gm).toContain('Unresolved members: UNRESOLVED_GHOST');
+		expect(gm).toContain('HOLDING_NOTE_GM');
+		expect(gm).toContain('ASSET_NAME_GM');
+		expect(gm).toContain('ASSET_NOTE_GM');
+		expect(gm).toContain('GM_ONLY_PLACE');
+		expect(gm).not.toContain('undefined');
+		expect(gm).not.toContain('NaN');
+
+		// The Player view shows the same card without the GM-only parts.
+		const player = render(WorldSheet, { props: { tab: 'factions' } }).body;
+		for (const text of ['The Golden Company', 'Soldiers', '20,000', 'Standing with the player', 'Take the harbor.', 'Hire river pilots.', 'World pressure']) expect(player).toContain(text);
+		expect(player).toMatch(/Led by<\/span>\s*Mira/);
+		expect(player).toMatch(/Holds<\/span>\s*Dock</);
+		for (const hidden of [...SECRET_MARKERS, 'UNRESOLVED_GHOST', 'Unresolved members', 'HOLDING_NOTE_GM', 'ASSET_NAME_GM', 'ASSET_NOTE_GM', 'Goal progress', 'undefined', 'NaN']) expect(player).not.toContain(hidden);
+	});
+
+	it('names a faction leader to the player only when that character is known to be player-visible', () => {
+		const led = (leaderEntityId: string, leaderName: string) => {
+			story.lorebookEntries = story.lorebookEntries.map(entry => entry.name === 'Harbor Watch'
+				? { ...entry, state: { ...entry.state, leaderEntityId, leaderName } } as unknown as Entry
+				: entry);
+			return render(WorldSheet, { props: { tab: 'factions' } }).body;
+		};
+		expect(led('npc', 'Mira')).toMatch(/Led by<\/span>\s*Mira/);
+		// A loaded character whose canonical visibility is 'gm'.
+		expect(led('npc_gm', 'GM_ONLY_NPC')).not.toContain('Led by');
+		// A leader the browser never loaded: its visibility is unknown, so the name stays out.
+		const unloaded = led('char_not_loaded', 'UNLOADED_LEADER');
+		expect(unloaded).not.toContain('UNLOADED_LEADER');
+		expect(unloaded).not.toContain('Led by');
+		// The GM view still names them.
+		expect(render(WorldDrawer, { props: { open: true, tab: 'factions' } }).body).toMatch(/Led by<\/span>\s*UNLOADED_LEADER/);
+	});
+
+	it('shows the standing between two factions as a pill and a centred bar', () => {
+		story.lorebookEntries = story.lorebookEntries.map(entry => entry.name === 'Harbor Watch'
+			? { ...entry, state: { ...entry.state, interFactionRelations: { SECRET_FACTION: -60 } } } as unknown as Entry
+			: entry);
+		const gm = render(WorldDrawer, { props: { open: true, tab: 'factions' } }).body;
+		expect(gm).toContain('Alliances');
+		expect(gm).toContain('Rival');
+		expect(gm).toMatch(/role="meter" aria-label="Standing between them" aria-valuemin="-100" aria-valuemax="100" aria-valuenow="-60"/);
+		expect(gm).toMatch(/left:\s*20%;\s*width:\s*30%/);
+	});
+
 	it('opens on the Player view and renders nothing while closed', () => {
 		expect(render(WorldPanel).body).not.toContain('Player sections');
 		storyUi.openWorld();

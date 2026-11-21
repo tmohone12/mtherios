@@ -236,7 +236,11 @@ export function renderCharacterCard(card: CharacterCardV1, options: { tier: Char
 		.filter(Boolean).slice(0, limits.continuityLines).map(line => capped(line, limits.continuityLine));
 	const personality = card.personality.summary || card.personality.descriptors.join('; ');
 	const voice = [card.voice.guidance, options.tier === 'addressed' && card.voice.mannerisms.length ? `mannerisms: ${card.voice.mannerisms.join('; ')}` : ''].filter(Boolean).join(' | ');
-	const goals = unique([...card.personality.motives, ...card.personality.goals]).slice(0, options.tier === 'addressed' ? 6 : 2);
+	// Durable drives (revised each chapter) lead; the scene's aims follow, newest first, so a
+	// character's current purpose is never crowded out by the oldest goals on record.
+	const drives = card.personality.motives.slice(0, options.tier === 'addressed' ? 4 : 1);
+	const aims = unique([...card.personality.goals].reverse()).filter(goal => !drives.includes(goal)).slice(0, options.tier === 'addressed' ? 2 : 1);
+	const goals = [...drives, ...aims];
 	const appearance = [card.identity.appearance, card.identity.presentation ? `Current presentation: ${card.identity.presentation}` : ''].filter(Boolean).join('; ');
 	const biography = unique([card.identity.description, card.identity.biography]).join('; ');
 	type Section = { id: string; text: string; priority: number; required?: boolean };

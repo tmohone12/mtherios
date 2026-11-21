@@ -19,7 +19,7 @@ import {
 	worldTimeChanges,
 } from '$lib/server/db/schema';
 import { worldStateUpdateSchema } from '$lib/services/ai/tools/schemas';
-import { applyValidatedTurnUpdate, parseTurnUpdate } from './patchValidator';
+import { applyValidatedTurnUpdate, namedInNarration, parseTurnUpdate, supportedCreationQuote } from './patchValidator';
 
 const dbMocks = vi.hoisted(() => ({
 	getDb: vi.fn(),
@@ -294,6 +294,54 @@ describe('applyValidatedTurnUpdate', () => {
 		expect(mock.insertCalls.filter(call => call.table === entities || call.table === factionMemberships)).toHaveLength(0);
 		const proposals = mock.insertCalls.filter(call => call.table === patchProposals).flatMap(call => call.value as Record<string, unknown>[]);
 		expect(proposals).toEqual(expect.arrayContaining([expect.objectContaining({ proposalType: 'character_reference_review', status: 'needs_review' })]));
+	});
+	it('accepts a creation quote that differs from the narration only in how it was copied', () => {
+		const narration = 'The gate opens. *Lord Emmon Frey* — thin, nervous — commands the southern keep in his father’s name. “Open,” he says. Rain falls on the yard.';
+		// Emphasis marks, dash and apostrophe style.
+		expect(supportedCreationQuote("Lord Emmon Frey - thin, nervous - commands the southern keep in his father's name.", 'Emmon Frey', narration)).toBe(true);
+		// Two passages joined with an ellipsis: the part that names him is in the narration.
+		expect(supportedCreationQuote('Lord Emmon Frey — thin, nervous — commands the southern keep ... Rain falls on the yard.', 'Emmon Frey', narration)).toBe(true);
+		// A faithful sentence followed by a tail the narration does not contain.
+		expect(supportedCreationQuote('Lord Emmon Frey, thin, nervous, commands the southern keep in his father’s name. He is the heir.', 'Emmon Frey', narration)).toBe(true);
+		// Still refused: invented text, a quote that never gives the full name, a bare name, no quote.
+		expect(supportedCreationQuote('Emmon Frey is the powerful lord of the Crossing.', 'Emmon Frey', narration)).toBe(false);
+		expect(supportedCreationQuote('“Open,” he says. Rain falls on the yard.', 'Emmon Frey', narration)).toBe(false);
+		expect(supportedCreationQuote('Lord Emmon Frey', 'Emmon Frey', narration)).toBe(false);
+		expect(supportedCreationQuote(undefined, 'Emmon Frey', narration)).toBe(false);
+		expect(supportedCreationQuote('The gate opens.', '', narration)).toBe(false);
+	});
+	it('creates a sourced NPC whose quote was copied with different punctuation', async () => {
+		const styled = '*Tala Venn* — a courier sworn to The Watch — delivers the sealed dispatch.';
+		const mock = createDbMock({ persistEntities: true, sceneSourceEntries: [{ ...source, content: styled }], membershipRows: [] });
+		dbMocks.getDb.mockReturnValue(mock.db);
+		await applyValidatedTurnUpdate({ storyId: 'story_1', playerEntryId: 'action', assistantEntryId: 'resolution', narration: styled,
+			update: worldStateUpdateSchema.parse({ characters: [{ ...newNpc, creation_evidence: 'Tala Venn - a courier sworn to The Watch - delivers the sealed dispatch.', faction_tags: [], faction_evidence: [] }] }),
+			parseWarnings: [], retrievedMemoryIds: [], serverVersion: 20 });
+		expect(mock.insertCalls.find(call => call.table === entities)?.value).toMatchObject({ name: 'Tala Venn', metadata: { sourceType: 'gm_auto_character' } });
+	});
+	it('creates a character the GameMaster itself introduced when the narration names them, with no quote', async () => {
+		const unquoted = { name: 'Tala Venn', description: 'A courier of The Watch carrying a sealed dispatch.' };
+		const authored = (authoredByGm: boolean, character: Record<string, unknown> = unquoted, content = introduction) => {
+			const mock = createDbMock({ persistEntities: true, sceneSourceEntries: [{ ...source, content }], membershipRows: [] });
+			dbMocks.getDb.mockReturnValue(mock.db);
+			return applyValidatedTurnUpdate({ storyId: 'story_1', playerEntryId: 'action', assistantEntryId: 'resolution', narration: content,
+				update: worldStateUpdateSchema.parse({ characters: [character] }), parseWarnings: [], retrievedMemoryIds: [], serverVersion: 20,
+				...(authoredByGm ? { authoredByGm: true } : {}) }).then(() => mock.insertCalls.filter(call => call.table === entities).map(call => call.value as Record<string, unknown>));
+		};
+		expect(await authored(true)).toEqual([expect.objectContaining({ name: 'Tala Venn', metadata: expect.objectContaining({ sourceType: 'gm_auto_character' }) })]);
+		// The same update read out of the prose by another model still needs its quote.
+		expect(await authored(false)).toEqual([]);
+		// The author rule still wants the person on the page, a description, and more than a bare first name.
+		expect(await authored(true, unquoted, 'A courier of The Watch delivers the sealed dispatch.')).toEqual([]);
+		expect(await authored(true, { name: 'Tala Venn' })).toEqual([]);
+		expect(namedInNarration('Tala', introduction)).toBe(false);
+		// A short single name counts once it stands alone twice; one mention, a lowercase word or half a longer name does not.
+		expect(namedInNarration('Ziri', 'Ziri sets down the basin. "Go on, Ziri," Talisa says.')).toBe(true);
+		expect(namedInNarration('Ziri', 'A girl called Ziri sets down the basin.')).toBe(false);
+		expect(namedInNarration('Tala', 'Tala Venn bows. Tala Venn leaves.')).toBe(false);
+		expect(namedInNarration('Rose', 'He rose early and rose again at noon.')).toBe(false);
+		expect(namedInNarration('Kinvara', 'Kinvara lights the brazier.')).toBe(true);
+		expect(namedInNarration('Tala Venn', '*Tala Venn* — a courier.')).toBe(true);
 	});
 	it('leaves ambiguous names for review without creating or overwriting either person', async () => {
 		const mock = createDbMock({ entityRows: [
@@ -778,6 +826,158 @@ describe('applyValidatedTurnUpdate', () => {
 		expect(memory.knew).toEqual(['Mira knows the bridge bargain has a hidden witness.']);
 	});
 
+	it('never lets extraction take the player character out of play, while NPC status still changes', async () => {
+		const { db, insertCalls } = createDbMock({
+			entityRows: [
+				{ id: 'entity_aurion', storyId: 'story_1', type: 'character', name: 'Aurion', description: 'The heir.', status: 'active',
+					state: { isProtagonist: true, currentAction: 'Swimming' }, metadata: {}, sourceEntryIds: [], sourceEventIds: [], sourcePatchIds: [], createdAt: 'earlier' },
+				...entityRows,
+			],
+		});
+		dbMocks.getDb.mockReturnValue(db);
+		await applyValidatedTurnUpdate({
+			storyId: 'story_1', playerEntryId: 'entry_player', assistantEntryId: 'entry_assistant',
+			narration: 'Aurion sinks beneath the waves in his fetters while Mira sails away from the harbor.',
+			update: worldStateUpdateSchema.parse({ characters: [
+				{ name: 'Aurion', entityId: 'entity_aurion', status: 'inactive', currentAction: 'Sinking in fetters' },
+				{ name: 'Mira', entityId: 'entity_mira', status: 'departed' },
+			] }),
+			parseWarnings: [], retrievedMemoryIds: [], serverVersion: 21,
+		});
+		const saved = (id: string) => insertCalls.filter(call => call.table === entities).map(call => call.value as Record<string, unknown>).find(value => value.id === id);
+		expect(saved('entity_aurion')).toMatchObject({ status: 'active', state: expect.objectContaining({ isProtagonist: true, currentAction: 'Sinking in fetters' }) });
+		expect(saved('entity_aurion')?.state).not.toHaveProperty('status');
+		expect(saved('entity_mira')).toMatchObject({ status: 'departed' });
+	});
+
+	it('never lets extraction mark an NPC inactive just because they are out of the scene', async () => {
+		const { db, insertCalls } = createDbMock({
+			entityRows: [
+				{ id: 'entity_dany', storyId: 'story_1', type: 'character', name: 'Daenerys', description: 'The queen.', status: 'active',
+					state: { currentAction: 'Holding court' }, metadata: {}, sourceEntryIds: [], sourceEventIds: [], sourcePatchIds: [], createdAt: 'earlier' },
+				...entityRows,
+			],
+		});
+		dbMocks.getDb.mockReturnValue(db);
+		await applyValidatedTurnUpdate({
+			storyId: 'story_1', playerEntryId: 'entry_player', assistantEntryId: 'entry_assistant',
+			narration: 'Aegon walks into the vault alone; the queen stays in the Great Hall.',
+			update: worldStateUpdateSchema.parse({ characters: [{ name: 'Daenerys', entityId: 'entity_dany', status: 'inactive', present: false }] }),
+			parseWarnings: [], retrievedMemoryIds: [], serverVersion: 22,
+		});
+		const saved = insertCalls.filter(call => call.table === entities).map(call => call.value as Record<string, unknown>).find(value => value.id === 'entity_dany');
+		expect(saved).toMatchObject({ status: 'active' });
+	});
+
+	it('applies extracted aliases and titles to a character without queueing a review, and keeps the authored description', async () => {
+		const { db, insertCalls } = createDbMock({
+			entityRows: [
+				{ id: 'entity_varys', storyId: 'story_1', type: 'character', name: 'Varys', description: 'The spider.', status: 'active',
+					state: { aliases: ['The Spider'], rank: 'Master of Whisperers' }, metadata: {}, sourceEntryIds: [], sourceEventIds: [], sourcePatchIds: [], createdAt: 'earlier' },
+				...entityRows,
+			],
+		});
+		dbMocks.getDb.mockReturnValue(db);
+		await applyValidatedTurnUpdate({
+			storyId: 'story_1', playerEntryId: 'entry_player', assistantEntryId: 'entry_assistant',
+			narration: 'Varys, now Hand of the King and called the Eunuch by the court, bows.',
+			update: worldStateUpdateSchema.parse({ characters: [{ name: 'Varys', entityId: 'entity_varys', aliases: ['The Eunuch'], description: 'A bald eunuch.' }],
+				lorebook_entries: [{ name: 'Varys', type: 'character', description: 'A bald eunuch.', state_overrides: { rank: 'Hand of the King' } }] }),
+			parseWarnings: [], retrievedMemoryIds: [], serverVersion: 24,
+		});
+		const writes = insertCalls.filter(call => call.table === entities).map(call => call.value as Record<string, unknown>).filter(value => value.id === 'entity_varys');
+		// The mock does not show the first write to the second, so each update is checked on its own write.
+		expect(writes[0]).toMatchObject({ description: 'The spider.', state: expect.objectContaining({ aliases: ['The Spider', 'The Eunuch'] }) });
+		expect(writes.at(-1)).toMatchObject({ description: 'The spider.', state: expect.objectContaining({ rank: 'Hand of the King' }) });
+		expect(insertCalls.some(call => call.table === patchProposals && (call.value as Record<string, unknown>).proposalType === 'character_context_update')).toBe(false);
+	});
+
+	it('updates a character\'s scene goals without overwriting their durable motivations', async () => {
+		const { db, insertCalls } = createDbMock({
+			entityRows: [
+				{ id: 'entity_varys', storyId: 'story_1', type: 'character', name: 'Varys', description: 'The spider.', status: 'active',
+					state: { motivations: ['See the King crowned'], goals: ['See the King crowned'] }, metadata: {}, sourceEntryIds: [], sourceEventIds: [], sourcePatchIds: [], createdAt: 'earlier' },
+				...entityRows,
+			],
+		});
+		dbMocks.getDb.mockReturnValue(db);
+		await applyValidatedTurnUpdate({
+			storyId: 'story_1', playerEntryId: 'entry_player', assistantEntryId: 'entry_assistant',
+			narration: 'Varys hurries to see the ships off at the quay.',
+			update: worldStateUpdateSchema.parse({ characters: [{ name: 'Varys', entityId: 'entity_varys', goals: ['See the ships off'] }] }),
+			parseWarnings: [], retrievedMemoryIds: [], serverVersion: 23,
+		});
+		const saved = insertCalls.filter(call => call.table === entities).map(call => call.value as Record<string, unknown>).find(value => value.id === 'entity_varys');
+		expect(saved?.state).toMatchObject({ motivations: ['See the King crowned'], goals: ['See the ships off'] });
+	});
+
+	it('adds the developments a GameMaster update records and ignores the same field from extraction', async () => {
+		const varys = { id: 'entity_varys', storyId: 'story_1', type: 'character', name: 'Varys', description: 'The spider.', status: 'active',
+			state: { bio: 'Born a slave in Lys.', developments: ['Varys swore himself to the dragon queen.'] }, metadata: {}, sourceEntryIds: [], sourceEventIds: [], sourcePatchIds: [], createdAt: 'earlier' };
+		const apply = async (authoredByGm: boolean, developments: string[]) => {
+			const { db, insertCalls } = createDbMock({ entityRows: [varys, ...entityRows] });
+			dbMocks.getDb.mockReturnValue(db);
+			await applyValidatedTurnUpdate({
+				storyId: 'story_1', playerEntryId: 'entry_player', assistantEntryId: 'entry_assistant',
+				narration: 'Varys burns the last of his letters to Pentos and does not look back.',
+				update: worldStateUpdateSchema.parse({ characters: [{ name: 'Varys', entityId: 'entity_varys', developments }] }),
+				parseWarnings: [], retrievedMemoryIds: [], serverVersion: 24, ...(authoredByGm ? { authoredByGm: true } : {}),
+			});
+			const saved = insertCalls.filter(call => call.table === entities).map(call => call.value as Record<string, unknown>).find(value => value.id === 'entity_varys');
+			return (saved?.state as Record<string, unknown>)?.developments;
+		};
+		// Added after the earlier ones; what the record already says and scraps too short to mean anything are not.
+		expect(await apply(true, ['Varys cut his last tie to Illyrio.', 'varys swore himself to the dragon queen.', 'Born a slave in Lys.', 'grim']))
+			.toEqual(['Varys swore himself to the dragon queen.', 'Varys cut his last tie to Illyrio.']);
+		// Three a turn at most.
+		expect(await apply(true, ['First lasting change here.', 'Second lasting change here.', 'Third lasting change here.', 'Fourth lasting change here.'])).toHaveLength(4);
+		// The Classifier is not asked for developments, and one it sends anyway changes nothing.
+		expect(await apply(false, ['Varys cut his last tie to Illyrio.'])).toEqual(['Varys swore himself to the dragon queen.']);
+	});
+
+	it('never adds a scene mood to a character\'s durable traits', async () => {
+		const { db, insertCalls } = createDbMock({
+			entityRows: [
+				{ id: 'entity_varys', storyId: 'story_1', type: 'character', name: 'Varys', description: 'The spider.', status: 'active',
+					state: { traits: ['patient', 'soft-spoken'] }, metadata: {}, sourceEntryIds: [], sourceEventIds: [], sourcePatchIds: [], createdAt: 'earlier' },
+				...entityRows,
+			],
+		});
+		dbMocks.getDb.mockReturnValue(db);
+		await applyValidatedTurnUpdate({
+			storyId: 'story_1', playerEntryId: 'entry_player', assistantEntryId: 'entry_assistant',
+			narration: 'Varys hurries to the quay, breathless.',
+			update: worldStateUpdateSchema.parse({ characters: [{ name: 'Varys', entityId: 'entity_varys', traits: ['breathless', 'hurrying to the quay'] }] }),
+			parseWarnings: [], retrievedMemoryIds: [], serverVersion: 24,
+		});
+		const saved = insertCalls.filter(call => call.table === entities).map(call => call.value as Record<string, unknown>).find(value => value.id === 'entity_varys');
+		expect((saved?.state as Record<string, unknown>)?.traits).toEqual(['patient', 'soft-spoken']);
+	});
+
+	it('keeps the player markers when extraction gives the player a disposition or overrides them', async () => {
+		const { db, insertCalls } = createDbMock({
+			entityRows: [
+				{ id: 'entity_aurion', storyId: 'story_1', type: 'character', name: 'Aurion', description: 'The heir.', status: 'active',
+					state: { relationship: { status: 'self', level: 0, history: [] }, currentDisposition: 'self', playerPrompt: 'You are Aurion.' }, metadata: {},
+					sourceEntryIds: [], sourceEventIds: [], sourcePatchIds: [], createdAt: 'earlier' },
+				...entityRows,
+			],
+		});
+		dbMocks.getDb.mockReturnValue(db);
+		await applyValidatedTurnUpdate({
+			storyId: 'story_1', playerEntryId: 'entry_player', assistantEntryId: 'entry_assistant',
+			narration: 'Aurion stands determined on the deck.',
+			update: worldStateUpdateSchema.parse({
+				characters: [{ name: 'Aurion', entityId: 'entity_aurion', relationship: 'determined' }],
+				lorebook_entries: [{ name: 'Aurion', type: 'character', description: 'The heir.', state_overrides: { isProtagonist: false, playerPrompt: null } }],
+			}),
+			parseWarnings: [], retrievedMemoryIds: [], serverVersion: 22,
+		});
+		const writes = insertCalls.filter(call => call.table === entities).map(call => call.value as Record<string, unknown>).filter(value => value.id === 'entity_aurion');
+		expect(writes.length).toBeGreaterThan(0);
+		for (const write of writes) expect(write.state).toMatchObject({ relationship: expect.objectContaining({ status: 'self' }), currentDisposition: 'self', playerPrompt: 'You are Aurion.' });
+	});
+
 	it('clears contradictory stale presence when an extracted actor is explicitly present', async () => {
 		const { db, updateCalls } = createDbMock({
 			entityRows: [
@@ -946,6 +1146,41 @@ describe('applyValidatedTurnUpdate', () => {
 			.find(value => value.type === 'location' && value.name === 'The Lower Yard, Belaerys Manse, Volantis');
 		expect(locationInsert?.id).not.toBe('entity_volantis');
 		expect(storyUpdates.find(value => value.currentLocationId === locationInsert?.id)).toBeTruthy();
+	});
+
+	const stairRows = [
+		{ id: 'loc_palace', storyId: 'story_1', type: 'location', name: 'The Palace of the Triarchs', description: 'Eleven thousand rooms.', state: {} },
+		{ id: 'loc_stair', storyId: 'story_1', type: 'location', name: "The Triarchs' Stair", description: 'Three hundred steps of black stone.', state: { current: true } },
+	];
+	const applyHeader = (location: string, rows = stairRows) => {
+		const mock = createDbMock({ story: { ...storyRow, currentLocationId: 'loc_palace' }, entityRows: rows.map(row => ({ ...row })) });
+		dbMocks.getDb.mockReturnValue(mock.db);
+		return applyValidatedTurnUpdate({
+			storyId: 'story_1', playerEntryId: 'entry_player', assistantEntryId: 'entry_assistant',
+			narration: `[ Time 09:16 | Day 15, Fifth Moon, 298 AC | Location - ${location} | Weather Clear ]\nYou climb.`,
+			update: worldStateUpdateSchema.parse({}), parseWarnings: [], retrievedMemoryIds: [], serverVersion: 13,
+		}).then(() => ({ ...mock, locations: mock.insertCalls.filter(call => call.table === entities).map(call => call.value as Record<string, unknown>).filter(value => value.type === 'location') }));
+	};
+
+	it.each([
+		"The Palace of the Triarchs - The Triarchs' Stair",
+		"The Palace of the Triarchs - The Triarchs' Stair, the upper flight",
+		"The Palace of the Triarchs - The Triarchs' Stair, the last flight",
+	])('keeps the scene on the known place when the header adds a region or an unnamed spot (%s)', async (header) => {
+		const { locations, storyUpdates } = await applyHeader(header);
+		// The known stair is the scene's place: no new record, and its own name and description stand.
+		expect(locations.map(value => value.id)).toEqual(['loc_stair']);
+		expect(locations[0]).toMatchObject({ name: "The Triarchs' Stair", description: 'Three hundred steps of black stone.' });
+		expect(storyUpdates.find(value => value.currentLocationId === 'loc_stair')).toBeTruthy();
+	});
+
+	it('gives a named sub-place its own record and names a new place without its unnamed spot', async () => {
+		const named = await applyHeader("The Palace of the Triarchs - The Triarchs' Stair, the Slave's Landing");
+		expect(named.locations.map(value => value.name)).toEqual(["The Palace of the Triarchs - The Triarchs' Stair, the Slave's Landing"]);
+		expect(named.locations[0].id).not.toBe('loc_stair');
+
+		const fresh = await applyHeader('The Palace of the Triarchs - The Upper Court, the fountain');
+		expect(fresh.locations.map(value => value.name)).toEqual(['The Palace of the Triarchs - The Upper Court']);
 	});
 
 	it('parses the live emoji scene header after placeholders have been replaced', async () => {
@@ -1356,12 +1591,12 @@ describe('applyValidatedTurnUpdate', () => {
 		expect(entityInserts.every(entity => entity.type !== 'character')).toBe(true);
 		expect(membershipInserts).toEqual(expect.arrayContaining([
 			expect.objectContaining({
-				factionId: 'faction_entity_watch',
+				factionId: 'faction_watch',
 				entityId: 'entity_valen',
 				role: 'leader-or-member',
 			}),
 			expect.objectContaining({
-				factionId: 'faction_entity_watch',
+				factionId: 'faction_watch',
 				entityId: null,
 				role: 'member',
 				metadata: expect.objectContaining({ memberNameOrId: 'Oath Witness' }),

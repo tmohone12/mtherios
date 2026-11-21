@@ -44,6 +44,10 @@ export function promptTemplateVariables(template: string): string[] {
 	return [...new Set([...template.matchAll(VARIABLE_PATTERN)].map(match => match[1]))];
 }
 
+export const PROMPT_SECTION_TRIGGER_MAX = 200;
+/** Each situational section is one question to the Decisions model before narration, so they are few. */
+export const PROMPT_SITUATIONAL_SECTIONS_MAX = 12;
+
 const sectionId = z.string().regex(/^[a-z0-9][a-z0-9-]{0,63}$/, 'Section IDs use lowercase letters, digits and dashes.');
 
 export const promptPresetSectionSchema = z.discriminatedUnion('kind', [
@@ -62,6 +66,12 @@ export const promptPresetSectionSchema = z.discriminatedUnion('kind', [
 		/** Literal text is never substituted (used for migrated free-form instructions). */
 		literal: z.boolean().default(false),
 		enabled: z.boolean().default(true),
+		/**
+		 * The moment this section is for ("When a battle or a duel is fought"). A section with a trigger is
+		 * situational: it leaves the standing instructions and is handed to the narrator only on turns its
+		 * moment comes up (turn/situationalRules.ts). Without one the section is sent every turn.
+		 */
+		trigger: z.string().trim().min(8).max(PROMPT_SECTION_TRIGGER_MAX).optional(),
 	}).strict(),
 ]);
 export type PromptPresetSection = z.infer<typeof promptPresetSectionSchema>;
@@ -79,6 +89,10 @@ export const promptPresetDocumentSchema = z.object({
 				if (!Object.hasOwn(PROMPT_VARIABLES, variable)) context.addIssue({ code: 'custom', path: ['sections', index, 'template'], message: `Unknown variable {{${variable}}}. Use one of: ${Object.keys(PROMPT_VARIABLES).join(', ')}.` });
 			}
 		}
+	}
+	const situational = document.sections.filter(section => section.kind === 'text' && section.enabled && section.trigger).length;
+	if (situational > PROMPT_SITUATIONAL_SECTIONS_MAX) {
+		context.addIssue({ code: 'custom', path: ['sections'], message: `A preset holds at most ${PROMPT_SITUATIONAL_SECTIONS_MAX} situational sections (it has ${situational}).` });
 	}
 	const enabledEngine = new Set(document.sections.filter(section => section.kind === 'engine' && section.enabled).map(section => section.kind === 'engine' ? section.engineBlock : ''));
 	for (const block of REQUIRED_PROMPT_ENGINE_BLOCKS) {

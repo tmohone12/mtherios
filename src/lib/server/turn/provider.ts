@@ -1,4 +1,4 @@
-import { createHash, randomUUID } from 'node:crypto';
+import { createHash, randomInt, randomUUID } from 'node:crypto';
 import { getMtheriosAppConfig } from '$lib/server/app/config';
 import { requestScope } from '$lib/server/requestScopes';
 import { isJevModel } from './jev';
@@ -104,6 +104,13 @@ export interface ServerGenerationOptions {
 	systemCacheBoundary?: number;
 	/** Ordered stable-prefix boundaries; at most three system blocks are cached. */
 	systemCacheBoundaries?: number[];
+	/**
+	 * The part of `system` that grows or changes as the story goes on (the canon timeline and campaign facts), as
+	 * offsets into it, with the offsets inside it where a new piece begins. Where `historyAsMessages` applies (an
+	 * experiment, off by default) the pieces are sent as the first messages of the conversation instead, so a new
+	 * chapter or fact costs the cache only what follows it. Otherwise the history stays in the system prompt.
+	 */
+	systemHistory?: { start: number; end: number; splits: number[] };
 	messages?: ServerGenerationMessage[];
 	prompt: string;
 	/** Native agent history already includes the current user message. */
@@ -488,6 +495,42 @@ function anthropicNativeMessages(messages: ServerGenerationMessage[], cacheIndex
 	return output;
 }
 
+/** Sent after each history piece, so the pieces are separate turns: the points a cache can resume from. */
+export const SYSTEM_HISTORY_ACK = 'Noted.';
+
+/**
+ * An experiment, off unless MTHERIOS_HISTORY_AS_MESSAGES=1. Gemini models through OpenRouter read their cache only
+ * when the whole system prompt is the one sent before: on The Black Walls every one of 33 turns whose system prompt
+ * had changed (a chapter landed, a campaign fact changed) read nothing (258 turns, 2026-11-20). Sending the history
+ * as leading messages fixed that in a staged test on gemini-4-argon (a changed campaign fact read 11,756 cached
+ * tokens where it had read 0), but turns with nothing changed then read only the system prompt and the history,
+ * no longer the dialogue after them (11.8k cached against 14.0-14.7k before), although the requests were identical
+ * through the dialogue. On a long story that loses more than it gains, so it stays off until the cause is found.
+ */
+export function historyAsMessages(profile: ProviderProfile, model: string): boolean {
+	return process.env.MTHERIOS_HISTORY_AS_MESSAGES === '1' && profile.providerType === 'openrouter' && /(?:^|\/)gemini-/i.test(model);
+}
+
+/**
+ * Cuts the history range out of a system prompt and returns it as leading messages, one per piece, each followed
+ * by a short assistant reply. Cache boundaries are moved to match. Null when the range does not fit the prompt.
+ */
+export function splitSystemHistory(system: string, history: { start: number; end: number; splits: number[] }, boundaries?: number[], boundary?: number):
+	{ system: string; messages: ServerGenerationMessage[]; boundaries?: number[]; boundary?: number } | null {
+	const { start, end } = history;
+	if (!Number.isInteger(start) || !Number.isInteger(end) || start <= 0 || end > system.length || start >= end) return null;
+	const cuts = [...new Set(history.splits.filter(offset => Number.isInteger(offset) && offset > start && offset < end))].sort((a, b) => a - b);
+	const pieces = [start, ...cuts].map((from, index) => system.slice(from, cuts[index] ?? end).trim()).filter(Boolean);
+	if (!pieces.length) return null;
+	const moved = (offset: number) => offset <= start ? offset : offset >= end ? offset - (end - start) : start;
+	return {
+		system: system.slice(0, start) + system.slice(end),
+		messages: pieces.flatMap(piece => [{ role: 'user' as const, content: piece }, { role: 'assistant' as const, content: SYSTEM_HISTORY_ACK }]),
+		...(boundaries ? { boundaries: [...new Set(boundaries.map(moved))] } : {}),
+		...(boundary !== undefined ? { boundary: moved(boundary) } : {}),
+	};
+}
+
 function cachedSystemBlocks(system: string, systemDynamic: string, boundary?: number, boundaries?: number[], cacheControl = EPHEMERAL): Array<Record<string, unknown>> {
 	const ends = [...new Set((boundaries ?? [boundary ?? 0]).filter(offset => Number.isInteger(offset) && offset > 0 && offset < system.length))]
 		.sort((a, b) => a - b).slice(0, 2).concat(system.length);
@@ -528,6 +571,26 @@ function buildOpenAiPromptCacheFields(profile: ProviderProfile, cache: PromptCac
 	};
 }
 
+/**
+ * Strict structured-output endpoints accept only a subset of JSON Schema, and the subset differs by upstream
+ * provider. The propertyNames keyword (which Zod emits for every record, as { type: 'string' }) is refused outright by
+ * some of them with a 400, which fails the whole request. JSON object keys are always strings, so the keyword
+ * constrains nothing a provider could enforce; the server validates the reply against the exact schema anyway.
+ */
+export function portableResponseSchema(schema: unknown): unknown {
+	if (Array.isArray(schema)) return schema.map(portableResponseSchema);
+	if (!schema || typeof schema !== 'object') return schema;
+	const out: Record<string, unknown> = {};
+	for (const [key, value] of Object.entries(schema)) {
+		if (key === 'propertyNames') continue;
+		// Names under "properties" are data, not keywords: a field that happens to be called propertyNames stays.
+		out[key] = key === 'properties' && value && typeof value === 'object' && !Array.isArray(value)
+			? Object.fromEntries(Object.entries(value).map(([name, child]) => [name, portableResponseSchema(child)]))
+			: portableResponseSchema(value);
+	}
+	return out;
+}
+
 function buildOpenAiResponseFormat(options: ServerGenerationOptions): Record<string, unknown> {
 	if (options.responseSchema) {
 		if (!getProviderCapabilities(options.profile, options.model).structuredOutputs) {
@@ -539,7 +602,7 @@ function buildOpenAiResponseFormat(options: ServerGenerationOptions): Record<str
 				json_schema: {
 					name: options.responseSchema.name,
 					strict: options.responseSchema.strict ?? true,
-					schema: options.responseSchema.schema,
+					schema: portableResponseSchema(options.responseSchema.schema),
 				},
 			},
 		};
@@ -665,7 +728,7 @@ async function readStreamingText(
 	onTextDelta: (chunk: string) => void | Promise<void>,
 	startTime: number,
 	onProgress?: (state: { text: string; usage: ServerGenerationUsage; finishReason: string | null; providerRequestId: string | null; serviceTier: string | null }) => void,
-): Promise<{ text: string; usage: ServerGenerationUsage; finishReason: string | null; timeToFirstTokenMs: number | null; providerRequestId: string | null; serviceTier: string | null }> {
+): Promise<{ text: string; usage: ServerGenerationUsage; finishReason: string | null; timeToFirstTokenMs: number | null; providerRequestId: string | null; serviceTier: string | null; error?: Record<string, unknown> | null; nativeFinishReason?: string | null }> {
 	if (!response.body) throw new Error('Provider streaming response had no body.');
 	const reader = response.body.getReader();
 	const decoder = new TextDecoder();
@@ -674,6 +737,8 @@ async function readStreamingText(
 	let usage = emptyServerGenerationUsage();
 	let anthropicUsage: Record<string, unknown> = {};
 	let finishReason: string | null = null;
+	let nativeFinishReason: string | null = null;
+	let streamError: Record<string, unknown> | null = null;
 	let timeToFirstTokenMs: number | null = null;
 	let providerRequestId: string | null = null;
 	let serviceTier: string | null = null;
@@ -704,6 +769,8 @@ async function readStreamingText(
 			const delta = firstChoice.delta && typeof firstChoice.delta === 'object' ? firstChoice.delta as Record<string, unknown> : {};
 			if (typeof delta.content === 'string') chunk = delta.content;
 			finishReason = optionalString(firstChoice.finish_reason) ?? finishReason;
+			if (firstChoice.native_finish_reason) nativeFinishReason = optionalString(firstChoice.native_finish_reason);
+			if (record.error || firstChoice.error) streamError = asRecord(firstChoice.error ?? record.error);
 			serviceTier = optionalString(record.service_tier) ?? serviceTier;
 			if (record.usage) usage = usageFromResponse(record, false);
 		}
@@ -741,7 +808,7 @@ async function readStreamingText(
 	}
 	buffer += decoder.decode();
 	if (buffer.trim()) await consumeEvent(buffer);
-	return { text, usage, finishReason, timeToFirstTokenMs, providerRequestId, serviceTier };
+	return { text, usage, finishReason, timeToFirstTokenMs, providerRequestId, serviceTier, error: streamError, nativeFinishReason };
 }
 
 function generationTimeoutMs(value: unknown): number {
@@ -816,7 +883,7 @@ function generationErrorMessage(error: unknown, timeoutMs: number): string {
 	return String(error);
 }
 
-export async function generateServerTextWithMetrics(options: ServerGenerationOptions): Promise<ServerGenerationResult> {
+async function dispatchServerText(options: ServerGenerationOptions): Promise<ServerGenerationResult> {
 	if (options.profile.providerType === 'ollama' && !getMtheriosAppConfig().localEmbeddingsEnabled) throw new Error('Ollama is off for this session. Enable Ollama/local embeddings at startup to use it.');
  if (process.env.MYTHENGINE_TEST_LOCAL_ONLY === 'true') {
   const url = new URL(options.profile.baseUrl || 'http://127.0.0.1:11434');
@@ -903,6 +970,9 @@ export async function generateServerTextWithMetrics(options: ServerGenerationOpt
 	const inputChars = promptChars({ ...options, systemDynamic, prompt, messages });
 	const shouldStream = Boolean(options.onTextDelta) && options.responseFormat !== 'json_object' && !options.responseSchema && (!tools.length || toolsForbidden);
 	const dialogue = [...messages, ...(options.appendPrompt === false ? [] : [{ role: 'user' as const, content: prompt }])];
+	// Where the cache needs the system prompt unchanged, the growing history leaves it and opens the conversation.
+	const history = !useAnthropic && options.systemHistory && historyAsMessages(options.profile, model)
+		? splitSystemHistory(system, options.systemHistory, options.systemCacheBoundaries, options.systemCacheBoundary) : null;
 
 	const standardBody: Record<string, unknown> = useAnthropic
 		? {
@@ -925,8 +995,10 @@ export async function generateServerTextWithMetrics(options: ServerGenerationOpt
 			temperature,
 			...(options.providerOutputLimit ? {} : { max_tokens: maxTokens }),
 			messages: [
-				buildOpenAiSystemMessage(options.profile, system, systemDynamic, options.systemCacheBoundary, contextAfterDialogue || Boolean(options.cache), options.systemCacheBoundaries, cacheControl),
-				...openAiNativeMessages(dialogue, cacheDialogueIndex, cacheControl, blockMessages),
+				buildOpenAiSystemMessage(options.profile, history?.system ?? system, systemDynamic, history ? history.boundary : options.systemCacheBoundary,
+					contextAfterDialogue || Boolean(options.cache), history ? history.boundaries : options.systemCacheBoundaries, cacheControl),
+				...openAiNativeMessages(history ? [...history.messages, ...dialogue] : dialogue,
+					history && cacheDialogueIndex >= 0 ? cacheDialogueIndex + history.messages.length : cacheDialogueIndex, cacheControl, blockMessages),
 			],
 			...buildOpenAiPromptCacheFields(options.profile, options.cache),
 			...(options.profile.providerType === 'openrouter' && options.cache?.key
@@ -968,6 +1040,7 @@ export async function generateServerTextWithMetrics(options: ServerGenerationOpt
 	// Set by a busy flex refusal: the next dispatch is its standard resend, replacing that dispatch.
 	let flexResend = false;
 	let refusedDispatch: ServerProviderRequestCompletion | undefined;
+	let truncationResent = false;
 	for (let attempt = 0; attempt <= maxRetries + extraAttempts; attempt += 1) {
 		const errorResult = () => ({ model, endpoint, durationMs: Date.now() - startTime, promptChars: inputChars, retryCount: attempt, attempts: [...attempts] });
 		if (requestSignal?.aborted) throw new ServerGenerationError('Server LLM request cancelled.', errorResult());
@@ -1058,10 +1131,44 @@ export async function generateServerTextWithMetrics(options: ServerGenerationOpt
 				? (data.content ?? []).filter((block: { type?: string }) => block.type === 'tool_use').map((block: { id: string; name: string; input: Record<string, unknown> }) => ({ id: block.id, name: block.name, arguments: block.input }))
 				: (data.choices?.[0]?.message?.tool_calls ?? []).map((call: { id: string; function: { name: string; arguments: string } }) => ({ id: call.id, name: call.function.name, arguments: JSON.parse(call.function.arguments) }));
 			if (toolCalls.some(call => !call.id || !call.name || !call.arguments || typeof call.arguments !== 'object' || Array.isArray(call.arguments))) throw new Error('Provider returned an invalid tool call.');
+
+			// OpenRouter reports an upstream failure inside a 200 as finish_reason "error" when no reply was returned
+			// (2026-11-07: a flex gemini-4-argon call returned no tokens this way and failed the turn). If text or tools
+			// were returned, it is a reply (e.g. stopped by a content or recitation filter midway); only an empty
+			// reply with finish_reason "error" is a failed dispatch that resends or retries.
+			if (!useAnthropic && receipt.finishReason === 'error') {
+				if (!text.length && !toolCalls.length) {
+					const failure = asRecord(streamed?.error ?? asRecord(data?.choices?.[0]).error ?? asRecord(data).error);
+					const code = Number(failure.code);
+					const status = Number.isInteger(code) && code >= 400 && code < 600 ? code : 502;
+					flexBusy = serviceTier === 'flex';
+					const message = optionalString(failure.message)
+						?? (streamed?.nativeFinishReason ? `finish_reason error (${streamed.nativeFinishReason}) with no reply` : 'finish_reason error with no reply');
+					throw new ServerGenerationError(`Server LLM request failed upstream (${status}): ${message}`, {
+						...errorResult(), statusCode: status,
+					});
+				} else {
+					receipt.finishReason = toolCalls.length ? 'tool_calls' : 'stop';
+				}
+			}
 			const native = streamed || useAnthropic ? {} : asRecord(data.choices?.[0]?.message);
 			const providerContinuation = useAnthropic && !streamed ? { anthropicContent: data.content ?? [] }
 				: Object.fromEntries(['reasoning_content', 'reasoning', 'reasoning_details'].filter(key => native[key] != null).map(key => [key, native[key]]));
 			await finishAttempt('success');
+			// NanoGPT has cut replies off with finish 'length' far below max_tokens and replayed the same cut-off
+			// reply for an identical request (2026-11-02). One resend with a fresh seed gets a new reply; like the
+			// flex resend it takes over this dispatch's budget slot.
+			if (!truncationResent && options.profile.providerType === 'nanogpt' && receipt.finishReason === 'length' && !toolCalls.length
+				&& (receipt.usage.outputTokens ?? maxTokens) < maxTokens / 2 && !requestSignal?.aborted && !abort.signal.aborted) {
+				truncationResent = true;
+				body = { ...body, seed: randomInt(1, 2 ** 31) };
+				serializedBody = JSON.stringify(body);
+				requestTokens = countTokens(serializedBody);
+				extraAttempts += 1;
+				flexResend = true;
+				refusedDispatch = scopedComplete;
+				continue;
+			}
 			const result: ServerGenerationResult = {
 				text, message: { role: 'assistant', content: text, ...(toolCalls.length ? { toolCalls } : {}), ...(Object.keys(providerContinuation).length ? { providerContinuation } : {}) },
 				...(toolCalls.length ? { toolCalls } : {}), ...errorResult(), finishReason: receipt.finishReason,
@@ -1102,6 +1209,36 @@ export async function generateServerTextWithMetrics(options: ServerGenerationOpt
 	throw new ServerGenerationError('Server LLM request failed without a provider response.', {
 		model, endpoint, durationMs: Date.now() - startTime, promptChars: inputChars, retryCount: maxRetries, attempts,
 	});
+}
+
+/**
+ * Models that refused a response schema in this process. Strict structured-output dialects differ by upstream
+ * provider (one wants every property listed in `required`, another rejects a keyword), and a model routed to such
+ * a provider fails every request that carries the schema. For those the request goes out as a plain JSON object:
+ * the prompt already states the shape, and every caller validates the reply against the exact schema.
+ */
+const responseSchemaRefusals = new Set<string>();
+
+/** A 400 that names the schema or the response format: the request itself was refused, before any generation. */
+export function isResponseSchemaRefusal(error: unknown): boolean {
+	return error instanceof ServerGenerationError && error.result.statusCode === 400
+		&& /schema|structured.outputs?|response_format/i.test(error.message);
+}
+
+export function resetResponseSchemaRefusals(): void { responseSchemaRefusals.clear(); }
+
+export async function generateServerTextWithMetrics(options: ServerGenerationOptions): Promise<ServerGenerationResult> {
+	if (!options.responseSchema) return dispatchServerText(options);
+	const key = `${options.profile.providerType}|${options.profile.baseUrl ?? ''}|${options.model}`;
+	const asJsonObject = (): ServerGenerationOptions => ({ ...options, responseSchema: undefined, responseFormat: 'json_object' });
+	if (responseSchemaRefusals.has(key)) return dispatchServerText(asJsonObject());
+	try {
+		return await dispatchServerText(options);
+	} catch (error) {
+		if (!isResponseSchemaRefusal(error)) throw error;
+		responseSchemaRefusals.add(key);
+		return dispatchServerText(asJsonObject());
+	}
 }
 
 export { usageFromResponse as normalizeServerProviderUsage };

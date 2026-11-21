@@ -59,6 +59,53 @@ afterEach(async () => {
 	await Promise.all(tempRoots.splice(0).map((root) => rm(root, { recursive: true, force: true })));
 });
 
+const { reusableWikiVectors } = await importScriptModule('scripts/wiki-core/lib/qdrant.mjs') as {
+	reusableWikiVectors: (chunks: Array<{ id: string; payload: { embedKey?: string; title?: string; text?: string } }>, config: QdrantConfig) => Promise<Map<string, number[]>>;
+};
+
+describe('wiki vector reuse', () => {
+	it('reuses stored vectors only for chunks whose embedded text is unchanged', async () => {
+		const fetched: unknown[] = [];
+		vi.stubGlobal('fetch', vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+			const url = String(input);
+			const body = typeof init?.body === 'string' ? JSON.parse(init.body) as Record<string, unknown> : {};
+			if (url.endsWith('/points/scroll')) {
+				expect(body.with_payload).toEqual(['embedKey', 'title', 'text']);
+				return jsonResponse({ result: { next_page_offset: null, points: [
+					{ id: 'same', payload: { embedKey: 'k1' } },
+					{ id: 'edited', payload: { embedKey: 'old' } },
+					{ id: 'legacy', payload: {} },
+					{ id: 'legacyMatch', payload: { title: 'T', text: 'body' } },
+					{ id: 'legacyEdited', payload: { title: 'T', text: 'old body' } },
+				] } });
+			}
+			if (url.endsWith('/points')) {
+				fetched.push(body.ids);
+				return jsonResponse({ result: (body.ids as string[]).map((id) => ({ id, vector: [0.1, 0.2] })) });
+			}
+			throw new Error(`unexpected ${url}`);
+		}));
+
+		const reused = await reusableWikiVectors([
+			{ id: 'same', payload: { embedKey: 'k1' } },
+			{ id: 'edited', payload: { embedKey: 'k2' } },
+			{ id: 'legacy', payload: { embedKey: 'k3' } },
+			{ id: 'new', payload: { embedKey: 'k4' } },
+			{ id: 'legacyMatch', payload: { embedKey: 'k5', title: 'T', text: 'body' } },
+			{ id: 'legacyEdited', payload: { embedKey: 'k6', title: 'T', text: 'new body' } },
+		], config);
+
+		// A point indexed before keys existed is reused only when its stored text still matches.
+		expect([...reused.keys()]).toEqual(['same', 'legacyMatch']);
+		expect(fetched).toEqual([['same', 'legacyMatch']]);
+	});
+
+	it('reuses nothing when the collection does not exist yet', async () => {
+		vi.stubGlobal('fetch', vi.fn(async () => jsonResponse({ status: { error: 'Not found' } }, 404)));
+		await expect(reusableWikiVectors([{ id: 'a', payload: { embedKey: 'k' } }], config)).resolves.toEqual(new Map());
+	});
+});
+
 describe('wiki Qdrant synchronization', () => {
 	it('never deletes the shared collection when legacy recreate is requested', async () => {
 		const fetchMock = vi.fn(async (_input: string | URL | Request, _init?: RequestInit) => jsonResponse({

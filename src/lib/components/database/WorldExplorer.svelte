@@ -377,6 +377,29 @@
 		return 'neutral';
 	}
 
+	/** Most records are active and player known; only a status or visibility that differs earns a pill. */
+	function notableStatus(value: unknown): boolean {
+		return typeof value === 'string' && Boolean(value) && !(isRecordSection && value === 'active');
+	}
+
+	function notableVisibility(value: unknown): boolean {
+		return typeof value === 'string' && Boolean(value) && value !== 'player_known';
+	}
+
+	const SECTION_KINDS: Record<string, string> = {
+		characters: 'Character', locations: 'Place', items: 'Item', concepts: 'Concept', factions: 'Faction', entities: 'Record',
+		factionGoals: 'Faction goal', factionResources: 'Faction resource', factionMemberships: 'Membership', agreements: 'Agreement',
+	};
+
+	/** "Character · Prince of the Blood": what the entry is, above its name. */
+	function recordEyebrow(row: JsonRecord): string {
+		const kind = SECTION_KINDS[activeSection] ?? '';
+		if (!kind) return '';
+		const state = asRecord(row.state);
+		const detail = stringValue(state?.rank || state?.region || '').trim();
+		return detail && detail.length <= 80 ? `${kind} · ${detail}` : kind;
+	}
+
 	function visibilityLabel(value: unknown): string {
 		return value === 'gm' ? 'GM only' : humanize(value);
 	}
@@ -1419,10 +1442,14 @@
 						{:else}
 							{#each records as row}
 								{@const isSelected = selectedRecord === row || Boolean(row.id && selectedRecord?.id === row.id)}
-								<button type="button" class="lore-entry" class:selected={isSelected} aria-pressed={isSelected} disabled={hasUnsavedChanges || saving} onclick={() => selectRecord(row)}>
-									<span class="entry-title"><span class="entry-name">{recordTitle(row)}</span>{#if asRecord(row.state)?.current === true}<Pill tone="accent">Current</Pill>{/if}</span>
+								{@const inactive = isRecordSection && !isReviewSection() && row.status === 'inactive'}
+								{@const rank = activeSection === 'characters' ? stringValue(asRecord(row.state)?.rank).trim() : ''}
+								<button type="button" class="lore-entry" class:selected={isSelected} class:entry-inactive={inactive} aria-pressed={isSelected} disabled={hasUnsavedChanges || saving} onclick={() => selectRecord(row)}>
+									<span class="entry-title"><span class="entry-name">{recordTitle(row)}</span>{#if asRecord(row.state)?.current === true}<Pill tone="accent">Current</Pill>{/if}{#if inactive}<Pill>Inactive</Pill>{/if}</span>
+									{#if rank && rank.length <= 90}<span class="entry-meta">{rank}</span>{/if}
 									{#if recordSubtitle(row)}<span class="entry-excerpt">{recordSubtitle(row)}</span>{/if}
 									{#if isReviewSection() && row.status}<span class="entry-kind">{humanize(row.status)}</span>{/if}
+									{#if activeSection === 'factions' && typeof row.holdingsSummary === 'string'}<span class="entry-meta">{row.holdingsSummary}</span>{/if}
 								</button>
 							{/each}
 						{/if}
@@ -1456,11 +1483,12 @@
 							<EmptyState icon={BookOpen} title="No entry selected" description="Choose an entry to see its details." />
 						{:else}
 							<header class="detail-title">
+								{#if recordEyebrow(selectedRecord)}<p class="detail-eyebrow">{recordEyebrow(selectedRecord)}</p>{/if}
 								<h2>{recordTitle(selectedRecord)}</h2>
-								{#if selectedRecord.status || selectedRecord.visibility}
+								{#if notableStatus(selectedRecord.status) || notableVisibility(selectedRecord.visibility)}
 									<div class="detail-pills">
-										{#if selectedRecord.status}<Pill tone={statusTone(selectedRecord.status)}>{humanize(selectedRecord.status)}</Pill>{/if}
-										{#if selectedRecord.visibility}<Pill>{visibilityLabel(selectedRecord.visibility)}</Pill>{/if}
+										{#if notableStatus(selectedRecord.status)}<Pill tone={selectedRecord.status === 'inactive' ? 'warning' : statusTone(selectedRecord.status)}>{humanize(selectedRecord.status)}</Pill>{/if}
+										{#if notableVisibility(selectedRecord.visibility)}<Pill>{visibilityLabel(selectedRecord.visibility)}</Pill>{/if}
 									</div>
 								{/if}
 							</header>
@@ -1519,7 +1547,7 @@
 									{/if}
 								</section>
 							{/if}
-							{#if editorRecord && !editMode && !['llmSettings', 'apiCallLogs', 'jobs'].includes(activeSection)}<LoreEntryPreview record={characterCreationPreview ?? editorRecord} />{/if}
+							{#if editorRecord && !editMode && !['llmSettings', 'apiCallLogs', 'jobs', 'factions'].includes(activeSection)}<LoreEntryPreview record={characterCreationPreview ?? editorRecord} />{/if}
 							{#if activeSection === 'factions' && selectedStoryId && selectedRecord?.id && !editMode}
 								{#key `${selectedStoryId}:${selectedRecord.id}`}
 									<FactionProfileEditor gameId={selectedStoryId} factionId={String(selectedRecord.id)} onDirtyChange={value => factionProfileDirty = value} onBusyChange={value => factionProfileBusy = value} onSaved={() => selectRecord(selectedRecord!, false)} />
@@ -2032,6 +2060,8 @@
 	.entry-kind { color: var(--text-muted); font-size: var(--fs-12); line-height: var(--lh-ui); }
 	.entry-title { display: flex; align-items: center; gap: var(--space-2); min-width: 0; font: var(--weight-medium) var(--fs-14) / var(--lh-tight) var(--font-ui); }
 	.entry-name { min-width: 0; overflow-wrap: anywhere; }
+	.entry-meta { color: var(--text-accent); font-size: var(--fs-12); line-height: var(--lh-ui); font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+	.lore-entry.entry-inactive .entry-name, .lore-entry.entry-inactive .entry-excerpt { color: var(--text-faint); }
 	.entry-excerpt { display: -webkit-box; overflow: hidden; color: var(--text-muted); font-size: var(--fs-13); line-height: var(--lh-ui); overflow-wrap: anywhere; -webkit-line-clamp: 2; line-clamp: 2; -webkit-box-orient: vertical; }
 	.lore-loading { display: flex; align-items: center; gap: var(--space-2); padding: var(--space-6) 12px; color: var(--text-muted); font-size: var(--fs-13); }
 	.load-more { display: flex; justify-content: center; padding: var(--space-4) 0; }
@@ -2053,6 +2083,7 @@
 	.detail-content { display: grid; align-content: start; gap: var(--space-6); max-width: 52rem; margin: 0 auto; padding: var(--space-4) clamp(20px, 3cqi, 40px) var(--space-12); }
 	.detail-content > :global(*) { min-width: 0; }
 	.detail-title { display: grid; gap: var(--space-2); }
+	.detail-eyebrow { margin: 0 0 -4px; color: var(--text-muted); font: var(--weight-medium) var(--fs-12) / var(--lh-ui) var(--font-ui); overflow-wrap: anywhere; }
 	.detail-title h2 { margin: 0; font: var(--weight-medium) 1.5rem / var(--lh-tight) var(--font-display); letter-spacing: -0.01em; overflow-wrap: anywhere; }
 	.detail-pills { display: flex; flex-wrap: wrap; gap: 6px; }
 

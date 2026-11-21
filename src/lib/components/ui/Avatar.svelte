@@ -2,7 +2,7 @@
 	type Props = {
 		name: string;
 		src?: string | null;
-		size?: 24 | 32 | 40 | 56 | 72;
+		size?: 24 | 32 | 40 | 56 | 72 | 96 | 128 | 160;
 		shape?: 'circle' | 'portrait';
 		onerror?: (event: Event) => void;
 		class?: string;
@@ -54,6 +54,7 @@
 		color: var(--text-secondary);
 	}
 	.avatar--portrait { height: calc(var(--avatar-size) * 4 / 3); border-radius: var(--r-md); }
-	.avatar img { width: 100%; height: 100%; object-fit: cover; }
+	/* Portraits keep the head in the upper third, so the crop favours the top. */
+	.avatar img { width: 100%; height: 100%; object-fit: cover; object-position: 50% 20%; }
 	.avatar-initials { font: var(--weight-medium) var(--avatar-font) / 1 var(--font-display); letter-spacing: 0.02em; }
 </style>

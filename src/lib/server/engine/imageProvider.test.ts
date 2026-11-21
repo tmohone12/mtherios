@@ -69,3 +69,13 @@ test('NanoGPT checks its live image catalog and price before the paid request', 
   await expect(generateOpenAiImage({ ...input, model: 'zai-org/glm-5', maxCostUsd: 0.02 })).rejects.toThrow('verifiable image capability');
   expect(calls).toEqual(['/api/v1/images/models', '/api/v1/images/models', '/api/v1/images/generations', '/api/v1/images/models']);
 });
+
+test('explains an OpenRouter refusal for a provider the account does not allow', async () => {
+  const fetchImpl = vi.fn(async () => Response.json({ error: { code: 404,
+    message: "No allowed providers are available for the selected model. Providers serving x: seed, but your account's allowed-providers setting permits only: openai.",
+  } }, { status: 404 }));
+  const failure = generateOpenAiImage({ apiKey: 'secret-test-key', provider: 'openrouter', model: 'bytedance-seed/seedream-5-5', prompt: 'A character', fetchImpl: fetchImpl as typeof fetch });
+  await expect(failure).rejects.toThrow('Image provider returned HTTP 404. Your OpenRouter account does not allow the provider that serves this image model.');
+  await expect(failure).rejects.not.toThrow('permits only');
+  expect(fetchImpl).toHaveBeenCalledTimes(1);
+});

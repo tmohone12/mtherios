@@ -10,6 +10,8 @@ export type DialogueSpeakerInput =
 interface SpeakerCandidate {
 	displayName: string;
 	cuePatterns: string[];
+	/** Per cue pattern, its longest word in lower case: every match of the pattern contains it. */
+	cueKeys: string[];
 }
 
 const HONORIFICS = new Set([
@@ -68,6 +70,15 @@ function escapeRegExp(str: string): string {
 	return str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
+/**
+ * The longest word of a name in lower case. A cue matches only text holding every word of the name, so text without
+ * this word cannot match; the longest word is the rarest, where a leading title such as "Lord" is everywhere.
+ */
+function cueKeyForName(name: string): string {
+	const words = name.trim().match(/[\p{L}\p{N}'-]+/gu) ?? [];
+	return words.reduce((longest, word) => word.length > longest.length ? word : longest, '').toLowerCase();
+}
+
 function cuePatternForName(name: string): string | null {
 	const words = name
 		.trim()
@@ -115,6 +126,7 @@ function buildSpeakerCandidates(speakers: readonly DialogueSpeakerInput[]): Spea
 		if (!displayName || seenNames.has(normalizedDisplayName)) continue;
 
 		const cuePatterns: string[] = [];
+		const cueKeys: string[] = [];
 		for (const rawCue of [displayName, ...speakerAliases(input)]) {
 			if (!rawCue?.trim()) continue;
 			for (const variant of nameVariants(rawCue)) {
@@ -126,6 +138,7 @@ function buildSpeakerCandidates(speakers: readonly DialogueSpeakerInput[]): Spea
 
 				claimedCues.add(normalizedCue);
 				cuePatterns.push(pattern);
+				cueKeys.push(cueKeyForName(variant));
 			}
 		}
 
@@ -135,28 +148,45 @@ function buildSpeakerCandidates(speakers: readonly DialogueSpeakerInput[]): Spea
 		candidates.push({
 			displayName,
 			cuePatterns,
+			cueKeys,
 		});
 	}
 
 	return candidates;
 }
 
+interface CueRegExps { beforeSpeakerLabel: RegExp; beforeSpeechVerb: RegExp; afterSpeechVerb: RegExp; beforePlainSpeaker: RegExp }
+
+/**
+ * Compiled cue expressions by pattern. Formatting used to compile four expressions for every name at every quotation:
+ * with a story's whole cast as speakers that was about 35 ms a passage, and opening a long story froze the page for
+ * over a second. None of these expressions keeps state between tests (no g or y flag), so one compiled copy serves all.
+ */
+const cueRegExpCache = new Map<string, CueRegExps>();
+
+function cueRegExps(cuePattern: string): CueRegExps {
+	let compiled = cueRegExpCache.get(cuePattern);
+	if (!compiled) {
+		compiled = {
+			beforeSpeakerLabel: new RegExp(`${cuePattern}\\s*(?::|[-\\u2014\\u2013])\\s*$`, 'iu'),
+			beforeSpeechVerb: new RegExp(`${cuePattern}.{0,56}\\b(?:${SPEECH_VERB_PATTERN})\\b\\s*[,;:\\u2014\\u2013-]?\\s*$`, 'isu'),
+			afterSpeechVerb: new RegExp(
+				`^\\s*[,.!?;:\\u2014\\u2013-]*\\s*(?:\\b(?:${SPEECH_VERB_PATTERN})\\b\\s+${cuePattern}|${cuePattern}\\s+\\b(?:${SPEECH_VERB_PATTERN})\\b)`,
+				'iu',
+			),
+			beforePlainSpeaker: new RegExp(`${cuePattern}\\s*[,;:\\u2014\\u2013-]?\\s*$`, 'iu'),
+		};
+		cueRegExpCache.set(cuePattern, compiled);
+	}
+	return compiled;
+}
+
 function scoreSpeakerCue(beforeQuote: string, afterQuote: string, cuePattern: string): number | null {
-	const beforeSpeakerLabel = new RegExp(`${cuePattern}\\s*(?::|[-\\u2014\\u2013])\\s*$`, 'iu');
+	const { beforeSpeakerLabel, beforeSpeechVerb, afterSpeechVerb, beforePlainSpeaker } = cueRegExps(cuePattern);
 	if (beforeSpeakerLabel.test(beforeQuote)) return 0;
-
-	const beforeSpeechVerb = new RegExp(`${cuePattern}.{0,56}\\b(?:${SPEECH_VERB_PATTERN})\\b\\s*[,;:\\u2014\\u2013-]?\\s*$`, 'isu');
 	if (beforeSpeechVerb.test(beforeQuote)) return 1;
-
-	const afterSpeechVerb = new RegExp(
-		`^\\s*[,.!?;:\\u2014\\u2013-]*\\s*(?:\\b(?:${SPEECH_VERB_PATTERN})\\b\\s+${cuePattern}|${cuePattern}\\s+\\b(?:${SPEECH_VERB_PATTERN})\\b)`,
-		'iu',
-	);
 	if (afterSpeechVerb.test(afterQuote)) return 1;
-
-	const beforePlainSpeaker = new RegExp(`${cuePattern}\\s*[,;:\\u2014\\u2013-]?\\s*$`, 'iu');
 	if (beforePlainSpeaker.test(beforeQuote)) return 3;
-
 	return null;
 }
 
@@ -168,10 +198,14 @@ function inferSpeaker(
 ): SpeakerCandidate | null {
 	const beforeQuote = paragraph.slice(Math.max(0, quoteStart - 140), quoteStart);
 	const afterQuote = paragraph.slice(quoteEnd, Math.min(paragraph.length, quoteEnd + 140));
+	// A name absent from both windows cannot be the cue, so most of a large cast is skipped without a regular expression.
+	const nearby = `${beforeQuote}\n${afterQuote}`.toLowerCase();
 	let best: { candidate: SpeakerCandidate; score: number } | null = null;
 
 	for (const candidate of candidates) {
-		for (const cuePattern of candidate.cuePatterns) {
+		for (const [index, cuePattern] of candidate.cuePatterns.entries()) {
+			const key = candidate.cueKeys[index];
+			if (key && !nearby.includes(key)) continue;
 			const score = scoreSpeakerCue(beforeQuote, afterQuote, cuePattern);
 			if (score === null) continue;
 			if (!best || score < best.score) {
@@ -312,8 +346,15 @@ function renderOddsCard(marker: string): string {
  * Format narrative text as bare paragraphs for .prose-mtherios: dialogue spans, *emphasis*,
  * whole-paragraph asides and legacy dice cards. Every text run is escaped before markup is added.
  */
+/** Candidates per speaker list: the story view passes the same list for every passage it renders. */
+const speakerCandidateCache = new WeakMap<readonly DialogueSpeakerInput[], SpeakerCandidate[]>();
+
 export function formatNarrative(text: string, speakers: readonly DialogueSpeakerInput[] = []): string {
-	const speakerCandidates = buildSpeakerCandidates(speakers);
+	let speakerCandidates = speakerCandidateCache.get(speakers);
+	if (!speakerCandidates) {
+		speakerCandidates = buildSpeakerCandidates(speakers);
+		speakerCandidateCache.set(speakers, speakerCandidates);
+	}
 
 	return text
 		.split(/\n{2,}/)
