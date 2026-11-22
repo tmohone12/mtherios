@@ -31,7 +31,9 @@ vite.config.ts.timestamp-*
 
 # Local Codex/runtime logs
 .codex-runtime/
-.codex-run/*.log
+.codex-run/*
+!.codex-run/.gitkeep
+/output/
 .playwright-cli/
 .playwright-mcp/
 /.mtherios-*.log
