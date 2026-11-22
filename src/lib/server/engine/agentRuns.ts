@@ -26,7 +26,7 @@ import { generationAttemptResult, recordGenerationApiCalls, reuseGenerationResul
 import { boundedJevSourceIds, chooseJevOption, decisionModeFrom, isJevModel } from '$lib/server/turn/jev';
 import { runCompactResearch } from './research';
 import { publicResearchReceipt } from './researchHistory';
-import { nameRequestSchema, parseNameCandidates } from './generatedNames';
+import { NAME_RULES, nameCandidatePoolSize, nameRequestSchema, selectNameCandidates, takenNames } from './generatedNames';
 import { parseSystemDice, rollSystemDice } from './systemDice';
 import { reserveExplicitImage } from './imageRequests';
 import { completeDirectImageRequest } from './imageJobs';
@@ -104,7 +104,7 @@ const implemented = ['read', 'list', 'search', 'research', 'recall', 'bash', 'as
  * (search, read, recall, bash) join them only where the investigation switch is on: a story that turned
  * investigation off for its cost keeps it off, and its turns stay one request unless a die is rolled.
  */
-const GM_LED_TOOLS: readonly AgentTool[] = ['gmRollDice', 'askPlayerToRoll', 'askUserQuestion'];
+const GM_LED_TOOLS: readonly AgentTool[] = ['gmRollDice', 'askPlayerToRoll', 'askUserQuestion', 'generateNames'];
 /** Never offered to a GM-led turn: the custom-document editor (its update block records the world) and the Decisions model. */
 const GM_LED_EXCLUDED_TOOLS: readonly AgentTool[] = ['update', 'askJev'];
 /**
@@ -126,7 +126,7 @@ const toolDescriptions: Record<ToolCall['tool'], string> = {
   askUserQuestion: 'Pause this turn for one player answer. Supply stable option IDs and labels.',
   gmRollDice: 'Roll game-system dice on the server for a GM or NPC action. Optional fileName shows the public cover of one exact game file on the roll card. Returns raw faces, kept dice, group subtotals, and total; interpret success using the game rules.',
   askJev: 'Ask the configured Decisions model about one known NPC using that NPC\'s isolated beliefs and witnessed evidence. Keep the question under 300 characters and each plausible action under 200 characters. Set purpose to immediate_response only when options describe the NPC\'s immediate response to this player action; the turn can reuse that choice. The server adds a hold option. Its answer is advisory, not a completed action or a source of new facts.',
-  generateNames: 'Generate bounded character, place, or organization name candidates using the campaign naming context. Candidates are suggestions only; this tool never creates canon.',
+  generateNames: 'Get fresh names for a new character, place or organization before you introduce one. Give intent, count (3-6 is plenty) and, in culturalBlends or style, the culture or house the name belongs to. Every name returned has been checked against this story: no record carries it, no person shares its given name, and the candidates differ from one another. It never creates canon; you choose one and use it.',
   generateImage: 'Generate one image directly for this GM game only when the player explicitly requests it. Gather the scene and ALL present participants using context/read/recall first, then compose a visual prompt with their saved bio appearance, species, current form, actions, scale and setting. Include everyone present; exclude merely mentioned/offscreen people. Use appropriate creature anatomy and scene framing; do not say portrait or impose human bodies on dragons. Wait for the API result; report completion only when its receipt includes the image asset.',
   generateFileImage: 'Generate a new cover directly for one exact game document when the player explicitly asks for it. Resolve and read the scoped file first. Base character images on saved bio appearance and current species/form; avoid the word portrait and human framing for creatures. Wait for the API result before reporting completion.',
   askPlayerToRoll: 'Pause for a player-controlled server roll using the game rules. Supply a reason and a bounded dice expression.',
@@ -797,19 +797,26 @@ async function executeCall(run: Row, call: ToolCall) {
     throw new MutationError('TOOL_DENIED', 'An image was already requested in this GM run.');
   if (call.tool === 'generateNames') {
     let generated: Awaited<ReturnType<typeof generateServerTextWithMetrics>> | null = null;
-    let result: { status: 'ok'; names: string[]; intent: string } | { status: 'unavailable'; reason: string };
+    let result: { status: 'ok'; names: string[]; intent: string; note: string } | { status: 'unavailable'; reason: string };
     try {
       const prepared = await prepareServerTurnContext(turnRequestSchema.parse(run.request), { inspection: true });
+      // The rules are checked against the story's own records, whatever the helper model answers (generatedNames.ts).
+      const recordRows = await getDb().execute(sql`select type,name,state->'aliases' as aliases from entities where story_id=${run.game_id} limit 8000`);
+      const taken = takenNames(recordRows.map(row => ({ type: text(row.type), name: text(row.name), aliases: Array.isArray(row.aliases) ? row.aliases.filter((alias): alias is string => typeof alias === 'string') : [] })));
+      const pool = nameCandidatePoolSize(call.args.count);
       const namesService = await resolveServiceGeneration('nameGeneration');
       generated = await generateAgentText(run, 'turn.generate_names', {
         profile: requireResolvedServiceProfile('nameGeneration', namesService), model: namesService.generation.model ?? undefined,
-        temperature: 0.75, maxTokens: 512 + call.args.count * 64, ...serviceTierOption(namesService.generation), timeoutMs: 30_000, maxRetries: 0,
-        system: 'Generate name candidates only. Follow the campaign naming instructions and requested style. Return exactly one JSON object with a names array of the requested length. Each name must be distinct, 2-80 characters, and absent from the exclusions. Do not create or claim canonical characters, places, or organizations.',
+        temperature: 0.9, maxTokens: 512 + pool * 64, ...serviceTierOption(namesService.generation), timeoutMs: 30_000, maxRetries: 0,
+        system: `Generate name candidates only. Follow the campaign naming instructions and requested style. Return exactly one JSON object with a names array of ${pool} names, each 2-80 characters. Do not create or claim canonical characters, places, or organizations.\nRules:\n${NAME_RULES.map(rule => `- ${rule}`).join('\n')}`,
         systemDynamic: prepared.narrativeSystemDynamic.slice(0, 6_000),
-        prompt: JSON.stringify({ request: call.args, campaignContext: prepared.narrativePrompt.slice(-5_000) }),
+        prompt: JSON.stringify({ request: { ...call.args, count: pool }, givenNamesAlreadyInTheStory: [...taken.given].slice(0, 300), campaignContext: prepared.narrativePrompt.slice(-5_000) }),
       });
       if (generated.finishReason === 'length') throw new Error('Name generation reached its output limit.');
-      result = { status: 'ok', intent: call.args.intent, names: parseNameCandidates(generated.text, call.args.count, call.args.exclude) };
+      const chosen = selectNameCandidates(generated.text, call.args, taken);
+      if (!chosen.names.length) throw new Error('Every candidate broke a naming rule.');
+      result = { status: 'ok', intent: call.args.intent, names: chosen.names,
+        note: 'Each of these is free: no record in the story carries it. Use one as given, or ask the player; a name you invent yourself is not checked.' };
     } catch {
       result = { status: 'unavailable', reason: 'Name generation was unavailable or returned invalid candidates. No names were applied.' };
     }

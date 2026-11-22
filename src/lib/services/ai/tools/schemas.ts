@@ -246,6 +246,9 @@ export const worldStateLorebookEntrySchema = z.object({
 	faction_strength: worldStateFactionStrengthSchema.nullable().optional().default(null),
 	faction_disposition: z.enum(['aggressive', 'defensive', 'scheming', 'neutral', 'desperate']).nullable().optional().default(null),
 	territory: z.array(z.string()).optional().default([]),
+	/** Members who left the faction and places it no longer holds. The GameMaster's to write (gmLed.ts `factions`). */
+	members_left: z.array(z.string()).optional().default([]),
+	territory_lost: z.array(z.string()).optional().default([]),
 });
 
 export const worldStateUpdateSchema = z.object({
@@ -273,6 +276,14 @@ export const worldStateUpdateSchema = z.object({
 	effects: z.array(gameplayEffectSchema).max(GAMEPLAY_EFFECT_LIMIT).optional().default([]),
 	agreements: z.array(worldStateAgreementChangeSchema).optional().default([]),
 	lorebook_entries: z.array(worldStateLorebookEntrySchema).optional().default([]),
+	/** Story threads opened, moved or ended in the turn. The GameMaster's to write (gmLed.ts); applied only from its update. */
+	threads: z.array(z.object({
+		thread: z.string().trim().min(1).max(220),
+		action: z.enum(['open', 'advance', 'resolve', 'abandon']),
+		state: z.string().trim().max(600).nullable().optional(),
+		significance: z.enum(['minor', 'moderate', 'major', 'critical']).nullable().optional(),
+		quote: z.string().trim().max(600).nullable().optional(),
+	})).max(4).optional(),
 });
 
 export type WorldStateUpdate = z.infer<typeof worldStateUpdateSchema>;

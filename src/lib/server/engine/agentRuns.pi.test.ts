@@ -717,7 +717,7 @@ describe('GM-led turns', () => {
     expect(mocks.provider).toHaveBeenCalledTimes(1);
     const sent = mocks.provider.mock.calls[0][0] as ServerGenerationOptions;
     // Investigation is off by default, so the lore book's lookups are not offered: only the dice.
-    expect((sent.tools ?? []).map(tool => tool.name).sort()).toEqual(['askPlayerToRoll', 'gmRollDice']);
+    expect((sent.tools ?? []).map(tool => tool.name).sort()).toEqual(['askPlayerToRoll', 'generateNames', 'gmRollDice']);
     expect(String(sent.system)).not.toContain('Look something up');
     expect(sent.maxTokens).toBe(1024 + 2000);
     expect(String(sent.system)).toContain('you run this whole turn yourself');

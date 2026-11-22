@@ -443,6 +443,15 @@ function classifierUpdateSchema(): Record<string, unknown> {
 	const characters = (schema.properties as Record<string, { items?: { properties?: Record<string, unknown>; required?: string[] } }> | undefined)?.characters?.items;
 	if (characters?.properties) delete characters.properties.developments;
 	if (characters?.required) characters.required = characters.required.filter(key => key !== 'developments');
+	// Who left a faction and what it lost are the GameMaster's to write as well (gmLed.ts `factions`).
+	const lore = (schema.properties as Record<string, { items?: { properties?: Record<string, unknown>; required?: string[] } }> | undefined)?.lorebook_entries?.items;
+	for (const key of ['members_left', 'territory_lost']) {
+		if (lore?.properties) delete lore.properties[key];
+		if (lore?.required) lore.required = lore.required.filter(name => name !== key);
+	}
+	// So are the story's threads: a helper shown the list would open one for every scene.
+	delete (schema.properties as Record<string, unknown> | undefined)?.threads;
+	if (Array.isArray(schema.required)) schema.required = schema.required.filter(key => key !== 'threads');
 	return schema;
 }
 

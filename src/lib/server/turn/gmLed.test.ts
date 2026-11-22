@@ -101,7 +101,7 @@ describe('GM-led update block', () => {
 	});
 
 	it('describes only fields the world-state contract has', () => {
-		const described = GM_WORLD_UPDATE_FIELDS.map(([name]) => name).filter(name => name !== 'dueEventFeedback');
+		const described = GM_WORLD_UPDATE_FIELDS.map(([name]) => name).filter(name => name !== 'dueEventFeedback' && name !== 'factions'); // factions are read into lorebook_entries
 		expect(described.filter(name => !(name in worldStateUpdateSchema.shape))).toEqual([]);
 		expect(new Set(described).size).toBe(described.length);
 	});
