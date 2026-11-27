@@ -24,7 +24,11 @@ async function boundedJson(response: Response): Promise<Record<string, unknown>>
       const { done, value } = await reader.read();
       if (done) break;
       length += value.byteLength;
-      if (length > limit) throw new Error('Image provider response exceeded 16 MB.');
+      if (length > limit) {
+        // Start cleanup before releasing the reader, but don't wait on the provider.
+        void reader.cancel().catch(() => {});
+        throw new Error('Image provider response exceeded 16 MB.');
+      }
       chunks.push(value);
     }
   } finally { reader.releaseLock(); }
