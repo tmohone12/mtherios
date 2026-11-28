@@ -58,7 +58,7 @@ The user plays on the app served from this folder. There is no separate producti
 - Validate model output before it changes a record. A model's proposal is not applied state.
 - Fix the shared owner of a behavior and check everything that uses it.
 - In updates, a list that is left out keeps its values and `[]` clears it. Location containment uses directed `part-of` links.
-- Importing a snapshot does not advance the world. Deleting transcript does not rewind accepted canon.
+- Importing a snapshot does not advance the world. Deleting a message removes what the engine made from it ([entryTraces.ts](src/lib/server/memory/entryTraces.ts)); a chapter already written from it keeps its text.
 - Use what the project already has. Add a service, model call, abstraction or dependency only when the request needs something the current code cannot do.
 
 ## Story data

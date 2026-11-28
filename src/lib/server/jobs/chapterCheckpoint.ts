@@ -469,6 +469,11 @@ export async function applyChapterCharacterFollowUp(job: BackendJobRow, recorder
 		chapterNumber: chapter.number,
 		cadence: CHARACTER_CONTEXT_AUTO_APPLY_CHAPTER_INTERVAL,
 	}, () => autoApplyChapterCharacterContextUpdates({ storyId: job.storyId, chapterNumber: chapter.number }));
+	// Saved on the job: for three weeks every refresh was dropped and nothing recorded it.
+	const receipt = chapterCharacterRefreshReceipt(chapter.number, automaticCharacterContextUpdates, now);
+	await getDb().update(backendJobs).set({ metadata: sql`${backendJobs.metadata} || ${JSON.stringify({ chapterCharactersReceipt: receipt })}::jsonb` })
+		.where(eq(backendJobs.id, job.id));
+	if (receipt.proposals > 0 && receipt.applied === 0) console.warn('[jobs] chapter character refresh changed no record:', JSON.stringify(receipt));
 	return {
 		applied: true,
 		chapterId: chapter.id,
@@ -477,6 +482,32 @@ export async function applyChapterCharacterFollowUp(job: BackendJobRow, recorder
 		previousCharacterContextUpdates,
 		characterContextUpdates,
 		automaticCharacterContextUpdates,
+	};
+}
+
+/** What a chapter's character refresh did: how many records it changed, how many it left, and why. */
+export function chapterCharacterRefreshReceipt(chapterNumber: number, outcome: Record<string, unknown>, at: string) {
+	const applications = (Array.isArray(outcome.applications) ? outcome.applications : []).map(asRecord);
+	const reasons = applications.map(item => asRecord(asRecord(item.application).metadata).rejectionReason ?? item.reason)
+		.filter((reason): reason is string => typeof reason === 'string' && reason.length > 0);
+	const model = asRecord(outcome.characterUpdate);
+	return {
+		chapterNumber,
+		at,
+		proposals: asNumber(outcome.proposalCount, 0),
+		applied: applications.filter(item => item.status === 'applied').length,
+		needsReview: applications.filter(item => item.status === 'needs_review').length,
+		unchangedOrRejected: applications.filter(item => item.status === 'approved').length,
+		reasons: [...new Set(reasons)].slice(0, 4),
+		model: {
+			status: typeof model.status === 'string' ? model.status : null,
+			name: typeof model.model === 'string' ? model.model : null,
+			proposed: asNumber(model.proposedCount, 0),
+			unsupported: asNumber(model.unsupportedCount, 0),
+			refused: Array.isArray(model.refused) ? model.refused.slice(0, 8) : [],
+			accepted: asNumber(model.updatedCount, 0),
+			reason: typeof model.reason === 'string' ? model.reason.slice(0, 200) : null,
+		},
 	};
 }
 

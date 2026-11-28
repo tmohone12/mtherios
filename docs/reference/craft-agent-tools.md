@@ -43,7 +43,7 @@ Creates an image from a prompt, following your project’s style instructions. B
 
 Game Master Only
 generateNames
-Comes up with character and place names with a sense of style and rhythm. The Game Master can lean on presets (fantasy, sci-fi, horror, noir) or blend flavors (Norse, Japanese, Arabic, and more). Available when the name generator is turned on in Game Master settings.
+When GM Names is on, the default GM-led mode uses local naming for significant new NPCs who need a name and belong to a supported culture. Profiles cover the major Westerosi regions, all nine Free Cities and many other peoples of the known world. Established names, player-supplied names and known family names are preserved. See [ASOIAF NPC name coverage](asoiaf-npc-names.md) for the full list and examples. In helper-model mode, the `generateNames` tool can suggest names for a requested character, place, or organization.
 
 generateFileImage
 Makes or remakes a cover image for a file. During normal file creation, covers are usually added automatically; this is for when you’ve specifically asked for an image.

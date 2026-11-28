@@ -957,10 +957,13 @@ export function chapterCharacterContextPatch(input: {
 	digest: ChapterMemoryDigest;
 	events: StoryEventRow[];
 }): ChapterCharacterContextPatch | null {
-	const didEvents = input.events.filter((event) => asStringArray(event.actorEntityIds).includes(input.entityId));
+	// Only named events count. The per-turn "Turn resolved" event lists everyone present as an actor and its
+	// body is the narration itself, so it used to put a passage's opening lines into each character's memory.
+	const namedEvents = input.events.filter((event) => meaningfulEventString(event) !== null);
+	const didEvents = namedEvents.filter((event) => asStringArray(event.actorEntityIds).includes(input.entityId));
 	// Being the target of an event is not evidence of noticing it: a secret plot against a
 	// character, or the player's private thought about them, never becomes their memory.
-	const sawEvents = input.events.filter((event) =>
+	const sawEvents = namedEvents.filter((event) =>
 		!asStringArray(event.actorEntityIds).includes(input.entityId) &&
 		asStringArray(event.targetEntityIds).includes(input.entityId) &&
 		event.visibility !== 'secret' &&
@@ -980,6 +983,14 @@ export function chapterCharacterContextPatch(input: {
 		did,
 		saw,
 	};
+}
+
+/** The chapter's own line about a character first, then at most four named events they took part in. */
+export function joinChapterCharacterPatches(summary: ChapterCharacterContextPatch | null, events: ChapterCharacterContextPatch | null): ChapterCharacterContextPatch | null {
+	if (!summary || !events) return summary ?? events;
+	const did = uniqueStrings([...summary.did, ...events.did.slice(-4)]);
+	const saw = events.saw.slice(-4);
+	return { state: { eventMemory: { did, saw } }, sourceEventIds: uniqueStrings([...summary.sourceEventIds, ...events.sourceEventIds]), did, saw };
 }
 
 async function bumpStoryVersion(storyId: string): Promise<number> {
@@ -2575,19 +2586,19 @@ export async function createChapterCharacterContextUpdateProposals(input: {
 
 	for (const entity of rows) {
 		const currentState = asRecord(entity.state);
-		const patch = chapterCharacterContextPatch({
-			entityId: entity.id,
-			currentState,
-			digest: input.digest,
-			events: input.events,
-		}) ?? chapterCharacterSummaryContextPatch({
+		const patch = joinChapterCharacterPatches(chapterCharacterSummaryContextPatch({
 			entityName: entity.name,
 			aliases: entityCharacterNames(entity).slice(1),
 			currentState,
 			digest: input.digest,
 			chapterNumber: input.chapter.number,
 			events: input.events,
-		});
+		}), chapterCharacterContextPatch({
+			entityId: entity.id,
+			currentState,
+			digest: input.digest,
+			events: input.events,
+		}));
 		if (!patch) {
 			skipped += 1;
 			continue;
@@ -2847,6 +2858,9 @@ export async function autoApplyChapterCharacterContextUpdates(input: {
 				effectiveServiceId: refinement.effectiveServiceId,
 				model: refinement.model,
 				candidateCount: candidates.length,
+				proposedCount: refinement.proposedCount ?? 0,
+				unsupportedCount: refinement.unsupportedCount ?? 0,
+				refused: refinement.refused ?? [],
 				updatedCount,
 			};
 		} catch (error) {
@@ -4037,6 +4051,7 @@ export async function extractTurnState(job: BackendJobRow, recorder?: TimingReco
 				if (parsedUpdate.warnings.length) Object.assign(logMetadata, { salvageWarnings: parsedUpdate.warnings });
 			}
 		}
+		if (parsedUpdate.shapeFixes?.length) Object.assign(logMetadata, { shapeFixes: parsedUpdate.shapeFixes.slice(0, 12) });
 		if (parsedUpdate.operationCount > 0) {
 			const decisions = await classifierDecisionService();
 			if (decisions) {
@@ -4394,6 +4409,10 @@ async function processBackendJob(job: BackendJobRow, recorder?: TimingRecorder):
 				return applyChapterThreadFollowUp(job, recorder);
 			case 'chapter_characters':
 				return applyChapterCharacterFollowUp(job, recorder);
+			case 'chapter_factions': {
+				const { applyChapterFactionFollowUp } = await import('$lib/server/factions/chapterRefresh');
+				return applyChapterFactionFollowUp(job);
+			}
 			case 'refresh_scene_checkpoint':
 				return refreshSceneCheckpoint(job.storyId);
 			case 'rollup_arc':

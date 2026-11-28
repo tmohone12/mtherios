@@ -8,7 +8,9 @@ const mocks = vi.hoisted(() => ({
 	enqueueBackendJob: vi.fn(),
 	enqueueStoryVaultSyncJob: vi.fn(),
 	enqueueTurnProjectionJobs: vi.fn(),
+	removeEntryTraces: vi.fn(),
 }));
+vi.mock('./entryTraces', () => ({ removeEntryTraces: mocks.removeEntryTraces }));
 vi.mock('$lib/server/db/client', () => ({ getDb: mocks.getDb }));
 vi.mock('$lib/server/jobs/outbox', () => ({
 	enqueueBackendJob: mocks.enqueueBackendJob,
@@ -26,7 +28,8 @@ function syncDatabase() {
 	const deleteWhere = vi.fn((_where: SQL) => ({ returning: deleteReturning }));
 	const tx = {
 		execute: vi.fn((_sql: SQL) => Promise.resolve()),
-		select: vi.fn(() => ({ from: vi.fn(() => ({ where: vi.fn(() => ({ limit: vi.fn(async () => receipts) })) })) })),
+		// Awaited directly it is the entries about to be deleted; with .limit() it is the sync receipt lookup.
+		select: vi.fn(() => ({ from: vi.fn(() => ({ where: vi.fn(() => Object.assign(Promise.resolve([{ id: 'entry_visible' }, { id: 'entry_not_loaded' }]), { limit: vi.fn(async () => receipts) })) })) })),
 		insert: vi.fn((table: unknown) => ({ values: vi.fn((row: Record<string, unknown>) => {
 			inserts.push({ table, row });
 			if (table === syncOps) receipts.push(row);
@@ -56,6 +59,7 @@ describe('atomic transcript sync', () => {
 		mocks.enqueueBackendJob.mockResolvedValue('job_scene');
 		mocks.enqueueStoryVaultSyncJob.mockResolvedValue('job_vault');
 		mocks.enqueueTurnProjectionJobs.mockResolvedValue(['job_turn']);
+		mocks.removeEntryTraces.mockResolvedValue({ exactUndo: false, removed: {}, recordsRestored: 0, recordsRemoved: 0, clockRestored: false, jobsCancelled: 0, chaptersKeepingText: 0 });
 	});
 
 	it('deletes the server range including unloaded entries and queues scene and vault projections atomically', async () => {
@@ -68,10 +72,10 @@ describe('atomic transcript sync', () => {
 		expect(tx.update).toHaveBeenCalledExactlyOnceWith(stories);
 		expect(db.transaction).toHaveBeenCalledOnce();
 		expect(new PgDialect().sqlToQuery(tx.execute.mock.calls[0][0]).params).toEqual(['mtherios:story-entry:story_1']);
-		expect(inserts.find(({ table }) => table === storyEvents)?.row).toMatchObject({
-			sourceEntryIds: ['entry_visible', 'entry_not_loaded'],
-			metadata: { transcriptOnly: true, fromPosition: 10 },
-		});
+		// What the messages left behind is removed in the same transaction, before the rows go; no marker event is written.
+		expect(mocks.removeEntryTraces).toHaveBeenCalledExactlyOnceWith(tx, { storyId: 'story_1', entryIds: ['entry_visible', 'entry_not_loaded'], serverVersion: 9 });
+		expect(mocks.removeEntryTraces.mock.invocationCallOrder[0]).toBeLessThan(tx.delete.mock.invocationCallOrder[0]);
+		expect(inserts.find(({ table }) => table === storyEvents)).toBeUndefined();
 		expect(mocks.enqueueTurnProjectionJobs).not.toHaveBeenCalled();
 		expect(mocks.enqueueStoryVaultSyncJob).toHaveBeenCalledWith(expect.objectContaining({ storyId: 'story_1', serverVersion: 9 }), tx);
 		expect(mocks.enqueueBackendJob).toHaveBeenCalledWith(expect.objectContaining({ storyId: 'story_1', type: 'refresh_scene_checkpoint' }), tx);

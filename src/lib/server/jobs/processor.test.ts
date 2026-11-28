@@ -35,6 +35,7 @@ import {
 	buildSagaMemoryFields,
 	buildEventMemoryNodeValues,
 	chapterCharacterContextPatch,
+	joinChapterCharacterPatches,
 	chapterCharacterContextProposalValues,
 	chapterCharacterNamesMatch,
 	chapterCharacterSummaryContextPatch,
@@ -563,9 +564,11 @@ describe('turn state extraction jobs', () => {
 		expect(retry.prompt).toContain('Compact recovery attempt 2.');
 		expect(retry.prompt).toContain('empty state extraction response');
 		expect(retry.prompt).not.toContain('exact JSON Schema');
-		// Both carry the gameplay effects instruction (about 2,400 characters) in addition to identity rules.
-		expect(first.prompt.length).toBeLessThan(11_000);
-		expect(retry.prompt.length).toBeLessThan(11_000);
+		// Both carry the gameplay effects instruction (about 2,400 characters) and the exact shapes (about 950,
+		// extractionShape.ts) in addition to identity rules.
+		expect(first.prompt.length).toBeLessThan(12_000);
+		expect(retry.prompt.length).toBeLessThan(12_000);
+		expect(retry.prompt).toContain('Exact shapes');
 		expect(retry.prompt).toContain('GAMEPLAY EFFECTS');
 		for (const result of [first, retry]) {
 			expect(result.prompt).toContain('creation_evidence');
@@ -1744,6 +1747,19 @@ describe('chapter character context patches', () => {
 			},
 			{ op: 'review', path: '/unrelated', value: { keep: true } },
 		]);
+	});
+
+	it('never turns a whole-turn narration into a character memory, and leads with the chapter line', () => {
+		const digest = { title: 'The Chain', summary: '', keywords: [], keyCharacters: ['Xanda'], keyLocations: [], plotThreads: [], emotionalTone: 'tense', source: 'llm' as const };
+		const turn = { id: 'event_turn', type: 'scene_transition', title: 'Turn resolved', body: 'You did not take the council chamber after all. The runners went out at the sixth bell.', actorEntityIds: ['npc_xanda'], targetEntityIds: [] };
+		const named = { id: 'event_named', type: 'agreement', title: 'Xanda takes the harbour seat', body: 'She was given the seal of the yards.', actorEntityIds: ['npc_xanda'], targetEntityIds: [] };
+		expect(chapterCharacterContextPatch({ entityId: 'npc_xanda', currentState: {}, digest, events: [turn] as any[] })).toBeNull();
+		const events = chapterCharacterContextPatch({ entityId: 'npc_xanda', currentState: {}, digest, events: [turn, named] as any[] });
+		expect(events?.did).toEqual(['agreement: Xanda takes the harbour seat - She was given the seal of the yards.']);
+		const line = { state: { eventMemory: { did: ['Chapter 4: - Took the harbour seat.'] } }, sourceEventIds: ['event_turn'], did: ['Chapter 4: - Took the harbour seat.'], saw: [] };
+		expect(joinChapterCharacterPatches(line, events)?.did).toEqual(['Chapter 4: - Took the harbour seat.', 'agreement: Xanda takes the harbour seat - She was given the seal of the yards.']);
+		expect(joinChapterCharacterPatches(line, null)).toBe(line);
+		expect(joinChapterCharacterPatches(null, null)).toBeNull();
 	});
 
 	it('adds chapter history without replaying old location, action, or sheet state', () => {

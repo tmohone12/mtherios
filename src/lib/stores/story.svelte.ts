@@ -2005,6 +2005,8 @@ class StoryStore {
 				if (sync) {
 					await this.applyBackendSyncChanges(sync.changes);
 					this.currentStory = { ...this.currentStory, serverVersion: sync.serverVersion, syncStatus: sync.syncStatus };
+					// The server also took back what the deleted text had changed; show the records as they now are.
+					await this.pullBackendProjection();
 				}
 			} catch (e) {
 				console.warn('[Story] backend delete sync failed:', e);
@@ -2033,6 +2035,8 @@ class StoryStore {
 				if (sync) {
 					await this.applyBackendSyncChanges(sync.changes);
 					this.currentStory = { ...this.currentStory, serverVersion: sync.serverVersion, syncStatus: sync.syncStatus };
+					// The server also took back what the deleted text had changed; show the records as they now are.
+					await this.pullBackendProjection();
 				}
 			} catch (e) {
 				console.warn('[Story] backend range delete sync failed:', e);

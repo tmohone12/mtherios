@@ -1,0 +1,494 @@
+{
+  "profiles": {
+    "north": {
+      "label": "The North", "area": "Westeros", "evidence": "inferred",
+      "aliases": ["the north","northmen","northman","northern"],
+      "given": [["Bryn","Eld","Harl","Jerr","Kel","Leow","Morr","Ond","Ryd","Torr","Wyl"],["ard","en","eth","ic","kin","ona","ric","wyn"]]
+    },
+    "crannogmen": {
+      "label": "Crannogmen of the Neck", "area": "Westeros", "evidence": "inferred",
+      "aliases": ["crannogman","crannogwoman","neck","the neck"],
+      "given": [["Ald","Der","Ell","Fenn","Hallid","Jor","Lell","Merr","Noll","Sull","Weir"],["an","ay","een","el","en","in","owen","ra","ren"]]
+    },
+    "northern-mountain-clans": {
+      "label": "Northern mountain clans", "area": "Westeros", "evidence": "inferred",
+      "aliases": ["northern hill clans","northern mountain clansman","north mountain clans"],
+      "given": [["Ard","Bran","Dor","Flint","Glan","Har","Ken","Rand","Tor","Wyn"],["ach","ald","an","ardan","ett","oc","orn","oth","ard"]]
+    },
+    "wolfswood-clans": {
+      "label": "Wolfswood clans", "area": "Westeros", "evidence": "invented",
+      "aliases": ["wolfswood","wolfswood clansman"],
+      "given": [["Asg","Ber","Edr","Harr","Jell","Kelm","Mor","Russ","Stev","Ulf"],["ald","ast","en","et","ic","in","on","orst"]]
+    },
+    "skagosi": {
+      "label": "Skagosi", "area": "Westeros", "evidence": "inferred",
+      "aliases": ["skagos","stoneborn","skagosson"],
+      "given": [["Drak","Gron","Hosk","Keld","Krell","Morn","Skeld","Targ","Urd","Varn"],["ag","ar","ek","il","ock","orth","rag","urn"]]
+    },
+    "ironborn": {
+      "label": "Ironborn", "area": "Westeros", "evidence": "observed",
+      "aliases": ["iron islands","the iron islands","iron isles","ironman","ironmen"],
+      "given": [["Ald","Bjorn","Dagg","Edr","Gunn","Hark","Osk","Ragn","Rolf","Svar","Vigr"],["ald","an","ern","ett","ild","on","ric","un","ys"]]
+    },
+    "riverlands": {
+      "label": "Riverlands", "area": "Westeros", "evidence": "inferred",
+      "aliases": ["riverlander","riverman","rivermen","riverfolk","the riverlands"],
+      "given": [["Ald","Bell","Cor","Dorr","Edw","Fen","Har","Joss","Lew","Loth","Mart","Perr","Werr"],["an","ard","el","en","et","ie","in","ond","ren","y"]]
+    },
+    "vale": {
+      "label": "Vale of Arryn", "area": "Westeros", "evidence": "inferred",
+      "aliases": ["the vale","vale of arryn","valeman","valemen","lowland vale"],
+      "given": [["Albr","Ely","Est","Gar","Hend","Len","Lyon","Oth","Perr","Rym","Thed","Wyl"],["ald","anne","ar","ed","en","ery","neth","on","ond","ys"]]
+    },
+    "vale-mountain-clans": {
+      "label": "Vale mountain clans", "area": "Westeros", "evidence": "observed",
+      "aliases": ["mountain clans of the vale","vale hill clans","vale mountain clansman"],
+      "given": [["Arr","Creg","Drun","Gorr","Hask","Kett","Ogg","Runt","Thrum","Tobb","Urg"],["a","ak","arn","att","ek","ish","it","ock","oun","ug"]],
+      "byname": [["Ash","Boulder","Flint","Ragged","Russet","Split","Stone"],["brow","club","fang","heel","knot","lip","tooth"]],
+      "forms": {"given":7,"byname":2}
+    },
+    "sistermen": {
+      "label": "Sistermen of the Three Sisters", "area": "Westeros", "evidence": "inferred",
+      "aliases": ["sisterman","three sisters","the three sisters","sisterton"],
+      "given": [["Ald","Ber","Corr","Den","Ferr","God","Hark","Lew","Merr","Perr","Rell","Tern"],["an","ard","eck","en","in","ock","ord","enny"]]
+    },
+    "westerlands": {
+      "label": "Westerlands", "area": "Westeros", "evidence": "inferred",
+      "aliases": ["westermen","westerman","westerlander","the westerlands"],
+      "given": [["Aub","Berr","Ced","Edm","Emm","Gerr","Hum","Jast","Kev","Lanc","Lyon","Tamm"],["ald","ard","ell","en","ette","ick","in","ond","ren","yn"]]
+    },
+    "reach": {
+      "label": "The Reach", "area": "Westeros", "evidence": "inferred",
+      "aliases": ["the reach","reachman","reachmen","reachwoman","men of the reach","reachfolk"],
+      "given": [["Alis","Arris","Cam","Ellin","Gaw","Jann","Lor","Lyd","Meli","Mer","Pery","Ros","Sely","Tris","Wil"],["ane","ard","el","elle","en","et","ien","ora","owen","ys"]]
+    },
+    "stormlands": {
+      "label": "Stormlands", "area": "Westeros", "evidence": "inferred",
+      "aliases": ["the stormlands","stormlander","stormlanders","stormman","stormmen"],
+      "given": [["Arg","Bald","Cad","Don","Edric","Garr","Hard","Jory","Lor","Mery","Ren","Tyb","Werr"],["ald","ank","ard","ell","en","ic","ock","on","sson","ys"]]
+    },
+    "dornish-marches": {
+      "label": "Dornish Marches (Reach and Stormlands)", "area": "Westeros", "evidence": "inferred",
+      "aliases": ["dornish marches","marcher of the dornish marches","dornish marchman"],
+      "given": [["Ard","Beric","Bow","Car","Edw","Garth","Harl","Ley","Renn","Sel","Tar","Wyl"],["ald","anor","ard","en","eth","ic","ond","ott","ric","yn"]]
+    },
+    "crownlands": {
+      "label": "Crownlands", "area": "Westeros", "evidence": "inferred",
+      "aliases": ["the crownlands","crownlander","crownlands man","crownlands men"],
+      "given": [["Ald","Benn","Car","Dar","Edm","Ern","Jerr","Lonn","Mar","Morr","Pery","Rod","Wend"],["an","ard","ell","en","ere","ick","ind","owen","y"]]
+    },
+    "kings-landing": {
+      "label": "King's Landing", "area": "Westeros", "evidence": "inferred",
+      "aliases": ["kings landing","king's lander","kingslander"],
+      "given": [["Add","Bell","Denn","Dorr","Edm","Gill","Lerr","Mell","Nall","Oss","Per","Rell","Tomm","Will"],["a","ey","ick","il","in","ish","o","ock","on","y"]]
+    },
+    "crackclaws": {
+      "label": "Crackclaws", "area": "Westeros", "evidence": "invented",
+      "aliases": ["crackclaw point","crackclaw","the claw"],
+      "given": [["Bald","Cray","Dorn","Fell","Harb","Hob","Kerr","Rusk","Thorn","Warr"],["ard","ash","eld","ett","ic","ol","on","ord","y"]]
+    },
+    "dragonstone": {
+      "label": "Dragonstone (island smallfolk)", "area": "Westeros", "evidence": "invented",
+      "aliases": ["dragonstone island","dragonstone common tongue","dragonstone commoner","dragonstone islander"],
+      "given": [["Ald","Berr","Clenn","Dorr","Edm","Fen","Hale","Jerr","Noll","Perr","Raff","Will"],["ach","ard","een","ell","en","ick","in","ond","orn","yn"]]
+    },
+    "dragonstone-valyrian": {
+      "label": "Dragonstone (Valyrian households)", "area": "Westeros", "evidence": "inferred",
+      "aliases": ["dragonstone valyrian","dragonstone valyrians","dragonstone valyrian houses","dragonstone court","valyrian houses of westeros"],
+      "given": [["Ael","Alae","Daev","Gael","Jhae","Laer","Maev","Nael","Rhael","Vael","Vhae","Zae"],["andra","anor","ary","avel","ion","ira","ith","ora","rys","ys"]]
+    },
+    "dornish": {
+      "label": "Dornish", "area": "Westeros", "evidence": "inferred",
+      "aliases": ["dorne","dornishman","dornishmen","dornishwoman"],
+      "given": [["Aly","Cal","Der","Emm","Gar","Ily","Lor","Mar","Mer","Mor","Nym","Qer","Sel","Ser","Trez"],["al","an","anda","ello","ia","in","is","on","oran","osa","ys"]]
+    },
+    "salty-dornish": {
+      "label": "Salty Dornish", "area": "Westeros", "evidence": "inferred",
+      "aliases": ["salty dornishmen","salty dornishman","salty dorne","coastal dornish"],
+      "given": [["Alen","Ily","Lyr","Marin","Nel","Nyren","Pon","Sary","Sel","Tir","Yl"],["ara","aria","eda","ella","enez","io","isan","iti","oro"]]
+    },
+    "sandy-dornish": {
+      "label": "Sandy Dornish", "area": "Westeros", "evidence": "inferred",
+      "aliases": ["sandy dornishmen","sandy dornishman","sandy dorne","desert dornish"],
+      "given": [["Az","Dar","Haz","Mal","Qad","Qer","Ryn","Trez","Ul","Ysar","Zed"],["adal","ah","anaz","arin","aza","era","id","ir","on","oryn"]]
+    },
+    "stony-dornish": {
+      "label": "Stony Dornish", "area": "Westeros", "evidence": "inferred",
+      "aliases": ["stony dornishmen","stony dornishman","stony dorne","red mountains dornish"],
+      "given": [["Ard","Athel","Darr","Dery","Eld","Ellis","Harr","Leyn","Rym","Tev","Wyl"],["ald","an","and","ell","en","ery","ic","ond","rel","ys"]]
+    },
+    "greenblood-orphans": {
+      "label": "Orphans of the Greenblood", "area": "Westeros", "evidence": "inferred",
+      "aliases": ["orphans of the greenblood","greenblood orphan","greenblood rhoynar"],
+      "given": [["Alar","Cery","Dey","Gar","Ilar","Leor","Nair","Or","Sel","Sor","Talar","Yen"],["ai","al","an","ara","el","is","oy","ren","ri","y"]]
+    },
+    "andal": {
+      "label": "Andals and Andalos", "area": "Westeros", "evidence": "inferred",
+      "aliases": ["andals","andalos","ancient andal"],
+      "given": [["Albr","Bran","Dor","Est","Gery","Har","Hil","Jor","Mer","Quen","Ray","Tris","Val","Yg"],["ald","ard","en","ette","ic","il","ond","or","ryn","ys"]]
+    },
+    "first-men": {
+      "label": "First Men", "area": "Westeros", "evidence": "inferred",
+      "aliases": ["the first men","first man","old tongue first men"],
+      "given": [["Ard","Bard","Brand","Bronn","Edw","Garth","Harl","Os","Pell","Rord","Thel","Tor","Ulv","Wyr"],["ald","ar","eld","en","et","orn","orth","ric","ricca","wyn"]]
+    },
+    "rhoynar": {
+      "label": "Old Rhoyne ancestry", "area": "Westeros", "evidence": "inferred",
+      "aliases": ["rhoynish","old rhoyne","rhoyne diaspora","rhoynar diaspora","ancient rhoynar"],
+      "given": [["Aelm","Cey","Elz","Ilm","Lyar","Mer","Nair","Nyr","Ory","Rhec","Sar","Tal","Vel","Yren"],["aera","ai","anor","ara","eas","iara","on","orra","rion","ys"]]
+    },
+    "free-folk": {
+      "label": "Free Folk", "area": "Westeros", "evidence": "observed",
+      "aliases": ["freefolk","wildling","wildlings","beyond the wall"],
+      "given": [["Alv","Bryn","Dorr","Fell","Fyr","Garv","Hram","Osk","Orl","Ragg","Rymm","Torg","Yv"],["and","ard","en","eth","ik","in","ock","orr","unn"]],
+      "byname": [["Alder","Ash","Beetle","Birchen","Flint","Frost","Otter","Rush","Sedge","Thorn"],["braid","cloak","hand","heel","lick","mark","mask","notch","whisker"]],
+      "forms": {"given":6,"byname":3}
+    },
+    "thenn": {
+      "label": "Thenns", "area": "Westeros", "evidence": "inferred",
+      "aliases": ["thenns","thennish","valley of thenn"],
+      "given": [["Dren","Frig","Gyld","Hind","Irg","Karg","Orm","Skor","Svar","Thry","Urd","Vigr"],["ag","ann","ek","ild","ir","orn","oth","ul","yrd"]]
+    },
+    "hornfoots": {
+      "label": "Hornfoots", "area": "Westeros", "evidence": "invented",
+      "aliases": ["hornfoot","hornfoot free folk"],
+      "given": [["Brach","Brok","Corr","Drav","Fenn","Glum","Hegg","Merr","Rugg","Skar","Tarn"],["ack","ash","att","ebb","enk","ing","orn","usk"]]
+    },
+    "nightrunners": {
+      "label": "Nightrunners", "area": "Westeros", "evidence": "invented",
+      "aliases": ["night runners","nightrunner","night runner"],
+      "given": [["Berr","Crenn","Dray","Ell","Gell","Harn","Kest","Low","Morr","Rush","Vail"],["en","ick","ill","ish","ock","oll","orn","ytt"]]
+    },
+    "frozen-shore": {
+      "label": "Frozen Shore", "area": "Westeros", "evidence": "invented",
+      "aliases": ["the frozen shore","frozen shore free folk","men of the frozen shore"],
+      "given": [["Beld","Derr","Glay","Harv","Keld","Norr","Rolf","Sveld","Tull","Varr","Wend"],["an","ard","eyn","ild","in","ir","lend","uk"]],
+      "byname": [["Brine","Kelp","Mackerel","Narwhal","Oar","Sand","Seal","Squall"],["back","brow","hand","hook","mark","snare","song"]],
+      "forms": {"given":6,"byname":3}
+    },
+    "ice-river-clans": {
+      "label": "Ice River clans", "area": "Westeros", "evidence": "invented",
+      "aliases": ["ice river clan","ice river free folk"],
+      "given": [["Drek","Dross","Grun","Harg","Kelg","Murd","Skarn","Storr","Treg","Vuld"],["ak","att","eck","ek","oll","orn","ost","ung"]]
+    },
+    "cave-dwellers": {
+      "label": "Cave-dwelling Free Folk", "area": "Westeros", "evidence": "invented",
+      "aliases": ["cave dwellers beyond the wall","free folk cave dwellers"],
+      "given": [["Brun","Crell","Goll","Hul","Korr","Noss","Skul","Trumm","Urd","Vell"],["ab","ar","el","ek","ith","ock","oss","ud"]]
+    },
+    "giants": {
+      "label": "Giants beyond the Wall", "area": "Westeros", "evidence": "invented",
+      "aliases": ["giant","free folk giant"],
+      "given": [["Ang","Bol","Drun","Gaul","Grum","Hul","Mag","Ogg","Rav","Urr","Vum"],["ag","arg","ek","ok","om","on","ug","um"]],
+      "byname": [["Bar","Bel","Gurr","Hol","Mogg","Oval","Rul","Thol","Ugg","Vonn"],["ag","ash","ek","om","un"]],
+      "forms": {"given":4,"byname":3}
+    },
+    "children-of-the-forest": {
+      "label": "Children of the forest (translated names)", "area": "Westeros", "evidence": "observed",
+      "aliases": ["child of the forest","those who sing the song of earth","singers of the earth"],
+      "given": [["Alder","Bark","Briar","Fern","Flint","Frost","Hazel","Lichen","Moss","Nettle","Rain","Reed","Rowan","Sedge","Thorn"],["bud","dew","drop","ear","fall","frond","heart","husk","mist","plume","seed","shade","soft","song","tuft","veil","wing"]]
+    },
+    "braavosi": {
+      "label": "Braavos", "area": "Free Cities", "evidence": "observed",
+      "aliases": ["braavos","braavosan"],
+      "given": [["Bel","Casso","Del","Ferl","Ghes","Jes","Lor","Meros","Nerro","Oro","Pello","Renz","Tess","Vel"],["aro","ato","ello","ero","ia","ico","ino","mio","ona","orro"]],
+      "byname": [["Bell","Brav","Cerl","Fiav","Gher","Lamm","Meren","Omber","Sest","Venn"],["ano","aro","ello","etti","orel","orro","ucci"]],
+      "forms": {"given":5,"byname":4}
+    },
+    "lorathi": {
+      "label": "Lorath", "area": "Free Cities", "evidence": "inferred",
+      "aliases": ["lorath"],
+      "given": [["Aqel","Esh","Ghar","Hesh","Ijh","Jhal","Khorr","Lharr","Neq","Rhel","Shaq","Vhess"],["aq","ar","ash","en","esh","iar","or","oth"]],
+      "byname": [["D'","H'","J'","Kh'","M'","N'","Qh'","V'"],["arq","asha","erral","ilor","ogh","osk","uzhen"]],
+      "forms": {"given":6,"byname":3}
+    },
+    "lyseni": {
+      "label": "Lys", "area": "Free Cities", "evidence": "observed",
+      "aliases": ["lys","lysenian","lyscene"],
+      "given": [["Ael","Aless","Bel","Elys","Ira","Laev","Lyr","Maev","Mell","Nael","Orys","Sael","Tene","Vell"],["alla","andrion","ara","aria","eana","ena","io","iro","onys","oria"]],
+      "byname": [["Ael","Bela","Lora","Mela","Nera","Orra","Sel","Vala"],["dor","go","lyne","mis","nion","rys","sa"]],
+      "forms": {"given":6,"byname":3}
+    },
+    "myrish": {
+      "label": "Myr", "area": "Free Cities", "evidence": "observed",
+      "aliases": ["myr","myrman","myrmen"],
+      "given": [["Aes","Daem","Iren","Laos","Mae","Mel","Mor","Naes","Ophra","Pher","Rhon","Sae","Thyr","Vaes"],["aros","ena","eos","eros","esh","ion","ira","isha","ona","oros","ous"]],
+      "byname": [["Aer","Aos","Bael","Dae","Ior","Mael","Mor","Nys","Seren","Thyr"],["alis","anon","aris","emon","eris","onis","ys"]],
+      "forms": {"given":9,"byname":2}
+    },
+    "norvoshi": {
+      "label": "Norvos", "area": "Free Cities", "evidence": "inferred",
+      "aliases": ["norvos","norvosi"],
+      "given": [["Ard","Baros","Bels","Corda","Drel","Ghor","Korlos","Maldr","Nar","Odr","Rhom","Torm","Van"],["arash","edho","eo","ios","orash","ordo","oros","unda"]]
+    },
+    "pentoshi": {
+      "label": "Pentos", "area": "Free Cities", "evidence": "observed",
+      "aliases": ["pentos","pentosian"],
+      "given": [["Aurel","Belar","Dar","Eland","Ilyr","Leor","Marr","Ner","Parel","Pelos","Sal","Taly","Vary"],["adis","alan","alio","ara","elo","elys","illo","ion","orel","oro"]],
+      "byname": [["Casp","Doma","Fera","Luma","Pol","Reva","Sol","Tava","Vora"],["anis","assis","ato","endis","etis","odis","oreno"]],
+      "forms": {"given":5,"byname":4}
+    },
+    "qohorikhi": {
+      "label": "Qohor", "area": "Free Cities", "evidence": "inferred",
+      "aliases": ["qohor","qohori","qohorik"],
+      "given": [["Dhaq","Drak","Ghor","Khez","Khorr","Naq","Phor","Qal","Qher","Rhoz","Thoq","Zhaq"],["ar","ous","id","oor","or","os","ud","un","yr"]],
+      "byname": [["Qald","Qhir","Rhash","Thar","Vhor","Zhal","Zhorr"],["ar","doq","ir","ong","ozh","un"]],
+      "forms": {"given":7,"byname":2}
+    },
+    "tyroshi": {
+      "label": "Tyrosh", "area": "Free Cities", "evidence": "observed",
+      "aliases": ["tyrosh","tyroshian"],
+      "given": [["Ado","Aro","Call","Dare","Drio","Ezio","Kaly","Maro","Naz","Paryo","Rael","Salvo","Taro","Zay"],["adros","alio","aris","eno","eto","illos","ios","nario","ondo","oris","yro"]],
+      "byname": [["Alen","Dama","Jorio","Lela","Mazz","Nary","Parn","Tava","Zandro"],["anis","asso","eitis","eros","inis","ondo","ys"]],
+      "forms": {"given":5,"byname":4}
+    },
+    "volantene": {
+      "label": "Volantis", "area": "Free Cities", "evidence": "observed",
+      "aliases": ["volantis","volantenes","old volantis"],
+      "given": [["Avro","Damo","Devo","Emos","Gal","Jaro","Kely","Lero","Naqo","Oras","Qel","Saro","Tervo","Varo"],["ados","ago","alis","ano","aos","aro","ira","onis","osso","ys"]],
+      "byname": [["Geno","Hala","Laro","Maqo","Naro","Qeli","Rala","Sero","Vala"],["daris","gas","nos","rys","tor","ys"]],
+      "forms": {"given":7,"byname":3}
+    },
+    "volantene-old-blood": {
+      "label": "Volantene Old Blood", "area": "Free Cities", "evidence": "observed",
+      "aliases": ["volantis old blood","old blood of volantis","black walls old blood","volantene oldblood"],
+      "given": [["Aema","Daemor","Duva","Ess","Maela","Naev","Nym","Oth","Phoa","Phera","Qela","Syrr","Vaela","Vhaer"],["aquo","athys","erys","ilos","ino","iphros","opha","osso","thos","oraz","yphos"]]
+    },
+    "valyrian": {
+      "label": "Valyrian ancestry", "area": "Valyria and Slaver’s Bay", "evidence": "observed",
+      "aliases": ["valyria","high valyrian","old valyria","valyrian freehold","valyrians","freehold valyrian"],
+      "given": [["Ael","Aely","Aev","Bai","Daev","Dae","Ghae","Jaer","Laev","Maery","Naer","Rhaed","Rhae","Taev","Vaer","Vhae"],["aerion","ana","andor","anys","aros","atys","aura","enor","erys","ith","ora","rys"]]
+    },
+    "ghiscari": {
+      "label": "Ghiscari", "area": "Valyria and Slaver’s Bay", "evidence": "observed",
+      "aliases": ["ghiscar","ghiscari folk","slaver's bay ghiscari","ghiscari slaver cities"],
+      "given": [["Gh","K","Kh","Q","R","Sh","T","V","Z","Zh"],["a","e","i","o","u"],["d","kh","l","m","r","s","sh","th","z"]],
+      "longGiven": [["Gh","K","Kh","Q","R","Sh","T","V","Z","Zh"],["a","e","i","o","u"],["d","gh","k","m","r","sh","z"],["a","e","i","o","u"],["d","kh","l","m","r","s","sh","th","z"]],
+      "byname": [["D","Gh","K","Kh","M","Q","R","Sh","Y","Z"],["a","e","i","o","u"],["dharek","ghezal","khevir","ldush","mezhar","qezun","rketh","shuram","zhor"]],
+      "forms": {"given":5,"longGiven":4,"byname":2,"longByname":2}
+    },
+    "old-ghiscari": {
+      "label": "Old Ghis", "area": "Valyria and Slaver’s Bay", "evidence": "invented",
+      "aliases": ["ghis","old ghis","ancient ghiscari","old empire of ghis"],
+      "given": [["Draz","Ghar","Ghaz","Hazz","Khaz","Lhoz","Qhaz","Zhakk","Zhur"],["ak","an","ash","az","ek","ikh","ugh","uz"]]
+    },
+    "astapori": {
+      "label": "Astapor", "area": "Valyria and Slaver’s Bay", "evidence": "inferred",
+      "aliases": ["astapor","astaporan"],
+      "given": [["Az","Dhez","Ezh","Ghez","Khaz","Krez","Mezh","Qash","Roz","Zal"],["ak","an","az","esh","ina","oz","zala","zek"]],
+      "byname": [["Gh","H","K","N","Sh","V","Zh"],["a","e","i","o","u"],["dhez","gazz","khali","naz","qhor","yzan"]],
+      "forms": {"given":8,"byname":2}
+    },
+    "yunkish": {
+      "label": "Yunkai", "area": "Valyria and Slaver’s Bay", "evidence": "inferred",
+      "aliases": ["yunkai","yunkai'i","yunkaii"],
+      "given": [["Dhaz","Enz","Graz","Haz","Khraz","Maz","Ozh","Qez","Yez","Zhaz"],["al","an","aza","dhan","eh","nak","om","una"]]
+    },
+    "meereenese": {
+      "label": "Meereen", "area": "Valyria and Slaver’s Bay", "evidence": "inferred",
+      "aliases": ["meereen","meereenish"],
+      "given": [["Bhaz","Chez","Dhor","Gharr","Kharr","Maez","Mez","Qhaz","Rhaz","Shak","Vez","Zhar"],["ad","arat","aza","dahr","ein","eona","ezna","ina","orak"]],
+      "byname": [["Gha","Kha","La","Me","Ma","Rha","Sha","Za"],["dhez","lor","meq","qir","rak","zyn"]],
+      "forms": {"given":7,"byname":3}
+    },
+    "new-ghiscari": {
+      "label": "New Ghis", "area": "Valyria and Slaver’s Bay", "evidence": "invented",
+      "aliases": ["new ghis","new ghiscari","new ghis resident"],
+      "given": [["Azh","Dhur","Ghar","Ghuz","Khez","Khor","Qarr","Rho","Shaan","Vez","Zhurr"],["ak","ard","azhar","ekha","ir","ok","oz","ra"]]
+    },
+    "mantaryan": {
+      "label": "Mantarys", "area": "Valyria and Slaver’s Bay", "evidence": "invented",
+      "aliases": ["mantarys","mantarysi"],
+      "given": [["Aeq","Bal","Dhor","Emor","Gher","Lhor","Maer","Ozh","Qhor","Vael","Vhorr"],["ag","arh","erys","mor","ork","otha","ra","ys"]]
+    },
+    "elyrian": {
+      "label": "Elyria", "area": "Valyria and Slaver’s Bay", "evidence": "invented",
+      "aliases": ["elyria","elyrians"],
+      "given": [["Aelia","Av","Elar","Enaery","Iaen","Ilar","Jhae","Laen","Lyer","Mora","Sely","Vael"],["aelys","aron","elis","enna","eon","iare","ora","yla"]]
+    },
+    "tolosi": {
+      "label": "Tolos", "area": "Valyria and Slaver’s Bay", "evidence": "invented",
+      "aliases": ["tolos","tolosian"],
+      "given": [["Az","Tel","Cazo","Dharo","Elda","Ghez","Khar","Laro","Oro","Tori","Val","Zola"],["agos","ah","argis","eiro","eles","esh","othi","ys"]]
+    },
+    "dothraki": {
+      "label": "Dothraki", "area": "Central and eastern Essos", "evidence": "observed",
+      "aliases": ["dothrak","dothraki sea","horselords"],
+      "given": [["Aj","Ar","Ch","Dag","Drath","Ezh","Ghr","Hraz","Jho","Jhar","Kh","Lakh","Mar","Nhor","Rakh","Vak"],["akho","akko","aran","arro","atta","ave","ekh","irri","oga","okho","ono","orro","sho","yqo"]]
+    },
+    "lhazareen": {
+      "label": "Lhazar", "area": "Central and eastern Essos", "evidence": "inferred",
+      "aliases": ["lazarene","lhazar","lhazareen sheep people"],
+      "given": [["Ami","Chel","Dema","Har","Lema","Mer","Miq","Namar","Nem","Nir","Sela","Yir"],["aan","ari","ela","iqa","isha","iya","ori","uda"]],
+      "byname": [["Dar","Dul","Ha","Mazh","Ner","Ram","Rum","Tal","Var"],["a","an","em","ir","u","ur"]],
+      "tail": [["Dah","Dhar","Dhu","Huur","Luur","Oum","Raan","Thoor","Yuur"],["il","n"]],
+      "forms": {"given":5,"triple":4}
+    },
+    "qartheen": {
+      "label": "Qarth", "area": "Central and eastern Essos", "evidence": "observed",
+      "aliases": ["qarth","qartheens"],
+      "given": [["Azh","Dhor","Phay","Pyr","Qyr","Shar","Xand","Xha","Xhel","Xhor","Xyr","Yhor","Zho"],["ara","aro","ayra","eon","eso","ia","iro","oro","us"]],
+      "byname": [["Dha","Gha","Lho","Qha","Sha","Xha","Xhe","Zha"],["a","an","eyr","on","ora"]],
+      "tail": [["Daz","Xhor","Dhor","Pry","Qaen","Qhass","Thy","Xyn","Zhor"],["all","amo","en","os","ox","re","ro","us"]],
+      "forms": {"given":5,"triple":6}
+    },
+    "qaathi": {
+      "label": "Ancient Qaath", "area": "Central and eastern Essos", "evidence": "invented",
+      "aliases": ["qaath","ancient qaathi"],
+      "given": [["Aq","Dhat","Iq","Qad","Qath","Qir","Sar","Thaq","Uth","Xal","Zed"],["a","aaith","am","an","dhel","ek","irem","ozh","uum"]]
+    },
+    "sarnori": {
+      "label": "Sarnor (Tagaez Fen)", "area": "Central and eastern Essos", "evidence": "inferred",
+      "aliases": ["sarnor","sarnorian","sarnori tall men","tall men of sarnor","tagaez fen"],
+      "given": [["Ad","Baer","Dar","Eresh","Gaen","Khel","Mel","Naar","Rezh","Saen","Taer","Yaz"],["ael","an","ank","at","ezha","id","ir","on","se"]],
+      "byname": [["Ar","Daen","Fer","Garr","Moll","Sar","Tal"],["az","edesh","inor","iren","oth"]],
+      "forms": {"given":6,"byname":3}
+    },
+    "saathi": {
+      "label": "Saath (Sarnori survivors)", "area": "Central and eastern Essos", "evidence": "invented",
+      "aliases": ["saath","saathan","sarnori of saath"],
+      "given": [["Ars","Besh","Dael","Enza","Fen","Haen","Iresh","Maal","Naer","Seld","Yez"],["aal","arsh","az","in","or","ri","un","ven"]]
+    },
+    "omber": {
+      "label": "Kingdom of Omber", "area": "Central and eastern Essos", "evidence": "invented",
+      "aliases": ["kingdom of omber","omberi","omberian"],
+      "given": [["Am","Ber","Bol","Dom","Elg","Gromb","Kor","Lorm","Mal","Omn","Orm","Trom"],["ak","al","en","ich","il","ira","on","orra","usk"]]
+    },
+    "ibbenese": {
+      "label": "Ibben", "area": "Central and eastern Essos", "evidence": "inferred",
+      "aliases": ["ibben","ib","ibbeners","ibbenese whalers","ibbenese of ib sar","ibbenese of ib nor"],
+      "given": [["Barg","Brumm","Dagg","Frum","Gorm","Grutt","Ib","Kobb","Krung","Mogg","Rumm","Torg","Vubb"],["ag","ek","eng","ik","of","og","orn","uk","unn"]]
+    },
+    "n-ghai": {
+      "label": "Nefer and N'Ghai", "area": "Central and eastern Essos", "evidence": "invented",
+      "aliases": ["n'ghai","nghai","nefer","nghaii","neferi"],
+      "given": [["Dha","Ghra","Isha","Khae","Nha","Osha","Rhoa","Shra","Vhai","Xha","Zhai"],["ag","aiy","el","em","er","ith","on","ru","z"]],
+      "byname": [["Azh","Ehn","Grai","Nhe","Thra","Xai"],["ag","er","en","sh","yir"]],
+      "forms": {"given":8,"byname":3}
+    },
+    "jogos-nhai": {
+      "label": "Jogos Nhai", "area": "Central and eastern Essos", "evidence": "inferred",
+      "aliases": ["plains of the jogos nhai","jhogos nhai","jogos nhai zorserider"],
+      "given": [["Bai","Boro","Dhom","Jah","Khar","Mai","Noh","Orl","Qai","Sar","Tsa","Ulan","Yel","Zha"],["ad","an","ek","gar","hin","laq","qun","shai","un","ur"]]
+    },
+    "yi-tish": {
+      "label": "Yi Ti", "area": "Central and eastern Essos", "evidence": "inferred",
+      "aliases": ["yi ti","yiti","yitish","imperial yi ti","golden empire of yi ti","yi-tish"],
+      "given": [["B","D","G","H","K","L","M","N","P","S","Sh","T","W","Z","Zh"],["an","ao","ei","en","eng","ong","ou","uan","un"]],
+      "byname": [["B","C","Ch","D","F","G","H","L","M","Pe","Sh","T","X","Y","Z"],["ai","an","ang","ao","ei","en","ing","ou","uan"]],
+      "forms": {"byname":1},
+      "familyFirst": true
+    },
+    "lengii": {
+      "label": "Southern Leng (Lengii)", "area": "Central and eastern Essos", "evidence": "invented",
+      "aliases": ["southern leng","native lengii","south leng","lengii native"],
+      "given": [["Aru","Del","Iy","Jal","Kel","Lay","Lyo","Mei","Nar","Ne","Sela","Tay","Yal","Yor"],["ari","aya","ela","ena","eshi","iyo","min","nung","ole","sa"]],
+      "byname": [["Ali","Ava","Esu","Il","Ya","Tel"],["ae","ir","on","oru","une"]],
+      "forms": {"given":7,"byname":3}
+    },
+    "leng-yitish": {
+      "label": "Northern Leng (YiTish)", "area": "Central and eastern Essos", "evidence": "invented",
+      "aliases": ["northern leng","north leng","yi tish of leng","yi ti of leng","yitish leng"],
+      "given": [["Bh","D","F","H","J","K","L","M","N","Q","S","T","X","Y","Z"],["ai","ao","ei","ian","in","ing","uan","ue","un"]],
+      "byname": [["Ah","B","D","H","J","K","L","M","Q","Sh","T","V","Y"],["ai","am","an","au","ei","en","ian","in","ou"]],
+      "forms": {"byname":1},
+      "familyFirst": true
+    },
+    "asshai": {
+      "label": "Asshai", "area": "Central and eastern Essos", "evidence": "invented",
+      "aliases": ["asshai by the shadow","asshai'i","asshaii","asshai’i","assha'i","asshaian"],
+      "given": [["Asha","Azhe","Esh","Ilsh","Ish","Khe","Mel","Nesh","Ol","Rha","Sae","Shal","Vey","Xhe","Ysh"],["ara","ash","esh","ette","ez","ia","ira","orei","usha","va"]]
+    },
+    "shadow-men": {
+      "label": "Shadow Men of the Shadow Lands", "area": "Central and eastern Essos", "evidence": "invented",
+      "aliases": ["shadow men","shadow lands people","shadowmen","shadow lands","shadowlands"],
+      "given": [["Azh","Chaal","Ghae","Izh","Khai","Nzh","Orr","Rhai","Sahr","Tsel","Yzh","Zhal"],["ah","an","aresh","ekh","il","iss","nesh","oor","ush"]]
+    },
+    "hyrkoon": {
+      "label": "Patrimony of Hyrkoon", "area": "Central and eastern Essos", "evidence": "invented",
+      "aliases": ["patrimony of hyrkoon","hyrkooni","hyrkoonian"],
+      "given": [["Asha","Aya","Hira","Ila","Kana","Ketu","Laya","Naya","Sha","Tiri","Vaya","Zari"],["ari","asha","ayan","ila","iyan","oni","ukti","una"]]
+    },
+    "bayasabhad": {
+      "label": "Bayasabhad", "area": "Central and eastern Essos", "evidence": "invented",
+      "aliases": ["bayasabhadi"],
+      "given": [["Abha","Aru","Baya","Devi","Ila","Issa","Kana","Liru","Mai","Nad","Raya","Sama","Tanu","Vara"],["abad","adhi","aksha","amir","atra","ila","ima","intara","oon"]]
+    },
+    "shamyriana": {
+      "label": "Shamyriana", "area": "Central and eastern Essos", "evidence": "invented",
+      "aliases": ["shamyriani"],
+      "given": [["Amya","Ashai","Irya","Jaya","Kiri","Lira","Nym","Rima","Sarya","Shai","Tira","Yara"],["alani","amaya","aryana","eyna","iara","inari","ishya","yama"]]
+    },
+    "kayakayanaya": {
+      "label": "Kayakayanaya", "area": "Central and eastern Essos", "evidence": "invented",
+      "aliases": ["kayakayanayi"],
+      "given": [["Anya","Baya","Dala","Gaya","Jaya","Kava","Lua","Nav","Ray","Sana","Sava","Taya","Vira"],["alaya","anai","anaya","ankhi","iana","uki","yana","iyan"]]
+    },
+    "summer-islander": {
+      "label": "Summer Islanders", "area": "Summer Sea", "evidence": "observed",
+      "aliases": ["summer isles","summer islanders","summer islands","summer islander","summer isles native"],
+      "given": [["Al","As","Bol","Chaj","Dal","Dham","Jal","Kaj","Khaj","Lo","Maw","Nay","Ojha","San","Tal","Zal"],["ada","aja","ala","amba","aya","iba","ilo","indo","omba","oro","udu"]],
+      "byname": [["Dho","Jho","Kho","Lo","Mho","Nha","Omo","Sava","Xhe","Zho"],["a","lo","m","nu","ru"]],
+      "forms": {"given":4,"byname":5}
+    },
+    "naathi": {
+      "label": "Naath", "area": "Summer Sea", "evidence": "inferred",
+      "aliases": ["naath","naathan","naathis"],
+      "given": [["Ame","Ana","Eil","Ima","La","Lis","Mel","Nar","Neim","Nim","Sar","Sel","Shai","Tal"],["adai","adi","andei","elai","endei","essai","isei","oani","ullu"]]
+    }
+  },
+  "gaps": [
+    {
+      "area": "Beyond the Wall",
+      "groups": [
+        "Individual Vale mountain clans (Stone Crows, Burned Men, Painted Dogs, Black Ears, Moon Brothers and Milk Snakes)",
+        "Unnamed Free Folk clans",
+        "Others"
+      ],
+      "reason": "Distinct clan-specific naming traditions are too sparsely recorded. The Vale mountain clans have a shared profile. The named Free Folk variants have their own optional play profiles. No usable personal names are published for the Others."
+    },
+    {
+      "area": "Mixed ports and islands",
+      "groups": [
+        "Basilisk Isles corsair settlements",
+        "Stepstones",
+        "Disputed Lands",
+        "Summer Island subdivisions (Walano, Omboru, Jhala)"
+      ],
+      "reason": "The ports are mixed: use the character's known origin. The Summer Isles use their own shared profile; the books do not establish separate personal naming traditions for each island."
+    },
+    {
+      "area": "Eastern and southern frontiers",
+      "groups": [
+        "Sothoryi (Brindled Men) and other reported peoples of Sothoryos",
+        "Thousand Islanders",
+        "Mossovy",
+        "Ulthos",
+        "Marahai",
+        "Ulos",
+        "Great and Little Moraq",
+        "Pahryos",
+        "Faros",
+        "Isle of Toads inhabitants",
+        "Island of Leng (unspecified north or south)",
+        "Land of the Shrykes",
+        "Cities of the Bloodless Men",
+        "City of the Winged Men",
+        "Carcosa"
+      ],
+      "reason": "Some are mapped or reported places and peoples with scant personal-name evidence. For Leng, choose Northern Leng or Southern Leng only when the character's origin is established."
+    },
+    {
+      "area": "Legendary, lost or poorly recorded",
+      "groups": [
+        "Ifequevron",
+        "Jhogwin",
+        "Lorathi Mazemakers",
+        "Fisher Queens and their subjects",
+        "Great Empire of the Dawn",
+        "Lost peoples named only in exploration accounts"
+      ],
+      "reason": "Reports do not give a usable personal naming tradition. The living Lorathi and historical Sarnori retain separate profiles."
+    }
+  ]
+}

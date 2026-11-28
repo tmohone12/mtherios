@@ -188,6 +188,7 @@ export function shouldRefreshCampaignProjection(event: EngineStreamEvent | null 
 			'rollup_saga',
 			'chapter_threads',
 			'chapter_characters',
+			'chapter_factions',
 			'create_memory_nodes_from_events',
 			'update_faction_pressure',
 			'evaluate_world_sim_tick',

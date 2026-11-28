@@ -813,9 +813,10 @@ export async function getWorldRecord(storyId: string, type: string, recordId: st
 }
 
 async function validateRecordReferences(tx: Pick<ReturnType<typeof getDb>, 'execute'>, storyId: string, edits: Array<{ column: string; value: unknown }>) {
+	// Note: factions.territory_ids holds location entity IDs or plain place names (chapterRefresh.ts, patchValidator.ts).
 	const referenceTables: Record<string, string> = {
 		entity_id: 'entities', source_entity_id: 'entities', target_entity_id: 'entities', subject_entity_id: 'entities', npc_entity_id: 'entities', current_location_id: 'entities', location_id: 'entities',
-		entity_ids: 'entities', member_entity_ids: 'entities', actor_entity_ids: 'entities', target_entity_ids: 'entities', location_ids: 'entities', territory_ids: 'entities', affected_entity_ids: 'entities', related_entity_ids: 'entities', actor_ids: 'entities',
+		entity_ids: 'entities', member_entity_ids: 'entities', actor_entity_ids: 'entities', target_entity_ids: 'entities', location_ids: 'entities', affected_entity_ids: 'entities', related_entity_ids: 'entities', actor_ids: 'entities',
 		faction_id: 'factions', faction_ids: 'factions', related_faction_ids: 'factions', allies: 'factions', enemies: 'factions',
 		event_id: 'story_events', source_event_ids: 'story_events', source_entry_ids: 'story_entries', first_seen_entry_id: 'story_entries', parent_id: 'story_entries',
 		source_patch_ids: 'state_patches', thread_ids: 'story_threads', open_thread_ids: 'story_threads', chapter_ids: 'chapters', arc_ids: 'arcs',

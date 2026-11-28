@@ -103,6 +103,12 @@ async function readFactionActivity(storyId: string, faction: typeof factions.$in
 	};
 }
 
+/** The revision the faction saves check: the newest of the faction row and its member, goal and resource rows. */
+export async function factionProfileVersion(storyId: string, factionId: string): Promise<number> {
+	const { faction, memberships, goals, resources } = await rows(getDb(), storyId, factionId);
+	return Math.max(faction.serverVersion, ...memberships.map(row => row.serverVersion), ...goals.map(row => row.serverVersion), ...resources.map(row => row.serverVersion));
+}
+
 export async function readFactionProfile(storyId: string, input: unknown) {
 	const { factionId } = factionIdSchema.parse(input);
 	const { faction, memberships, goals, resources } = await rows(getDb(), storyId, factionId);
@@ -202,13 +208,13 @@ export async function saveFactionStanding(storyId: string, input: unknown) {
 	return readFactionProfile(storyId, { factionId: request.factionId });
 }
 
-export async function addFactionDetail(storyId: string, input: unknown) {
+export async function addFactionDetail(storyId: string, input: unknown, saveReason?: string) {
 	const request = addDetailSchema.parse(input);
 	await getDb().transaction(async tx => {
 		const { faction, memberships, goals, resources } = await rows(tx, storyId, request.factionId);
 		const version = Math.max(faction.serverVersion, ...memberships.map(row => row.serverVersion), ...goals.map(row => row.serverVersion), ...resources.map(row => row.serverVersion));
 		if (version !== request.expectedVersion) throw new MutationError('REVISION_CONFLICT', 'This faction changed. Reload it before adding a detail.');
-		const reason = 'Manual faction detail edit.';
+		const reason = saveReason ?? 'Manual faction detail edit.';
 		if (request.kind === 'member') {
 			const [character] = await tx.select({ id: entities.id }).from(entities).where(and(eq(entities.storyId, storyId), eq(entities.id, request.characterId), eq(entities.type, 'character'))).limit(1);
 			if (!character) throw new MutationError('INVALID_REFERENCE', 'Choose a character from this game.');
@@ -242,7 +248,7 @@ export async function addFactionDetail(storyId: string, input: unknown) {
 	return readFactionProfile(storyId, { factionId: request.factionId });
 }
 
-export async function saveFactionMembers(storyId: string, input: unknown) {
+export async function saveFactionMembers(storyId: string, input: unknown, saveReason?: string) {
 	const request = saveMembersSchema.parse(input);
 	const desiredIds = [...new Set(request.characterIds)];
 	if (desiredIds.length !== request.characterIds.length) throw new MutationError('INVALID_FIELD', 'Choose each character only once.');
@@ -255,7 +261,7 @@ export async function saveFactionMembers(storyId: string, input: unknown) {
 				.where(and(eq(entities.storyId, storyId), eq(entities.type, 'character'), inArray(entities.id, desiredIds)));
 			if (found.length !== desiredIds.length) throw new MutationError('INVALID_REFERENCE', 'Choose characters from this game.');
 		}
-		const reason = 'Manual faction members edit.';
+		const reason = saveReason ?? 'Manual faction members edit.';
 		if (!memberships.length) {
 			if (desiredIds.length === faction.memberEntityIds.length && desiredIds.every(id => faction.memberEntityIds.includes(id))) return;
 			await patchWorldRecord(storyId, 'factions', faction.id, { expectedVersion: faction.serverVersion, updates: { memberEntityIds: desiredIds }, jsonMode: 'replace', reason }, undefined, tx);
@@ -281,13 +287,13 @@ export async function saveFactionMembers(storyId: string, input: unknown) {
 	return readFactionProfile(storyId, { factionId: request.factionId });
 }
 
-export async function saveFactionLeader(storyId: string, input: unknown) {
+export async function saveFactionLeader(storyId: string, input: unknown, saveReason?: string) {
 	const request = saveLeaderSchema.parse(input);
 	await getDb().transaction(async tx => {
 		const { faction, memberships, goals, resources } = await rows(tx, storyId, request.factionId);
 		const version = Math.max(faction.serverVersion, ...memberships.map(row => row.serverVersion), ...goals.map(row => row.serverVersion), ...resources.map(row => row.serverVersion));
 		if (version !== request.expectedVersion) throw new MutationError('REVISION_CONFLICT', 'This faction changed. Reload it before saving its leader.');
-		const reason = request.characterId ? 'Manual faction leader assignment.' : 'Clear faction leader.';
+		const reason = saveReason ?? (request.characterId ? 'Manual faction leader assignment.' : 'Clear faction leader.');
 
 		if (request.characterId) {
 			const [character] = await tx.select({ id: entities.id }).from(entities)
@@ -372,13 +378,13 @@ const HOLDING_NAMES: Record<FactionHoldingKind, string> = { soldiers: 'Soldiers'
  * (contracts/factionHoldings). Omitted fields keep their value, null clears one, `assets` replaces the list.
  * The first save retires the faction's old 0-100 scores, which stay in history.
  */
-export async function saveFactionHoldings(storyId: string, input: unknown) {
+export async function saveFactionHoldings(storyId: string, input: unknown, saveReason?: string) {
 	const request = factionHoldingsSaveArgsSchema.parse(input);
 	await getDb().transaction(async tx => {
 		const { faction, memberships, goals, resources } = await rows(tx, storyId, request.factionId);
 		const version = Math.max(faction.serverVersion, ...memberships.map(row => row.serverVersion), ...goals.map(row => row.serverVersion), ...resources.map(row => row.serverVersion));
 		if (version !== request.expectedVersion) throw new MutationError('REVISION_CONFLICT', 'This faction changed. Reload it before saving its holdings.');
-		const reason = 'Manual faction holdings edit.';
+		const reason = saveReason ?? 'Manual faction holdings edit.';
 		const current = readFactionHoldings(resources);
 		const byId = new Map(resources.map(row => [row.id, row]));
 		const retire = async (id: string) => {

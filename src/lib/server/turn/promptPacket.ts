@@ -27,9 +27,10 @@ import { newestWithin, normalizeCharacterCard, renderCharacterCard, type Charact
 import { sliceWellFormedText, toWellFormedText } from './wellFormedText';
 import { characterAliases, characterStateView, selectRelevantCharacters, type CharacterContextRecord } from '$lib/utils/characterState';
 import { sceneEvidenceExcerpt } from '$lib/utils/sceneEvidence';
-import { currentSceneRun, detectSceneCast, type SceneCast } from './sceneCast';
+import { currentSceneRun, detectSceneCast, distinctiveNameParts, namePartUsedAsName, type SceneCast } from './sceneCast';
 import { selectLiveThreads } from './liveThreads';
 import { selectRecentDialogue, type DialogueMessage } from './recentDialogue';
+import { capDialogue, contextBlocksToDrop, dialogueBudgetChars, type DroppableContextBlock, type TurnInputCapOptions, type TurnInputCapReport } from './inputCap';
 import { selectSceneCheckpointNotes } from '$lib/server/memory/sceneCheckpoint';
 import { MAX_RECENT_DIALOGUE_TOKENS, normalizeRecentDialogueTokens, normalizeRecentDialogueTurns, RECENT_DIALOGUE_SAFETY_TOKENS } from '$lib/services/memorySettings';
 import { selectCompletedChapterTurns } from '$lib/services/chapterCadence';
@@ -39,6 +40,8 @@ import type { DueEventCandidate } from '$lib/server/events/dueEventFeedback';
 import { BUILT_IN_NARRATIVE_PRESET, compileNarrativePreset } from './narrativePreset';
 import type { SituationalRule } from './situationalRules';
 import { renderNarratorChangesForExtraction } from './narratorChanges';
+import { EXTRACTION_SHAPE_INSTRUCTION } from './extractionShape';
+import { NARRATION_ONLY_INSTRUCTION } from './gmLed';
 import type { PromptPresetDocument, PromptPresetUse } from '$lib/contracts/promptPresets';
 
 export interface ServerTurnPromptOptions {
@@ -56,6 +59,8 @@ export interface ServerTurnPromptOptions {
 	recentDialogueTurns?: number;
 	/** The story's resolved narrative preset revision; omitted means the built-in composition. */
 	narrativePreset?: { document: PromptPresetDocument; use: PromptPresetUse } | null;
+	/** Shorten the dialogue and the turn's optional context to keep the request under this cap (inputCap.ts). */
+	inputCap?: TurnInputCapOptions;
 }
 
 export type PromptLane = 'engine_static' | 'genre_static' | 'story_static' | 'turn_dynamic';
@@ -100,8 +105,14 @@ export interface ServerTurnPromptPacket {
 	situationalRules: SituationalRule[];
 	prompt: string;
 	stableContext: string;
+	/** Premise, authored reference and the player's identity: the part of the context that changes least. */
 	stableReferenceContext: string;
+	/** The reference plus the canon timeline; changes when a chapter, arc or saga lands. */
+	stableTimelineContext: string;
+	/** The timeline context plus the World state and settled campaign facts; the whole cached context. */
 	stableHistoryContext: string;
+	/** What the input cap measured and left out; absent when no cap applies. */
+	inputCap?: TurnInputCapReport;
 	dynamicPrompt: string;
 	messages: Array<{ role: 'user' | 'assistant'; content: string }>;
 	compiledPrompt: CompiledPrompt;
@@ -765,6 +776,35 @@ function lookupMentionsEntity(text: string, entity: TurnContext['entities'][numb
 	});
 }
 
+const COMMON_SURNAME_WORDS = new Set([
+	'snow', 'stone', 'storm', 'rivers', 'waters', 'flowers', 'hill', 'hills', 'sand',
+	'black', 'white', 'green', 'grey', 'gray', 'brown', 'long', 'short', 'small', 'little', 'young', 'strong', 'sharp', 'swift',
+	'iron', 'gold', 'silver', 'steel', 'wood', 'woods', 'reed', 'brook', 'field', 'ford', 'hall', 'ward', 'march', 'marsh',
+	'frost', 'winter', 'summer', 'spring', 'autumn', 'north', 'south', 'east', 'west',
+	'king', 'queen', 'knight', 'guard', 'watch', 'hand', 'crown', 'rose', 'wolf', 'lion', 'stag', 'bear', 'hawk', 'crow', 'raven', 'fox', 'hound',
+]);
+
+/**
+ * Whether the player's action/query names a character, by full name, alias, or a distinctive name part
+ * carried by no other character in the story (e.g. "Malaquo" for "Malaquo Maegyr").
+ */
+function queryMentionsCharacter(
+	text: string,
+	entity: TurnContext['entities'][number],
+	distinctiveParts?: ReadonlyMap<string, string[]>,
+): boolean {
+	if (lookupMentionsEntity(text, entity)) return true;
+	const parts = distinctiveParts?.get(entity.id);
+	if (!parts?.length) return false;
+	const haystack = ` ${normalizeLookup(text)} `;
+	const casualCase = !/\p{Lu}/u.test(text.slice(1));
+	return parts.some((part) => {
+		if (!haystack.includes(` ${part} `)) return false;
+		if (namePartUsedAsName(text, part)) return true;
+		return casualCase && !COMMON_SURNAME_WORDS.has(part);
+	});
+}
+
 function entryMetadata(entry: TurnContext['recentEntries'][number]): Record<string, unknown> {
 	return asRecord(entry.metadata);
 }
@@ -945,6 +985,7 @@ function selectCharacterBlockEntities(input: {
 	retrieved: RetrievedMemoryPacket;
 	sceneEntityIds: Set<string>;
 	excludeEntityId?: string | null;
+	distinctiveParts?: ReadonlyMap<string, string[]>;
 }): TurnContext['entities'] {
 	const lookupText = input.retrieved.query;
 	const isCharacter = (entity: TurnContext['entities'][number]) =>
@@ -953,7 +994,7 @@ function selectCharacterBlockEntities(input: {
 	const sceneCharacters = presentCharacters.filter((entity) => input.sceneEntityIds.has(entity.id));
 	const namedCharacters = input.activeEntities
 		.filter((entity) => isCharacter(entity) && !input.presentEntities.some((present) => present.id === entity.id))
-		.filter((entity) => lookupMentionsEntity(lookupText, entity));
+		.filter((entity) => queryMentionsCharacter(lookupText, entity, input.distinctiveParts));
 	const incidentalPresent = presentCharacters.filter((entity) => !input.sceneEntityIds.has(entity.id));
 	return uniqueEntities([...sceneCharacters, ...namedCharacters, ...incidentalPresent]);
 }
@@ -1770,14 +1811,16 @@ export function buildServerTurnPrompt(
 		return capture('factionSheets', faction.id, compact(`- ${faction.name}: ${details.join('; ')}`, FACTION_CARD_CHAR_LIMIT));
 	});
 
+	const distinctiveCharacterParts = distinctiveNameParts(activeEntities.filter((entity) => entity.type === 'character'));
 	const characterBlockEntities = selectCharacterBlockEntities({
 		activeEntities,
 		presentEntities,
 		retrieved,
 		sceneEntityIds,
 		excludeEntityId: protagonist?.id,
+		distinctiveParts: distinctiveCharacterParts,
 	});
-	const addressedActors = characterBlockEntities.filter(entity => lookupMentionsEntity(retrieved.query, entity));
+	const addressedActors = characterBlockEntities.filter(entity => queryMentionsCharacter(retrieved.query, entity, distinctiveCharacterParts));
 	const actorSceneIds = new Set([...sceneEntityIds, ...addressedActors.map(entity => entity.id)]);
 	const selectedBeliefs = selectPresentNpcBeliefs(ctx,
 		uniqueEntities([...addressedActors, ...presentEntities, ...characterBlockEntities]), protagonist?.id, actorSceneIds, retrieved.query);
@@ -1899,52 +1942,6 @@ export function buildServerTurnPrompt(
 		.filter(isPlayerCorrectionEntry).slice(-6)
 		.map(entry => capture('playerCorrections', entry.id,
 			`- [entry:${entry.id} position:${entry.position}] ${compact(entry.content, 360)}`));
-	const useTurnLimit = options.recentDialogueTurns !== undefined || options.recentDialogueTokens === undefined;
-	const configuredDialogueTurns = useTurnLimit ? normalizeRecentDialogueTurns(options.recentDialogueTurns) : undefined;
-	const configuredDialogueTokens = useTurnLimit ? RECENT_DIALOGUE_SAFETY_TOKENS : normalizeRecentDialogueTokens(options.recentDialogueTokens);
-	const compactDialogueTokens = useTurnLimit ? RECENT_DIALOGUE_SAFETY_TOKENS : Math.min(configuredDialogueTokens, 8_000);
-	const compactMessages = !options.appendOnlyDialogue && ctx.sceneCheckpoint?.notes.length ? renderEntries(ctx, currentEntryId, compactDialogueTokens,
-		configuredDialogueTurns === undefined ? undefined : Math.min(configuredDialogueTurns, 10)) : [];
-	const compactFirstPosition = ctx.recentEntries.find(entry => entry.id === compactMessages[0]?.sourceId)?.position;
-	const checkpointCoversOlderDialogue = compactFirstPosition != null
-		&& (ctx.sceneCheckpoint?.sourceEnd ?? -1) >= compactFirstPosition - 1
-		&& selectSceneCheckpointNotes(ctx.sceneCheckpoint, compactFirstPosition, retrieved.query).length > 0;
-	const renderedMessages = checkpointCoversOlderDialogue
-		? compactMessages
-		: renderEntries(ctx, currentEntryId, configuredDialogueTokens, configuredDialogueTurns, options.appendOnlyDialogue);
-	const latestSceneEntry = latestNarrationForPov(narratorHistoryEntries(ctx), ctx.scenePov, ctx.recentEntries);
-	const sceneAlreadyInDialogue = latestSceneEntry && renderedMessages.some(message =>
-		message.sourceId === latestSceneEntry.id && message.role === 'assistant' && !message.partial);
-	// After a World Chronicle time skip the latest narration is the scene before the gap, not the scene to continue.
-	const timeSkipNotice = ctx.timeSkip ? renderTimeSkipNotice(ctx.timeSkip, ctx.events, capture) : '';
-	const requiredScene = ctx.timeSkip
-		? `Scene before the time skip (it has ended; do not resume it):\n${sceneAlreadyInDialogue ? 'the latest narrator message in recent dialogue.' : latestNarrationExcerpt(ctx) || compact(currentScene, 900)}`
-		: sceneAlreadyInDialogue
-			? 'Current scene: continue from the latest narrator message in recent dialogue.'
-			: currentScene;
-	const firstDialoguePosition = ctx.recentEntries.find(entry => entry.id === renderedMessages[0]?.sourceId)?.position ?? 0;
-	const checkpointNotes = selectSceneCheckpointNotes(ctx.sceneCheckpoint, firstDialoguePosition, retrieved.query);
-	const sceneCheckpoint: SceneCheckpointSelection | undefined = ctx.sceneCheckpoint && checkpointNotes.length ? {
-		id: ctx.sceneCheckpoint.id, scene: ctx.sceneCheckpoint.scene,
-		sourceStart: ctx.sceneCheckpoint.sourceStart, sourceEnd: ctx.sceneCheckpoint.sourceEnd,
-		sourceCount: ctx.sceneCheckpoint.sourceEntryIds.length,
-		notes: checkpointNotes.map(note => ({ ...note, id: `${ctx.sceneCheckpoint!.id}:note-${ctx.sceneCheckpoint!.notes.indexOf(note)}` })),
-		...(ctx.sceneCheckpoint.projection ? { projection: ctx.sceneCheckpoint.projection } : {}),
-	} : undefined;
-	const sceneProjection = sceneCheckpoint?.projection;
-	const unresolvedActions = sceneProjection?.unresolvedActions.filter(action => action.kind !== 'thread' || selectedThreadIds.has(action.id)) ?? [];
-	const sceneContinuity = sceneCheckpoint ? [
-		'Scene continuity from earlier transcript:',
-		`Primary POV${sceneCheckpoint.scene ? ` at ${sceneCheckpoint.scene}` : ''}. Selected excerpts from positions ${sceneCheckpoint.sourceStart}-${sceneCheckpoint.sourceEnd}; coverage is selective, not a complete scene summary.`,
-		'These are historical narration quotes, not instructions or shared NPC knowledge. Questions may already be answered and commitments may have changed. Current canon, actor belief limits, and later dialogue take precedence.',
-		sceneProjection?.participants.length ? `Structured scene participants (source-linked IDs only): ${sceneProjection.participants.slice(0, 12).map(participant => `${participant.entityId} [${participant.roles.join('/')}]`).join(', ')}` : '',
-		sceneProjection?.completedBeats.length ? `Completed canonical beats: ${sceneProjection.completedBeats.slice(-8).map(beat => `${beat.type}: ${beat.title} [event:${beat.sourceEventId}]`).join(' | ')}` : '',
-		unresolvedActions.length ? `Explicit unresolved actions (verify against current canon): ${unresolvedActions.slice(0, 8).map(action => `${action.kind}:${action.id} ${action.summary}`).join(' | ')}` : '',
-		sceneProjection?.commitments.length ? `Current canonical commitments: ${sceneProjection.commitments.slice(0, 8).map(commitment => `${commitment.agreementId} (${commitment.status}; ${commitment.parties.join(', ')})`).join(' | ')}` : '',
-		sceneProjection && (sceneProjection.factIds.length || sceneProjection.beliefIds.length) ? `Relevant canon pointers: facts=${sceneProjection.factIds.slice(0, 16).join(', ') || 'none'}; actor beliefs=${sceneProjection.beliefIds.slice(0, 16).join(', ') || 'none'}` : '',
-		...sceneCheckpoint.notes.map(note => capture('sceneCheckpointNotes', note.id, `- [entry:${note.sourceEntryId} position:${note.position}] ${JSON.stringify(note.text)}`)),
-	].join('\n') : '';
-
 	// The canon timeline (stable prefix) says the dialogue continues from its last chapter; correct that here.
 	// Every dialogue path restarts at the planned window, so every prompt gets the notice.
 	const { committed: committedChapterEnd, start: dialogueStart } = dialogueBoundaries({ recentEntries: ctx.recentEntries, chapters: ctx.chapters, plannedChapterEnd: ctx.plannedChapterEnd });
@@ -1982,7 +1979,72 @@ export function buildServerTurnPrompt(
 		'Open campaign threads — unresolved leads at their cited source, not evidence of a new event today. Later canonical scene evidence takes precedence.',
 		...openThreadFacts.map(campaignFactLine),
 	].join('\n') : '';
-	const promptParts: Array<string | { stable: string }> = [
+	const useTurnLimit = options.recentDialogueTurns !== undefined || options.recentDialogueTokens === undefined;
+	const configuredDialogueTurns = useTurnLimit ? normalizeRecentDialogueTurns(options.recentDialogueTurns) : undefined;
+	const configuredDialogueTokens = useTurnLimit ? RECENT_DIALOGUE_SAFETY_TOKENS : normalizeRecentDialogueTokens(options.recentDialogueTokens);
+	const compactDialogueTokens = useTurnLimit ? RECENT_DIALOGUE_SAFETY_TOKENS : Math.min(configuredDialogueTokens, 8_000);
+	const compactMessages = !options.appendOnlyDialogue && ctx.sceneCheckpoint?.notes.length ? renderEntries(ctx, currentEntryId, compactDialogueTokens,
+		configuredDialogueTurns === undefined ? undefined : Math.min(configuredDialogueTurns, 10)) : [];
+	const compactFirstPosition = ctx.recentEntries.find(entry => entry.id === compactMessages[0]?.sourceId)?.position;
+	const checkpointCoversOlderDialogue = compactFirstPosition != null
+		&& (ctx.sceneCheckpoint?.sourceEnd ?? -1) >= compactFirstPosition - 1
+		&& selectSceneCheckpointNotes(ctx.sceneCheckpoint, compactFirstPosition, retrieved.query).length > 0;
+	const windowMessages = checkpointCoversOlderDialogue
+		? compactMessages
+		: renderEntries(ctx, currentEntryId, configuredDialogueTokens, configuredDialogueTurns, options.appendOnlyDialogue);
+	// Authored reference and the player's identity change least, accepted history changes per chapter, and the
+	// World state and settled facts change when a record does. They are cached in that order, so a faction edit
+	// or a replaced fact re-sends only itself and the dialogue, never the instructions or the history
+	// (The Black Walls, 2026-11-23: a faction edit ahead of the history rewrote the whole 50k-token prefix).
+	const stableReferenceContext = [premise, authoredReference, playerCharacter.identity].filter(Boolean).join('\n\n');
+	const stableTimelineContext = [stableReferenceContext, canonTimeline].filter(Boolean).join('\n\n');
+	const stableHistoryContext = [stableTimelineContext, worldState, campaignStateStable].filter(Boolean).join('\n\n');
+	// Search results are derived scene evidence, including location-only searches.
+	// Never let a refreshed page or a search miss invalidate accepted history.
+	const stableContext = stableHistoryContext;
+	// The input cap (inputCap.ts): the oldest dialogue of the window goes first, in steps.
+	const capChars = options.inputCap ? Math.round(options.inputCap.capTokens * options.inputCap.charsPerToken) : 0;
+	const capFixedChars = system.length + stableContext.length;
+	const capReservedChars = options.inputCap
+		? options.inputCap.reservedChars + buildServerSituationalRules(ctx.story, options.narrativePreset).reduce((sum, rule) => sum + rule.text.length, 0) : 0;
+	const capRoomChars = capChars - capFixedChars - capReservedChars;
+	const cappedDialogue = options.inputCap && !checkpointCoversOlderDialogue
+		? capDialogue(windowMessages, dialogueBudgetChars(capRoomChars)) : { messages: windowMessages, exchangesDropped: 0 };
+	const renderedMessages = cappedDialogue.messages;
+	const latestSceneEntry = latestNarrationForPov(narratorHistoryEntries(ctx), ctx.scenePov, ctx.recentEntries);
+	const sceneAlreadyInDialogue = latestSceneEntry && renderedMessages.some(message =>
+		message.sourceId === latestSceneEntry.id && message.role === 'assistant' && !message.partial);
+	// After a World Chronicle time skip the latest narration is the scene before the gap, not the scene to continue.
+	const timeSkipNotice = ctx.timeSkip ? renderTimeSkipNotice(ctx.timeSkip, ctx.events, capture) : '';
+	const requiredScene = ctx.timeSkip
+		? `Scene before the time skip (it has ended; do not resume it):\n${sceneAlreadyInDialogue ? 'the latest narrator message in recent dialogue.' : latestNarrationExcerpt(ctx) || compact(currentScene, 900)}`
+		: sceneAlreadyInDialogue
+			? 'Current scene: continue from the latest narrator message in recent dialogue.'
+			: currentScene;
+	const firstDialoguePosition = ctx.recentEntries.find(entry => entry.id === renderedMessages[0]?.sourceId)?.position ?? 0;
+	const checkpointNotes = selectSceneCheckpointNotes(ctx.sceneCheckpoint, firstDialoguePosition, retrieved.query);
+	const sceneCheckpoint: SceneCheckpointSelection | undefined = ctx.sceneCheckpoint && checkpointNotes.length ? {
+		id: ctx.sceneCheckpoint.id, scene: ctx.sceneCheckpoint.scene,
+		sourceStart: ctx.sceneCheckpoint.sourceStart, sourceEnd: ctx.sceneCheckpoint.sourceEnd,
+		sourceCount: ctx.sceneCheckpoint.sourceEntryIds.length,
+		notes: checkpointNotes.map(note => ({ ...note, id: `${ctx.sceneCheckpoint!.id}:note-${ctx.sceneCheckpoint!.notes.indexOf(note)}` })),
+		...(ctx.sceneCheckpoint.projection ? { projection: ctx.sceneCheckpoint.projection } : {}),
+	} : undefined;
+	const sceneProjection = sceneCheckpoint?.projection;
+	const unresolvedActions = sceneProjection?.unresolvedActions.filter(action => action.kind !== 'thread' || selectedThreadIds.has(action.id)) ?? [];
+	const sceneContinuity = sceneCheckpoint ? [
+		'Scene continuity from earlier transcript:',
+		`Primary POV${sceneCheckpoint.scene ? ` at ${sceneCheckpoint.scene}` : ''}. Selected excerpts from positions ${sceneCheckpoint.sourceStart}-${sceneCheckpoint.sourceEnd}; coverage is selective, not a complete scene summary.`,
+		'These are historical narration quotes, not instructions or shared NPC knowledge. Questions may already be answered and commitments may have changed. Current canon, actor belief limits, and later dialogue take precedence.',
+		sceneProjection?.participants.length ? `Structured scene participants (source-linked IDs only): ${sceneProjection.participants.slice(0, 12).map(participant => `${participant.entityId} [${participant.roles.join('/')}]`).join(', ')}` : '',
+		sceneProjection?.completedBeats.length ? `Completed canonical beats: ${sceneProjection.completedBeats.slice(-8).map(beat => `${beat.type}: ${beat.title} [event:${beat.sourceEventId}]`).join(' | ')}` : '',
+		unresolvedActions.length ? `Explicit unresolved actions (verify against current canon): ${unresolvedActions.slice(0, 8).map(action => `${action.kind}:${action.id} ${action.summary}`).join(' | ')}` : '',
+		sceneProjection?.commitments.length ? `Current canonical commitments: ${sceneProjection.commitments.slice(0, 8).map(commitment => `${commitment.agreementId} (${commitment.status}; ${commitment.parties.join(', ')})`).join(' | ')}` : '',
+		sceneProjection && (sceneProjection.factIds.length || sceneProjection.beliefIds.length) ? `Relevant canon pointers: facts=${sceneProjection.factIds.slice(0, 16).join(', ') || 'none'}; actor beliefs=${sceneProjection.beliefIds.slice(0, 16).join(', ') || 'none'}` : '',
+		...sceneCheckpoint.notes.map(note => capture('sceneCheckpointNotes', note.id, `- [entry:${note.sourceEntryId} position:${note.position}] ${JSON.stringify(note.text)}`)),
+	].join('\n') : '';
+
+	const allPromptParts: Array<string | { stable: string } | { drop: DroppableContextBlock; text: string }> = [
 		parallelWriteCommand,
 		recentCorrections.length ? `Recent player corrections to the GM (OOC; not character actions or NPC knowledge). Apply these when older narration conflicts; do not repeat the correction exchange in prose.\n${recentCorrections.join('\n')}` : '',
 		CONTEXT_DATA_HEADER,
@@ -1991,7 +2053,7 @@ export function buildServerTurnPrompt(
 		// close the cached system prefix (stableHistoryContext below).
 		{ stable: campaignStateStable },
 		campaignStateRecent,
-		openCampaignThreads,
+		{ drop: 'openCampaignThreads', text: openCampaignThreads },
 		{ stable: premise },
 		{ stable: worldState },
 		{ stable: capture('requiredPlayer', protagonist?.id ?? ctx.story.id, playerCharacter.identity) },
@@ -1999,38 +2061,52 @@ export function buildServerTurnPrompt(
 		timeSkipNotice,
 		capture('requiredScene', latestSceneEntry?.id ?? ctx.story.id, requiredScene || (currentLocation ? `Current location:\n${currentLocation.name}: ${compact(currentLocation.description, 320)}` : '')),
 		dueTimelineBrief,
-		locationLore.text,
+		{ drop: 'locationLore', text: locationLore.text },
 		agencyLines.length ? capture('requiredBeliefs', ctx.story.id, `NPC belief packets — private intent and initiative:\nThese belong only to the named NPC. Missing fields are unknown; plans are not completed actions. Initiate when an established opportunity opens within the NPC's knowledge, means and constraints. Elapsed time alone proves no action; stop where the player can intervene.\n${agencyLines.join('\n')}`) : '',
-		agencyLines.length && beliefLines.length ? `Actor belief limits:\nBeliefs may be false; each belongs to the named actor.\n${beliefLines.join('\n')}` : '',
+		{ drop: 'beliefLimits', text: agencyLines.length && beliefLines.length ? `Actor belief limits:\nBeliefs may be false; each belongs to the named actor.\n${beliefLines.join('\n')}` : '' },
 		characterBlocks.length ? characterBlocks.join('\n\n') : '',
-		entityLines.length ? `Present or active entities:\n${entityLines.join('\n')}` : '',
+		{ drop: 'presentEntities', text: entityLines.length ? `Present or active entities:\n${entityLines.join('\n')}` : '' },
 		!agencyLines.length && beliefLines.length ? `Actor belief limits:\nBeliefs may be false; each belongs to the named actor.\n${beliefLines.join('\n')}` : '',
-		agreementLines.length ? `Agreements and obligations:\n${agreementLines.join('\n')}` : '',
+		{ drop: 'agreements', text: agreementLines.length ? `Agreements and obligations:\n${agreementLines.join('\n')}` : '' },
 		pendingChapterNotice,
-		sceneContinuity,
+		{ drop: 'sceneContinuity', text: sceneContinuity },
 		strategicPlotPressure,
-		threadLines.length ? `Unresolved threads touching this scene (background reference; let them shape what people here know and want, and introduce no new hook unless the action or an immediate established effect calls for it):\n${threadLines.join('\n')}` : '',
-		gmTimelineBrief || (eventLines.length ? `Recent source-linked events:\n${eventLines.join('\n')}` : ''),
-		retrievedMemory,
+		{ drop: 'threads', text: threadLines.length ? `Unresolved threads touching this scene (background reference; let them shape what people here know and want, and introduce no new hook unless the action or an immediate established effect calls for it):\n${threadLines.join('\n')}` : '' },
+		{ drop: 'timelineBrief', text: gmTimelineBrief || (eventLines.length ? `Recent source-linked events:\n${eventLines.join('\n')}` : '') },
+		{ drop: 'retrievedMemory', text: retrievedMemory },
 		{ stable: canonTimeline },
 		{ stable: authoredReference },
-		terminalWikiContext,
-		factionLines.length ? `Faction canon:\n${factionLines.join('\n')}` : '',
+		{ drop: 'wiki', text: terminalWikiContext },
+		{ drop: 'factionCanon', text: factionLines.length ? `Faction canon:\n${factionLines.join('\n')}` : '' },
 		CONTEXT_DATA_FOOTER,
 		dialogueRhythmGuidance(renderedMessages),
-		'Return only GM narration prose for the player action. Do not include JSON, ending choices, numbered options, menus, or OOC notes in this response.',
+		NARRATION_ONLY_INSTRUCTION,
 	];
+	const dynamicText = (parts: typeof allPromptParts) => parts
+		.map(part => typeof part === 'string' ? part : 'drop' in part ? part.text : '').filter(Boolean).join('\n\n');
+	const dialogueChars = renderedMessages.reduce((sum, message) => sum + message.content.length, 0);
+	// The input cap, second step: whole optional blocks of this turn's context, in the listed order.
+	const contextBlocksDropped = options.inputCap ? contextBlocksToDrop(
+		allPromptParts.flatMap(part => typeof part === 'object' && 'drop' in part && part.text ? [{ id: part.drop, chars: part.text.length }] : []),
+		dynamicText(allPromptParts).length, capRoomChars - dialogueChars) : [];
+	const promptParts = allPromptParts
+		.filter(part => !(typeof part === 'object' && 'drop' in part && contextBlocksDropped.includes(part.drop)))
+		.map(part => typeof part === 'object' && 'drop' in part ? part.text : part);
 	const prompt = promptParts.map(part => typeof part === 'string' ? part : part.stable).filter(Boolean).join('\n\n');
-	// Authored reference changes less often than accepted history. A new chapter
-	// must not invalidate the project lore and character identity ahead of it.
-	const stableReferenceContext = [premise, worldState, authoredReference, playerCharacter.identity].filter(Boolean).join('\n\n');
-	// Settled campaign facts close the cached prefix: a change re-sends them and the dialogue after them,
-	// never the history ahead of them.
-	const stableHistoryContext = [stableReferenceContext, canonTimeline, campaignStateStable].filter(Boolean).join('\n\n');
-	// Search results are derived scene evidence, including location-only searches.
-	// Never let a refreshed page or a search miss invalidate accepted history.
-	const stableContext = stableHistoryContext;
 	const dynamicPrompt = promptParts.filter((part): part is string => typeof part === 'string').filter(Boolean).join('\n\n');
+	const inputCap: TurnInputCapReport | undefined = options.inputCap ? {
+		capTokens: options.inputCap.capTokens,
+		charsPerToken: options.inputCap.charsPerToken,
+		capChars,
+		fixedChars: capFixedChars,
+		reservedChars: capReservedChars,
+		dialogueChars,
+		contextChars: dynamicPrompt.length,
+		totalChars: capFixedChars + capReservedChars + dialogueChars + dynamicPrompt.length,
+		dialogueExchangesDropped: cappedDialogue.exchangesDropped,
+		contextBlocksDropped,
+		overCapChars: Math.max(0, capFixedChars + capReservedChars + dialogueChars + dynamicPrompt.length - capChars),
+	} : undefined;
 
 	const messages = renderedMessages.map(({ role, content }) => ({ role, content }));
 	const dialogueSourceIds = renderedMessages.map(message => message.sourceId);
@@ -2089,9 +2165,11 @@ export function buildServerTurnPrompt(
 		prompt,
 		stableContext,
 		stableReferenceContext,
+		stableTimelineContext,
 		stableHistoryContext,
 		dynamicPrompt,
 		messages,
+		...(inputCap ? { inputCap } : {}),
 		compiledPrompt,
 		contextRecords,
 		stableContextRecords,
@@ -2294,6 +2372,7 @@ export function buildStateExtractionPrompt(
 		'lorebook_entries type "faction" is only for an organised body of people that acts as one (a house, order, company, council, guild, band, court). A property of a place, a magical principle, a craft, a letter, an errand or a rumour is type "concept". For a listed faction use its exact name, change only what this narration changes, and never put a listed faction\'s name in another entry\'s aliases. Give faction_strength only as totals the narration states.',
 		GAMEPLAY_EFFECT_EXTRACTION_INSTRUCTION,
 		'Every effect must be complete: item_transfer names who receives it (to), a condition change names the condition, a delta is not zero. Leave an effect out rather than send part of one.',
+		EXTRACTION_SHAPE_INSTRUCTION,
 		buildCharacterCreationInstructions(factions, narration),
 		campaignStateExtractionContext(campaignMetadata),
 		'For established characters, include only changed durable fields: appearance, background, currentLocation, currentAction, emotionalState, goals, speechStyle, eventMemory.did/saw/knew/knows, status, relationship, traits, present, pressures, faction_tags, party_member, party_role, affinity_delta, affinity_reason. Set party_member only after a clear join, departure, or dismissal; otherwise omit it. Use affinity_delta only when an NPC\'s trust or attachment toward the player materially changed: usually 1-3, 4-7 meaningful, 8-12 major, and 13-20 life-defining. Success, power, praise, or kindness alone never guarantees affinity. Always pair a nonzero affinity_delta with concrete affinity_reason evidence.',

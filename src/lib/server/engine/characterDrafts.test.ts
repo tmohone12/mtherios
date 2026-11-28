@@ -489,6 +489,20 @@ describe('refineChapterCharacterUpdates', () => {
 		const result = await refineChapterCharacterUpdates({ storyId: 'story_alpha', chapterWindow: [1, 2], sourceEvidence: [{ id: 'original', content: 'Mira stands at the quay. She has grey eyes.' }], candidates: [{ entityId: 'mira', name: 'Mira', description: 'She has grey eyes.', state: {} }] });
 		expect(result.updates[0]).toMatchObject({ evidence: ['She has grey eyes.'], state: { developments: ['Appearance: Grey eyes'] } });
 	});
+	it('accepts a quote from the chapter digest or with straightened quotes, and counts the updates it refuses', async () => {
+		const text = JSON.stringify({ updates: [
+			{ entityId: 'mira', patch: { rank: 'Harbor Warden' }, confidence: 0.9, evidence: ['Mira was named Harbor Warden'] },
+			{ entityId: 'joss', patch: { knownFacts: ['Mira holds the harbor'] }, confidence: 0.9, evidence: ['"It\'s hers now," Joss said...'] },
+			{ entityId: 'pell', patch: { rank: 'Admiral' }, confidence: 0.9, evidence: ['Pell was raised to admiral'] },
+		] });
+		mocks.generateServerTextWithMetrics.mockResolvedValueOnce({ text, model: 'test', endpoint: 'mock', durationMs: 1, promptChars: 20, responseChars: text.length, usage: {} });
+		const result = await refineChapterCharacterUpdates({ storyId: 'story_alpha', chapterWindow: [1, 2],
+			chapterEvidence: [{ number: 2, title: 'The Chain', summary: 'Mira was named Harbor Warden by the council.' }],
+			sourceEvidence: [{ id: 'original', content: '“It’s hers now,” Joss said, and spat.' }],
+			candidates: ['mira', 'joss', 'pell'].map(entityId => ({ entityId, name: entityId, state: {} })) });
+		expect(result.updates.map(update => update.entityId)).toEqual(['mira', 'joss']);
+		expect(result).toMatchObject({ proposedCount: 3, unsupportedCount: 1 });
+	});
 	it('revises durable goals, remembers the retired ones, and shows the model what the character witnessed', async () => {
 		const passage = 'Varys watched the usurper\'s fleet burn and swore to see the King crowned in the Red Keep.';
 		const text = JSON.stringify({ updates: [{ entityId: 'varys', confidence: 0.9, evidence: [passage],

@@ -14,6 +14,7 @@
 import { quoteInSource } from '$lib/contracts/gameplayEffects';
 import { worldStateUpdateSchema, type WorldStateUpdate } from '$lib/services/ai/tools/schemas';
 import type { ServerGenerationMessage } from './provider';
+import { GM_NPC_NAME_INSTRUCTION } from './gmNpcNames';
 
 export const GM_UPDATE_TAG = 'update_world';
 /** Output kept for the update block on top of the narrator's own limit. */
@@ -252,7 +253,7 @@ export function renderGmLedDueEvents(candidates: ReadonlyArray<{ id: string; tit
  * How the GameMaster is told to run a turn, for the tools this turn offers it. It is the same text every
  * turn (for one set of tools), so it sits in the cached part of the request.
  */
-export function gmLedInstruction(options: { tools: readonly string[]; playerCheckDecided?: boolean }): string {
+export function gmLedInstruction(options: { tools: readonly string[]; playerCheckDecided?: boolean; npcNaming?: boolean }): string {
 	const lookups = [
 		options.tools.includes('search') ? 'search finds records by words' : '',
 		options.tools.includes('recall') ? 'recall reads one record, an earlier passage or a lore page in full' : '',
@@ -273,20 +274,32 @@ export function gmLedInstruction(options: { tools: readonly string[]; playerChec
 		[
 			'Names: a person, place or organization the story already knows keeps its exact name.',
 			'A new one gets a name the story has not used: never the given name of anyone in your context or records, whatever the surname, and never a famous name from the setting\'s source material or history, or one a letter away from it. A family reuses its sounds and customs, not its famous names; prefer the rarer forms.',
-			options.tools.includes('generateNames')
-				? 'Before you introduce someone or something that needs a new name, call generateNames with the intent and the culture or house it belongs to, and use one of the names it returns: they are checked against every record in the story, and a name you make up yourself is not. One call serves the turn; ask for enough names for everyone new.'
-				: '',
+			options.npcNaming ? GM_NPC_NAME_INSTRUCTION : '',
 			'A passing figure who will not matter again needs no name at all.',
 		].filter(Boolean).join(' '),
 		options.playerCheckDecided
 			? `The player character's own attempt is settled before you write. When the turn carries an <action_check> block, narrate that outcome as given and never roll for it or soften it. When it carries none, the attempt is routine: it goes as plain sense says, without a roll.`
 			: '',
-		'Then write the passage for the player, following the narrative instructions. Write only the passage: no planning notes and no mention of tools, records or this update. Keep secrets secret until the scene reveals them.',
+		'Then write the passage for the player, following the narrative instructions. The passage holds only story: no planning notes and no mention of tools, records or the update that follows it. Keep secrets secret until the scene reveals them.',
 		`After the passage, close your reply with one update block, which the player never sees:\n<${GM_UPDATE_TAG}>\n{"characters": [...], "effects": [...]}\n</${GM_UPDATE_TAG}>`,
 		'The block is one JSON object that records what the passage lastingly changed. The records are your memory: a person, place, promise, injury or possession you leave out is forgotten in later turns. Send only what changed or became known this turn, usually one to eight records, and never restate unchanged facts or sum the turn up. Use exact existing names. Wherever a quote, evidence or span is asked for, copy a verbatim span of your passage. When nothing lasting changed, the block is just {}.',
 		`Fields of the block, all optional:\n${GM_WORLD_UPDATE_FIELDS.map(([name, description]) => `- ${name}: ${description}`).join('\n')}`,
 	].filter(Boolean).join('\n');
 }
 
+/** How every turn's context ends for a narrator that only narrates (promptPacket.ts). */
+export const NARRATION_ONLY_INSTRUCTION = 'Return only GM narration prose for the player action. Do not include JSON, ending choices, numbered options, menus, or OOC notes in this response.';
+/** The same rule for the passage of a GM-led reply, which is followed by the update block. */
+export const GM_LED_PASSAGE_INSTRUCTION = 'The passage is GM narration prose for the player action: no ending choices, numbered options, menus, or OOC notes in it.';
+
+/**
+ * A GM-led turn's context without the "return only prose, no JSON" line. That line contradicted the request for
+ * the update block, and Claude obeyed it: in a week of GM-led turns Sonnet left the block out of 39 of 63 replies
+ * and Opus out of 22 of 172, against 1 of 188 for Gemini (2026-11-24), each miss costing a Classifier extraction.
+ */
+export function gmLedTurnContext(prompt: string): string {
+	return prompt.replace(NARRATION_ONLY_INSTRUCTION, GM_LED_PASSAGE_INSTRUCTION);
+}
+
 /** Closes each turn's own message, so the block is asked for where the model is about to write. */
-export const GM_LED_TURN_REMINDER = `Write the passage as the narrative instructions lay it out, from its opening line, then close your reply with the <${GM_UPDATE_TAG}> block.`;
+export const GM_LED_TURN_REMINDER = `Your reply has two parts and is incomplete without both. First the passage, written as the narrative instructions lay it out, from its opening line. Then, after the passage's last line, the <${GM_UPDATE_TAG}> block as one JSON object; when nothing lasting changed it is <${GM_UPDATE_TAG}>{}</${GM_UPDATE_TAG}>. Do not stop after the passage.`;

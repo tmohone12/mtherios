@@ -9,6 +9,10 @@ vi.mock('$lib/server/db/client', () => ({ getDb: () => mocks.db }));
 vi.mock('$lib/server/turn/provider', async original => ({ ...await original<typeof import('$lib/server/turn/provider')>(), generateServerTextWithMetrics: mocks.provider }));
 vi.mock('$lib/server/turn/orchestrator', async original => ({ ...await original<typeof import('$lib/server/turn/orchestrator')>(), prepareServerTurnContext: mocks.prepare, processServerTurn: mocks.process }));
 vi.mock('./agentSettings', () => ({ getAgentSettings: mocks.settings }));
+vi.mock('./localNpcNames', async original => {
+  const module = await original<typeof import('./localNpcNames')>();
+  return { ...module, generateLocalNpcName: vi.fn(module.generateLocalNpcName) };
+});
 vi.mock('./sourceFiles', () => ({ listSourceFiles: mocks.sources, searchSourceFiles: mocks.sources, readSourceFile: mocks.sources }));
 vi.mock('./command', () => ({ executeEngineCommand: mocks.command }));
 vi.mock('./apiCallLogs', () => ({ recordApiCallLog: mocks.logs }));
@@ -21,6 +25,7 @@ import { narrationGenerationOptions, narratorChangesInstruction, renderNarration
 // The turn's final message as processServerTurn builds it: the action, specialist blocks, then the change-list request.
 const narrationPrompt = (...parts: string[]) => [...parts, narratorChangesInstruction({ oocMode: false })].filter(Boolean).join('\n\n');
 import { agentRunHash } from './agentRunHash';
+import { generateLocalNpcName } from './localNpcNames';
 import { recordGenerationApiCalls } from './generationAccounting';
 import { embedMemoryText } from '$lib/server/memory/embeddings';
 import { countTokens } from '$lib/utils/tokens';
@@ -32,6 +37,7 @@ const turn = { storyId: 'game', clientTurnId: 'turn', playerText: 'Find the brid
 const profile = { providerType: 'openai' as const, apiKey: 'fixture', contextWindowTokens: 128000, customModels: [], fetchedModels: [], reasoningModels: [], hiddenModels: [], favoriteModels: [] };
 const narration = { profile, system: 'Write the public scene.', prompt: 'The bridge keeper checks the permitted city rule.', model: 'scripted-gm', maxTokens: 1024 };
 let run: Row | null, tools: Row[], interactions: Row[], events: Row[], canonicalCommits: number, piEnabled: boolean;
+let npcNameLookups: number, npcNamesInCanon: Row[];
 const call = (id: string, name: string, args: Record<string, unknown>): NativeToolCall => ({ id, name, arguments: args });
 const response = (text: string, toolCalls?: NativeToolCall[]): ServerGenerationResult => ({ text, toolCalls, model: 'scripted-gm', endpoint: 'fixture', durationMs: 1, finishReason: toolCalls?.length ? 'tool_calls' : 'stop', promptChars: 100, responseChars: text.length,
   usage: { requestTokens: 100, responseTokens: 20, totalTokens: 120, inputTokens: 100, outputTokens: 20, cachedInputTokens: null, cacheWriteTokens: null, reasoningTokens: null, providerCostUsd: null, estimatedCostUsd: null } });
@@ -55,11 +61,12 @@ async function recovered() {
 
 beforeEach(() => {
   vi.clearAllMocks(); run = null; tools = []; interactions = []; events = []; canonicalCommits = 0; piEnabled = true;
+  npcNameLookups = 0; npcNamesInCanon = [];
   mocks.logs.mockResolvedValue({ id: 'saved' });
   mocks.resolveService.mockResolvedValue({ profile: null, setting: {}, generation: {} });
   // The suites below cover the helper-model pipeline; 'GM-led turns' turns the default back on.
   mocks.settings.mockImplementation(async () => ({ effective: { ...shippedAgentSettings, gmLed: false, gmPiRuntime: piEnabled, gmQuestions: true, gmInvestigation: true }, sources: {} }));
-  mocks.prepare.mockResolvedValue({ ctxWithTimeline: { story: { id: 'game', currentTurn: 0, currentLocationId: 'bridge', shelfId: 'project', settings: {} }, recentEntries: [], scenePov: null, entities: [], factions: [], beliefs: [] }, authoredContext: { fingerprint: 'authored-fixture' },
+  mocks.prepare.mockResolvedValue({ ctxWithTimeline: { story: { id: 'game', currentTurn: 0, currentLocationId: 'bridge', shelfId: 'project', settings: {}, genre: 'Feudal Dark Gritty — ASOIAF alternate history' }, recentEntries: [], scenePov: null, entities: [], factions: [], beliefs: [] }, authoredContext: { fingerprint: 'authored-fixture' },
     oocMode: false, retrieved: { nodes: [{ id: 'memory-fixture', metadata: {} }] }, gmBrief: { currentTurn: 0 }, wikiContext: { pageCount: 1, sourcePaths: [] }, contextReceipt: { skipped: [] },
     prompt: { messages: [], contextRecords: [], stableContextRecords: [], dialogueSourceIds: [], sceneCast: [] }, narrativeContextRecords: [], narrativeContextSource: '', stableContextSent: '', narrativeService: { setting: { metadata: {} } }, narrativeGeneration: { model: 'scripted-gm', maxTokens: 1024 }, narrativeProfile: profile, narrativePrompt: turn.playerText, narrativeSystem: 'GM fixture', narrativeSystemDynamic: '', narrativePromptCacheKey: 'fixture' });
   mocks.sources.mockImplementation(async (_authority: unknown, args: Row) => ({ sourceRef: args.sourceRef ?? 'content:promise', text: args.sourceRef === 'content:rule' ? 'Current city rule permits the promise.' : 'The promise refers to content:rule.', visibility: 'public', revision: '1:1', sha256: 'a'.repeat(64), startLine: 1, endLine: 1, truncated: false }));
@@ -79,6 +86,10 @@ beforeEach(() => {
     if (query.startsWith('select * from agent_runs')) return run ? [structuredClone(run)] : [];
     if (query.startsWith('select id from agent_runs')) return run && ['running', 'awaiting_input', 'committing'].includes(run.status) ? [{ id: run.id }] : [];
     if (query.startsWith('select id from story_entries')) return canonicalCommits ? [{ id: 'narration_turn' }] : [];
+    if (query.trimStart().startsWith("select type, name, state->'aliases' as aliases from entities") && query.includes('entity_aliases')) {
+      npcNameLookups++;
+      return structuredClone(npcNamesInCanon);
+    }
     if (query.startsWith('insert into agent_runs')) {
       run = { ...savedRun(), id: params[0], project_id: params[1], game_id: params[2], client_turn_id: params[3], request: JSON.parse(String(params[4])), continuation: JSON.parse(String(params[5])), lease_until: new Date(Date.now() + 30000).toISOString() };
       return [];
@@ -694,15 +705,22 @@ describe('GM-led turns', () => {
   const passage = '[ 09:50 | Day 3 | The Long Bridge ]\nKeeper Odo lifts the bar and waves them through. "A promise is a promise," he says, though his eyes stay on the river and the grey sails gathering there. Behind them the toll-bell rings twice, and a boy runs for the garrison with word that the bridge has opened to strangers.';
   const withUpdate = (update: Row) => `${passage}\n\n<update_world>\n${JSON.stringify(update)}\n</update_world>`;
   const seen: Row = {};
+  const chunks: string[] = [];
+  const npc = '[[npc:1]]';
+  const introduction = `[ 09:50 | Day 3 | The Long Bridge ]\n"${npc}," says the Ghiscari envoy as she lowers her hood. "The river guild sent me."`;
+  const npcUpdate = { name: npc, description: 'A Ghiscari envoy from the river guild.', present: true, npc_name: { culture: 'ghiscari', surname: 'zo Khar-Ghet' } };
+  const npcReply = (narration: string, update: Row) => `${narration}\n<update_world>\n${JSON.stringify(update)}\n</update_world>`;
   beforeEach(async () => {
     expect(shippedAgentSettings.gmLed).toBe(true);
     mocks.settings.mockImplementation(async () => ({ effective: { ...shippedAgentSettings }, sources: {} }));
     const prepared = await mocks.prepare();
     mocks.prepare.mockResolvedValue({ ...prepared, gmBrief: { currentTurn: 0, dueEvents: [{ id: 'event_sails', title: 'Grey sails reach the bridge', body: 'The fleet arrives.' }] } });
     for (const key of Object.keys(seen)) delete seen[key];
+    chunks.length = 0;
     mocks.process.mockImplementation(async (_request: unknown, options: Row) => {
       // Whatever prompt the turn builds, a GM-led run hands back the passage it already wrote.
-      const generated = await options.generateNarration({ ...narration, system: 'GM fixture', systemDynamic: '', prompt: 'the turn\'s own narration prompt' });
+      const generated = await options.generateNarration({ ...narration, system: 'GM fixture', systemDynamic: '',
+        prompt: 'the turn\'s own narration prompt', onTextDelta: (chunk: string) => { chunks.push(chunk); } });
       Object.assign(seen, { options, generated });
       canonicalCommits++;
       return { narration: generated.text, serverVersion: 1 };
@@ -717,13 +735,14 @@ describe('GM-led turns', () => {
     expect(mocks.provider).toHaveBeenCalledTimes(1);
     const sent = mocks.provider.mock.calls[0][0] as ServerGenerationOptions;
     // Investigation is off by default, so the lore book's lookups are not offered: only the dice.
-    expect((sent.tools ?? []).map(tool => tool.name).sort()).toEqual(['askPlayerToRoll', 'generateNames', 'gmRollDice']);
+    expect((sent.tools ?? []).map(tool => tool.name).sort()).toEqual(['askPlayerToRoll', 'gmRollDice']);
     expect(String(sent.system)).not.toContain('Look something up');
     expect(sent.maxTokens).toBe(1024 + 2000);
     expect(String(sent.system)).toContain('you run this whole turn yourself');
     const asked = String(sent.messages?.at(-1)?.content);
     expect(asked).toContain('"id":"event_sails"');
-    expect(asked.endsWith('then close your reply with the <update_world> block.')).toBe(true);
+    expect(asked.endsWith('Do not stop after the passage.')).toBe(true);
+    expect(asked).not.toMatch(/Return only GM narration prose|Do not include JSON/);
     expect(asked).not.toContain('<state_changes>');
     expect(run?.continuation.narrationSpecialists).toMatchObject({ floor: null, actorDecisions: [] });
     expect(seen.options.gmLed).toBe(true);
@@ -734,7 +753,147 @@ describe('GM-led turns', () => {
     expect(seen.generated.accounting).toMatchObject({ kind: 'reuse', sourceOperation: 'turn.pi.investigation' });
     // The player reads the passage; the block never reaches the story.
     expect(completed.result).toMatchObject({ turn: { narration: passage } });
+    expect(npcNameLookups).toBe(0);
+    expect(generateLocalNpcName).not.toHaveBeenCalled();
     expect(canonicalCommits).toBe(1);
+  });
+
+  it('names new NPCs once in the same request and sends the same name to narration and canon', async () => {
+    const second = { ...npcUpdate, name: '[[npc:2]]', description: 'The envoy’s Ghiscari interpreter.' };
+    const scene = `${introduction} [[npc:2]], her interpreter, hands Odo a sealed letter.`;
+    const quote = `"${npc}," says the Ghiscari envoy as she lowers her hood.`;
+    scripted(response(npcReply(scene, { update: { characters: [{ ...npcUpdate, creation_evidence: quote }, second],
+      relationships: [{ sourceName: npc, targetName: second.name, type: 'allied-with', label: 'Envoy and interpreter', strength: 60 }] } })));
+
+    const completed = await startAgentRun({ turn }, 'game');
+    expect(completed.status, String(completed.error)).toBe('completed');
+    expect(mocks.provider).toHaveBeenCalledTimes(1);
+    expect(npcNameLookups).toBe(1);
+    expect(generateLocalNpcName).toHaveBeenCalledTimes(2);
+    const [first, interpreter] = seen.options.gmWorldUpdate.update.characters;
+    expect(seen.options.gmWorldUpdate.locallyNamedCharacters).toEqual([first.name, interpreter.name]);
+    expect(first.name).toMatch(/ zo Khar-Ghet$/);
+    expect(interpreter.name).toMatch(/ zo Khar-Ghet$/);
+    expect(first.name).not.toBe(interpreter.name);
+    const final = scene.replaceAll(npc, first.name).replaceAll(second.name, interpreter.name);
+    expect(first.creation_evidence).toBe(quote.replaceAll(npc, first.name));
+    expect(seen.options.gmWorldUpdate.update.relationships[0]).toMatchObject({ sourceName: first.name, targetName: interpreter.name });
+    expect(seen.options.gmWorldUpdate.warnings).toEqual([]);
+    expect(chunks).toEqual([final]);
+    expect(completed.result).toMatchObject({ turn: { narration: final } });
+    expect(run?.continuation.gmLedOutput).toMatchObject({ narration: final });
+  });
+
+  it('keeps an explicit NPC name and skips local generation on a named introduction', async () => {
+    const supplied = 'Merash zo Merag';
+    const action = { ...turn, playerText: `I ask the envoy ${supplied} to join us.` };
+    const scene = introduction.replace(npc, supplied);
+    scripted(response(npcReply(scene, { characters: [{ ...npcUpdate, name: supplied }] })));
+    const completed = await startAgentRun({ turn: action }, 'game');
+    expect(completed.status, String(completed.error)).toBe('completed');
+    expect(seen.options.gmWorldUpdate.update.characters[0].name).toBe(supplied);
+    expect(chunks).toEqual([scene]);
+    expect(npcNameLookups).toBe(0);
+    expect(generateLocalNpcName).not.toHaveBeenCalled();
+  });
+
+  it('keeps a returning Summer Islander and names a new YiTish visitor in Volantis', async () => {
+    const established = { type: 'character', name: 'Maelo', aliases: ['Reef Whistler'] };
+    npcNamesInCanon = [established];
+    const scene = `[ 09:50 | Day 3 | Volantis ]\nMaelo, whom you knew as Reef Whistler, is working as a dock broker now. He introduces ${npc}, a visitor from Yi Ti, and makes room for you both.`;
+    scripted(response(npcReply(scene, { characters: [
+      { name: established.name, entityId: 'summer_islander', currentAction: 'Brokering dock berths' },
+      { name: npc, description: 'A visitor from Yi Ti.', npc_name: { culture: 'Yi Ti' } },
+    ] })));
+
+    const completed = await startAgentRun({ turn: { ...turn, playerText: 'I ask Reef Whistler to introduce his visitor.' } }, 'game');
+    expect(completed.status, String(completed.error)).toBe('completed');
+    expect(mocks.provider).toHaveBeenCalledTimes(1);
+    expect(generateLocalNpcName).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ culture: 'Yi Ti' }));
+    const [returning, visitor] = seen.options.gmWorldUpdate.update.characters;
+    expect(returning.name).toBe(established.name);
+    expect(visitor.name).toMatch(/^[A-Z][a-z]+ [A-Z][a-z]+$/);
+    expect(chunks).toEqual([scene.replace(npc, visitor.name)]);
+  });
+
+  it('leaves an unknown-origin contact without an assigned name or family', async () => {
+    const scene = '[ 09:50 | Day 3 | Volantis ]\nA hooded courier waits by the stairs and passes you a sealed note.';
+    scripted(response(npcReply(scene, {})));
+    const completed = await startAgentRun({ turn }, 'game');
+    expect(completed.status, String(completed.error)).toBe('completed');
+    expect(chunks).toEqual([scene]);
+    expect(seen.options.gmWorldUpdate.update.characters).toEqual([]);
+    expect(mocks.provider.mock.calls[0][0].system).toContain('Never infer their culture, lineage or house from the scene location.');
+    expect(npcNameLookups).toBe(0);
+    expect(generateLocalNpcName).not.toHaveBeenCalled();
+  });
+
+  it('offers name tokens only to a story set in ASOIAF', async () => {
+    const prepared = await mocks.prepare();
+    mocks.prepare.mockResolvedValue({ ...prepared, ctxWithTimeline: { ...prepared.ctxWithTimeline, story: { ...prepared.ctxWithTimeline.story, genre: 'Fantasy' } } });
+    scripted(response(withUpdate({})));
+    const completed = await startAgentRun({ turn }, 'game');
+    expect(completed.status, String(completed.error)).toBe('completed');
+    expect(mocks.provider.mock.calls[0][0].system).not.toContain('[[npc:1]]');
+    expect(run!.continuation.gmLed).toMatchObject({ npcNaming: false });
+  });
+
+  it.each([
+    ['an ambiguous origin', introduction, { ...npcUpdate, npc_name: { culture: 'essosi' } }],
+    ['an existing character ID', introduction, { ...npcUpdate, entityId: 'keeper_odo' }],
+    ['a token only in the update', passage, npcUpdate],
+  ])('rejects %s before displaying or generating a name', async (_case, scene, character) => {
+    scripted(response(npcReply(scene, { characters: [character] })));
+    const completed = await startAgentRun({ turn }, 'game');
+    expect(completed.status).toBe('failed');
+    expect(completed.error).toContain('GameMaster NPC naming');
+    expect(mocks.provider).toHaveBeenCalledTimes(1);
+    expect(mocks.process).not.toHaveBeenCalled();
+    expect(chunks).toEqual([]);
+    expect(npcNameLookups).toBe(0);
+    expect(generateLocalNpcName).not.toHaveBeenCalled();
+  });
+
+  it('rejects a name token carrying an established alias before generating', async () => {
+    npcNamesInCanon = [{ type: 'character', name: 'Odo', aliases: ['Keeper Odo'] }];
+    scripted(response(npcReply(introduction, { characters: [{ ...npcUpdate, aliases: ['Keeper Odo'] }] })));
+    const completed = await startAgentRun({ turn }, 'game');
+    expect(completed.status).toBe('failed');
+    expect(completed.error).toContain('reused an established alias');
+    expect(chunks).toEqual([]);
+    expect(generateLocalNpcName).not.toHaveBeenCalled();
+  });
+
+  it('does not offer or resolve the local naming protocol with GM Names off', async () => {
+    mocks.settings.mockResolvedValue({ effective: { ...shippedAgentSettings, gmNames: false }, sources: {} });
+    scripted(response(npcReply(introduction, { characters: [npcUpdate] })));
+    const completed = await startAgentRun({ turn }, 'game');
+    expect(completed.status).toBe('failed');
+    expect(completed.error).toContain('NPC naming is disabled');
+    expect(mocks.provider.mock.calls[0][0].system).not.toContain('[[npc:1]]');
+    expect(chunks).toEqual([]);
+    expect(npcNameLookups).toBe(0);
+    expect(generateLocalNpcName).not.toHaveBeenCalled();
+  });
+
+  it('reuses a checkpointed name on recovery even when the name inventory changes', async () => {
+    savedRun([{ role: 'user', content: turn.playerText }, { role: 'assistant', content: npcReply(introduction, { characters: [npcUpdate] }) }]);
+    run!.continuation.gmLed = { baseMessages: 1, npcNaming: true };
+    const completed = await recovered();
+    expect(completed.status, String(completed.error)).toBe('completed');
+    expect(generateLocalNpcName).toHaveBeenCalledTimes(1);
+    const [character] = seen.options.gmWorldUpdate.update.characters;
+
+    npcNamesInCanon = [{ type: 'character', name: character.name }];
+    run!.status = 'committing';
+    run!.lease_until = new Date(0).toISOString();
+    canonicalCommits = 0;
+    const resumed = await recovered();
+    expect(resumed.status, String(resumed.error)).toBe('completed');
+    expect(resumed.result).toEqual(completed.result);
+    expect(mocks.provider).not.toHaveBeenCalled();
+    expect(npcNameLookups).toBe(1);
+    expect(generateLocalNpcName).toHaveBeenCalledTimes(1);
   });
 
   it('with investigation on, looks something up first, then writes the passage and records the change', async () => {
@@ -782,7 +941,7 @@ describe('GM-led turns', () => {
     expect((sent.tools ?? []).length).toBeGreaterThan(0);
     expect(String(sent.system)).toContain('you run this whole turn yourself');
     expect(String(sent.messages?.at(-1)?.content)).not.toContain('you run this whole turn yourself');
-    expect(String(sent.messages?.at(-1)?.content).endsWith('then close your reply with the <update_world> block.')).toBe(true);
+    expect(String(sent.messages?.at(-1)?.content).endsWith('Do not stop after the passage.')).toBe(true);
     expect(completed.result).toMatchObject({ turn: { narration: passage } });
   });
 

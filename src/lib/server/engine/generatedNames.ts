@@ -39,7 +39,7 @@ export const NAME_RULES: readonly string[] = [
 const NAME_TITLES = new Set(['ser', 'sir', 'lord', 'lady', 'king', 'queen', 'prince', 'princess', 'maester', 'septon', 'septa', 'captain', 'commander', 'magister',
   'triarch', 'khal', 'khaleesi', 'archon', 'master', 'mistress', 'brother', 'sister', 'father', 'mother', 'old', 'young', 'the', 'grand', 'high', 'dame', 'doctor', 'dr', 'mr', 'mrs', 'ms']);
 
-const nameKey = (value: string) => value.normalize('NFKD').replace(/\p{M}+/gu, '').toLocaleLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
+export const nameKey = (value: string) => value.normalize('NFKD').replace(/\p{M}+/gu, '').toLocaleLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
 
 /** The given name of a person's name: its first word that is not a title. Empty when there is none. */
 export function givenName(name: string): string {

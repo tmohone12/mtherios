@@ -104,22 +104,22 @@ it('commits the tenth chapter, its memory, receipt and every follow-up job in on
 	expect(result).toMatchObject({ created: true, number: 10, serverVersion: 3, completion: 'committed' });
 	expect(transactionCount).toBe(1);
 	expect(committed.every(write => write.transaction === 1)).toBe(true);
-	expect(committed.map(write => write.table)).toEqual([chapters, memoryNodes, backendJobs, backendJobs, backendJobs, backendJobs, backendJobs]);
+	expect(committed.map(write => write.table)).toEqual([chapters, memoryNodes, backendJobs, backendJobs, backendJobs, backendJobs, backendJobs, backendJobs]);
 	const chapter = committed[0].value;
 	expect(chapter).toMatchObject({ number: 10, serverVersion: 3 });
 	const jobs = committed.filter(write => write.table === backendJobs).map(write => write.value);
 	// No source events: a campaign-wide faction scan would be unrelated to this chapter.
-	expect(jobs.map(row => row.type)).toEqual(['rollup_arc', 'chapter_threads', 'chapter_characters', 'embed_memory_nodes', 'sync_story_vault']);
+	expect(jobs.map(row => row.type)).toEqual(['rollup_arc', 'chapter_threads', 'chapter_characters', 'chapter_factions', 'embed_memory_nodes', 'sync_story_vault']);
 	expect(jobs[0]).toMatchObject({ status: 'queued', payload: { chapterId: chapter.id } });
 	for (const row of jobs.slice(1)) {
 		expect(row.payload).toMatchObject({ chapterId: chapter.id, chapterNumber: 10, chapterServerVersion: 3,
 			projectionFingerprint: (chapter.metadata as Record<string, unknown>).projectionFingerprint });
 	}
 	expect(jobs[1].payload).toHaveProperty('threadPlan');
-	expect(jobs[3].payload).toMatchObject({ memoryNodeIds: [`mem_chapter_${chapter.id}`] });
+	expect(jobs[4].payload).toMatchObject({ memoryNodeIds: [`mem_chapter_${chapter.id}`] });
 	expect((chapter.metadata as Record<string, unknown>).completion).toMatchObject({
 		state: 'committed', jobId: 'summary-job', followUpJobIds: Object.fromEntries(
-			['arcRollup', 'threads', 'characters', 'embedding', 'vault'].map((kind, index) => [kind, jobs[index].id])),
+			['arcRollup', 'threads', 'characters', 'factions', 'embedding', 'vault'].map((kind, index) => [kind, jobs[index].id])),
 	});
 	expect(result.followUpJobIds).toEqual((chapter.metadata as { completion: { followUpJobIds: unknown } }).completion.followUpJobIds);
 	// The frozen window commits with the chapter and records its exact revision.

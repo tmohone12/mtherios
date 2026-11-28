@@ -1,6 +1,9 @@
 import { decisionModeFrom, generateJevReaction, isJevModel, requestSceneFloorDecision, verifyJevTurnMemory } from './jev';
 import { createTurnMemoryStream, mergeTurnMemoryUpdates, parseTurnMemoryEnvelope, TURN_MEMORY_INSTRUCTION, type TurnMemoryEnvelope } from './turnMemoryEnvelope';
 import { openTurnUndoScope } from './turnUndo';
+import { defaultCharsPerToken, turnInputTokenCap, type TurnInputCapReport } from './inputCap';
+import { EXTRACTION_SHAPE_INSTRUCTION, repairExtractionAliases } from './extractionShape';
+import { narratorCharsPerToken } from '$lib/server/engine/apiCallLogs';
 import { createNarratorChangesStream, NARRATOR_CHANGES_CONTINUATION_INSTRUCTION, NARRATOR_CHANGES_INSTRUCTION, narratorChangesEnabled, renderNarratorChangesForExtraction, splitNarratorChanges, type NarratorChanges } from './narratorChanges';
 import { createHash } from 'node:crypto';
 import { campaignStateExtractionContext, readCampaignState } from '$lib/contracts/campaignState';
@@ -377,6 +380,13 @@ export function buildProviderPromptCacheKey(input: {
 		input.storyStaticHash?.slice(0, 16) || null,
 	].filter(Boolean).join(':');
 }
+
+/**
+ * What the input cap sets aside for text the prompt builder does not see: the GM instruction that closes the
+ * system prompt and the turn's own message with its tool observations. A constant, so the dialogue budget does
+ * not move with the length of what the player typed.
+ */
+const TURN_INPUT_CAP_RESERVED_CHARS = 9_000;
 
 /** Narrator cache markers on Claude outlive the 5-60 minute pauses between turns. */
 export const NARRATOR_CACHE_TTL = '1h' as const;
@@ -938,16 +948,23 @@ export interface ParsedStateExtraction {
 	dueEventFeedback: z.infer<typeof dueEventFeedbackSchema>[];
 	warnings: string[];
 	operationCount: number;
+	/** Field names and options corrected before validation (extractionShape.ts). For the call log, not the player. */
+	shapeFixes?: string[];
 }
 
 export function parseStateExtractionResult(text: string): ParsedStateExtraction {
-	const raw = normalizedStateExtraction(text);
+	const shapeFixes: string[] = [];
+	const raw = normalizedStateExtraction(text, shapeFixes);
 	// Nested objects strip unknown keys silently; a misplaced HP or condition change is reported instead.
 	const misplaced = removeMisplacedMechanics(extractionUpdateRecord(raw));
 	const tolerated = tolerateMinorExtractionFaults(raw);
 	const parsed = validateStateExtraction(raw);
 	const warnings = [...misplaced, ...tolerated];
-	return warnings.length ? { ...parsed, warnings: [...warnings, ...parsed.warnings] } : parsed;
+	return {
+		...parsed,
+		...(warnings.length ? { warnings: [...warnings, ...parsed.warnings] } : {}),
+		...(shapeFixes.length ? { shapeFixes } : {}),
+	};
 }
 
 /** The classifier answer with its known shape variants normalized, before validation. */
@@ -960,9 +977,12 @@ function extractionUpdateRecord(raw: unknown): unknown {
 	return Object.prototype.hasOwnProperty.call(root, 'update') ? root.update : root;
 }
 
-function normalizedStateExtraction(text: string): unknown {
+function normalizedStateExtraction(text: string, shapeFixes?: string[]): unknown {
 	if (!text.trim()) throw new Error('Classifier returned an empty state extraction response.');
 	let raw = normalizeStateExtractionShape(parseJsonFromGeneratedText(text));
+	// Right content under the wrong field name or option (extractionShape.ts); corrected before anything is validated.
+	const aliasFixes = repairExtractionAliases(raw);
+	if (shapeFixes) shapeFixes.push(...aliasFixes);
 	const root = asRecord(raw);
 	let feedbackItems = root.dueEventFeedback;
 	if (feedbackItems && typeof feedbackItems === 'object' && !Array.isArray(feedbackItems)) {
@@ -1161,6 +1181,7 @@ export function buildStateExtractionRepairPrompt(input: {
 		'Keep only explicit durable changes from this turn. Omit unsupported fields and enum values. Return {"update":{}} when nothing durable changed.',
 		input.attempt && input.attempt > 1 ? `Compact recovery attempt ${input.attempt}.` : 'Repair the prior invalid extraction.',
 		input.validationError ? `Validation error: ${clip(input.validationError, 800)}` : '',
+		EXTRACTION_SHAPE_INSTRUCTION,
 		buildCharacterCreationInstructions(input.factions, input.narration),
 		campaignStateExtractionContext(input.campaignMetadata),
 		NPC_AGENCY_EXTRACTION_INSTRUCTION,
@@ -1210,6 +1231,8 @@ export interface ProcessServerTurnOptions {
 export interface GmWorldUpdate {
 	update: z.infer<typeof worldStateUpdateSchema>;
 	dueEventFeedback: z.infer<typeof dueEventFeedbackSchema>[];
+	/** New character names assigned by the server before the narration was sent. */
+	locallyNamedCharacters?: string[];
 	/** What the GameMaster said the turn changed. */
 	summaries: string[];
 	/** What the block lost: invalid parts, ignored keys, quotes that were not in the passage. */
@@ -1926,6 +1949,31 @@ export function compactWorldSearchResult(value: unknown, maxChars: number): stri
 	return serialized.length <= maxChars ? serialized : null;
 }
 
+/**
+ * The affinity read as the narrator needs it: who, the score, the standing and the recent changes, one line each.
+ * The raw result is two thirds entry ids and timestamps (7,300 characters a turn on The Black Walls, sent uncached);
+ * the receipt keeps those ids from the result itself. Null when the result is not the expected shape.
+ */
+export function compactAffinityResult(value: unknown): string | null {
+	const data = asRecord(asRecord(value).data);
+	if (!Array.isArray(data.affinities)) return null;
+	const player = asRecord(data.player);
+	const lines = data.affinities.map(item => asRecord(item)).map((affinity) => {
+		const level = typeof affinity.level === 'number' ? (affinity.level > 0 ? `+${affinity.level}` : String(affinity.level)) : 'not established';
+		const standing = [affinity.currentDisposition, affinity.status].find((text): text is string => typeof text === 'string' && text.trim().length > 0);
+		const history = (Array.isArray(affinity.history) ? affinity.history : []).map(change => asRecord(change).description)
+			.filter((text): text is string => typeof text === 'string' && text.trim().length > 0);
+		return [`- ${String(affinity.actorName ?? affinity.actorId ?? 'unknown')}: ${level}${standing ? ` (${standing.trim()})` : ''}`,
+			...history.map(text => `    ${text.trim()}`)].join('\n');
+	});
+	return [
+		`Affinity toward ${typeof player.name === 'string' ? player.name : 'the player character'}${typeof data.scale === 'string' ? `. Scale: ${data.scale}` : ''}`,
+		...lines,
+		...asStringArray(asRecord(value).warnings).map(warning => `Note: ${warning}`),
+		...asStringArray(asRecord(value).unresolved).map(name => `Not found: ${name}`),
+	].join('\n');
+}
+
 function compactGmToolResult(value: unknown, maxChars: number, call?: GmExplorationToolCall): string {
 	if (maxChars <= 0) return '(observation omitted: turn tool-result budget reached)';
 	if (call?.command.startsWith('wiki.')) {
@@ -1946,6 +1994,10 @@ function compactGmToolResult(value: unknown, maxChars: number, call?: GmExplorat
 		const page = asRecord(value);
 		const resultCount = Array.isArray(page.results) ? page.results.length : 0;
 		return `(world.search returned ${resultCount} result(s), but the remaining observation budget was too small; narrow the query and retry)`;
+	}
+	if (call?.command === 'world.affinity.read') {
+		const affinity = compactAffinityResult(value);
+		if (affinity) return affinity.length <= maxChars ? affinity : `${sliceWellFormedText(affinity, Math.max(0, maxChars - 3)).trimEnd()}...`;
 	}
 	let serialized: string;
 	try {
@@ -2453,6 +2505,8 @@ export interface TurnContextReceipt {
 		memoryTokensMax: number;
 		wikiCharsUsed: number;
 		wikiCharsMax: number;
+		/** What the input cap measured and left out of this request (inputCap.ts). */
+		inputCap?: TurnInputCapReport;
 	};
 }
 
@@ -2971,6 +3025,7 @@ export function buildTurnContextReceipt(input: {
 			memoryTokensMax: clampCount(budgets.memoryTokensMax),
 			wikiCharsUsed: clampCount(budgets.wikiCharsUsed),
 			wikiCharsMax: clampCount(budgets.wikiCharsMax),
+			...(budgets.inputCap ? { inputCap: budgets.inputCap } : {}),
 		},
 	};
 }
@@ -3748,6 +3803,11 @@ export async function prepareServerTurnContext(
 	// The story's explicitly selected (or default) preset revision; reads only.
 	const narrativePreset = oocMode ? null : await recorder.time('turn.narrative_preset', {}, () => resolveStoryNarrativePreset(request.storyId));
 	const contextCounts = turnContextCounts(ctxWithTimeline);
+	// The cap is in the provider's own tokens, so it is converted with what this model's recent narrator calls
+	// measured. A lookup that fails falls back to the model family's usual ratio.
+	const inputCapTokens = oocMode ? 0 : turnInputTokenCap();
+	const inputCapCharsPerToken = inputCapTokens > 0
+		? await narratorCharsPerToken(narrativeGeneration.model ?? null).catch(() => null) ?? defaultCharsPerToken(narrativeGeneration.model) : 0;
 	const prompt = recorder.timeSync('turn.prompt_assembly', {
 		retrievedMemoryNodes: retrieved.nodes.length,
 		wikiContextChars: wikiContext?.markdown.length ?? 0,
@@ -3764,7 +3824,18 @@ export async function prepareServerTurnContext(
 		playerAction: request.playerText,
 		suppressStrategicPressure: oocMode || playerRequestsPlotRetirement(request.playerText),
 		narrativePreset,
+		...(inputCapTokens > 0 ? { inputCap: { capTokens: inputCapTokens, charsPerToken: inputCapCharsPerToken, reservedChars: TURN_INPUT_CAP_RESERVED_CHARS } } : {}),
 	}));
+	if (prompt.inputCap?.dialogueExchangesDropped || prompt.inputCap?.contextBlocksDropped.length || prompt.inputCap?.overCapChars) {
+		const cap = prompt.inputCap;
+		if (cap.dialogueExchangesDropped) contextSkipped.push({ source: 'recent_dialogue', reason: 'input_cap' });
+		for (const block of cap.contextBlocksDropped) contextSkipped.push({ source: block, reason: 'input_cap' });
+		warnings.push([`Input cap of ${cap.capTokens} tokens:`,
+			cap.dialogueExchangesDropped ? `left out the oldest ${cap.dialogueExchangesDropped} exchanges of this chapter's dialogue;` : '',
+			cap.contextBlocksDropped.length ? `left out ${cap.contextBlocksDropped.join(', ')};` : '',
+			cap.overCapChars ? `still about ${Math.round(cap.overCapChars / cap.charsPerToken)} tokens over, because the instructions, history and required scene context are never shortened.` : 'the request fits.',
+		].filter(Boolean).join(' '));
+	}
 	let promptSectionTrace = buildPromptSectionTrace(prompt.compiledPrompt);
 	if (oocMode) prompt.messages.length = 0;
 	// A preset already contains any migrated global override; the legacy override applies only
@@ -3791,12 +3862,16 @@ export async function prepareServerTurnContext(
 		? `${narrativeInstructions}\n\n<context_data>\n${prompt.stableHistoryContext}`.length : -1;
 	const referenceCacheBoundary = stableContextSent && prompt.stableReferenceContext
 		? `${narrativeInstructions}\n\n<context_data>\n${prompt.stableReferenceContext}`.length : narrativeInstructions.length;
+	// Cached blocks, slowest-changing first: instructions and reference, then the canon timeline, then the World
+	// state and settled facts (with whatever closes the system prompt), then the dialogue.
+	const timelineCacheBoundary = stableContextSent && prompt.stableTimelineContext
+		? `${narrativeInstructions}\n\n<context_data>\n${prompt.stableTimelineContext}`.length : -1;
 	const systemCacheBoundaries = stableContextSent
-		? [referenceCacheBoundary, systemCacheBoundary].filter(offset => offset > 0 && offset < narrativeSystem.length) : [];
+		? [...new Set([referenceCacheBoundary, timelineCacheBoundary])].filter(offset => offset > 0 && offset < narrativeSystem.length) : [];
 	const stableBase = `${narrativeInstructions}\n\n<context_data>\n`.length;
 	const timelineRecords = stableContextSent ? prompt.stableContextRecords.filter(record => ['sagas', 'arcs', 'chapters'].includes(record.kind)) : [];
-	const narrativeSystemHistory = prompt.stableReferenceContext && timelineRecords.length && systemCacheBoundary > referenceCacheBoundary ? {
-		start: referenceCacheBoundary, end: systemCacheBoundary,
+	const narrativeSystemHistory = prompt.stableReferenceContext && timelineRecords.length && timelineCacheBoundary > referenceCacheBoundary ? {
+		start: referenceCacheBoundary, end: timelineCacheBoundary,
 		splits: [...timelineRecords.filter(record => record.kind === 'chapters').map(record => stableBase + record.start),
 			stableBase + Math.max(...timelineRecords.map(record => record.end))],
 	} : null;
@@ -4045,6 +4120,7 @@ export async function prepareServerTurnContext(
 			memoryTokensMax: memoryTokenBudget,
 			wikiCharsUsed: retainedBlockUsage(narrativeContextSource, wikiContext?.markdown ?? '', oocMode ? [] : retainedRanges).chars,
 			wikiCharsMax: wikiContextMaxChars(request),
+			...(prompt.inputCap && !oocMode ? { inputCap: prompt.inputCap } : {}),
 		},
 	});
 	const prepared: PreparedServerTurnContext = {
@@ -5542,7 +5618,7 @@ export async function processServerTurn(input: unknown, options: ProcessServerTu
 				retrievedMemoryIds: retrieved.nodes.map((node) => node.id),
 				serverVersion: turnVersion,
 				memorySettings,
-				...(gmWorldUpdate ? { authoredByGm: true } : {}),
+				...(gmWorldUpdate ? { authoredByGm: true, locallyNamedCharacters: gmWorldUpdate.locallyNamedCharacters } : {}),
 			}));
 		}
 	} catch (error) {

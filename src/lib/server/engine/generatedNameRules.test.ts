@@ -67,11 +67,12 @@ describe('naming rules', () => {
 		expect(NAME_RULES.join(' ')).toContain('famous figure');
 	});
 
-	it('gives the GameMaster the naming rules, and the tool only when it is offered', () => {
-		const withTool = gmLedInstruction({ tools: ['gmRollDice', 'generateNames'] });
+	it('gives the GameMaster the naming rules and describes local naming only when enabled', () => {
+		const withNaming = gmLedInstruction({ tools: ['gmRollDice'], npcNaming: true });
 		const without = gmLedInstruction({ tools: ['gmRollDice'] });
-		expect(withTool).toContain('call generateNames');
-		expect(without).not.toContain('generateNames');
+		expect(withNaming).toContain('[[npc:1]]');
+		expect(withNaming).toContain('ghiscari');
+		expect(without).not.toContain('[[npc:1]]');
 		expect(without).toContain('never the given name of anyone in your context');
 	});
 });

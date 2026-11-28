@@ -1047,4 +1047,24 @@ describe('narrator prompt-cache prefix', () => {
 		expect(requests[0].body.messages.every((message: { content: unknown }) => typeof message.content === 'string')).toBe(true);
 		expect(markers(requests[0].body)).toEqual([]);
 	});
+
+	it('sends Google AI Studio reasoning_effort and plain-string cache-ordered messages for Gemini implicit caching', async () => {
+		stubFetch({
+			choices: [{ message: { content: 'Done.' }, finish_reason: 'stop' }],
+			usage: { prompt_tokens: 12000, completion_tokens: 40, prompt_tokens_details: { cached_tokens: 9500 } },
+		});
+		const result = await generateServerTextWithMetrics({
+			...narratorTurn,
+			profile: { providerType: 'google-ai-studio', apiKey: 'test-key', baseUrl: 'https://generativelanguage.googleapis.com/v1beta/openai' } as any,
+			model: 'models/gemini-4-argon',
+			reasoningEffort: 'low',
+			cacheTtl: '1h',
+		});
+		expect(requests[0].body.reasoning_effort).toBe('low');
+		expect(requests[0].body.messages.every((message: { content: unknown }) => typeof message.content === 'string')).toBe(true);
+		expect(markers(requests[0].body)).toEqual([]);
+		expect(requests[0].body.messages[0].content).toBe(narratorTurn.system);
+		expect(requests[0].body.messages.at(-1).content).toContain('Scene.');
+		expect(result.usage.cachedInputTokens).toBe(9500);
+	});
 });

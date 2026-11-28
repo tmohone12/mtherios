@@ -1269,6 +1269,41 @@ describe('reviewPatchProposal', () => {
 		expect(dbMocks.enqueueBackendJob).toHaveBeenCalledTimes(2);
 	});
 
+	it('applies a chapter refresh whose chapter also cites the player messages, and drops one with no narration', async () => {
+		const proposal = {
+			...characterReferenceProposal,
+			id: 'proposal_chapter_real', proposalType: 'character_context_update', proposedBy: 'chapter_scribe', targetRecordId: 'entity_a',
+			operations: [{ op: 'replace', path: '/characters/entity_a/state', value: { knownFacts: ['The harbor chain was cut at night.'] } }],
+			sourceEntryIds: ['entry_action', 'entry_narration'],
+			metadata: { sourceType: 'chapter_character_context', chapterNumber: 4 },
+		} as typeof patchProposals.$inferSelect;
+		const actor = { id: 'entity_a', storyId: 'story_1', type: 'character', name: 'Mira', description: null, status: 'active', visibility: 'player_known', state: {}, metadata: {}, sourceEntryIds: [], sourceEventIds: [], sourcePatchIds: [], serverVersion: 1 } as unknown as typeof entities.$inferSelect;
+		const entry = (id: string, type: string) => ({ id, storyId: 'story_1', type, content: 'The harbor chain was cut at night.', metadata: {} } as typeof storyEntries.$inferSelect);
+
+		const real = createDbMock({ patchProposalRows: [proposal], sequentialEntityRows: [actor], entryRows: [entry('entry_action', 'user_action'), entry('entry_narration', 'narration')] });
+		dbMocks.getDb.mockReturnValue(real.db);
+		expect((await applyChapterScribeCharacterContextProposals({ storyId: 'story_1', proposalIds: [proposal.id] })).appliedCount).toBe(1);
+		expect(real.updateCalls.find(call => call.table === entities)?.value.state).toMatchObject({ knownFacts: ['The harbor chain was cut at night.'] });
+		expect(real.updateCalls.find(call => call.table === patchProposals)?.value).toMatchObject({ status: 'applied' });
+
+		const unsourced = createDbMock({ patchProposalRows: [proposal], sequentialEntityRows: [actor], entryRows: [entry('entry_action', 'user_action')] });
+		dbMocks.getDb.mockReturnValue(unsourced.db);
+		expect((await applyChapterScribeCharacterContextProposals({ storyId: 'story_1', proposalIds: [proposal.id] })).appliedCount).toBe(0);
+		expect(unsourced.updateCalls.filter(call => call.table === entities)).toHaveLength(0);
+		expect(unsourced.updateCalls.find(call => call.table === patchProposals)?.value).toMatchObject({ metadata: { forceStatus: 'rejected' } });
+
+		// Two chapters in the window each propose for the same character: the second is not stale because of the first.
+		const based = (id: string, chapterNumber: number, fact: string) => ({ ...proposal, id, metadata: { sourceType: 'chapter_character_context', chapterNumber, characterUpdateBaseVersion: 1 },
+			operations: [{ op: 'replace', path: '/characters/entity_a/state', value: { knownFacts: [fact] } }] }) as typeof patchProposals.$inferSelect;
+		const afterFirst = { ...actor, serverVersion: 2, state: { knownFacts: ['The harbor chain was cut at night.'] } } as unknown as typeof entities.$inferSelect;
+		const pair = createDbMock({ patchProposalRows: [based('proposal_ch5', 5, 'The harbor chain was cut at night.'), based('proposal_ch4', 4, 'The chain was cut by her own hand.')],
+			sequentialEntityRows: [actor, actor, afterFirst, afterFirst], entryRows: [entry('entry_narration', 'narration')] });
+		dbMocks.getDb.mockReturnValue(pair.db);
+		const both = await applyChapterScribeCharacterContextProposals({ storyId: 'story_1', proposalIds: ['proposal_ch5', 'proposal_ch4'] });
+		expect(both.appliedCount).toBe(2);
+		expect(pair.updateCalls.filter(call => call.table === patchProposals).map(call => call.value.status)).toEqual(['applied', 'applied']);
+	});
+
 	it('applies approved contained-name character references to the existing character', async () => {
 		const variantProposal: typeof patchProposals.$inferSelect = {
 			...characterReferenceProposal,

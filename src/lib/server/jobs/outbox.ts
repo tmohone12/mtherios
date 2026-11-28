@@ -14,6 +14,7 @@ export const backendJobTypes = [
 	'summarize_chapter',
 	'chapter_threads',
 	'chapter_characters',
+	'chapter_factions',
 	'rebuild_summaries',
 	'refresh_scene_checkpoint',
 	'rollup_arc',
@@ -64,6 +65,7 @@ export const historyJobTypes = [
 	'summarize_chapter',
 	'chapter_threads',
 	'chapter_characters',
+	'chapter_factions',
 	'rollup_arc',
 	'rollup_saga',
 	'rebuild_summaries',
@@ -99,6 +101,8 @@ export const manuallyRetryableBackendJobTypes = [
 	// regenerates the chapter or repeats another consumer's effects.
 	'chapter_threads',
 	'chapter_characters',
+	// Its model answer is saved on the job before any record changes, and each save is a no-op when repeated.
+	'chapter_factions',
 	'update_faction_pressure',
 	// Its model call is checkpointed (a rerun replays a saved saga or failure instead of
 	// buying it again) and each saga commits under a stable ID after rechecking coverage.
@@ -548,13 +552,14 @@ export async function enqueueChapterSummaryJob(input: {
 /** Durable consumers of one committed chapter. Keys include the chapter's commit
  * revision: a chapter deleted and regenerated under the same stable ID gets fresh
  * consumers, while a duplicate attempt for the same commit can never reset one. */
-export const chapterFollowUpKinds = ['arcRollup', 'threads', 'characters', 'factionPressure', 'embedding', 'vault'] as const;
+export const chapterFollowUpKinds = ['arcRollup', 'threads', 'characters', 'factions', 'factionPressure', 'embedding', 'vault'] as const;
 export type ChapterFollowUpKind = typeof chapterFollowUpKinds[number];
 
 const chapterFollowUpJobs: Record<ChapterFollowUpKind, { type: BackendJobType; prefix: string; maxAttempts: number }> = {
 	arcRollup: { type: 'rollup_arc', prefix: 'arc-rollup', maxAttempts: 3 },
 	threads: { type: 'chapter_threads', prefix: 'chapter-threads', maxAttempts: 5 },
 	characters: { type: 'chapter_characters', prefix: 'chapter-characters', maxAttempts: 5 },
+	factions: { type: 'chapter_factions', prefix: 'chapter-factions', maxAttempts: 3 },
 	factionPressure: { type: 'update_faction_pressure', prefix: 'chapter-faction-pressure', maxAttempts: 5 },
 	embedding: { type: 'embed_memory_nodes', prefix: 'chapter-embed', maxAttempts: 3 },
 	vault: { type: 'sync_story_vault', prefix: 'chapter-vault', maxAttempts: 3 },
@@ -595,6 +600,7 @@ export async function enqueueChapterFollowUpJobs(input: ChapterFollowUpInput, db
 		arcRollup: { chapterId: input.chapterId },
 		threads: { ...chapter, threadPlan: input.threadPlan },
 		characters: chapter,
+		factions: chapter,
 		// Without source events the chapter has no pressure evidence; never fall back to a campaign-wide scan.
 		...(input.sourceEventIds.length ? { factionPressure: { ...chapter, eventIds: input.sourceEventIds, serverVersion: input.chapterServerVersion, deferWorldTick: true } } : {}),
 		embedding: { ...chapter, memoryNodeIds: [input.memoryNodeId], serverVersion: input.chapterServerVersion },

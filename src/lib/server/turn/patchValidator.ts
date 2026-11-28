@@ -181,10 +181,10 @@ export function supportedCreationQuote(quote: string | undefined, name: string, 
  * a shorter single name (Ziri, Bran) only when it stands alone with its capital at least twice, so one stray word
  * or the first half of a longer name does not make a person.
  */
-export function namedInNarration(name: string, narration: string): boolean {
+export function namedInNarration(name: string, narration: string, locallyNamed = false): boolean {
 	const normalized = normalizeName(name);
 	if (!normalized) return false;
-	if (!normalized.includes(' ') && normalized.length < 5) {
+	if (!locallyNamed && !normalized.includes(' ') && normalized.length < 5) {
 		const written = name.trim();
 		// Letters only, so the name can go into the pattern as written.
 		if (written.length < 3 || !/^\p{Lu}\p{L}+$/u.test(written)) return false;
@@ -599,6 +599,7 @@ async function upsertEntity(
 	requiresReview: boolean,
 	options: {
 		allowCreate?: boolean;
+		locallyNamed?: boolean;
 		sourceField?: string;
 		entityId?: string;
 		primaryScene?: boolean;
@@ -642,9 +643,13 @@ async function upsertEntity(
 	const best = resolution.candidates.find(candidate => candidate.entityId === resolution.entityId);
 	const ambiguousCharacter = type === 'character' && !options.entityId && best && resolution.candidates.some(candidate => candidate.entityId !== best.entityId && best.score - candidate.score < 0.08);
 	const invalidExplicitId = options.entityId && (resolution.entityId !== options.entityId || !best?.signals.some(signal => signal === 'exact:name' || signal === 'exact:alias'));
-	const resolvedEntityId = !ambiguousCharacter && !invalidExplicitId && shouldReuseResolvedEntity(resolution) ? resolution.entityId : null;
+	const resolvedEntityId = !options.locallyNamed && !ambiguousCharacter && !invalidExplicitId && shouldReuseResolvedEntity(resolution) ? resolution.entityId : null;
 	const unresolvedLocation = type === 'location' && (resolution.decision !== 'create' || Boolean(options.entityId));
-	const unresolvedCharacter = type === 'character' && (resolution.decision !== 'create' || Boolean(options.entityId));
+	// Similar family names are expected for locally named introductions. An exact identity collision
+	// still blocks creation and leaves the canonical record alone.
+	const unresolvedCharacter = type === 'character' && (options.locallyNamed
+		? resolution.candidates.some(candidate => candidate.signals.some(signal => signal === 'exact:name' || signal === 'exact:alias'))
+		: resolution.decision !== 'create' || Boolean(options.entityId));
 	if (!resolvedEntityId && (options.allowCreate === false || unresolvedLocation || unresolvedCharacter)) {
 		queueUnresolvedEntityReference(continuityLedger, {
 			storyId,
@@ -1022,6 +1027,7 @@ export interface ApplyTurnUpdateInput {
 	 * the narration is enough, since the author is saying whom it introduced. Every other check still applies.
 	 */
 	authoredByGm?: boolean;
+	locallyNamedCharacters?: readonly string[];
 	memorySettings?: {
 		chapterThreshold?: number;
 		postChapterBuffer?: number;
@@ -1326,7 +1332,8 @@ export async function applyValidatedTurnUpdate(
 			const name = extracted.name.trim() || (extracted.entityId ? knownNames.get(extracted.entityId) : undefined);
 			if (!name) continue;
 			const character = name === extracted.name ? extracted : { ...extracted, name };
-			const namedByAuthor = input.authoredByGm === true && namedInNarration(character.name, canonicalNarration);
+			const locallyNamed = input.authoredByGm === true && !character.entityId && input.locallyNamedCharacters?.includes(character.name) === true;
+			const namedByAuthor = input.authoredByGm === true && namedInNarration(character.name, canonicalNarration, locallyNamed);
 			const allowCreate = (namedByAuthor || supportedCreationQuote(character.creation_evidence, character.name, canonicalNarration))
 				&& Boolean(character.description?.trim() || character.background?.trim());
 			// Only the GameMaster's own update records how a person changed; the Classifier is not asked for it.
@@ -1349,6 +1356,7 @@ export async function applyValidatedTurnUpdate(
 			if (character.creation_evidence || character.faction_evidence) delete state.factionTags;
 			const entityId = await upsertEntity(tx, input.storyId, 'character', character.name, character.description, state, [input.assistantEntryId], [], patchIds, input.serverVersion, createdAt, continuityLedger, warnings.length > 0, {
 				allowCreate,
+				locallyNamed: namedByAuthor && locallyNamed,
 				creationEvidence: character.creation_evidence ?? (namedByAuthor ? `Named by the GameMaster in this turn's narration: ${character.name}` : undefined),
 				narration: canonicalNarration,
 				originalNarration: narrationSource?.content ?? input.narration,
