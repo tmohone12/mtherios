@@ -870,7 +870,7 @@ describe('turn prompt harness', () => {
 			expect(capped.inputCap?.overCapChars).toBe(0);
 		});
 
-		it('then drops optional context blocks in order, never the player, the scene or the cached prefix, and says when it is still over', () => {
+		it('then drops optional context blocks in order, never the player, the scene, retrieved memory or the cached prefix, and says when it is still over', () => {
 			const ctx = longWindow(12);
 			const wikiContextMarkdown = ['# Wiki Context', '', '## [1] The Crimson Spire', 'A red tower inside the Black Walls.'].join('\n');
 			const open = buildServerTurnPrompt(ctx, memory(), 'current', { appendOnlyDialogue: true, wikiContextMarkdown });
@@ -879,9 +879,9 @@ describe('turn prompt harness', () => {
 			const capped = buildServerTurnPrompt(ctx, memory(), 'current', { appendOnlyDialogue: true, wikiContextMarkdown, inputCap: capFor(ctx, 0) });
 			const report = capped.inputCap!;
 			expect(report.dialogueExchangesDropped).toBe(8);
-			expect(report.contextBlocksDropped).toEqual(['wiki', 'retrievedMemory']);
+			expect(report.contextBlocksDropped).toEqual(['wiki']);
 			expect(capped.dynamicPrompt).not.toContain('Terminal wiki context:');
-			expect(capped.dynamicPrompt).not.toContain('Retrieved temporal/canonical memory:');
+			expect(capped.dynamicPrompt).toContain('Retrieved temporal/canonical memory:');
 			expect(capped.dynamicPrompt).toContain('<context_data>');
 			expect(capped.dynamicPrompt).toContain('Current scene:');
 			expect(capped.stableContext).toBe(open.stableContext);

@@ -253,7 +253,7 @@ export function renderGmLedDueEvents(candidates: ReadonlyArray<{ id: string; tit
  * How the GameMaster is told to run a turn, for the tools this turn offers it. It is the same text every
  * turn (for one set of tools), so it sits in the cached part of the request.
  */
-export function gmLedInstruction(options: { tools: readonly string[]; playerCheckDecided?: boolean; npcNaming?: boolean }): string {
+export function gmLedInstruction(options: { tools: readonly string[]; playerCheckDecided?: boolean; npcReactionsDecided?: boolean; npcNaming?: boolean }): string {
 	const lookups = [
 		options.tools.includes('search') ? 'search finds records by words' : '',
 		options.tools.includes('recall') ? 'recall reads one record, an earlier passage or a lore page in full' : '',
@@ -279,6 +279,9 @@ export function gmLedInstruction(options: { tools: readonly string[]; playerChec
 		].filter(Boolean).join(' '),
 		options.playerCheckDecided
 			? `The player character's own attempt is settled before you write. When the turn carries an <action_check> block, narrate that outcome as given and never roll for it or soften it. When it carries none, the attempt is routine: it goes as plain sense says, without a roll.`
+			: '',
+		options.npcReactionsDecided
+			? 'How the people in the scene first respond is weighed before you write, each from their own record. When the turn carries a <scene_floor> block, follow it for who answers, who only reacts and who stays silent. When it carries an <npc_reactions> block, each line is that character\'s own first response: play it in their voice, as their choice. Anyone neither block settles is yours to judge.'
 			: '',
 		'Then write the passage for the player, following the narrative instructions. The passage holds only story: no planning notes and no mention of tools, records or the update that follows it. Keep secrets secret until the scene reveals them.',
 		`After the passage, close your reply with one update block, which the player never sees:\n<${GM_UPDATE_TAG}>\n{"characters": [...], "effects": [...]}\n</${GM_UPDATE_TAG}>`,

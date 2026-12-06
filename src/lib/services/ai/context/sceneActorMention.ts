@@ -22,8 +22,10 @@ function withoutQuotedText(text: string): string {
 /**
  * Exact-name evidence for an actor occupying the current scene. References,
  * comparisons, memories, and unrealized capabilities are not presence evidence.
+ * When `strictDirect` is true, omits the 180-character sentence-wide verb fallback
+ * so complex prose mentioning an offscreen character does not falsely require them.
  */
-export function containsSceneActorMention(text: string, phrase: string): boolean {
+export function containsSceneActorMention(text: string, phrase: string, options?: { strictDirect?: boolean }): boolean {
 	const needle = normalizeLookup(phrase);
 	if (needle.length < 3) return false;
 
@@ -44,11 +46,13 @@ export function containsSceneActorMention(text: string, phrase: string): boolean
 			if (REFERENCE_ONLY_BEFORE.some((pattern) => pattern.test(before))) continue;
 			if (DIRECT_ACTION_AFTER.test(after) || DIRECT_STATE_AFTER.test(after)) return true;
 
-			ACTION_IN_SENTENCE.lastIndex = fromIndex;
-			const laterAction = ACTION_IN_SENTENCE.exec(normalized);
-			if (laterAction && laterAction.index - fromIndex <= 180) {
-				const between = normalized.slice(fromIndex, laterAction.index);
-				if (!MODAL_BETWEEN.test(between)) return true;
+			if (!options?.strictDirect) {
+				ACTION_IN_SENTENCE.lastIndex = fromIndex;
+				const laterAction = ACTION_IN_SENTENCE.exec(normalized);
+				if (laterAction && laterAction.index - fromIndex <= 180) {
+					const between = normalized.slice(fromIndex, laterAction.index);
+					if (!MODAL_BETWEEN.test(between)) return true;
+				}
 			}
 		}
 	}

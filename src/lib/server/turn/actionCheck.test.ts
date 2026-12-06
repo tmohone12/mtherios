@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { actionCheckQuestions, interpretActionCheck, renderActionCheckNote, withActionCheckMarker } from './actionCheck';
+import { actionCheckQuestions, actionCheckSceneRecords, interpretActionCheck, renderActionCheckNote, withActionCheckMarker } from './actionCheck';
 
 const answer = (choice: string, confidence: number, probabilities: Record<string, number> = { [choice]: confidence }) => ({ choice, confidence, probabilities });
 const skills = ['Swordsmanship', 'Riding and the lance'];
@@ -16,6 +16,40 @@ describe('action check questions', () => {
 
 	it('asks no skill question when the sheet has no skills', () => {
 		expect(actionCheckQuestions([], 'Aurion')).not.toHaveProperty('action_skill');
+	});
+
+	it('treats a manoeuvre that only sets up the next move as routine, and counts whoever is in play', () => {
+		const questions = actionCheckQuestions(skills, 'Aurion') as Record<string, { instructions: string; criteria: Record<string, string> }>;
+		expect(questions.action_risk.criteria.routine).toContain('flying higher or lower');
+		expect(questions.action_risk.criteria.uncertain).toContain('from the air');
+		expect(questions.action_outcome.instructions).toContain('inPlay');
+	});
+});
+
+describe('who else the attempt involves', () => {
+	const dragon = { id: 'balerion', type: 'character', name: 'Balerion the Younger', description: 'A black dragon fifty-five feet long.\n[GM-ONLY HIDDEN] He will die at the Wall.', state: { aliases: ['Balerion'] } };
+	const guard = { id: 'draqo', type: 'character', name: 'Draqo', description: 'A scarred guard.', state: {} };
+	const spy = { id: 'spy', type: 'character', name: 'Rennifer', description: 'A spy in the kitchens.', visibility: 'secret', state: {} };
+	const hall = { id: 'hall', type: 'location', name: 'Balerion Hall', description: 'A hall.', state: {} };
+	const player = { id: 'aurion', type: 'character', name: 'Aurion', description: 'The king.', state: {} };
+	const entities = [guard, dragon, spy, hall, player];
+
+	it('sends the mount the player names, by alias, without its hidden text', () => {
+		expect(actionCheckSceneRecords({ entities, excludeIds: ['aurion'], playerText: 'I dive on Balerion and burn the line.', latestNarration: 'Aurion waits. Draqo watches the gate.' }))
+			.toEqual([{ name: 'Balerion the Younger', record: 'A black dragon fifty-five feet long.' }, { name: 'Draqo', record: 'A scarred guard.' }]);
+	});
+
+	it('falls back to who the last reply named, and never sends secret records, places or the player', () => {
+		expect(actionCheckSceneRecords({ entities, excludeIds: ['aurion'], playerText: 'I dive.', latestNarration: 'Balerion banks. Rennifer hides. Aurion holds on.' }).map(row => row.name))
+			.toEqual(['Balerion the Younger']);
+		expect(actionCheckSceneRecords({ entities, playerText: 'I open the door.', latestNarration: 'The hall is empty. Balerions are not a word.' })).toEqual([]);
+	});
+
+	it('keeps at most four and cuts a long record', () => {
+		const crowd = Array.from({ length: 6 }, (_, index) => ({ id: `c${index}`, type: 'character', name: `Soldier${index}`, description: 'x'.repeat(900), state: {} }));
+		const rows = actionCheckSceneRecords({ entities: crowd, playerText: crowd.map(row => row.name).join(' '), latestNarration: '' });
+		expect(rows).toHaveLength(4);
+		expect(rows[0].record.length).toBeLessThanOrEqual(480);
 	});
 });
 

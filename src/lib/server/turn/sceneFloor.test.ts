@@ -1,10 +1,10 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { buildFloorCandidates, floorAdherence, floorModeFrom, floorQuestions, interpretFloorAnswers, renderFloorNote, turnsSinceSpoke, type FloorCandidate } from './sceneFloor';
+import { buildFloorCandidates, floorAdherence, floorModeFrom, floorQuestions, interpretFloorAnswers, interpretReactions, reactionQuestions, renderFloorNote, renderReactionNote, selectFloorCast, turnsSinceSpoke, type FloorCandidate } from './sceneFloor';
 
 const mocks = vi.hoisted(() => ({ resolveServiceGeneration: vi.fn(), requestSceneFloorDecision: vi.fn() }));
 vi.mock('$lib/server/engine/llmSettings', async original => ({ ...await original<typeof import('$lib/server/engine/llmSettings')>(), resolveServiceGeneration: mocks.resolveServiceGeneration }));
 vi.mock('./jev', async original => ({ ...await original<typeof import('./jev')>(), requestSceneFloorDecision: mocks.requestSceneFloorDecision }));
-import { decideTurnSceneFloor } from './orchestrator';
+import { decideTurnSceneFloor, gmLedReactionsActive } from './orchestrator';
 
 const character = (id: string, name: string, state: Record<string, unknown> = {}) => ({ id, name, type: 'character', state, metadata: {} });
 const daenerys = character('dany', 'Daenerys', { personality: 'Proud and just.', motivations: ['Hold the city'], knownFacts: ['The fleet sails at dawn'], relationship: { status: 'ally' } });
@@ -119,6 +119,18 @@ describe('deciding the floor for a turn', () => {
 		expect(sent.state.playerCharacter).toEqual({ name: 'Aurion', record: player.actor.record });
 	});
 
+	it('tells the check who else the action names, apart from the cast already asked about', async () => {
+		mocks.resolveServiceGeneration.mockResolvedValue(service());
+		mocks.requestSceneFloorDecision.mockResolvedValue({ durationMs: 10, json: { model: 'typesafe/jev-1.13', answers: { action_risk: choice('routine'), action_outcome: outcome } } });
+		const dragon = { ...character('balerion', 'Balerion'), description: 'A black dragon fifty-five feet long.' };
+		const withDragon = { ...ctx, entities: [...entities, dragon, { ...daenerys, description: 'The queen.' }] as never };
+		await decideTurnSceneFloor({ request: { storyId: 'story', playerText: 'I dive on Balerion toward Daenerys.' }, cast: [{ id: 'dany', name: 'Daenerys' }], ctx: withDragon, location: null, warnings: [], player });
+		expect(mocks.requestSceneFloorDecision.mock.calls[0][0].state.inPlay).toEqual([{ name: 'Balerion', record: 'A black dragon fifty-five feet long.' }]);
+		mocks.requestSceneFloorDecision.mockClear();
+		await decideTurnSceneFloor({ request: { storyId: 'story', playerText: 'I climb the wall.' }, cast: [], ctx, location: null, warnings: [], player });
+		expect(mocks.requestSceneFloorDecision.mock.calls[0][0].state).not.toHaveProperty('inPlay');
+	});
+
 	it('still checks a solo action when nobody else is present', async () => {
 		mocks.resolveServiceGeneration.mockResolvedValue(service());
 		mocks.requestSceneFloorDecision.mockResolvedValue({ durationMs: 10, json: { model: 'typesafe/jev-1.13', answers: {
@@ -194,5 +206,102 @@ describe('deciding the floor for a turn', () => {
 		mocks.resolveServiceGeneration.mockResolvedValue(service({ floorMode: 'shadow' }));
 		expect((await decideTurnSceneFloor({ request: { storyId: 'story', playerText: 'x' }, cast: [], ctx, location: null, warnings: [], rules })).ruleIds).toBeUndefined();
 		expect(mocks.requestSceneFloorDecision).not.toHaveBeenCalled();
+	});
+});
+
+describe('the cast a GM-led turn asks about', () => {
+	const person = (id: string, name: string, state: Record<string, unknown> = {}, extra: Record<string, unknown> = {}) => ({ id, name, type: 'character', status: 'active', state, ...extra });
+	const people = [
+		person('jon', 'Jon Snow'), person('val', 'Val'),
+		person('mel', 'Melisandre', { aliases: ['the red woman'], currentLocationId: 'solar' }),
+		person('aemon', 'Maester Aemon', { currentLocation: 'Castle Black - The Rookery' }),
+		person('vorra', 'Vorra', { currentLocation: 'The Wall - Shadow Tower' }),
+		person('ghost', 'Old Ghost', { currentLocationId: 'solar' }, { status: 'deceased' }),
+		person('spy', 'Rennifer', { currentLocationId: 'solar' }, { visibility: 'secret' }),
+		person('aegon', 'Aegon', { currentLocationId: 'solar' }),
+		{ id: 'solar', name: 'The Wall - Shadow Tower Command Solar', type: 'location', state: {} },
+	];
+	const sceneCast = [{ id: 'jon', name: 'Jon Snow' }, { id: 'val', name: 'Val' }];
+	const base = { sceneCast, entities: people, protagonistId: 'aegon', sceneLocationId: 'solar', sceneLocationName: 'The Wall - Shadow Tower Command Solar' };
+
+	it('adds a matched character who is in this place, and leaves out one recorded somewhere else', () => {
+		const picked = selectFloorCast({ ...base, playerText: 'I ask the red priestess what she sees in the flames.',
+			semantic: [{ id: 'vorra', score: 0.4981 }, { id: 'mel', score: 0.42 }, { id: 'aemon', score: 0.41 }] });
+		expect(picked.cast.map(actor => actor.name)).toEqual(['Jon Snow', 'Val', 'Vorra', 'Melisandre']);
+		expect(picked.semantic).toEqual([{ id: 'vorra', name: 'Vorra', score: 0.498, onFloor: true }, { id: 'mel', name: 'Melisandre', score: 0.42, onFloor: true },
+			{ id: 'aemon', name: 'Maester Aemon', score: 0.41, onFloor: false }]);
+	});
+
+	it('puts whoever the player names first, wherever the records place them, and never the dead, the secret or the player', () => {
+		const picked = selectFloorCast({ ...base, playerText: 'I turn to Val, then ask Maester Aemon about my father.',
+			semantic: [{ id: 'aemon', score: 0.53 }, { id: 'ghost', score: 0.5 }, { id: 'spy', score: 0.5 }, { id: 'aegon', score: 0.5 }, { id: 'gone', score: 0.9 }] });
+		expect(picked.cast.map(actor => actor.id)).toEqual(['aemon', 'jon', 'val']);
+		expect(picked.semantic.map(row => row.id)).toEqual(['aemon']);
+	});
+
+	it('keeps the scene cast as it is when nothing matched, and holds the cast to eight', () => {
+		expect(selectFloorCast({ ...base, playerText: 'I wait.', semantic: [] })).toEqual({ cast: sceneCast, semantic: [] });
+		const crowd = Array.from({ length: 12 }, (_, index) => person(`c${index}`, `Soldier${index}`));
+		expect(selectFloorCast({ ...base, entities: [...people, ...crowd], sceneCast: crowd.map(({ id, name }) => ({ id, name })), playerText: 'x',
+			semantic: [{ id: 'mel', score: 0.5 }] }).cast).toHaveLength(8);
+	});
+
+	it('follows the scene floor switch and its own off switch', () => {
+		const service = (metadata: Record<string, unknown> = {}, enabled = true) => ({ profile: { id: 'jev', providerType: 'openrouter', apiKey: 'key' },
+			generation: { model: 'typesafe/jev-1.13' }, setting: { metadata }, provenance: { enabled } }) as never;
+		expect(gmLedReactionsActive(service())).toBe(true);
+		expect(gmLedReactionsActive(service({ gmLedReactions: 'off' }))).toBe(false);
+		expect(gmLedReactionsActive(service({ floorMode: 'shadow' }))).toBe(false);
+		expect(gmLedReactionsActive(service({}, false))).toBe(false);
+	});
+});
+
+describe('how the leading cast responds', () => {
+	const candidates = ['a0', 'a1', 'a2', 'a3'].map((key, index) => ({ key, id: `c${index}`, name: ['Grey Worm', 'Jon Snow', 'Mance Rayder', 'Val'][index], turnsSinceSpoke: 0, stakes: [], evidence: {} })) as FloorCandidate[];
+	const stance = (probabilities: Record<string, number>) => ({ type: 'choice' as const, choice: Object.entries(probabilities).sort((a, b) => b[1] - a[1])[0][0], confidence: 0.5, probabilities });
+
+	it('asks the stance of the first three only', () => {
+		const questions = reactionQuestions(candidates) as Record<string, { criteria: Record<string, string> }>;
+		expect(Object.keys(questions)).toEqual(['stance_a0', 'stance_a1', 'stance_a2']);
+		expect(Object.keys(questions.stance_a0.criteria)).toEqual(['agree', 'condition', 'deflect', 'refuse', 'oppose', 'none']);
+	});
+
+	it('reports a settled, a leaning and a torn response, and leaves out whoever has no part', () => {
+		const reactions = interpretReactions(candidates, {
+			stance_a0: stance({ agree: 0.89, none: 0.09, deflect: 0.02 }),
+			stance_a1: stance({ deflect: 0.49, none: 0.37, agree: 0.07 }),
+			stance_a2: stance({ none: 0.25, condition: 0.22, oppose: 0.21, agree: 0.12, refuse: 0.1, deflect: 0.1 }),
+			stance_a3: stance({ refuse: 0.9 }),
+		});
+		expect(reactions.map(row => [row.name, row.stance, row.strength, row.alternative])).toEqual([
+			['Grey Worm', 'agree', 'settled', 'deflect'], ['Jon Snow', 'deflect', 'leaning', 'agree'], ['Mance Rayder', 'condition', 'torn', 'oppose']]);
+		expect(reactions[0].odds).toMatchObject({ agree: 89, none: 9 });
+		expect(interpretReactions(candidates, { stance_a0: stance({ none: 0.73, deflect: 0.12 }) })).toEqual([]);
+		const note = renderReactionNote(reactions);
+		expect(note).toContain('- Grey Worm: goes along');
+		expect(note).toContain('- Jon Snow: most likely avoids it');
+		expect(note).toContain('- Mance Rayder: torn between naming a price and acting against the player');
+		expect(renderReactionNote([])).toBe('');
+	});
+
+	it('keeps the unconfirmed best match behind the present cast and out of their reaction slots', () => {
+		const people = [{ id: 'hob', name: 'Hob Willet', type: 'character', status: 'active', state: {} },
+			{ id: 'hale', name: 'Hale Brannick', type: 'character', status: 'active', state: { currentLocation: 'The east clearing' } },
+			{ id: 'vance', name: 'Corwin Vance', type: 'character', status: 'active', state: { currentLocationId: 'mill' } },
+			{ id: 'wren', name: 'Wren', type: 'character', status: 'active', state: {} }];
+		const picked = selectFloorCast({ sceneCast: [{ id: 'hob', name: 'Hob Willet' }, { id: 'wren', name: 'Wren' }], entities: people,
+			playerText: 'I call out to the grey-bearded woodcutter.', semantic: [{ id: 'hale', score: 0.41 }, { id: 'vance', score: 0.4 }],
+			sceneLocationId: 'mill', sceneLocationName: 'Aldermere - Mill-Yard' });
+		expect(picked.cast.map(actor => actor.id)).toEqual(['hob', 'wren', 'vance', 'hale']);
+		expect(picked.cast.at(-1)).toMatchObject({ id: 'hale', unconfirmed: true });
+		expect(picked.semantic.map(row => [row.name, row.onFloor])).toEqual([['Hale Brannick', true], ['Corwin Vance', true]]);
+		// A weak closest match is only a shared subject: it does not join.
+		expect(selectFloorCast({ sceneCast: [{ id: 'hob', name: 'Hob Willet' }], entities: people, playerText: 'I look into the candle.',
+			semantic: [{ id: 'hale', score: 0.356 }] }).cast).toEqual([{ id: 'hob', name: 'Hob Willet' }]);
+		const candidates = buildFloorCandidates({ cast: picked.cast, entities: people, beliefs: [], recentEntries: [] });
+		const [hob, , , hale] = candidates;
+		expect(Object.keys(reactionQuestions(candidates))).not.toContain(`stance_${hale.key}`);
+		expect(hale.evidence.presence).toBe('Unconfirmed: nothing places them in this scene, and their record places them at The east clearing.');
+		expect(hob.evidence).not.toHaveProperty('presence');
 	});
 });
