@@ -10,7 +10,7 @@ import { recordManualStoryImageCard, recordStoryImageCard } from './storyImageCa
 import { patchWorldRecord } from './worldRecords';
 import { generateSceneImagePrompt, sceneImageContextSchema } from './sceneImagePrompt';
 import { stableJobId } from '$lib/server/jobs/outbox';
-import { isImageProviderType } from '$lib/contracts/modelTasks';
+import { isImageProviderType, type ImageProviderType } from '$lib/contracts/modelTasks';
 
 type Db = ReturnType<typeof getDb>;
 type Tx = Parameters<Parameters<Db['transaction']>[0]>[0];
@@ -124,7 +124,7 @@ export async function processImageJob(job: { id: string; projectId: string; stor
     }
     const generated = await generateOpenAiImage({
       apiKey: resolved.profile.apiKey, model: resolved.setting.model, prompt: payload.prompt,
-      baseUrl: resolved.profile.baseUrl, provider: resolved.profile.providerType as 'openai' | 'nanogpt' | 'openrouter',
+      baseUrl: resolved.profile.baseUrl, provider: resolved.profile.providerType as ImageProviderType,
       maxCostUsd: Number(process.env.MYTHENGINE_IMAGE_MAX_COST_USD),
     });
     asset = await storeImageAsset({ ...scope, bytes: generated.bytes, visibility, originJobId: job.id,

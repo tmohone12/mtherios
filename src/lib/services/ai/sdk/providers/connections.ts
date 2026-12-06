@@ -54,7 +54,7 @@ export function connectionProblem(providerType: string, baseUrl: string | null |
 	if (!provider) return `Unknown provider "${providerType}".`;
 	const given = baseUrl?.trim() ?? '';
 	if (providerType === 'google' && !given) return 'Google AI needs a base URL here. Use Google AI Studio for Google\'s default endpoint.';
-	if ((providerType === 'google-vertex' || providerType === 'openai-compatible') && !given) return `${provider.name} needs a base URL.`;
+	if (providerType === 'openai-compatible' && !given) return `${provider.name} needs a base URL.`;
 	// Its catalog URL is a server route, resolved by the server itself.
 	if (providerType === 'google-agent-platform') return null;
 	const url = effectiveBaseUrl(providerType, baseUrl);

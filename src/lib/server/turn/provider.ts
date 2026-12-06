@@ -12,6 +12,7 @@ import {
 	getGoogleAgentPlatformBaseUrl,
 	getGoogleAgentPlatformHeaders,
 } from '$lib/server/ai/googleAgentPlatform';
+import { geminiNativeEndpoint, geminiNativeFetch, usesGeminiNative } from '$lib/server/ai/geminiNative';
 import { toWellFormedText } from './wellFormedText';
 import { countTokens } from '$lib/utils/tokens';
 
@@ -925,6 +926,8 @@ async function dispatchServerText(options: ServerGenerationOptions): Promise<Ser
 	const anthropicAdaptive = anthropicThinking && claudeRules.adaptive;
 	if (anthropicThinking && !anthropicAdaptive && maxTokens <= 1024) throw new Error('Anthropic thinking requires an output allowance above 1024 tokens.');
 	const useGoogleAgentPlatform = isGoogleAgentPlatformProvider(options.profile);
+	// A Vertex connection with an API key: the request below is built as usual and translated at the fetch (ai/geminiNative.ts).
+	const useGeminiNative = !useAnthropic && usesGeminiNative(options.profile.providerType, options.profile.baseUrl);
 	const baseUrl = useGoogleAgentPlatform
 		? await getGoogleAgentPlatformBaseUrl()
 		: baseUrlFor(options.profile);
@@ -969,6 +972,7 @@ async function dispatchServerText(options: ServerGenerationOptions): Promise<Ser
 
 	const endpoint = useAnthropic
 		? `${baseUrl || 'https://api.anthropic.com'}/v1/messages`
+		: useGeminiNative ? geminiNativeEndpoint(options.profile.baseUrl, model)
 		: `${baseUrl}/chat/completions`;
 	const inputChars = promptChars({ ...options, systemDynamic, prompt, messages });
 	const shouldStream = Boolean(options.onTextDelta) && options.responseFormat !== 'json_object' && !options.responseSchema && (!tools.length || toolsForbidden);
@@ -1083,7 +1087,9 @@ async function dispatchServerText(options: ServerGenerationOptions): Promise<Ser
 				requestHash: createHash('sha256').update(serializedBody).digest('hex'), attempt, startedAt: new Date().toISOString(),
 				model, endpoint: (() => { const clean = new URL(endpoint); clean.username = ''; clean.password = ''; clean.search = ''; clean.hash = ''; return clean.toString(); })(), status: 'error', statusCode: null, durationMs: 0, promptChars: inputChars,
 				responseChars: null, finishReason: null, usage: emptyServerGenerationUsage(), error: null, ...(serviceTier ? { requestedServiceTier: serviceTier } : {}) };
-			const response = await fetch(endpoint, { method: 'POST', headers, body: serializedBody, signal: abort.signal });
+			const response = useGeminiNative
+				? await geminiNativeFetch({ baseUrl: options.profile.baseUrl, apiKey: options.profile.apiKey, body, signal: abort.signal })
+				: await fetch(endpoint, { method: 'POST', headers, body: serializedBody, signal: abort.signal });
 			responseReceived = true;
 			receipt.statusCode = response.status;
 			receipt.billingRequestId = response.headers.get('x-request-id');

@@ -34,7 +34,8 @@ describe('provider connections', () => {
 		expect(connectionProblem('nope', null)).toBe('Unknown provider "nope".');
 		expect(connectionProblem('constructor', null)).toBe('Unknown provider "constructor".');
 		expect(connectionProblem('google', null)).toMatch(/needs a base URL/);
-		expect(connectionProblem('google-vertex', '')).toMatch(/needs a base URL/);
+		// A Vertex connection with an API key uses Google's global endpoint when no URL is given.
+		expect(connectionProblem('google-vertex', '')).toBeNull();
 		expect(connectionProblem('openai-compatible', null)).toMatch(/needs a base URL/);
 		expect(connectionProblem('kimi', null)).toMatch(/relative URL \(\/api\/kimi-code\)/);
 		expect(connectionProblem('openrouter', 'ftp://example.com')).toMatch(/http:\/\/ or https:\/\//);

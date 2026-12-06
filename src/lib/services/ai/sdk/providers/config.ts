@@ -559,9 +559,11 @@ export const PROVIDERS: Record<ProviderType, ProviderConfig> = {
   },
 
   'google-vertex': {
-    name: 'Google Vertex AI',
-    description: 'Gemini models via Google Cloud Vertex AI',
-    baseUrl: '', // User must set: https://{REGION}-aiplatform.googleapis.com/v1beta1/projects/{PROJECT}/locations/{REGION}/endpoints/openapi
+    name: 'Google Cloud Gemini (API key)',
+    description: 'Gemini on Google Cloud (Gemini Enterprise Agent Platform, formerly Vertex AI) with an API key. Leave the URL empty for the global endpoint.',
+    // The native generateContent endpoint (server/ai/geminiNative.ts). A URL ending in /projects/{PROJECT}/locations/{LOCATION} pins a project;
+    // a saved .../endpoints/openapi URL keeps the OpenAI-compatible form, which needs an OAuth token instead of a key.
+    baseUrl: 'https://aiplatform.googleapis.com/v1',
     requiresApiKey: true,
     capabilities: {
       textGeneration: true,
@@ -574,11 +576,14 @@ export const PROVIDERS: Record<ProviderType, ProviderConfig> = {
       referenceModel: 'imagen-3.0-generate-002',
       supportedSizes: ['512x512', '1024x1024'],
     },
+    // The first is the cheap model a connection test asks for one word.
     fallbackModels: [
-      'google/gemini-2.5-pro',
-      'google/gemini-2.5-flash',
-      'google/gemini-2.5-flash-lite',
-      'google/gemini-2.0-flash',
+      'gemini-3.5-flash-lite',
+      'gemini-4-argon',
+      'gemini-4-hydrogen',
+      'gemini-3.8-flash',
+      'gemini-3.5-flash',
+      'gemini-3.1-pro-preview',
     ],
     // No service defaults - user must configure models in Generation Settings
   },

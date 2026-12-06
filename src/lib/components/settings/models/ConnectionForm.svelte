@@ -33,7 +33,7 @@
 	const ON_SERVER_PC = ['ollama', 'lmstudio', 'llamacpp', 'openai-compatible'];
 	const LOCAL_HOSTS = ['ollama', 'lmstudio', 'llamacpp'];
 	/** No usable server default endpoint (kimi's catalog URL is a dev-only proxy; 'google' has none). */
-	const ENDPOINT_REQUIRED = ['openai-compatible', 'google-vertex', 'google', 'kimi'];
+	const ENDPOINT_REQUIRED = ['openai-compatible', 'google', 'kimi'];
 	const OTHER = Object.keys(PROVIDERS).filter(id => !POPULAR.includes(id) && !ON_SERVER_PC.includes(id))
 		.sort((a, b) => providerName(a).localeCompare(providerName(b)));
 

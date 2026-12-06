@@ -143,7 +143,6 @@ describe('connection problems', () => {
 		[{ providerType: 'google', baseUrl: null }, /Google AI needs a base URL/],
 		[{ providerType: 'kimi', baseUrl: null }, /browser-only relative URL \(\/api\/kimi-code\)/],
 		[{ providerType: 'openai-compatible', baseUrl: null }, /OpenAI Compatible needs a base URL/],
-		[{ providerType: 'google-vertex', baseUrl: '' }, /Google Vertex AI needs a base URL/],
 		[{ providerType: 'ollama', baseUrl: 'ftp://host/v1' }, /must start with http:\/\/ or https:\/\//],
 		[{ providerType: 'not-a-provider', baseUrl: null }, /Unknown provider "not-a-provider"/],
 	])('rejects %o before any request', async (args, message) => {
@@ -214,6 +213,16 @@ describe('key verification', () => {
 		expect(options).toMatchObject({ maxTokens: 16, maxRetries: 0, reasoningEffort: null, timeoutMs: 10_000, profile: { apiKey: TYPED_KEY, providerType } });
 		expect(options.onAttempt).toBeUndefined();
 		expect(probe.models.length).toBeGreaterThan(0);
+	});
+
+	it('checks a Vertex API key with one request to the native endpoint and never asks for a model list', async () => {
+		const stubs = deps();
+		const probe = await probeModelConnection({ providerType: 'google-vertex', apiKeyRef: null, secret: TYPED_KEY }, stubs);
+		expect(probe).toMatchObject({ ok: true, authVerified: true, keySource: 'typed' });
+		expect(stubs.fetchImpl).not.toHaveBeenCalled();
+		expect(stubs.generate).toHaveBeenCalledTimes(1);
+		expect(stubs.generate.mock.calls[0][0]).toMatchObject({ model: 'gemini-3.5-flash-lite', profile: { providerType: 'google-vertex', apiKey: TYPED_KEY, baseUrl: undefined } });
+		expect(probe.models).toContain('gemini-4-argon');
 	});
 
 	it('verify sends one 1-token request when the list proves nothing about the key', async () => {

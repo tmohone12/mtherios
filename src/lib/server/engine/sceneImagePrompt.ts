@@ -48,7 +48,7 @@ export function validateSceneImagePrompt(context: SceneImageContext, raw: unknow
   if (selected.size !== result.participantIds.length || result.participantIds.some(id => !context.characters.some(character => character.id === id)))
     throw new Error('Scene image agent returned duplicate or unavailable participants.');
   const required = context.characters.filter(character => [character.name, ...characterAliases(character)]
-    .some(name => containsSceneActorMention(context.narration, name)));
+    .some(name => containsSceneActorMention(context.narration, name, { strictDirect: true })));
   if (required.some(character => !selected.has(character.id))) throw new Error('Scene image agent omitted a participant acting in the saved scene.');
   const cast = context.characters.filter(character => selected.has(character.id));
   const lines = [result.prompt, ...cast.map(character => {
