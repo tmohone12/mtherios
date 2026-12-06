@@ -227,7 +227,8 @@ export interface WorldChronicleContext {
 	factions: Array<{ id: string; name: string; pressure: number; standing: string | null; goals: Array<{ id: string; goal: string; secret: boolean }>; projects: Array<{ id: string; project: string; status: string; progress: number }> }>;
 	/** Named characters with a current goal or plan of their own (contracts/npcAgency); the player is never listed. */
 	agendas: Array<{ id: string; name: string; goal: string | null; plan: string | null; opportunity: string | null; constraint: string | null }>;
-	forecasts: Array<{ id: string; development: string; condition: string | null; uncertainty: string | null }>;
+	forecasts: Array<{ id: string; development: string; condition: string | null; unless: string | null;
+		earliest: string | null; invalidateWhen: string | null; uncertainty: string | null }>;
 	recentEvents: Array<{ id: string; type: string; title: string; body: string; worldTime: string | null }>;
 	pendingDrafts: Array<{ id: string; title: string }>;
 	currentLocation: string | null;
@@ -335,6 +336,7 @@ export function buildWorldChroniclePrompt(context: WorldChronicleContext): { sys
 		'- Continuity: the canon timeline is accepted history. Later entries override earlier ones, and its continuity notes name people, places and claims that are easy to confuse. Do not contradict canon, do not revive the dead, do not move a character the canon places elsewhere unless that movement is the happening, and do not repeat the recent happenings or pending drafts listed below.',
 		'- Ignorable: every happening must stand on its own. The story must still work if the player never hears of it, and nothing may require the player to react.',
 		'- Uncertain things stay uncertain: prophecies, omens, visions, rumours and beliefs are reported as what people say or saw, never as fact.',
+		'- Skip a forecast if its conditions are not established, a blocking or invalidating condition applies, or its earliest timing falls outside the span. Do not invent prerequisites just to fulfill it.',
 		'- Place: use a place name from the context when the happening is there; a new place must be plausible for the setting. Keep happenings spread across the world, not only where the player is.',
 		`- dayOffset is the whole day within the span when it happened: 0 is the first day, ${Math.max(0, days - 1)} the last. Keep causal chains in order.`,
 		'- visibility: "public" means widely known; "regional" means known around where it happened; "secret" means known only to those involved.',
@@ -372,8 +374,13 @@ export function buildWorldChroniclePrompt(context: WorldChronicleContext): { sys
 			agenda.opportunity ? `  - next opportunity: ${compact(agenda.opportunity, 140)}` : '',
 			agenda.constraint ? `  - constraint: ${compact(agenda.constraint, 140)}` : '',
 		].filter(Boolean).join('\n')), SECTION_BUDGETS.agendas, 'None.'),
-		section('Seeds: Director forecasts (these have not happened; each may come true, fail or fade)', context.forecasts.map(forecast =>
-			`- ${forecast.id}: ${compact(forecast.development, 180)}${forecast.condition ? ` (if ${compact(forecast.condition, 120)})` : ''}`), SECTION_BUDGETS.forecasts, 'None.'),
+		section('Seeds: Director forecasts (these have not happened; each may come true, fail or fade)', context.forecasts.map(forecast => {
+			const qualifiers = [
+				['if', forecast.condition], ['unless', forecast.unless], ['earliest', forecast.earliest],
+				['invalidated when', forecast.invalidateWhen], ['uncertainty', forecast.uncertainty],
+			].filter(([, value]) => value).map(([label, value]) => `${label}: ${compact(value, 120)}`);
+			return `- ${forecast.id}: ${compact(forecast.development, 180)}${qualifiers.length ? ` (${qualifiers.join('; ')})` : ''}`;
+		}), SECTION_BUDGETS.forecasts, 'None.'),
 		section('Seeds: recent happenings (already canon; build on them, never repeat them)', context.recentEvents.map(event =>
 			`- ${event.id} [${event.type}${event.worldTime ? `, ${compact(event.worldTime, 40)}` : ''}] ${compact(event.title, 90)}: ${compact(event.body, 200)}`), SECTION_BUDGETS.events, 'None.'),
 		section('Pending drafts (not yet canon; do not repeat them)', context.pendingDrafts.map(draft => `- ${compact(draft.title, 120)}`), SECTION_BUDGETS.drafts, 'None.'),
@@ -458,6 +465,9 @@ export async function loadWorldChronicleContext(storyId: string, payload: WorldC
 			.filter(item => typeof item.id === 'string' && typeof item.development === 'string')
 			.slice(0, 4)
 			.map(item => ({ id: String(item.id), development: String(item.development), condition: typeof item.if === 'string' ? item.if : null,
+				unless: typeof item.unless === 'string' ? item.unless : null,
+				earliest: typeof item.earliest === 'string' ? item.earliest : null,
+				invalidateWhen: typeof item.invalidateWhen === 'string' ? item.invalidateWhen : null,
 				uncertainty: typeof item.uncertainty === 'string' ? item.uncertainty : null }))
 		: [];
 	const currentLocation = story.currentLocationId ? usable.find(row => row.id === story.currentLocationId)?.name ?? null : null;
