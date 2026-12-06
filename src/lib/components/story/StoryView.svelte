@@ -720,6 +720,7 @@
 			</div>
 			<div class="story-tools">
 				{#if !media.phone}
+					<IconButton label={loadingImage ? 'Generating scene image…' : 'Generate scene image'} icon={Image} disabled={loadingImage || story.entries.length === 0} onclick={() => void generateSceneImage()} />
 					{#if wide.current}
 						<Button variant="ghost" icon={Compass} aria-label="Open World" aria-expanded={storyUi.worldOpen} onclick={() => storyUi.openWorld()}>World</Button>
 					{:else}
@@ -877,10 +878,12 @@
 					<SceneImage state="generating" live />
 				{/if}
 				{#if imageError || enrichmentErrors.length}
+					{@const combinedImageError = imageError ?? enrichmentErrors.map(error => error.replace(/^ImageGen:\s*(?:Error:\s*)?/, '')).join(' ')}
 					<SceneImage
 						state="failed"
 						live
-						error={imageError ?? enrichmentErrors.map(error => error.replace(/^ImageGen:\s*(?:Error:\s*)?/, '')).join(' ')}
+						error={combinedImageError}
+						onopensettings={() => /disabled/i.test(combinedImageError) ? app.openSettings('agents') : app.openSettings('models', 'image')}
 						onretry={loadingImage || story.entries.length === 0 ? undefined : () => { imageError = null; enrichmentErrors = []; void generateSceneImage(); }}
 						ondismiss={() => { imageError = null; enrichmentErrors = []; }}
 					/>

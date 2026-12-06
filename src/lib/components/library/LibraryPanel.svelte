@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { ArchiveRestore, ArrowRight, BookOpen, Plus, RefreshCw, Search, Trash2, Upload } from 'lucide-svelte';
+	import { ArchiveRestore, ArrowRight, BookOpen, FileText, Plus, RefreshCw, Search, Trash2, Upload } from 'lucide-svelte';
 	import { app } from '$lib/stores/app.svelte';
 	import {
 		createBackendShelf,
@@ -13,7 +13,7 @@
 	import { downloadStoryAsJson } from '$lib/services/storySync';
 	import type { Story } from '$lib/types';
 	import { onMount } from 'svelte';
-	import { Button, ConfirmButton, EmptyState, Field, IconButton, Notice, PageHeader, SearchInput, Sheet, media } from '$lib/components/ui';
+	import { Button, ConfirmButton, EmptyState, Field, IconButton, Notice, PageHeader, Pill, SearchInput, Sheet, media } from '$lib/components/ui';
 	import StoryCard, { formatStoryDate, updatedLabel } from './StoryCard.svelte';
 	import ImportDialog from './ImportDialog.svelte';
 
@@ -304,10 +304,13 @@
 			{@const latest = latestStory}
 			<section class="continue ui-card" aria-labelledby="continue-title">
 				<div class="continue-text">
+					<div class="continue-eyebrow">
+						<Pill tone="accent">Continue reading</Pill>
+						{#if !media.phone && latest.genre}<Pill>{latest.genre}</Pill>{/if}
+					</div>
 					<h2 id="continue-title" class="continue-title">{latest.title}</h2>
 					<p class="ui-meta">
 						{#if !media.phone && latestShelf && latestShelf.name !== latest.title}<span>{latestShelf.name}</span>{/if}
-						{#if !media.phone && latest.genre}<span>{latest.genre}</span>{/if}
 						<span>{updatedLabel(latest.updatedAt)}</span>
 					</p>
 					{#if !media.phone && latest.description}<p class="continue-description">{latest.description}</p>{/if}
@@ -338,12 +341,24 @@
 		</div>
 
 		{#if shelfOpen && !showTrash && selectedShelf}
-			<p class="ui-meta shelf-meta">
-				{#if selectedShelf.genre}<span>{selectedShelf.genre}</span>{/if}
-				{#if selectedShelf.description}<span>{selectedShelf.description}</span>{/if}
-				<span>{selectedShelf.canonRecordCount} canon {selectedShelf.canonRecordCount === 1 ? 'record' : 'records'}</span>
-				<span>{selectedShelf.sourceCount} {selectedShelf.sourceCount === 1 ? 'source' : 'sources'}</span>
-			</p>
+			<section class="project-banner ui-card" aria-label="Project overview">
+				<div class="project-banner-body">
+					<div class="project-banner-head">
+						<h2 class="project-banner-title">{selectedShelf.name}</h2>
+						{#if selectedShelf.genre}<Pill tone="accent">{selectedShelf.genre}</Pill>{/if}
+					</div>
+					{#if selectedShelf.description}<p class="project-banner-desc">{selectedShelf.description}</p>{/if}
+					<div class="project-stats">
+						<Pill>{selectedShelf.storyCount} {selectedShelf.storyCount === 1 ? 'story' : 'stories'}</Pill>
+						<Pill>{selectedShelf.canonRecordCount} canon {selectedShelf.canonRecordCount === 1 ? 'record' : 'records'}</Pill>
+						<Pill>{selectedShelf.sourceCount} {selectedShelf.sourceCount === 1 ? 'source' : 'sources'}</Pill>
+					</div>
+				</div>
+				<div class="project-banner-actions">
+					<Button variant="secondary" size="sm" icon={FileText} onclick={() => app.selectWorkspace('content')}>Documents</Button>
+					<Button variant="primary" size="sm" icon={Plus} onclick={() => app.startNewStory(selectedShelf.id)}>New story</Button>
+				</div>
+			</section>
 		{/if}
 
 		{#if showTrash}
@@ -432,10 +447,19 @@
 	.library-scroll { height: 100%; min-height: 0; overflow-y: auto; overscroll-behavior: contain; }
 	.library-page { display: grid; gap: var(--space-5); max-width: 72rem; margin: 0 auto; padding: var(--space-8) var(--gutter) var(--space-12); }
 
-	.continue { display: flex; align-items: center; gap: var(--space-4); padding: var(--space-5); }
-	.continue-text { display: grid; flex: 1 1 auto; gap: var(--space-1); min-width: 0; }
-	.continue-title { overflow: hidden; color: var(--text-primary); font: var(--weight-medium) 1.25rem / var(--lh-tight) var(--font-display); letter-spacing: -0.01em; text-overflow: ellipsis; white-space: nowrap; }
-	.continue-description { display: -webkit-box; overflow: hidden; -webkit-box-orient: vertical; -webkit-line-clamp: 2; line-clamp: 2; max-width: 60ch; margin-top: var(--space-1); color: var(--text-secondary); font-size: var(--fs-13); line-height: var(--lh-ui); }
+	.continue { position: relative; display: flex; align-items: center; gap: var(--space-5); padding: var(--space-6); background: var(--surface-hero); border-left: 3px solid var(--text-accent); }
+	.continue-text { display: grid; flex: 1 1 auto; gap: var(--space-2); min-width: 0; }
+	.continue-eyebrow { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); }
+	.continue-title { overflow: hidden; color: var(--text-primary); font: var(--weight-medium) var(--fs-22) / var(--lh-tight) var(--font-display); letter-spacing: -0.01em; text-overflow: ellipsis; white-space: nowrap; }
+	.continue-description { display: -webkit-box; overflow: hidden; -webkit-box-orient: vertical; -webkit-line-clamp: 2; line-clamp: 2; max-width: 60ch; color: var(--text-secondary); font-size: var(--fs-13); line-height: var(--lh-ui); }
+
+	.project-banner { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--space-4); padding: var(--space-5); background: var(--surface-hero); }
+	.project-banner-body { display: grid; flex: 1 1 20rem; gap: var(--space-2); min-width: 0; }
+	.project-banner-head { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); }
+	.project-banner-title { color: var(--text-primary); font: var(--weight-medium) var(--fs-18) / var(--lh-tight) var(--font-display); }
+	.project-banner-desc { max-width: 62ch; color: var(--text-secondary); font-size: var(--fs-13); line-height: var(--lh-ui); }
+	.project-stats { display: flex; flex-wrap: wrap; gap: 6px; padding-top: var(--space-1); }
+	.project-banner-actions { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); }
 
 	.filters { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-3); min-width: 0; }
 	.chips { display: flex; flex: 1 1 24rem; flex-wrap: wrap; gap: var(--space-2); min-width: 0; }
@@ -444,7 +468,6 @@
 	.tools { display: flex; flex: 0 1 24rem; gap: var(--space-2); min-width: 0; }
 	.tools :global(.tools-search) { flex: 1 1 auto; }
 	.tools-sort { width: auto; flex: 0 0 auto; }
-	.shelf-meta { margin-top: calc(var(--space-2) * -1); }
 
 	.story-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: var(--space-4); }
 

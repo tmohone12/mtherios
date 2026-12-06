@@ -6,7 +6,8 @@ declare const self: ServiceWorkerGlobalScope;
 
 const PRECACHE = `mythengine-precache-${version}`;
 const RUNTIME = `mythengine-runtime-${version}`;
-const PRECACHE_URLS = ['/', ...build, ...files, ...prerendered];
+// Atlas images stay on-demand so their downloads never block installation of the app shell.
+const PRECACHE_URLS = ['/', ...build, ...files, ...prerendered].filter(url => !url.startsWith('/maps/'));
 
 self.addEventListener('install', (event) => {
 	event.waitUntil(caches.open(PRECACHE).then(cache => cache.addAll(PRECACHE_URLS)));

@@ -71,6 +71,9 @@
 	--info: #8db3c9;
 	--elevation-overlay: 0 18px 44px -14px rgb(0 0 0 / 0.6), 0 0 0 1px var(--border-primary);
 	--elevation-sheet: 0 -12px 48px -12px rgb(0 0 0 / 0.65);
+	--elevation-card: 0 2px 10px -4px rgb(0 0 0 / 0.45), inset 0 0 0 1px var(--border-secondary);
+	--elevation-card-hover: 0 10px 26px -12px rgb(0 0 0 / 0.65), inset 0 0 0 1px var(--accent-line);
+	--surface-hero: linear-gradient(135deg, color-mix(in srgb, var(--text-accent) 9%, var(--bg-secondary)) 0%, var(--bg-secondary) 55%, color-mix(in srgb, var(--bg-tertiary) 80%, var(--bg-secondary)) 100%);
 	--scrollbar-thumb: rgb(226 232 212 / 0.14);
 	--scrollbar-thumb-hover: color-mix(in srgb, var(--text-accent) 50%, transparent);
 }
@@ -102,6 +105,9 @@
 	--info: #37627d;
 	--elevation-overlay: 0 18px 44px -16px rgb(40 34 18 / 0.22), 0 0 0 1px var(--border-primary);
 	--elevation-sheet: 0 -12px 40px -12px rgb(40 34 18 / 0.25);
+	--elevation-card: 0 2px 10px -4px rgb(40 34 18 / 0.1), inset 0 0 0 1px var(--border-secondary);
+	--elevation-card-hover: 0 10px 24px -12px rgb(40 34 18 / 0.18), inset 0 0 0 1px var(--accent-line);
+	--surface-hero: linear-gradient(135deg, color-mix(in srgb, var(--text-accent) 10%, var(--bg-elevated)) 0%, var(--bg-secondary) 60%, var(--bg-tertiary) 100%);
 	--scrollbar-thumb: rgb(30 34 26 / 0.18);
 	--scrollbar-thumb-hover: rgb(30 34 26 / 0.3);
 }
@@ -550,10 +556,11 @@
 
 	.inline-panel { min-width: 0; padding: 12px; border-radius: var(--r-lg); background: var(--bg-secondary); }
 
-	/* ---------- Cards: .ui-card(--interactive|--selected); no border, never nested ---------- */
-	.ui-card { display: block; min-width: 0; padding: var(--space-4); border-radius: var(--r-lg); background: var(--bg-secondary); color: var(--text-primary); }
-	.ui-card--interactive { cursor: pointer; text-align: left; transition: background-color var(--dur-1) var(--ease-out); }
-	.ui-card--interactive:hover { background: var(--bg-tertiary); }
+	/* ---------- Cards: .ui-card(--interactive|--selected); subtle depth, never nested ---------- */
+	.ui-card { display: block; min-width: 0; padding: var(--space-4); border-radius: var(--r-lg); background: var(--bg-secondary); box-shadow: var(--elevation-card); color: var(--text-primary); }
+	.ui-card--interactive { cursor: pointer; text-align: left; transition: background-color var(--dur-1) var(--ease-out), box-shadow var(--dur-2) var(--ease-out), transform var(--dur-2) var(--ease-out); }
+	.ui-card--interactive:hover { background: var(--bg-tertiary); box-shadow: var(--elevation-card-hover); transform: translateY(-1px); }
+	.ui-card--interactive:active { transform: translateY(0); }
 	.ui-card--selected { background: var(--bg-tertiary); box-shadow: inset 0 0 0 1px var(--accent-line); }
 
 	/* ---------- Fields: .ui-input .ui-select .ui-textarea .ui-code .ui-label .ui-hint .ui-error ---------- */
