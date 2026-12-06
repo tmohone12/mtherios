@@ -3,10 +3,17 @@ import { currentServerProviderHooks, normalizeServerProviderUsage } from '$lib/s
 import { countTokens } from '$lib/utils/tokens';
 import type { ImageProviderType } from '$lib/contracts/modelTasks';
 import { GEMINI_NATIVE_DEFAULT_BASE, geminiModelId, geminiNativeHeaders, requestGeminiNative, usesGeminiNative } from '$lib/server/ai/geminiNative';
+import { OPENROUTER_FIXED_IMAGE_MODEL, OPENROUTER_IMAGE_CHAT_MAX_TOKENS, openRouterChatImageCost, openRouterDedicatedImageCost } from './openRouterImagePricing';
 
 export type ImageProviderResult = { bytes: Uint8Array; usage: Record<string, unknown> | null };
 
 type ImageProvider = ImageProviderType;
+
+export function imageCostLimitError(provider: string, maxCostUsd: number | undefined): string | null {
+  if ((provider !== 'openrouter' && provider !== 'nanogpt') || (Number.isFinite(maxCostUsd) && (maxCostUsd ?? 0) > 0)) return null;
+  const name = provider === 'openrouter' ? 'OpenRouter' : 'NanoGPT';
+  return `Set MYTHENGINE_IMAGE_MAX_COST_USD to a positive number before requesting ${name} images.`;
+}
 
 export function isImageProfile(provider: string, model: string): boolean {
   if (provider === 'openai') return /^(?:gpt-image-[a-zA-Z0-9.-]+|dall-e-[23])$/.test(model);
@@ -116,6 +123,8 @@ export async function generateOpenAiImage(input: { apiKey: string; model: string
   if (!input.apiKey || !input.model || !input.prompt.trim() || input.prompt.length > 8000) throw new Error('Image provider settings or prompt are incomplete.');
   const provider = input.provider ?? 'openai';
   if (!isImageProfile(provider, input.model)) throw new Error('Configured model is not an image model.');
+  const limitError = imageCostLimitError(provider, input.maxCostUsd);
+  if (limitError) throw new Error(limitError);
   const fetchFn = input.fetchImpl ?? fetch;
   const hooks = currentServerProviderHooks();
   const signal = AbortSignal.any([AbortSignal.timeout(120_000), ...(input.signal ? [input.signal] : []), ...(hooks?.signal ? [hooks.signal] : [])]);
@@ -181,7 +190,6 @@ export async function generateOpenAiImage(input: { apiKey: string; model: string
   if (endpoint.protocol !== 'https:' && !['localhost', '127.0.0.1', '[::1]'].includes(endpoint.hostname)) throw new Error('Image provider endpoint must use HTTPS.');
   let estimatedCostUsd: number | null = null;
   if (provider === 'nanogpt') {
-    if (!Number.isFinite(input.maxCostUsd) || (input.maxCostUsd ?? 0) <= 0) throw new Error('Set a positive image cost limit before using NanoGPT.');
     const catalogResponse = await fetchFn(new URL(`${root}/images/models`), { signal: AbortSignal.any([signal, AbortSignal.timeout(15_000)]) });
     if (!catalogResponse.ok) throw new Error(`Image model catalog returned HTTP ${catalogResponse.status}.`);
     const catalog = await boundedJson(catalogResponse);
@@ -195,69 +203,113 @@ export async function generateOpenAiImage(input: { apiKey: string; model: string
     estimatedCostUsd = Math.max(...prices);
     if (estimatedCostUsd > input.maxCostUsd!) throw new Error('NanoGPT image price exceeds the configured cost limit.');
   }
+  const isOpenRouter = provider === 'openrouter';
+  const authorization = { Authorization: `Bearer ${input.apiKey}` };
+  const catalog = (prefix: string) => fetchFn(new URL(`${root}/${prefix}/${input.model.split('/').map(encodeURIComponent).join('/')}/endpoints`), {
+    headers: authorization, signal: AbortSignal.any([signal, AbortSignal.timeout(15_000)]),
+  });
+  const quote = async (route: 'dedicated' | 'chat', res: Response, alreadySpent = 0) => {
+    const data = res.ok ? await boundedJson(res).catch(() => null) : null;
+    if (!res.ok) void res.body?.cancel().catch(() => {});
+    const price = data && (route === 'dedicated' ? openRouterDedicatedImageCost : openRouterChatImageCost)(data, input.model, input.prompt);
+    if (price == null) throw new Error(`OpenRouter could not verify ${route} image pricing; no image request was sent on that route.`);
+    if (alreadySpent + price > input.maxCostUsd!) throw new Error(`OpenRouter ${route} image price exceeds the configured cost limit.`);
+    return price;
+  };
+  let useChat = false;
+  if (isOpenRouter) {
+    const res = await catalog('images/models');
+    if (res.status === 404 || res.status === 405) {
+      // A chat-only model needs no speculative POST against the Images API.
+      void res.body?.cancel().catch(() => {});
+      useChat = true;
+    } else estimatedCostUsd = await quote('dedicated', res);
+  }
+
   const body = {
     model: input.model, prompt: input.prompt,
-    ...(provider === 'openrouter' ? {} : { n: 1 }),
+    n: 1,
+    ...(isOpenRouter && input.model === OPENROUTER_FIXED_IMAGE_MODEL ? { aspect_ratio: '1:1' } : {}),
     ...(provider === 'openai' ? { size: '1024x1024' } : {}),
     ...(provider === 'openrouter' ? {} : provider === 'nanogpt' || input.model.startsWith('dall-e-') ? { response_format: 'b64_json' } : { output_format: 'png' }),
   };
-  const serializedBody = JSON.stringify(body);
-  const completeScoped = hooks ? await hooks.beforeRequest({ profile: { providerType: provider, apiKey: input.apiKey, baseUrl: root,
+  const options = { profile: { providerType: provider, apiKey: input.apiKey, baseUrl: root,
     customModels: [], fetchedModels: [], reasoningModels: [], hiddenModels: [], favoriteModels: [] },
-    model: input.model, system: 'Explicit image generation.', prompt: input.prompt, signal, maxRetries: 0 },
-    { body, serializedBody, inputTokens: countTokens(serializedBody), reservedOutputTokens: 0, contextWindowTokens: 32_000,
-      ...(estimatedCostUsd == null ? {} : { reservedCostUsd: estimatedCostUsd }) }) : undefined;
-  if (signal.aborted) throw signal.reason;
-  let usedEndpoint = endpoint.toString();
-  let response = await fetchFn(endpoint, {
-    method: 'POST', headers: { Authorization: `Bearer ${input.apiKey}`, 'Content-Type': 'application/json' },
-    body: serializedBody, signal,
-  });
-  let usedOpenRouterChat = false;
-  if (!response.ok) {
-    const error = await boundedJson(response).catch(() => ({}));
-    const detail = JSON.stringify(error);
-    const reason = classifyProviderError(response.status, detail);
+    model: input.model, system: 'Explicit image generation.', prompt: input.prompt, signal, maxRetries: 0 };
+  const dispatch = async (url: URL, requestBody: Record<string, unknown>, cost: number | null, outputTokens = 0) => {
+    const serializedBody = JSON.stringify(requestBody);
+    signal.throwIfAborted();
+    const complete = await hooks?.beforeRequest(options, { body: requestBody, serializedBody, inputTokens: countTokens(serializedBody),
+      reservedOutputTokens: outputTokens, contextWindowTokens: 32_000, ...(cost == null ? {} : { reservedCostUsd: cost }) });
+    const started = Date.now();
+    const finish = (resultUsage: unknown, imageChars = 0, unbilled = false) => {
+      const usage = normalizeServerProviderUsage({ usage: unbilled ? { cost: 0, total_tokens: 0 } : resultUsage }, false);
+      usage.estimatedCostUsd = unbilled ? 0 : cost;
+      return complete?.({ text: imageChars ? 'Image generated.' : '', model: input.model, endpoint: url.href,
+        durationMs: Date.now() - started, promptChars: input.prompt.length, responseChars: imageChars,
+        finishReason: imageChars ? 'stop' : 'error', usage });
+    };
+    try {
+      signal.throwIfAborted();
+      const response = await fetchFn(url, { method: 'POST', headers: { ...authorization, 'Content-Type': 'application/json' }, body: serializedBody, signal });
+      return { response, finish };
+    } catch (error) {
+      // The provider may have charged despite a transport failure; keep the estimate if usage is unknown.
+      if (!signal.aborted) await finish(null);
+      throw error;
+    }
+  };
+  let attempt = useChat ? null : await dispatch(endpoint, body, estimatedCostUsd);
+  let alreadySpent = 0;
+  if (attempt && !attempt.response.ok) {
+    const { response } = attempt;
+    const error = await boundedJson(response).catch(() => ({} as Record<string, unknown>));
+    const reason = classifyProviderError(response.status, JSON.stringify(error));
     // Many OpenRouter image models serve image output via /v1/chat/completions with modalities: ['image', 'text']
     // rather than /v1/images. Fall back when /v1/images answers 404/405 without an account-policy refusal.
     if (provider === 'openrouter' && (response.status === 404 || response.status === 405) && !reason) {
-      const chatEndpoint = new URL(`${root.endsWith('/v1') ? root : `${root}/v1`}/chat/completions`);
-      usedEndpoint = chatEndpoint.toString();
-      usedOpenRouterChat = true;
-      const chatBody = JSON.stringify({
-        model: input.model,
-        messages: [{ role: 'user', content: input.prompt }],
-        modalities: ['image', 'text'],
-      });
-      response = await fetchFn(chatEndpoint, {
-        method: 'POST', headers: { Authorization: `Bearer ${input.apiKey}`, 'Content-Type': 'application/json' },
-        body: chatBody, signal,
-      });
-      if (!response.ok) {
-        const chatError = await boundedJson(response).catch(() => ({}));
-        const chatReason = classifyProviderError(response.status, JSON.stringify(chatError));
-        throw new Error(`Image provider returned HTTP ${response.status}.${chatReason}`);
-      }
+      // OpenRouter does not bill failed dedicated image requests. Keep reported cost if supplied.
+      const reported = normalizeServerProviderUsage({ usage: error.usage }, false).providerCostUsd;
+      alreadySpent = reported ?? 0;
+      await attempt.finish(error.usage, 0, reported == null);
+      useChat = true;
     } else {
+      await attempt.finish(error.usage);
       throw new Error(`Image provider returned HTTP ${response.status}.${reason}`);
     }
   }
-  const result = await boundedJson(response);
-  let b64: unknown = null;
-  if (usedOpenRouterChat) {
-    b64 = extractOpenRouterChatImageB64(result);
-  } else {
-    const data = Array.isArray(result.data) ? result.data[0] : null;
-    b64 = data && typeof data === 'object' ? (data as Record<string, unknown>).b64_json : null;
+  if (useChat) {
+    estimatedCostUsd = await quote('chat', await catalog('models'), alreadySpent);
+    const outputTokens = OPENROUTER_IMAGE_CHAT_MAX_TOKENS;
+    attempt = await dispatch(new URL(`${root}/chat/completions`), {
+      model: input.model, messages: [{ role: 'user', content: input.prompt }], modalities: ['image', 'text'],
+      max_tokens: outputTokens, provider: { require_parameters: true },
+      ...(input.model === OPENROUTER_FIXED_IMAGE_MODEL ? { image_config: { aspect_ratio: '1:1' } } : {}),
+    }, estimatedCostUsd, outputTokens);
   }
-  if (typeof b64 !== 'string' || b64.length > 13_400_000 || !/^[A-Za-z0-9+/]+={0,2}$/.test(b64)) throw new Error('Image provider did not return bounded base64 image data.');
-  const bytes = Buffer.from(b64, 'base64');
-  imageMediaType(bytes);
+  if (!attempt) throw new Error('Image request was not sent.');
+  const { response, finish } = attempt;
+  if (!response.ok) {
+    const error = await boundedJson(response).catch(() => ({} as Record<string, unknown>));
+    await finish(error.usage);
+    throw new Error(`Image provider returned HTTP ${response.status}.${classifyProviderError(response.status, JSON.stringify(error))}`);
+  }
+  let result: Record<string, unknown>;
+  try { result = await boundedJson(response); } catch (error) { await finish(null); throw error; }
   const usage = result.usage && typeof result.usage === 'object' && !Array.isArray(result.usage) ? result.usage as Record<string, unknown> : null;
-  if (signal.aborted) throw signal.reason;
-  const normalizedUsage = normalizeServerProviderUsage({ usage }, false);
-  normalizedUsage.estimatedCostUsd = estimatedCostUsd;
-  await completeScoped?.({ text: 'Image generated.', model: input.model, endpoint: usedEndpoint, durationMs: Date.now() - start,
-    promptChars: input.prompt.length, responseChars: b64.length, finishReason: 'stop', usage: normalizedUsage });
-  return { bytes, usage: estimatedCostUsd === null ? usage : { ...(usage ?? {}), estimatedCostUsd, pricingSource: 'nanogpt_catalog_max_per_image' } };
+  let bytes: Buffer;
+  let imageChars: number;
+  try {
+    const data = Array.isArray(result.data) ? result.data[0] : null;
+    const b64 = useChat ? extractOpenRouterChatImageB64(result)
+      : data && typeof data === 'object' ? (data as Record<string, unknown>).b64_json : null;
+    if (typeof b64 !== 'string' || b64.length > 13_400_000 || !/^[A-Za-z0-9+/]+={0,2}$/.test(b64)) throw new Error('Image provider did not return bounded base64 image data.');
+    bytes = Buffer.from(b64, 'base64');
+    imageMediaType(bytes);
+    imageChars = b64.length;
+  } catch (error) { await finish(usage); throw error; }
+  signal.throwIfAborted();
+  await finish(usage, imageChars);
+  const pricingSource = provider === 'nanogpt' ? 'nanogpt_catalog_max_per_image' : useChat ? 'openrouter_chat_endpoints' : 'openrouter_image_endpoints';
+  return { bytes, usage: estimatedCostUsd === null ? usage : { ...(usage ?? {}), estimatedCostUsd, pricingSource } };
 }

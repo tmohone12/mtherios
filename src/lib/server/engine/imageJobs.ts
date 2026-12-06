@@ -4,7 +4,7 @@ import { getDb } from '$lib/server/db/client';
 import { getAgentSettings } from './agentSettings';
 import { resolveServiceGeneration } from './llmSettings';
 import { assertImageOriginActive, findImageAssetForJob, selectContentCover, storeImageAsset } from './imageAssets';
-import { generateOpenAiImage } from './imageProvider';
+import { generateOpenAiImage, imageCostLimitError } from './imageProvider';
 import { MutationError } from './mutationSafety';
 import { recordManualStoryImageCard, recordStoryImageCard } from './storyImageCards';
 import { patchWorldRecord } from './worldRecords';
@@ -114,6 +114,9 @@ export async function processImageJob(job: { id: string; projectId: string; stor
     if (resolved.missingReason || !resolved.profile || !resolved.setting?.model) throw new MutationError('IMAGE_UNAVAILABLE', resolved.missingReason ?? 'Configure an image generation model first.');
     if (!isImageProviderType(resolved.profile.providerType)) throw new MutationError('IMAGE_UNAVAILABLE', 'The configured image service provider is unsupported.');
     if (payload.model && resolved.setting.model !== payload.model) throw new MutationError('IMAGE_UNAVAILABLE', 'The image model changed after this request. Create a new request with the current profile.');
+    const maxCostUsd = Number(process.env.MYTHENGINE_IMAGE_MAX_COST_USD);
+    const limitError = imageCostLimitError(resolved.profile.providerType, maxCostUsd);
+    if (limitError) throw new MutationError('IMAGE_UNAVAILABLE', limitError);
     if (payload.sceneContext && !payload.scenePromptPrepared) {
       const prepared = await generateSceneImagePrompt(payload.sceneContext, payload.sceneStyle ?? '');
       payload.prompt = prepared.prompt;
@@ -125,7 +128,7 @@ export async function processImageJob(job: { id: string; projectId: string; stor
     const generated = await generateOpenAiImage({
       apiKey: resolved.profile.apiKey, model: resolved.setting.model, prompt: payload.prompt,
       baseUrl: resolved.profile.baseUrl, provider: resolved.profile.providerType as ImageProviderType,
-      maxCostUsd: Number(process.env.MYTHENGINE_IMAGE_MAX_COST_USD),
+      maxCostUsd,
     });
     asset = await storeImageAsset({ ...scope, bytes: generated.bytes, visibility, originJobId: job.id,
       provider: resolved.profile.providerType, model: resolved.setting.model,
