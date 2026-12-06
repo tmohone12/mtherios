@@ -92,17 +92,19 @@ describe('job enqueue conflicts', () => {
 		expect(db.onConflictDoUpdate).not.toHaveBeenCalled();
 	});
 
-	it('queues one immutable faction tick per cadence turn, independent of chapter jobs', async () => {
+	it('queues immutable faction tick and cooling jobs per cadence turn, independent of chapter jobs', async () => {
 		expect(await enqueueFactionCadenceJob({ storyId: 'story_1', currentTurn: 19 })).toBeNull();
 		expect(db.values).not.toHaveBeenCalled();
 		const first = await enqueueFactionCadenceJob({ storyId: 'story_1', currentTurn: 20 });
 		const retry = await enqueueFactionCadenceJob({ storyId: 'story_1', currentTurn: 20 });
 		expect(retry).toBe(first);
-		expect(db.values).toHaveBeenCalledWith(expect.objectContaining({
+		expect(db.values).toHaveBeenNthCalledWith(1, expect.objectContaining({ type: 'update_faction_pressure', payload: { decayOnly: true } }));
+		expect(db.values).toHaveBeenNthCalledWith(2, expect.objectContaining({
 			type: 'evaluate_world_sim_tick',
 			payload: { ambient: true, force: false, scheduledForTurn: 20 },
 		}));
-		expect(db.onConflictDoNothing).toHaveBeenCalledTimes(2);
+		expect(db.values.mock.calls[0][0].id).toBe(db.values.mock.calls[2][0].id);
+		expect(db.onConflictDoNothing).toHaveBeenCalledTimes(4);
 		expect(db.onConflictDoUpdate).not.toHaveBeenCalled();
 		expect(await enqueueFactionCadenceJob({ storyId: 'story_1', currentTurn: 25 })).not.toBe(first);
 	});

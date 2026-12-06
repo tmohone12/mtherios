@@ -1,6 +1,6 @@
 import {reliefAdapter,projectInventory,settleProjectInventory,grainPool} from './reliefAdapter';
 import { serviceTierOption } from '$lib/contracts/modelTasks';
-import { and, desc, eq, inArray, sql } from 'drizzle-orm';
+import { and, desc, eq, inArray, lt, lte, or, sql } from 'drizzle-orm';
 import { z } from 'zod';
 import {countTokens} from '$lib/utils/tokens';
 import { getDb } from '$lib/server/db/client';
@@ -12,7 +12,7 @@ import { generationAttemptResult, recordGenerationApiCalls } from '$lib/server/e
 import { readableMemorySummary } from '$lib/services/ai/context/mtheriosSummaryFormat';
 import { actorPacket, factionActorGoals, factionDecisionOptions, factionPlannerPrompt, FACTION_PLANNER_PROMPT, fingerprint, forecastsSchema, record, strings, validateIntentions, worldDay, type Attempt } from './intentions';
 import { isWorldSimEligibleFaction } from './autonomy';
-import { negotiationCanonicalTerms,negotiationSandboxSchema, runNegotiationStep, type NegotiationAdapters } from './negotiationPrototype';
+import { negotiationCanonicalTerms,negotiationSandboxSchema, RELIEF_NEGOTIATION_INFERENCE_TIMEOUT_MS, runNegotiationStep, type NegotiationAdapters } from './negotiationPrototype';
 import { validateForecasts } from './forecastValidation';
 import { decisionClock, factionKnowledgeActors, resolveDecisionAuthority, selectFactionReviews } from './decisionContext';
 import { loadFactionKnowledge } from './actorKnowledge';
@@ -23,17 +23,35 @@ import {gatePersistentProject,loadPersistentProject,persistentActorContext,lockP
 /** A turn reservation still "running" after this long was abandoned by a stopped process; no live turn lasts this long. */
 const ACTIVE_TURN_WINDOW = sql`interval '30 minutes'`;
 
+const factionLaneHoldReasons = ['background_lane_busy', 'interactive_turn_has_priority', 'extraction_has_priority'] as const;
+type FactionLaneHoldReason = typeof factionLaneHoldReasons[number];
+type FactionLaneHold = { status: 'held'; reason: FactionLaneHoldReason };
+
+export function isFactionLaneHold(result: unknown): result is FactionLaneHold {
+ return result !== null && typeof result === 'object' && 'status' in result && result.status === 'held'
+  && 'reason' in result && factionLaneHoldReasons.some(reason => reason === result.reason);
+}
+
 // One cross-process background lane. Transaction-scoped try-lock releases on interruption.
 // Model work uses a separate connection; no campaign row lock is held during inference.
-export async function withFactionLane<T>(work: () => Promise<T>): Promise<T | { status: string; reason: string }> {
+export async function withFactionLane<T>(work: () => Promise<T>, storyId?: string): Promise<T | FactionLaneHold> {
  return getDb().transaction(async tx => {
   const [lock] = await tx.execute(sql`select pg_try_advisory_xact_lock(5174, 7301) as acquired`);
   if (!lock?.acquired) return { status: 'held', reason: 'background_lane_busy' };
   const [turn] = await tx.select({ id: syncOps.id }).from(syncOps).where(and(eq(syncOps.type, 'turn_command'), eq(syncOps.status, 'running'),
    sql`${syncOps.createdAt} > now() - ${ACTIVE_TURN_WINDOW}`)).limit(1);
   if (turn) return { status: 'held', reason: 'interactive_turn_has_priority' };
-  const [interactive] = await tx.select({ id: backendJobs.id }).from(backendJobs).where(and(inArray(backendJobs.type, ['extract_turn_state', 'refresh_scene_checkpoint']), inArray(backendJobs.status, ['queued', 'retry', 'running']))).limit(1);
-  if (interactive) return { status: 'held', reason: 'extraction_has_priority' };
+  // Extraction orders reads of this story's canon, not another story's. Work
+  // held until turn completion or backing off after a failure is not runnable.
+  if (storyId) {
+   const [interactive] = await tx.select({ id: backendJobs.id }).from(backendJobs).where(and(
+    eq(backendJobs.storyId, storyId), inArray(backendJobs.type, ['extract_turn_state', 'refresh_scene_checkpoint']),
+    or(eq(backendJobs.status, 'running'), and(inArray(backendJobs.status, ['queued', 'retry']),
+     lte(backendJobs.runAfter, new Date().toISOString()), lt(backendJobs.attemptCount, backendJobs.maxAttempts),
+     sql`coalesce(${backendJobs.payload}->>'execution','') <> 'api'`)),
+   )).limit(1);
+   if (interactive) return { status: 'held', reason: 'extraction_has_priority' };
+  }
   return work();
  });
 }
@@ -183,7 +201,7 @@ export async function reviewFactionIntentions(storyId: string, triggerId: string
   }
   const saved = packets.length || eligible.length>16 ? await saveWorkflow(storyId, story.serverVersion, { ...workflow, version: 1, attempts: attempts.slice(-40), reviews, scheduler, lastWorldTime: story.currentWorldTime }) : true;
   return { status: saved ? 'reviewed' : 'held', reason: saved ? (packets.length ? null : 'unchanged_or_no_relevant_faction') : 'stale_snapshot', reviewed: packets.length, createdEvents: 0 };
- });
+ }, storyId);
 }
 
 /** How long a finished forecast review stands before a scheduled job asks again; a material event shortens it. */
@@ -234,7 +252,7 @@ export async function reviewGardener(storyId: string, cadence?: { material?: boo
    // Changed evidence invalidates old forecasts even if the model is unavailable.
    forecasts, gardener: { fingerprint: hash, lastTurn: story.currentTurn, nextReviewTurn: story.currentTurn + GARDENER_REVIEW_TURNS, chapterId: latestChapterId, status: reason ? 'held' : 'reviewed', reason } });
   return { status: saved ? (reason ? 'held' : 'reviewed') : 'held', reason: saved ? reason : 'stale_snapshot', forecastCount: saved ? forecasts.length : 0, eventCount: 0 };
- });
+ }, storyId);
 }
 
 /** The gardener owns only its forecasts and review record, so it merges them into the current workflow
@@ -375,7 +393,7 @@ export async function advanceNegotiation(storyId: string, stepId: string, adapte
    plan: async input => { const raw = await backgroundJson(storyId, 'faction-planner.negotiation', `${input.systemPrompt}\nReturn {"options": [...]} with at most three options. Sincere relief, reconciliation, gratitude and fair alliance are valid alongside bargaining; no universal scheming.`, input.actorPacket, input.signal); const proposals = record(raw).options; if (!Array.isArray(proposals) || proposals.length > 3) throw new Error('Too many proposals.'); return proposals; },
    decide: async input => { const resolved = await resolveServiceGeneration('actorDecision'); const profile = requireResolvedServiceProfile('actorDecision', resolved); return chooseJevOption({ ...input, profile, model: resolved.generation.model!, storyId, operation: 'faction.negotiation.select' }); },
   };
-  const result = await runNegotiationStep(state, { id: stepId, actorId, day, expectedRevision: state.revision, enabled: true, timeoutMs: 30_000, ...(projectGate?{execution:{command:projectGate.command as 'advance'|'dispatch'|'cancel',confirmedOutcome:projectGate.confirmedOutcome,observedDay:projectGate.observedDay,...(persistent?{verificationSatisfied:projectGate.plan.verification?.status==='received',actorContext:persistentActorContext({...persistent,plan:projectGate.plan},actorId)}:{}),sourceIds:[...(persistent?[persistent.plan.executionProofId]:[]),...(projectGate.plan.outcomeSourceId?[projectGate.plan.outcomeSourceId]:[])]}}:{}) }, { ...negotiationAdapters,plan:async input=>{
+  const result = await runNegotiationStep(state, { id: stepId, actorId, day, expectedRevision: state.revision, enabled: true, timeoutMs: RELIEF_NEGOTIATION_INFERENCE_TIMEOUT_MS, ...(projectGate?{execution:{command:projectGate.command as 'advance'|'dispatch'|'cancel',confirmedOutcome:projectGate.confirmedOutcome,observedDay:projectGate.observedDay,...(persistent?{verificationSatisfied:projectGate.plan.verification?.status==='received',actorContext:persistentActorContext({...persistent,plan:projectGate.plan},actorId)}:{}),sourceIds:[...(persistent?[persistent.plan.executionProofId]:[]),...(projectGate.plan.outcomeSourceId?[projectGate.plan.outcomeSourceId]:[])]}}:{}) }, { ...negotiationAdapters,plan:async input=>{
    if(persistent&&countTokens(JSON.stringify(input.actorPacket))>3000)throw new Error('Actor input exceeds 3000 tokens; hold before inference.');
    return negotiationAdapters.plan(input);
   }});
@@ -440,5 +458,5 @@ export async function advanceNegotiation(storyId: string, stepId: string, adapte
   const result=await execute();
   if(!projectId&&selectionPayload)await getDb().update(syncOps).set({status:'applied',payload:{...selectionPayload,result}}).where(and(eq(syncOps.storyId,storyId),eq(syncOps.id,selectionId),eq(syncOps.type,'faction_relief_wake')));
   return result;
- });
+ }, storyId);
 }

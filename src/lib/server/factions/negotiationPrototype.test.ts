@@ -1,6 +1,6 @@
 import { readFileSync } from 'node:fs';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { createGrainNegotiationSandbox, negotiationActorPacket, negotiationPresentationCues, runNegotiationStep,
+import { createGrainNegotiationSandbox, negotiationActorPacket, negotiationPresentationCues, RELIEF_NEGOTIATION_INFERENCE_TIMEOUT_MS, runNegotiationStep,
 	type NegotiationAdapters, type NegotiationSandbox, type NegotiationStep } from './negotiationPrototype';
 import { grainDemoAdapters, runGrainNegotiationDemo } from './negotiationPrototype.demo';
 
@@ -23,7 +23,10 @@ async function agreed() {
 	return (await runNegotiationStep(state, step(state, { id: 'accept', actorId: state.recipient.id, day: 1 }),
 		adapters('accept_0', [{ kind: 'accept', sourceIds: [state.offer!.id] }]))).state;
 }
-afterEach(() => vi.unstubAllGlobals());
+afterEach(() => {
+	vi.useRealTimers();
+	vi.unstubAllGlobals();
+});
 
 describe('isolated grain-for-concession negotiation', () => {
 	it('is off by default and never calls either adapter', async () => {
@@ -176,6 +179,57 @@ describe('isolated grain-for-concession negotiation', () => {
 		const result = await runNegotiationStep(state, step(state, { timeoutMs: 10 }), models);
 		expect(result.receipt?.reason).toBe('adapter_timeout'); expect(signal?.aborted).toBe(true);
 		expect(result.state.events).toEqual([]); expect(state).toEqual(original);
+	});
+	it('lets a reasoning planner and slow decision complete within the relief inference budget', async () => {
+		vi.useFakeTimers();
+		const state = createGrainNegotiationSandbox();
+		const models = adapters('offer_0');
+		vi.mocked(models.plan).mockImplementation(async ({ actorPacket }) => {
+			await new Promise(resolve => setTimeout(resolve, 74_000));
+			return [{ kind: 'offer', terms: { grain: 40, tollDays: 20 }, sourceIds: [actorPacket.actor.id] }];
+		});
+		const decide = models.decide;
+		models.decide = vi.fn(async input => {
+			await new Promise(resolve => setTimeout(resolve, 29_000));
+			return decide(input);
+		});
+		const pending = runNegotiationStep(state, step(state, { timeoutMs: RELIEF_NEGOTIATION_INFERENCE_TIMEOUT_MS }), models);
+		const result = expect(pending).resolves.toMatchObject({ outcome: 'offer', state: { phase: 'negotiating' } });
+		await Promise.all([result, vi.advanceTimersByTimeAsync(103_000)]);
+		expect(vi.getTimerCount()).toBe(0);
+	});
+	it('aborts the decision at the shared relief deadline and ignores a valid late offer', async () => {
+		vi.useFakeTimers();
+		const state = createGrainNegotiationSandbox();
+		const models = adapters('offer_0');
+		vi.mocked(models.plan).mockImplementation(async ({ actorPacket }) => {
+			await new Promise(resolve => setTimeout(resolve, 74_000));
+			return [{ kind: 'offer', terms: { grain: 40, tollDays: 20 }, sourceIds: [actorPacket.actor.id] }];
+		});
+		const decide = models.decide;
+		const lateDecision = vi.fn();
+		models.decide = vi.fn(async input => {
+			// Intentionally ignore cancellation to prove a late result cannot change the outcome.
+			await new Promise(resolve => setTimeout(resolve, 37_000));
+			lateDecision();
+			return decide(input);
+		});
+		const pending = runNegotiationStep(state, step(state, { timeoutMs: RELIEF_NEGOTIATION_INFERENCE_TIMEOUT_MS }), models);
+		const settled = vi.fn();
+		void pending.then(settled, settled);
+		await vi.advanceTimersByTimeAsync(109_999);
+		expect(settled).not.toHaveBeenCalled();
+		const signal = vi.mocked(models.decide).mock.calls[0][0].signal;
+		expect(signal?.aborted).toBe(false);
+		await vi.advanceTimersByTimeAsync(1);
+		expect(settled).toHaveBeenCalledOnce();
+		const held = await pending;
+		expect(held).toMatchObject({ outcome: 'held', receipt: { reason: 'adapter_timeout' } });
+		expect(signal?.aborted).toBe(true);
+		expect(lateDecision).not.toHaveBeenCalled();
+		await vi.advanceTimersByTimeAsync(1000);
+		expect(lateDecision).toHaveBeenCalledOnce();
+		expect(held.state).toMatchObject({ phase: 'idle', offer: null, events: [], supplier: { grain: 100, reservedGrain: 0 } });
 	});
 	it('presents only established local consequences, with no secret terms or invented pressure', async () => {
 		const state = await agreed(); const original = structuredClone(state);

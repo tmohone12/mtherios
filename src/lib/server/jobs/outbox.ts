@@ -629,6 +629,15 @@ export function factionCadenceDue(currentTurn: number): boolean {
 export async function enqueueFactionCadenceJob(input: { storyId: string; currentTurn: number; worldTimeJump?: boolean; worldTime?: string | null },
 	db: Pick<OutboxDb, 'insert'> = getDb()): Promise<string | null> {
 	if (!factionCadenceDue(input.currentTurn) && !input.worldTimeJump) return null;
+	if (factionCadenceDue(input.currentTurn)) {
+		await enqueueBackendJob({
+			storyId: input.storyId,
+			type: 'update_faction_pressure',
+			dedupeKey: `faction-pressure-cooling-turn-${input.currentTurn}`,
+			payload: { decayOnly: true },
+			requeueExisting: false,
+		}, db);
+	}
 	return enqueueBackendJob({
 		storyId: input.storyId,
 		type: 'evaluate_world_sim_tick',
@@ -906,6 +915,36 @@ export async function markBackendJobComplete(job: ClaimedBackendJob, metadataPat
 		...(metadataPatch ? { metadata: sql`${backendJobs.metadata} || ${JSON.stringify(metadataPatch)}::jsonb` } : {}),
 		updatedAt: completedAt,
 	}).where(claimedBackendJobWhere(job));
+}
+
+const BACKEND_JOB_CONTENTION_DELAY_MS = 10_000;
+const BACKEND_JOB_CONTENTION_DEFERRAL_LIMIT = 6;
+
+/** Refund a contended claim up to the limit, preserving the job's inputs and durable receipts. */
+export async function deferClaimedBackendJob(job: ClaimedBackendJob, reason: string) {
+	const now = Date.now();
+	const count = sql`coalesce((${backendJobs.metadata}->>'contentionDeferrals')::integer, 0)`;
+	const exhausted = sql`${count} >= ${BACKEND_JOB_CONTENTION_DEFERRAL_LIMIT}`;
+	const error = `Contention deferral limit reached after ${BACKEND_JOB_CONTENTION_DEFERRAL_LIMIT} deferrals (${reason}).`;
+	const [updated] = await getDb().update(backendJobs).set({
+		status: sql`case when ${exhausted} then 'failed' else 'retry' end`,
+		attemptCount: sql`greatest(0, ${backendJobs.attemptCount} - 1)`,
+		metadata: sql`${backendJobs.metadata} || jsonb_build_object('contentionDeferrals', least(${count} + 1, ${BACKEND_JOB_CONTENTION_DEFERRAL_LIMIT}))`,
+		lastError: sql`case when ${exhausted} then ${error} else ${backendJobs.lastError} end`,
+		runAfter: sql`case when ${exhausted} then ${backendJobs.runAfter} else ${new Date(now + BACKEND_JOB_CONTENTION_DELAY_MS).toISOString()}::timestamptz end`,
+		lockedAt: null,
+		lockedBy: null,
+		updatedAt: new Date(now).toISOString(),
+	}).where(claimedBackendJobWhere(job)).returning({ storyId: backendJobs.storyId, attemptCount: backendJobs.attemptCount, status: backendJobs.status });
+	// The in-process lane already wakes when its next job is due. Standalone/manual runs
+	// must notify it too, in case it last looked while this row was still locked.
+	if (!updated) return;
+	if (updated.status === 'failed') return { status: 'failed' as const, error, attemptCount: updated.attemptCount };
+	if (updated.storyId && job.lockedBy !== `turn_jobs_${process.pid}`) {
+		const storyId = updated.storyId;
+		void import('./turnJobs').then(jobs => jobs.scheduleJobKick({ storyId }), () => undefined);
+	}
+	return { status: 'deferred' as const, attemptCount: updated.attemptCount };
 }
 
 export async function markBackendJobFailed(job: ClaimedBackendJob, error: unknown): Promise<void> {
