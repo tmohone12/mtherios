@@ -853,7 +853,7 @@ async function movePlayerToStoryLocation(tx: Pick<ReturnType<typeof getDb>, 'exe
 	const index = await placementIndexFor(tx, storyId);
 	if (!index.byId.has(locationId)) return;
 	const rows = (await tx.execute(sql`select id, status, state, metadata from entities where story_id = ${storyId} and type = 'character' limit 5000`) as unknown as JsonRecord[])
-		.map(row => ({ ...row, id: String(row.id) }));
+		.map((row): JsonRecord & { id: string } => ({ ...row, id: String(row.id) }));
 	const playerId = playerCharacterId(rows, playerEntityId);
 	for (const row of rows) {
 		if (row.id !== playerId) continue;
