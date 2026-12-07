@@ -4,7 +4,7 @@
  * Every path that saves character state calls settlePlacementForWrite, so a new place written as text
  * can no longer leave the id pointing at the previous one.
  */
-import { and, eq } from 'drizzle-orm';
+import { and, eq, inArray } from 'drizzle-orm';
 import {
 	isLivePlace,
 	placementIndex,
@@ -37,8 +37,9 @@ export async function loadPlacementIndex(db: PlacementReader, storyId: string): 
 		.filter(row => row.type === 'location' && isLivePlace(row));
 	if (!rows.length) return placementIndex([]);
 	const ids = new Set(rows.map(row => row.id));
+	// Only the places' aliases: the table also holds every character, faction and item alias of the story.
 	const aliasRows = await db.select({ entityId: entityAliases.entityId, alias: entityAliases.alias })
-		.from(entityAliases).where(eq(entityAliases.storyId, storyId)).limit(50000);
+		.from(entityAliases).where(and(eq(entityAliases.storyId, storyId), inArray(entityAliases.entityId, [...ids]))).limit(50000);
 	const aliases = new Map<string, string[]>();
 	for (const row of aliasRows) {
 		if (ids.has(row.entityId) && typeof row.alias === 'string') aliases.set(row.entityId, [...(aliases.get(row.entityId) ?? []), row.alias]);
@@ -73,9 +74,15 @@ export async function movePlayerToStoryLocation(db: PlacementWriter, input: {
 	if (!index.byId.has(input.locationId)) return [];
 	const configuredId = input.playerEntityId !== undefined ? input.playerEntityId
 		: asRecord((await db.select({ id: stories.id, settings: stories.settings }).from(stories).where(eq(stories.id, input.storyId)).limit(1))[0]?.settings).playerEntityId;
-	const characters = (await db.select().from(entities).where(and(eq(entities.storyId, input.storyId), eq(entities.type, 'character'))).limit(5000))
-		.filter(row => row.type === 'character');
-	const playerId = playerCharacterId(characters, configuredId);
+	// The named player is read alone. Every character is read only when the story names nobody usable.
+	const named = typeof configuredId === 'string' && configuredId
+		? (await db.select().from(entities).where(and(eq(entities.storyId, input.storyId), eq(entities.id, configuredId))).limit(1))
+			.filter(row => row.id === configuredId && row.type === 'character')
+		: [];
+	const isNamed = named.length > 0 && playerCharacterId(named, configuredId) === configuredId;
+	const characters = isNamed ? named
+		: (await db.select().from(entities).where(and(eq(entities.storyId, input.storyId), eq(entities.type, 'character'))).limit(5000)).filter(row => row.type === 'character');
+	const playerId = isNamed ? named[0].id : playerCharacterId(characters, configuredId);
 	const moved: string[] = [];
 	for (const row of characters) {
 		if (row.id !== playerId) continue;

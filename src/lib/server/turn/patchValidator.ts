@@ -1455,6 +1455,8 @@ export async function applyValidatedTurnUpdate(
 		const hasSelectedLocation = currentLocationIndex >= 0 || Boolean(narrationAnchor?.location);
 		let nextCurrentLocationId = currentLocationId;
 		let sceneLocationId: string | null = null;
+		// Whether this turn wrote a location record: only then can a name resolve differently than it did above.
+		let turnRecordedPlace = false;
 		for (const [index, location] of input.update.locations.entries()) {
 			const locationState = {
 				...(primaryScene && hasSelectedLocation && index === currentLocationIndex ? { current: true } : {}),
@@ -1473,6 +1475,7 @@ export async function applyValidatedTurnUpdate(
 				primaryScene,
 			});
 			if (entityId) {
+				turnRecordedPlace = true;
 				affectedEntityIds.push(entityId);
 				if (index === currentLocationIndex) sceneLocationId = entityId;
 			} else {
@@ -1486,6 +1489,7 @@ export async function applyValidatedTurnUpdate(
 			}, [input.assistantEntryId], [], patchIds, input.serverVersion, createdAt, continuityLedger, warnings.length > 0,
 			{ primaryScene, sourceField: 'narration_header', ...(known ? { entityId: known.id } : {}) });
 			if (entityId) {
+				turnRecordedPlace = true;
 				affectedEntityIds.push(entityId);
 				sceneLocationId = entityId;
 			} else {
@@ -1515,10 +1519,12 @@ export async function applyValidatedTurnUpdate(
 		}
 		// Places are settled once this turn's own locations exist: a character written into a place the same turn
 		// created gets its id, and the player character stands where the story's current location now is.
-		if (unplacedCharacterIds.size > 0 || (primaryScene && nextCurrentLocationId)) {
-			placementIndexRead = undefined;
+		// A turn that wrote no location record keeps the places it already read and settles nobody again.
+		const resettleUnplaced = turnRecordedPlace && unplacedCharacterIds.size > 0;
+		if (resettleUnplaced || (primaryScene && nextCurrentLocationId)) {
+			if (turnRecordedPlace) placementIndexRead = undefined;
 			const index = await turnPlacementIndex();
-			if (unplacedCharacterIds.size > 0) {
+			if (resettleUnplaced) {
 				const characterRows = await tx.select().from(entities)
 					.where(and(eq(entities.storyId, input.storyId), inArray(entities.id, [...unplacedCharacterIds])))
 					.limit(1000);

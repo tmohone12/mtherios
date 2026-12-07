@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { PgDialect } from 'drizzle-orm/pg-core';
 import { resolveLocationReference } from '$lib/contracts/characterPlacement';
 import { entities, entityAliases, stories } from '$lib/server/db/schema';
 import { loadPlacementIndex, movePlayerToStoryLocation } from './characterPlacement';
@@ -8,6 +9,8 @@ type Row = Record<string, unknown>;
 /** A drizzle-shaped reader and writer over fixed rows. Conditions are not evaluated: each table returns its rows. */
 function mockDb(input: { entityRows: Row[]; aliasRows?: Row[]; story?: Row }) {
 	const selects: unknown[] = [];
+	const wheres: Array<{ table: unknown; params: unknown[] }> = [];
+	const dialect = new PgDialect();
 	const updates: Array<{ state: Row; serverVersion: number }> = [];
 	const db = {
 		select: () => {
@@ -15,7 +18,7 @@ function mockDb(input: { entityRows: Row[]; aliasRows?: Row[]; story?: Row }) {
 			const rows = async () => table === entities ? input.entityRows : table === entityAliases ? input.aliasRows ?? [] : table === stories ? [input.story ?? { id: 'story_1', settings: {} }] : [];
 			const chain = {
 				from: (next: unknown) => { table = next; selects.push(next); return chain; },
-				where: () => chain,
+				where: (condition: Parameters<PgDialect['sqlToQuery']>[0]) => { wheres.push({ table, params: dialect.sqlToQuery(condition).params }); return chain; },
 				limit: () => rows(),
 				then: (resolve: (value: Row[]) => unknown, reject?: (cause: unknown) => unknown) => rows().then(resolve, reject),
 			};
@@ -23,7 +26,7 @@ function mockDb(input: { entityRows: Row[]; aliasRows?: Row[]; story?: Row }) {
 		},
 		update: () => ({ set: (value: { state: Row; serverVersion: number }) => ({ where: async () => { updates.push(value); } }) }),
 	};
-	return { db: db as unknown as Parameters<typeof movePlayerToStoryLocation>[0], selects, updates };
+	return { db: db as unknown as Parameters<typeof movePlayerToStoryLocation>[0], selects, wheres, updates };
 }
 
 const place = (id: string, name: string, extra: Row = {}) => ({ id, storyId: 'story_1', type: 'location', name, status: 'active', state: {}, metadata: {}, ...extra });
@@ -62,6 +65,26 @@ describe('movePlayerToStoryLocation', () => {
 		expect(updates).toHaveLength(1);
 	});
 
+	it('reads only the named player record, and every character only when the story names none', async () => {
+		const named = mockDb({ entityRows: [...places, aurion, prompted] });
+		await move(named.db, 'pc_aurion');
+		const characterReads = (mock: typeof named) => mock.wheres.filter(read => read.table === entities && read.params.includes('character'));
+		expect(characterReads(named)).toEqual([]);
+		expect(named.wheres.filter(read => read.table === entities && read.params.includes('pc_aurion'))).toHaveLength(1);
+		expect(named.selects).not.toContain(stories);
+
+		const unnamed = mockDb({ entityRows: [...places, aurion] });
+		await move(unnamed.db, null);
+		expect(characterReads(unnamed)).toHaveLength(1);
+	});
+
+	it('falls back to the markers when the named record is missing or was merged away', async () => {
+		const twin = person('pc_old', { ...atQuay, isProtagonist: true }, { status: 'inactive', metadata: { mergedInto: 'pc_aurion' } });
+		expect(await move(mockDb({ entityRows: [...places, aurion, twin] }).db, 'pc_old')).toEqual(['pc_aurion']);
+		expect(await move(mockDb({ entityRows: [...places, aurion] }).db, 'pc_missing')).toEqual(['pc_aurion']);
+		expect(await move(mockDb({ entityRows: [...places, aurion, prompted] }).db, 'pc_missing')).toEqual([]);
+	});
+
 	it('does not count a merged twin as a second player', async () => {
 		const twin = person('pc_old', { ...atQuay, isProtagonist: true }, { status: 'inactive', metadata: { mergedInto: 'pc_aurion' } });
 		const { db } = mockDb({ entityRows: [...places, aurion, twin] });
@@ -87,5 +110,11 @@ describe('loadPlacementIndex', () => {
 		expect(resolveLocationReference(index, 'sword yard').locationId).toBe('loc_court');
 		expect(resolveLocationReference(index, 'Dupe Yard').locationId).toBeNull();
 		expect(resolveLocationReference(index, 'The Old Quay').locationId).toBeNull();
+	});
+
+	it('asks the alias table for the aliases of live places only', async () => {
+		const mock = mockDb({ entityRows: [place('loc_court', 'The Sword Court'), place('loc_quay', 'The Quay'), place('loc_gone', 'The Burned Inn', { status: 'deleted' }), person('npc_mira', {})] });
+		await loadPlacementIndex(mock.db, 'story_1');
+		expect(mock.wheres.filter(read => read.table === entityAliases).map(read => read.params)).toEqual([['story_1', 'loc_court', 'loc_quay']]);
 	});
 });
