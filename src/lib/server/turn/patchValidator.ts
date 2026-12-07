@@ -1588,13 +1588,21 @@ export async function applyValidatedTurnUpdate(
 					eq(factions.id, factionId),
 				)).limit(1);
 				const factionName = existingFaction?.name ?? entry.name;
+				const leftNames = new Set(entry.members_left.map(normalizeName));
+				const leftMemberIds = new Set<string>();
+				for (const member of entry.members_left) {
+					const leftEntity = member.trim() ? await findCharacterEntityByName(tx, input.storyId, member.trim()) : null;
+					if (leftEntity) { leftMemberIds.add(leftEntity.id); affectedEntityIds.push(leftEntity.id); }
+				}
 				const knownMemberRefs: Array<{ name: string; entityId: string | null; role: string }> = [];
 				for (const [idx, member] of entry.known_members.entries()) {
 					const memberName = member.trim();
-					if (!memberName) continue;
+					// A departure wins over a contradictory join, including references that resolve to the same id.
+					if (!memberName || leftNames.has(normalizeName(memberName))) continue;
 					const role = idx === 0 ? 'leader-or-member' : 'member';
 					const memberEntity = await findCharacterEntityByName(tx, input.storyId, memberName);
 					if (memberEntity) {
+						if (leftMemberIds.has(memberEntity.id)) continue;
 						knownMemberRefs.push({ name: memberName, entityId: memberEntity.id, role });
 						affectedEntityIds.push(memberEntity.id);
 						continue;
@@ -1629,11 +1637,7 @@ export async function applyValidatedTurnUpdate(
 				const knownMemberEntityIds = sourceIds(...knownMemberRefs.map((member) => member.entityId ?? undefined));
 				// A turn reports what changed, never the whole roster: members, places and aims it names are added to
 				// what the faction has, and only the ones it says were lost are taken away.
-				const leftMemberIds: string[] = [];
-				for (const member of entry.members_left) {
-					const leftEntity = member.trim() ? await findCharacterEntityByName(tx, input.storyId, member.trim()) : null;
-					if (leftEntity) { leftMemberIds.push(leftEntity.id); affectedEntityIds.push(leftEntity.id); }
-				}
+
 				const heldTerritory = existingFaction?.territoryIds ?? [];
 				// A held place is stored by record id or by name; a turn names it either way.
 				const heldPlaces = heldTerritory.length && (entry.territory.length || entry.territory_lost.length)
@@ -1641,7 +1645,7 @@ export async function applyValidatedTurnUpdate(
 					: [];
 				const placeName = (value: string) => heldPlaces.find(place => place.id === value)?.name ?? value;
 				const mergedGoals = mergeFactionList(existingFaction?.goals ?? [], entry.faction_goals.map((goal) => goal.description), []);
-				const mergedMemberIds = mergeFactionList(existingFaction?.memberEntityIds ?? [], knownMemberEntityIds, leftMemberIds);
+				const mergedMemberIds = mergeFactionList(existingFaction?.memberEntityIds ?? [], knownMemberEntityIds, [...leftMemberIds]);
 				const mergedTerritory = mergeFactionList(heldTerritory, entry.territory, entry.territory_lost, placeName);
 				const mergedMetadata = {
 					...recordValue(existingFaction?.metadata),
@@ -1706,10 +1710,10 @@ export async function applyValidatedTurnUpdate(
 						set: { status: 'active', sourcePatchIds: patchIds, serverVersion: input.serverVersion, updatedAt: createdAt },
 					});
 				}
-				if (leftMemberIds.length) {
+				if (leftMemberIds.size) {
 					await tx.update(factionMemberships)
 						.set({ status: 'former', sourcePatchIds: patchIds, serverVersion: input.serverVersion, updatedAt: createdAt })
-						.where(and(eq(factionMemberships.storyId, input.storyId), eq(factionMemberships.factionId, factionId), inArray(factionMemberships.entityId, leftMemberIds)));
+						.where(and(eq(factionMemberships.storyId, input.storyId), eq(factionMemberships.factionId, factionId), inArray(factionMemberships.entityId, [...leftMemberIds])));
 				}
 				// Stated totals only: each one present updates that holding row (the same row the faction editor
 				// writes), and anything left out keeps its value. Notes the author wrote are kept.

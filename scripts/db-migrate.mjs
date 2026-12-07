@@ -1,7 +1,25 @@
 import { existsSync, readFileSync, readdirSync } from 'node:fs';
 import { basename, resolve } from 'node:path';
+import { parseArgs } from 'node:util';
 import postgres from 'postgres';
 import { databaseUrl } from './db-env.mjs';
+
+let explicitUrl;
+try {
+	const { values, tokens } = parseArgs({ options: { 'database-url': { type: 'string' } }, tokens: true });
+	explicitUrl = values['database-url'];
+	if (tokens.length > 1 || tokens.some(token => token.kind !== 'option')) throw new Error('Unexpected migration arguments');
+	if (explicitUrl !== undefined) {
+		const target = new URL(explicitUrl);
+		if (!['postgres:', 'postgresql:'].includes(target.protocol) || !target.hostname || target.pathname.length < 2) {
+			throw new Error('Expected a PostgreSQL connection URL with an explicit database name');
+		}
+	}
+} catch {
+	// Never print the argument: database URLs may contain credentials.
+	console.error('Usage: node scripts/db-migrate.mjs [--database-url <PostgreSQL URL with database name>]');
+	process.exit(1);
+}
 
 const migrationsDir = resolve(process.cwd(), 'drizzle');
 if (!existsSync(migrationsDir)) {
@@ -9,7 +27,7 @@ if (!existsSync(migrationsDir)) {
 	process.exit(1);
 }
 
-const sql = postgres(databaseUrl(), { max: 1, prepare: false });
+const sql = postgres(explicitUrl ?? databaseUrl(), { max: 1, prepare: false });
 
 try {
 	await sql`create table if not exists _mtherios_migrations (

@@ -79,6 +79,22 @@ async function persistedActorPacket(storyId:string,factionId:string){
   events:await db.select().from(storyEvents).where(eq(storyEvents.storyId,storyId)) as any,
   obligations:await db.select().from(agreements).where(eq(agreements.storyId,storyId)) as any,relationships:await db.select().from(relationships).where(eq(relationships.storyId,storyId)) as any,plan:null});
 }
+integration('a faction departure wins over a contradictory join for the same character',async()=>{
+ const f=await fixture(),db=getDb(),factionEntity=f.key+'_faction',member=f.key+'_supplier_owner',entry=f.key+'_departure';
+ const narration='The League steward left the Granary League.';
+ await db.execute(sql`insert into entities(id,story_id,type,name) values(${factionEntity},${f.key},'faction','Granary League')`);
+ await db.execute(sql`update factions set entity_id=${factionEntity},member_entity_ids=${JSON.stringify([member])}::jsonb where id=${f.supplier}`);
+
+ await db.execute(sql`insert into faction_memberships(id,story_id,faction_id,entity_id,role,status) values(${f.key+'_steward_membership'},${f.key},${f.supplier},${member},'member','active')`);
+ await db.execute(sql`insert into story_entries(id,story_id,type,content,position) values(${entry},${f.key},'narration',${narration},10)`);
+ const parsed=parseTurnUpdate({update:{lorebook_entries:[{name:'Granary League',type:'faction',description:'A relief league.',known_members:['League steward'],members_left:['League steward']}]}});
+ expect(parsed.warnings).toEqual([]);
+ await applyValidatedTurnUpdate({storyId:f.key,playerEntryId:entry+'_player',assistantEntryId:entry,narration,update:parsed.update,parseWarnings:[],retrievedMemoryIds:[],serverVersion:10,mode:'supplemental',timelineTurn:10},{enqueueProjectionJobs:false});
+ const [faction]=await db.select().from(factions).where(eq(factions.id,f.supplier));
+ expect(faction.memberEntityIds).toEqual([]);
+ const memberships=await db.select().from(factionMemberships).where(eq(factionMemberships.factionId,f.supplier));
+ expect(memberships).toEqual([expect.objectContaining({entityId:member,status:'former'})]);
+},30000);
 integration('persists complete relief negotiation, holds transit, settles once, expires concession and preserves private presentation',async()=>{
  const f=await fixture();
  expect(await advanceNegotiation(f.key,'offer',adapter)).toMatchObject({status:'offer'});
@@ -260,17 +276,17 @@ integration('does not let its generated intention rerank canonical evidence into
  expect({planner:controls.calls,decision:controls.decisionCalls}).toEqual(before);
  const [story]=await getDb().select().from(stories).where(eq(stories.id,f.key));expect(record(record(story.metadata).factionWorkflow).attempts).toHaveLength(1);
 },30000);
-integration('reports zero persisted forecasts when a concurrent story update rejects the save',async()=>{
+integration('persists refreshed forecasts without overwriting a concurrent story update',async()=>{
  const f=await fixture();
  expect(await reviewGardener(f.key)).toMatchObject({status:'reviewed',forecastCount:1});
  const snapshot=(await getDb().select().from(stories).where(eq(stories.id,f.key)))[0];
- const previousWorkflow=record(snapshot.metadata).factionWorkflow;
  await getDb().execute(sql`update story_threads set description='The request changes while the gardener is considering it.' where story_id=${f.key}`);
- controls.onGenerate=async input=>{if(input.unresolved)await getDb().execute(sql`update stories set server_version=server_version+1 where id=${f.key}`);};
- expect(await reviewGardener(f.key)).toMatchObject({status:'held',reason:'stale_snapshot',forecastCount:0,eventCount:0});
+ controls.onGenerate=async input=>{if(input.unresolved)await getDb().execute(sql`update stories set server_version=server_version+1,
+ metadata=jsonb_set(jsonb_set(metadata,'{concurrentStoryMarker}','true'),'{factionWorkflow,concurrentWorkflowMarker}','true') where id=${f.key}`);};
+ expect(await reviewGardener(f.key)).toMatchObject({status:'reviewed',forecastCount:1,eventCount:0});
  const after=(await getDb().select().from(stories).where(eq(stories.id,f.key)))[0];
- expect(record(after.metadata).factionWorkflow).toEqual(previousWorkflow);
- expect(after.serverVersion).toBe(snapshot.serverVersion+1);
+ expect(after.metadata).toMatchObject({concurrentStoryMarker:true,factionWorkflow:{concurrentWorkflowMarker:true,forecasts:[expect.objectContaining({id:'possible_relief'})]}});
+ expect(after.serverVersion).toBe(snapshot.serverVersion+2);
 },30000);
 integration('holds duplicate forecast IDs without storing ambiguous forecasts or retrying unchanged input',async()=>{
  const f=await fixture();controls.duplicateForecast=true;
@@ -501,15 +517,15 @@ integration('stage one holds missing/ambiguous ownership without model calls or 
  await db.execute(sql`update factions set metadata=${JSON.stringify({decisionOwnerEntityId:f.key+'_supplier_owner'})}::jsonb where id=${f.supplier}`);
  expect(await reviewFactionIntentions(f.key,'restored-owner',[f.supplier])).toMatchObject({reviewed:1});expect(controls.calls).toBe(calls.planner+1);
 },30000);
-integration('stage one fairly reviews a peaceful changed faction within one-call budget and retains restart deduplication',async()=>{
+integration('stage one reviews two ready factions, then only changed evidence, and retains restart deduplication',async()=>{
  const f=await fixture(),db=getDb();await db.execute(sql`update factions set pressure=100 where id=${f.supplier}`);
- const before={planner:controls.calls,decision:controls.decisionCalls};
- expect(await reviewFactionIntentions(f.key,'first-budget')).toMatchObject({reviewed:1});
- expect(controls.plannerPackets.at(-1).actor.id).toBe(f.supplier);expect(controls.calls).toBe(before.planner+1);
+ const before=controls.plannerPackets.length;
+ expect(await reviewFactionIntentions(f.key,'first-budget')).toMatchObject({reviewed:2});
+ expect(controls.plannerPackets.slice(before).map(packet=>packet.actor.id)).toEqual([f.supplier,f.recipient]);
  await db.execute(sql`update faction_goals set goal='A newly changed relief objective' where faction_id=${f.supplier}`);
  await db.execute(sql`update stories set current_turn=5 where id=${f.key}`);
- expect(await reviewFactionIntentions(f.key,'fair-budget')).toMatchObject({reviewed:1});expect(controls.plannerPackets.at(-1).actor.id).toBe(f.recipient);
- const second=controls.calls;expect(await reviewFactionIntentions(f.key,'pending-changed')).toMatchObject({reviewed:1});expect(controls.calls).toBe(second+1);
+ const second=controls.plannerPackets.length;expect(await reviewFactionIntentions(f.key,'pending-changed')).toMatchObject({reviewed:1});
+ expect(controls.plannerPackets.slice(second).map(packet=>packet.actor.id)).toEqual([f.supplier]);
  const final=controls.calls;expect(await reviewFactionIntentions(f.key,'restart-same')).toMatchObject({reviewed:0});expect(controls.calls).toBe(final);
 },30000);
 integration('stage one uses only a canonically scoped delegate and holds a revoked mandate without settling anything',async()=>{
@@ -534,18 +550,21 @@ integration('stage one uses only a canonically scoped delegate and holds a revok
 },30000);
 integration('stage one rotates beyond a sixteen-faction read frontier while retaining the material two-review cap',async()=>{
  const f=await fixture(),db=getDb(),others:string[]=[];
+ await db.execute(sql`update factions set metadata=coalesce(metadata,'{}'::jsonb)||'{"historical":true}'::jsonb where story_id=${f.key}`);
  for(let i=0;i<18;i++){
   const id=f.key+'_a_'+String(i).padStart(2,'0');others.push(id);
   await db.execute(sql`insert into factions(id,story_id,name,entity_id,goals,pressure) values(${id},${f.key},${'Council '+i},${f.key+'_supplier_owner'},'["Offer cooperative relief"]'::jsonb,100)`);
  }
- const calls=controls.calls;expect(await reviewFactionIntentions(f.key,'large-world-first')).toMatchObject({reviewed:1});expect(controls.calls).toBe(calls+1);
+ const calls=controls.calls;expect(await reviewFactionIntentions(f.key,'large-world-first')).toMatchObject({reviewed:2});expect(controls.calls).toBe(calls+2);
  const [first]=await db.select().from(stories).where(eq(stories.id,f.key));expect(record(record(record(first.metadata).factionWorkflow).scheduler).scanAfter).toBe(others[15]);
  let reached=false;
  for(let i=1;i<20;i++){
-  const before=controls.calls;expect(await reviewFactionIntentions(f.key,'large-world-next-'+i)).toMatchObject({reviewed:1});expect(controls.calls).toBe(before+1);
-  if(controls.plannerPackets.at(-1).actor.id===others[16]){reached=true;break;}
+  const before=controls.calls,packetStart=controls.plannerPackets.length;
+  expect(await reviewFactionIntentions(f.key,'large-world-next-'+i)).toMatchObject({reviewed:2});expect(controls.calls).toBe(before+2);
+  if(controls.plannerPackets.slice(packetStart).some(packet=>packet.actor.id===others[16])){reached=true;break;}
  }
  expect(reached).toBe(true);
+ await db.execute(sql`update factions set metadata=metadata-'historical' where id in (${f.supplier},${f.recipient})`);
  expect(await reviewFactionIntentions(f.key,'material-budget',[f.supplier,f.recipient])).toMatchObject({reviewed:2});
  const final=controls.calls;expect(await reviewFactionIntentions(f.key,'material-restart',[f.supplier,f.recipient])).toMatchObject({reviewed:0});expect(controls.calls).toBe(final);
 },30000);

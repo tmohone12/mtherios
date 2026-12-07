@@ -84,22 +84,27 @@ integration('faction and Director jobs in disposable PostgreSQL', () => {
 		});
 	});
 
-	it('stops requeueing a perpetually held job and reports why it failed', async () => {
+	it('keeps refunding claims beyond six deferrals, then fails when ten minutes of contention elapse', async () => {
 		await fixture(async storyId => {
 			const jobId = await enqueuePlotBrainJob({ storyId, trigger: 'faction_shock', scopeId: 'permanent-contention' });
 			await getDb().update(backendJobs).set({ metadata: { receipt: 'preserve me' } }).where(eq(backendJobs.id, jobId));
 			await holdTurn(storyId);
-			for (let count = 1; count <= 6; count++) {
+			for (let count = 1; count <= 7; count++) {
 				expect(await runWorldJobs(storyId)).toMatchObject({ claimed: 1, completed: 0, failed: [] });
 				expect(await loadJob(jobId)).toMatchObject({ status: 'retry', attemptCount: 0,
 					metadata: { contentionDeferrals: count, receipt: 'preserve me' } });
 				await makeDue(jobId);
 			}
-			const error = 'Contention deferral limit reached after 6 deferrals (interactive_turn_has_priority).';
+			const first = (await loadJob(jobId)).metadata as Record<string, unknown>;
+			expect(first.contentionStartedAt).toEqual(expect.any(String));
+			await getDb().update(backendJobs).set({ metadata: { ...first, contentionStartedAt: new Date(Date.now() - 11 * 60_000).toISOString() } })
+				.where(eq(backendJobs.id, jobId));
+			const error = 'Contention deferral window expired after 10 minutes (interactive_turn_has_priority).';
 			expect(await runWorldJobs(storyId)).toMatchObject({ claimed: 1, completed: 0, failed: [{ jobId, error }] });
 			expect(await loadJob(jobId)).toMatchObject({ status: 'failed', lastError: error, lockedAt: null, lockedBy: null,
-				metadata: { contentionDeferrals: 6, receipt: 'preserve me' } });
+				metadata: { contentionDeferrals: 7, receipt: 'preserve me' } });
 			expect(await runWorldJobs(storyId)).toMatchObject({ claimed: 0 });
+
 		});
 	});
 
