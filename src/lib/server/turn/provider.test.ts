@@ -1089,4 +1089,19 @@ describe('narrator prompt-cache prefix', () => {
 		expect(result.endpoint).toBe('https://aiplatform.googleapis.com/v1/publishers/google/models/gemini-2.5-flash:generateContent');
 		expect(result.usage).toMatchObject({ inputTokens: 1200, outputTokens: 50, cachedInputTokens: 900, reasoningTokens: 10 });
 	});
+
+	it('keeps a saved Vertex OpenAPI connection on chat completions', async () => {
+		stubFetch({ choices: [{ finish_reason: 'stop', message: { content: 'The gate is open.' } }] });
+		const baseUrl = 'https://us-central1-aiplatform.googleapis.com/v1beta1/projects/demo/locations/us-central1/endpoints/openapi';
+		const result = await generateServerTextWithMetrics({
+			profile: { providerType: 'google-vertex', apiKey: 'fixture-oauth-token', baseUrl } as any,
+			model: 'gemini-2.5-flash', system: 'Narrate the scene.', prompt: 'I walk in.', maxRetries: 0,
+		});
+		expect(requests).toHaveLength(1);
+		expect(requests[0].url).toBe(`${baseUrl}/chat/completions`);
+		expect(requests[0].headers).toMatchObject({ Authorization: 'Bearer fixture-oauth-token' });
+		expect(requests[0].body.messages).toEqual(expect.arrayContaining([expect.objectContaining({ role: 'user', content: 'I walk in.' })]));
+		expect(requests[0].body).not.toHaveProperty('contents');
+		expect(result.text).toBe('The gate is open.');
+	});
 });
