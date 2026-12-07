@@ -57,6 +57,20 @@ describe('GET /api/engine/stream', () => {
 		expect(sent.filter(event => event.type === 'campaign.status')).toHaveLength(1);
 	});
 
+	it('does not replay the start of commands, only what they changed', async () => {
+		publishEngineEvent({ storyId: 'story_a', type: 'state.changed', data: { marker: 'edit' } });
+		// Every command publishes "received" and "running" before its result; a turn's tool calls alone fill the window.
+		for (let call = 0; call < 40; call += 1) {
+			publishEngineEvent({ storyId: 'story_a', type: 'command.received', data: { command: 'world.actor.brief' } });
+			publishEngineEvent({ storyId: 'story_a', type: 'command.running', data: { command: 'world.actor.brief' } });
+		}
+		publishEngineEvent({ storyId: 'story_a', type: 'command.succeeded', data: { command: 'timeline.schedule', projectionChanges: { counts: { events: 3 } } } });
+		const sent = await connect('storyId=story_a&replay=25');
+		expect(sent.filter(event => event.type === 'command.received' || event.type === 'command.running')).toHaveLength(0);
+		expect(sent.filter(event => event.type === 'state.changed').map(event => event.data.marker)).toEqual(['edit']);
+		expect(sent.filter(event => event.type === 'command.succeeded')).toHaveLength(1);
+	});
+
 	it('replays nothing when asked for none', async () => {
 		publishEngineEvent({ storyId: 'story_a', type: 'state.changed', data: { marker: 'edit' } });
 		const sent = await connect('storyId=story_a&replay=0');
