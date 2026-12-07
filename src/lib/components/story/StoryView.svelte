@@ -23,7 +23,7 @@
 	import WorldExplorer from '$lib/components/database/WorldExplorer.svelte';
 	import MapFramework from '$lib/components/map/MapFramework.svelte';
 	import { exportChapterMemory, exportStoryJson, exportWikiVault } from './storyExports';
-	import { SCROLL_FOLLOW_THRESHOLD, nextTuckState, pickReadingAnchor, readingAnchorShift, type ReadingAnchor } from './readerScroll';
+	import { SCROLL_FOLLOW_THRESHOLD, arrivalScrollTop, nextTuckState, pickReadingAnchor, readingAnchorShift, type ReadingAnchor } from './readerScroll';
 	import { DEFAULT_CONTROL_SURFACE_ENTRY_WINDOW } from '$lib/stores/promptEntries';
 	import { deleteStoryEverywhere } from '$lib/services/serverStories';
 	import { formatNarrative } from '$lib/utils/narrativeHtml';
@@ -48,6 +48,8 @@
 	let imageRequestId = 0;
 	let enrichmentStoryId = '';
 	let activeTurnStoryId = '';
+	/** The last passage on screen when a turn was sent; the turn's own text starts right after it. */
+	let turnStartLastEntryId: string | null = null;
 	let agentHistory = $state<BackendAgentHistory>({ interactions: [], rolls: [], images: [], research: [] });
 	let agentHistoryRequest = 0;
 	let initialScrollStoryId = '';
@@ -491,8 +493,30 @@
 		showLatestButton = false;
 	}
 
+	/** A turn's text arrived: bring its first line into view (readerScroll.arrivalScrollTop) when the reader was following the end. */
+	async function scrollToTurnStart() {
+		await tick();
+		const container = scrollContainer;
+		if (!container) return;
+		if (!settings.uiSettings.autoScroll || !readerNearBottom) {
+			showLatestButton = true;
+			return;
+		}
+		const lastIndex = turnStartLastEntryId === null ? -1 : story.entries.findIndex(entry => entry.id === turnStartLastEntryId);
+		const firstNew = turnStartLastEntryId === null ? story.entries[0] : lastIndex >= 0 ? story.entries[lastIndex + 1] : undefined;
+		const element = firstNew ? document.getElementById(`story-entry-${firstNew.id}`) : null;
+		const firstNewOffsetTop = element ? element.getBoundingClientRect().top - container.getBoundingClientRect().top + container.scrollTop : null;
+		const top = arrivalScrollTop({ clientHeight: container.clientHeight, scrollHeight: container.scrollHeight, firstNewOffsetTop });
+		suppressTuckUntil = performance.now() + 1000;
+		// Set before the scroll events arrive, so the follow-up scroll after images and suggestions does not jump to the end.
+		readerNearBottom = container.scrollHeight - container.clientHeight - top <= SCROLL_FOLLOW_THRESHOLD;
+		showLatestButton = !readerNearBottom;
+		container.scrollTo({ top, behavior: media.reducedMotion ? 'auto' : 'smooth' });
+	}
+
 	function handleTurnStart() {
 		activeTurnStoryId = story.currentStory?.id ?? '';
+		turnStartLastEntryId = story.entries.at(-1)?.id ?? null;
 		enrichmentRequestId += 1;
 		imageRequestId += 1;
 		suggestionRequestId += 1;
@@ -512,7 +536,8 @@
 		const requestId = enrichmentRequestId;
 		turnStarting = false;
 		story.clearGmActivity();
-		scrollToBottom('auto');
+		if (fullText.trim()) void scrollToTurnStart();
+		else scrollToBottom('auto');
 		if (!fullText.trim() || !originStoryId || story.currentStory?.id !== originStoryId) return;
 		const isCurrentRequest = () => requestId === enrichmentRequestId && story.currentStory?.id === originStoryId;
 

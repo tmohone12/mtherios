@@ -58,4 +58,3 @@ describe('passages deleted on another device', () => {
 		expect(staleWindowEntryIds(local, [row('e3', 3), row('e5', 5)], { ...current, hasPendingLocalOps: true })).toEqual([]);
 	});
 });
-

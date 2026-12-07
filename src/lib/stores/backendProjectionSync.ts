@@ -65,4 +65,3 @@ export function staleWindowEntryIds(
 		})
 		.map((row) => row.id);
 }
-

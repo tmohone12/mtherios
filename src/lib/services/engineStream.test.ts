@@ -549,4 +549,3 @@ describe('reconnecting the story stream', () => {
 		expect(h.sources).toHaveLength(1);
 	});
 });
-
