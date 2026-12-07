@@ -1,6 +1,10 @@
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
 	AUTO_RELOAD_COOLDOWN_MS,
+	RELOAD_FALLBACK_MS,
+	UPDATE_LOOKUP_LIMIT_MS,
+	reloadForUpdate,
+	settleWithin,
 	UPDATE_CHECK_INTERVAL_MS,
 	UPDATE_CHECK_MIN_GAP_MS,
 	buildChanged,
@@ -139,5 +143,75 @@ describe('reload blockers', () => {
 		expect(reloadBlocked()).toBe(true);
 		setReloadBlocker('draft', false);
 		expect(reloadBlocked()).toBe(false);
+	});
+});
+
+describe('the Reload button of the update notice', () => {
+	afterEach(() => vi.useRealTimers());
+
+	function harness(overrides: Partial<Parameters<typeof reloadForUpdate>[0]> = {}) {
+		const calls: string[] = [];
+		const input: Parameters<typeof reloadForUpdate>[0] = {
+			lookForUpdate: () => Promise.resolve(),
+			waitingWorker: () => null,
+			activate: () => { calls.push('activate'); },
+			reload: () => { calls.push('reload'); },
+			...overrides,
+		};
+		return { input, calls };
+	}
+
+	it('reloads even when the browser never answers the look for a new worker', async () => {
+		vi.useFakeTimers();
+		// registration.update() can stay pending for ever on a resumed iOS app; the tap must not wait on it.
+		const { input, calls } = harness({ lookForUpdate: () => new Promise(() => {}) });
+		const done = reloadForUpdate(input);
+		await vi.advanceTimersByTimeAsync(UPDATE_LOOKUP_LIMIT_MS - 1);
+		expect(calls).toEqual([]);
+		await vi.advanceTimersByTimeAsync(1);
+		await done;
+		expect(calls).toEqual(['reload']);
+		expect(UPDATE_LOOKUP_LIMIT_MS).toBe(3_000);
+	});
+
+	it('reloads at once when the look for a new worker fails or there is no worker to ask', async () => {
+		const failed = harness({ lookForUpdate: () => Promise.reject(new Error('offline')) });
+		await reloadForUpdate(failed.input);
+		expect(failed.calls).toEqual(['reload']);
+		const thrown = harness({ lookForUpdate: () => { throw new Error('no registration'); } });
+		await reloadForUpdate(thrown.input);
+		expect(thrown.calls).toEqual(['reload']);
+		const none = harness({ lookForUpdate: () => undefined });
+		await reloadForUpdate(none.input);
+		expect(none.calls).toEqual(['reload']);
+	});
+
+	it('activates a waiting worker and still reloads when the browser never reports the takeover', async () => {
+		vi.useFakeTimers();
+		const worker = { id: 'waiting' };
+		const { input, calls } = harness({ waitingWorker: () => worker, activate: given => { calls.push(given === worker ? 'activate' : 'wrong worker'); } });
+		await reloadForUpdate(input);
+		expect(calls).toEqual(['activate']);
+		await vi.advanceTimersByTimeAsync(RELOAD_FALLBACK_MS);
+		expect(calls).toEqual(['activate', 'reload']);
+	});
+
+	it('reloads when the waiting worker cannot be told to take over', async () => {
+		const { input, calls } = harness({ waitingWorker: () => ({}), activate: () => { throw new Error('worker is gone'); } });
+		await reloadForUpdate(input);
+		expect(calls).toEqual(['reload']);
+	});
+
+	it('waits for work only up to the limit and never rejects', async () => {
+		vi.useFakeTimers();
+		await expect(settleWithin(Promise.reject(new Error('offline')), 3_000)).resolves.toBeUndefined();
+		await expect(settleWithin(undefined, 3_000)).resolves.toBeUndefined();
+		expect(vi.getTimerCount()).toBe(0);
+		let done = false;
+		void settleWithin(new Promise(() => {}), 3_000).then(() => { done = true; });
+		await vi.advanceTimersByTimeAsync(2_999);
+		expect(done).toBe(false);
+		await vi.advanceTimersByTimeAsync(1);
+		expect(done).toBe(true);
 	});
 });

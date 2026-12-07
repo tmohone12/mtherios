@@ -17,6 +17,49 @@ export const AUTO_RELOAD_COOLDOWN_MS = 60_000;
 /** Reload falls back to a plain reload when the new service worker has not taken over by then. */
 export const RELOAD_FALLBACK_MS = 4_000;
 
+/** How long a look for a new service worker (`registration.update()`) may hold up what comes after it. */
+export const UPDATE_LOOKUP_LIMIT_MS = 3_000;
+
+/** Resolves when `work` settles or after `limitMs`, whichever is first. Never rejects; the work itself goes on. */
+export function settleWithin(work: PromiseLike<unknown> | undefined | null, limitMs: number): Promise<void> {
+	if (!work) return Promise.resolve();
+	return new Promise<void>((resolve) => {
+		const timer = setTimeout(resolve, limitMs);
+		const done = () => { clearTimeout(timer); resolve(); };
+		Promise.resolve(work).then(done, done);
+	});
+}
+
+/**
+ * The player tapped Reload on the update notice. Looks for a new service worker first, for at most
+ * `UPDATE_LOOKUP_LIMIT_MS` (on a resumed iOS app that look can stay pending for ever), then activates a waiting
+ * worker and reloads when it takes over or after `RELOAD_FALLBACK_MS`, or reloads at once. Every path ends in
+ * `reload`, whatever fails on the way.
+ */
+export async function reloadForUpdate<Worker>(input: {
+	/** `registration.update()`; undefined when there is no registration. */
+	lookForUpdate: () => PromiseLike<unknown> | undefined | null;
+	/** The worker waiting to take over a page that has a controller, read after the look; null when there is none. */
+	waitingWorker: () => Worker | null | undefined;
+	/** Tells the waiting worker to take over (`SKIP_WAITING`); the page reloads on `controllerchange`. */
+	activate: (worker: Worker) => void;
+	reload: () => void;
+}): Promise<void> {
+	try {
+		await settleWithin(input.lookForUpdate(), UPDATE_LOOKUP_LIMIT_MS);
+		const waiting = input.waitingWorker();
+		if (waiting) {
+			input.activate(waiting);
+			// The timer covers a browser that never reports the takeover.
+			setTimeout(input.reload, RELOAD_FALLBACK_MS);
+			return;
+		}
+	} catch {
+		// No registration, a worker that is gone, a browser quirk: a plain reload still loads the new build.
+	}
+	input.reload();
+}
+
 export type UpdateCheckReason = 'launch' | 'foreground' | 'online' | 'interval';
 
 /**
