@@ -542,7 +542,13 @@ function locationIndex(data: GmToolData): PlacementIndex {
 function resolveLocation(data: GmToolData, idValue?: string, nameValue?: string): EntityRow | null {
 	const index = locationIndex(data);
 	const id = idValue && index.byId.has(idValue) ? idValue : resolveLocationReference(index, nameValue ?? idValue).locationId;
-	return id ? data.entities.find((row) => row.id === id) ?? null : null;
+	const resolved = id ? data.entities.find((row) => row.id === id) : undefined;
+	if (resolved) return resolved;
+	// The scene check is no stricter than before it shared the placement rule: the id of any location row, or a
+	// name compared without case and punctuation ("Harbor-Court."), still resolves. A live place is preferred.
+	const wanted = normalize(nameValue ?? idValue ?? '');
+	const loose = data.entities.filter((row) => row.type === 'location' && ((idValue && row.id === idValue) || (wanted && normalize(row.name) === wanted)));
+	return loose.find(isLivePlace) ?? loose[0] ?? null;
 }
 
 /** The location id the shared rule places this character at, or the recorded words when they name no record. */
