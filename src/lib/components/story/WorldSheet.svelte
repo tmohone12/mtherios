@@ -6,6 +6,7 @@
 	 * operational factions, items, open narrative threads, and agreements and schemes that are not secret or deleted.
 	 * GM material lives in WorldDrawer.svelte (GM view).
 	 */
+	import { untrack } from 'svelte';
 	import { isCurrentAgreement } from '$lib/contracts/agreements';
 	import { holdingStrengthScore } from '$lib/contracts/factionHoldings';
 	import { ArrowLeft, Clock, Database, Lock, MapPin, Minus, Package, Pencil, Plus, Save, UserMinus, UserPlus, Users } from 'lucide-svelte';
@@ -26,6 +27,7 @@
 	import { looksLikeRecordId, progressPercent, resolvePeople } from './world/factionDisplay';
 	import { knownPlayerSchemes, playerJournalThreads } from './world/playerJournal';
 	import { entityVisibilityIndex, isPlayerVisible } from './world/playerVisibility';
+	import { isCharacterPresent } from './sceneCast';
 
 	type Tab = 'scene' | 'character' | 'party' | 'people' | 'places' | 'factions' | 'journal' | 'inventory';
 
@@ -45,8 +47,13 @@
 	let portraitBusyId = $state<string | null>(null);
 	let partyError = $state<string | null>(null);
 	let roleDrafts = $state<Record<string, string>>({});
-	let selectedNpcId = $state<string | null>(null);
-	let npcReturnTab = $state<Tab>('people');
+	/**
+	 * A character the reader asked for (the "In this scene" strip sets storyUi.worldFocus) opens on first paint.
+	 * selectedNpc below resolves it among player-visible characters only, so a hidden id opens nothing.
+	 */
+	const openingFocusId = storyUi.worldView === 'player' ? storyUi.worldFocus?.characterId ?? null : null;
+	let selectedNpcId = $state<string | null>(openingFocusId);
+	let npcReturnTab = $state<Tab>(openingFocusId ? 'scene' : 'people');
 	let npcSection = $state<string>('overview');
 	let npcError = $state<string | null>(null);
 	/** Hero portrait: 128 by 171 beside the name, 96 by 128 on a phone. */
@@ -84,7 +91,8 @@
 		...activeCharacters.filter(character => characterMetadata(character).partyMember === true),
 	]);
 	const availablePartyCharacters = $derived(activeCharacters.filter(character => characterMetadata(character).partyMember !== true));
-	const presentCharacters = $derived(activeCharacters.filter(character => !currentLocation || character.metadata?.lastSeenLocation === currentLocation.name));
+	/** The same presence rule as the reader's "In this scene" strip (sceneCast.ts). */
+	const presentCharacters = $derived(activeCharacters.filter(character => isCharacterPresent(character, currentLocation?.name)));
 	const visibleMeters = $derived((story.currentStory?.meters ?? []).filter(meter => meter.visible));
 	const visiblePlaces = $derived(story.locations.filter(location => location.current || (location.visited && isPlayerVisible(location, visibilityIndex))));
 	const factionReferences = $derived(story.lorebookEntries.filter(entry => entry.type === 'faction' && !entry.deleted && isPlayerVisible(entry, visibilityIndex)));
@@ -347,6 +355,17 @@
 	}
 
 	$effect(() => { if (!editingStats) statsDraft = normalizePlayerSheet(protagonistMetadata.playerSheet); });
+
+	// A focus that arrives while this view is showing opens that character; it is applied once, like the GM view's.
+	$effect(() => {
+		const target = storyUi.worldFocus;
+		if (!target?.characterId || storyUi.worldView !== 'player') return;
+		untrack(() => {
+			const focused = playerCharacters.find(character => character.id === target.characterId);
+			if (focused && selectedNpcId !== focused.id) openCharacterSheet(focused, 'scene');
+			if (storyUi.worldFocus === target) storyUi.worldFocus = null;
+		});
+	});
 </script>
 
 <div class="world-body">

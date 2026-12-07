@@ -19,6 +19,7 @@
 	import SceneImage, { imageJobState } from './SceneImage.svelte';
 	import WorldPanel from './WorldPanel.svelte';
 	import WorldClockChip from './WorldClockChip.svelte';
+	import SceneCast from './SceneCast.svelte';
 	import StoryMemoryPanel from '$lib/components/memory/StoryMemoryPanel.svelte';
 	import WorldExplorer from '$lib/components/database/WorldExplorer.svelte';
 	import MapFramework from '$lib/components/map/MapFramework.svelte';
@@ -893,6 +894,8 @@
 						ondismiss={() => { imageError = null; enrichmentErrors = []; }}
 					/>
 				{/if}
+				<!-- "In this scene": who is present, at the foot of the transcript. Focus mode keeps to the prose. -->
+				{#if !focusActive}<SceneCast />{/if}
 			</div>
 		{/if}
 	</div>

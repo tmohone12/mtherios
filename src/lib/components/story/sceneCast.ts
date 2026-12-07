@@ -1,0 +1,136 @@
+/**
+ * Who the story reader may show a face for. Pure helpers shared by the "In this scene" strip (SceneCast),
+ * the speaker portraits beside dialogue (PassageProse) and the World panel's Present list.
+ *
+ * The reader is a player-facing surface, so every list here passes the same rule as the World panel's Player
+ * view (isPlayerVisible): a character whose canonical visibility is 'gm' or 'secret' contributes neither a
+ * name nor a portrait. The protagonist always shows: the player plays them.
+ */
+import type { Character } from '$lib/types';
+import { isPlayerVisible } from './world/playerVisibility';
+
+export interface CastMember {
+	id: string;
+	name: string;
+	portrait: string | null;
+	isPlayer: boolean;
+}
+
+type Row = Record<string, unknown>;
+
+function metadataOf(character: Pick<Character, 'metadata'>): Row {
+	return character.metadata && typeof character.metadata === 'object' ? character.metadata as Row : {};
+}
+
+function isPlayerCharacter(character: Pick<Character, 'relationship'>): boolean {
+	return character.relationship === 'self';
+}
+
+function visibleToPlayer(character: Character, visibilityIndex: ReadonlyMap<string, string>): boolean {
+	return isPlayerCharacter(character) || isPlayerVisible(character, visibilityIndex);
+}
+
+/**
+ * Whether a character is in the current scene. The engine's presence flags (character state `isPresent` /
+ * `present`, copied into metadata by the story store) decide when either is set. Only a record with no flag
+ * at all (a browser-only or older story) falls back to its last known place matching the current one.
+ */
+export function isCharacterPresent(character: Pick<Character, 'metadata'>, currentLocationName: string | null | undefined): boolean {
+	const metadata = metadataOf(character);
+	if (metadata.isPresent === true || metadata.present === true) return true;
+	if (typeof metadata.isPresent === 'boolean' || typeof metadata.present === 'boolean') return false;
+	if (!currentLocationName) return false;
+	return metadata.lastSeenLocation === currentLocationName || metadata.currentLocation === currentLocationName;
+}
+
+/**
+ * The cast strip: the player first, then every active, player-visible character in the scene.
+ * Empty when nobody but the player is there, so the strip never shows for a scene alone.
+ */
+export function sceneCast(
+	characters: readonly Character[],
+	visibilityIndex: ReadonlyMap<string, string>,
+	currentLocationName: string | null | undefined,
+): CastMember[] {
+	const member = (character: Character, isPlayer: boolean): CastMember => ({ id: character.id, name: character.name, portrait: character.portrait || null, isPlayer });
+	const others = characters
+		.filter(character => !isPlayerCharacter(character) && character.status === 'active' && isPlayerVisible(character, visibilityIndex) && isCharacterPresent(character, currentLocationName))
+		.map(character => member(character, false));
+	if (others.length === 0) return [];
+	const player = characters.find(isPlayerCharacter);
+	return [...(player ? [member(player, true)] : []), ...others];
+}
+
+/** The cast member the strip offers "Add portrait" for: the first without one, other characters before the player. */
+export function portraitNudgeTarget(cast: readonly CastMember[]): CastMember | null {
+	return cast.find(member => !member.portrait && !member.isPlayer) ?? cast.find(member => !member.portrait) ?? null;
+}
+
+// ── Speaker portraits ──
+
+const DATA_IMAGE_PREFIX = /^data:(image\/[a-z0-9.+-]+);base64,/i;
+
+/** One short blob: address per uploaded portrait, by character id. */
+const speakerPortraitUrls = new Map<string, { source: string; url: string | null }>();
+
+function dataPortraitUrl(source: string): string | null {
+	const prefix = DATA_IMAGE_PREFIX.exec(source);
+	if (!prefix || typeof atob !== 'function' || typeof Blob !== 'function' || typeof URL.createObjectURL !== 'function') return null;
+	try {
+		const binary = atob(source.slice(prefix[0].length));
+		const bytes = new Uint8Array(binary.length);
+		for (let index = 0; index < binary.length; index += 1) bytes[index] = binary.charCodeAt(index);
+		return URL.createObjectURL(new Blob([bytes], { type: prefix[1].toLowerCase() }));
+	} catch {
+		return null;
+	}
+}
+
+/**
+ * The address a passage may carry for a portrait. Passage HTML is a string rebuilt per passage, and an uploaded
+ * portrait is a data: URL of up to four megabytes: copying it into every passage a character speaks in would
+ * cost that much memory each time. So an upload is turned once into a short blob: address and reused until the
+ * portrait changes; an ordinary URL passes through. Null means "show initials".
+ */
+function speakerPortraitSrc(characterId: string, portrait: string | null): string | null {
+	if (!portrait) return null;
+	if (!portrait.startsWith('data:')) return portrait;
+	const cached = speakerPortraitUrls.get(characterId);
+	if (cached?.source === portrait) return cached.url;
+	if (cached?.url) URL.revokeObjectURL(cached.url);
+	const url = dataPortraitUrl(portrait);
+	speakerPortraitUrls.set(characterId, { source: portrait, url });
+	return url;
+}
+
+/** Frees the blob: addresses of every character not in `keepIds` (all of them when omitted, as on a story change). */
+export function releaseSpeakerPortraitUrls(keepIds?: ReadonlySet<string>): void {
+	for (const [id, cached] of speakerPortraitUrls) {
+		if (keepIds?.has(id)) continue;
+		if (cached.url) URL.revokeObjectURL(cached.url);
+		speakerPortraitUrls.delete(id);
+	}
+}
+
+/**
+ * Looks up a dialogue speaker by the display name formatNarrative attributed the line to. It answers with the
+ * portrait address, null for a known character without a usable portrait (initials), or undefined for a name
+ * the reader must not put a face to: an unknown name, a hidden character, or a name a hidden character shares.
+ * The address is worked out on first use, so only characters who actually speak cost anything.
+ */
+export function speakerPortraitLookup(
+	characters: readonly Character[],
+	visibilityIndex: ReadonlyMap<string, string>,
+): (speaker: string) => string | null | undefined {
+	const byName = new Map<string, Character | null>();
+	for (const character of characters) {
+		const key = character.name.trim().toLowerCase();
+		if (!key) continue;
+		if (!visibleToPlayer(character, visibilityIndex)) byName.set(key, null);
+		else if (!byName.has(key)) byName.set(key, character);
+	}
+	return (speaker: string) => {
+		const character = byName.get(speaker.trim().toLowerCase());
+		return character ? speakerPortraitSrc(character.id, character.portrait) : undefined;
+	};
+}
