@@ -29,6 +29,7 @@ import {
 	updateSyncOp,
 } from '$lib/services/database';
 import { uuid } from '$lib/utils/uuid';
+import { RequestTimeoutError, withRequestTimeout } from '$lib/utils/requestTimeout';
 import type { Story, SyncOutboxOp } from '$lib/types';
 
 export class TerminalRequestError extends Error {
@@ -49,14 +50,16 @@ export function isTerminalReachabilityError(error: unknown): boolean {
 		if (error.code === 'ENGINE_COMMAND_FAILED') return false;
 		return error.code === 'BACKEND_NOT_CONFIGURED' || error.status === 502 || error.status === 503 || error.status === 504;
 	}
-	return error instanceof TypeError;
+	// No answer inside the caller's time limit (withRequestTimeout): the same wait-and-ask-again as no connection.
+	return error instanceof TypeError || error instanceof RequestTimeoutError;
 }
 
-async function postJson(url: string, payload: unknown): Promise<unknown> {
+async function postJson(url: string, payload: unknown, signal?: AbortSignal): Promise<unknown> {
 	const response = await fetch(url, {
 		method: 'POST',
 		headers: { 'Content-Type': 'application/json', ...chatgptCsrfHeaders() },
 		body: JSON.stringify(payload),
+		...(signal ? { signal } : {}),
 	});
 	if (!response.ok) {
 		const body = await response.json().catch(() => ({})) as { error?: unknown; code?: unknown };
@@ -79,13 +82,15 @@ export async function postEngineCommand(
 	command: string,
 	args: Record<string, unknown>,
 	clientCommandId?: string,
+	/** `timeoutMs` gives up on a request that gets no answer (RequestTimeoutError); only for commands that are safe to ask again. */
+	options: { timeoutMs?: number } = {},
 ): Promise<unknown> {
-	const raw = await postJson('/api/engine/command', {
+	const raw = await withRequestTimeout(options.timeoutMs, signal => postJson('/api/engine/command', {
 		storyId,
 		command,
 		...(clientCommandId ? { clientCommandId } : {}),
 		args,
-	});
+	}, signal));
 	const response = engineCommandResponseSchema.parse(raw);
 	if (response.status !== 'succeeded') {
 		throw new TerminalRequestError(

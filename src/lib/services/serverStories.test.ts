@@ -462,6 +462,23 @@ describe('server story control-surface client', () => {
 		});
 	});
 
+	it('gives up on a projection that hangs when the caller set a time limit, without sending it again', async () => {
+		vi.useFakeTimers();
+		try {
+			const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(() => new Promise<Response>(() => {}));
+			const outcome = fetchBackendStoryProjection('story_alpha', 80, { timeoutMs: 15_000 }).then(() => 'settled', error => error);
+			await vi.advanceTimersByTimeAsync(15_000);
+			const error = await outcome;
+			expect(error).toBeInstanceOf(Error);
+			expect((error as Error).message).toBe('The story server did not answer within 15 seconds.');
+			expect((fetchMock.mock.calls[0]?.[1]?.signal as AbortSignal | undefined)?.aborted).toBe(true);
+			await vi.advanceTimersByTimeAsync(60_000);
+			expect(fetchMock).toHaveBeenCalledTimes(1);
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
 	it('fetches paged transcript rows through the engine command gateway', async () => {
 		const fetchMock = vi.spyOn(globalThis, 'fetch').mockResolvedValue(jsonResponse(
 			engineResponse('campaign.transcriptPage', 'story_alpha', transcriptPage),

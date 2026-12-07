@@ -61,6 +61,7 @@ import {
 } from '$lib/contracts/engine';
 import type { Arc, Chapter, Entry, Saga, Story, StoryMode, StorySettings } from '$lib/types';
 import type { ZodType } from 'zod';
+import { withRequestTimeout } from '$lib/utils/requestTimeout';
 
 export type LivingMemoryKind = 'conversationMemory' | 'worldEvent' | 'factionAction' | 'rumor' | 'scheme';
 export type LivingMemoryCommandResponse = {
@@ -194,11 +195,12 @@ async function getJson(url: string): Promise<unknown> {
 	return response.json();
 }
 
-async function sendJson(url: string, method: 'POST' | 'PATCH', payload: unknown): Promise<unknown> {
+async function sendJson(url: string, method: 'POST' | 'PATCH', payload: unknown, signal?: AbortSignal): Promise<unknown> {
 	const response = await fetch(url, {
 		method,
 		headers: { 'Content-Type': 'application/json' },
 		body: JSON.stringify(payload),
+		...(signal ? { signal } : {}),
 	});
 	if (!response.ok) {
 		const body = await response.json().catch(() => ({}));
@@ -301,13 +303,14 @@ export async function resolveBackendStoryBootstrap(story: Pick<Story, 'id' | 'se
 	throw firstError ?? lastError ?? new Error('Terminal world database story could not be resolved.');
 }
 
-export async function fetchBackendStoryProjection(serverStoryId: string, limit = 80): Promise<Served<CampaignProjection>> {
-	const { result, servedAt } = await sendStoryEngineCommandServed(serverStoryId, 'campaign.status', {
+/** `timeoutMs` is one limit for the whole request, its retries included; without it the request waits as long as the browser does. */
+export async function fetchBackendStoryProjection(serverStoryId: string, limit = 80, options: { timeoutMs?: number } = {}): Promise<Served<CampaignProjection>> {
+	const { result, servedAt } = await withRequestTimeout(options.timeoutMs, signal => sendStoryEngineCommandServed(serverStoryId, 'campaign.status', {
 		entryLimit: Math.max(1, Math.trunc(limit)),
 		entityLimit: 200,
 		includeFullCast: true,
 		browserView: true,
-	}, campaignProjectionSchema);
+	}, campaignProjectionSchema, signal));
 	return { ...result, servedAt };
 }
 
@@ -329,13 +332,15 @@ export async function fetchEngineCacheStatus(
 	return engineCacheStatusSchema.parse(raw);
 }
 
-export async function sendEngineCommand(command: EngineCommandRequest): Promise<EngineCommandResponse> {
+export async function sendEngineCommand(command: EngineCommandRequest, options: { signal?: AbortSignal } = {}): Promise<EngineCommandResponse> {
 	const payload = engineCommandRequestSchema.parse(command);
 	let lastFailure: unknown = null;
 
 	for (let attempt = 0; attempt < ENGINE_COMMAND_MAX_ATTEMPTS; attempt += 1) {
+		// The caller gave up (withRequestTimeout): no further attempt.
+		if (options.signal?.aborted) break;
 		try {
-			const raw = await sendJson('/api/engine/command', 'POST', payload);
+			const raw = await sendJson('/api/engine/command', 'POST', payload, options.signal);
 			const response = engineCommandResponseSchema.parse(raw);
 			if (response.status !== 'failed' || !isRetryableEngineCommandFailure(response.error)) {
 				return response;
@@ -391,8 +396,9 @@ async function sendStoryEngineCommandServed<T>(
 	command: string,
 	args: Record<string, unknown>,
 	schema: ZodType<T>,
+	signal?: AbortSignal,
 ): Promise<{ result: T; servedAt: string | null }> {
-	const response = await sendEngineCommand({ storyId, command, args });
+	const response = await sendEngineCommand({ storyId, command, args }, { signal });
 	if (response.status !== 'succeeded') {
 		throw new Error(response.error ?? `Engine command failed: ${command}`);
 	}

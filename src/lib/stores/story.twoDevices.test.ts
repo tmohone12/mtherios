@@ -185,6 +185,14 @@ describe('the same story open on two devices', () => {
 		expect(mocks.deleteStoryEntry).not.toHaveBeenCalled();
 	});
 
+	it('passes a caller\'s time limit to the projection request', async () => {
+		mocks.projection.mockResolvedValue(projection([serverEntry('e3', 3), serverEntry('e4', 4)], 8));
+		await story.refreshCampaignProjection(80, { timeoutMs: 15_000 });
+		expect(mocks.projection).toHaveBeenLastCalledWith('story_server', 80, { timeoutMs: 15_000 });
+		await story.refreshCampaignProjection();
+		expect(mocks.projection).toHaveBeenLastCalledWith('story_server', 80, {});
+	});
+
 	it('keeps local passages while an edit of this device is still unsent', async () => {
 		mocks.getSyncOpsForStory.mockResolvedValue([{ id: 'op_1', status: 'pending' }]);
 		mocks.projection.mockResolvedValue(projection([serverEntry('e2', 2), serverEntry('e3', 3)], 8));

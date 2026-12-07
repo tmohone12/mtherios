@@ -769,13 +769,14 @@ class StoryStore {
 		return staleIds;
 	}
 
-	async refreshCampaignProjection(limit = INITIAL_TRANSCRIPT_LOAD_LIMIT): Promise<CampaignProjection | null> {
+	/** `timeoutMs` gives up on a request that gets no answer (RequestTimeoutError) instead of waiting on it for ever. */
+	async refreshCampaignProjection(limit = INITIAL_TRANSCRIPT_LOAD_LIMIT, options: { timeoutMs?: number } = {}): Promise<CampaignProjection | null> {
 		const current = this.currentStory;
 		if (!current?.serverStoryId) return null;
 		// The server returns at most 200 passages (clampLimit in projections.ts); asking for more would make a full
 		// window look like the whole story to windowHoldsWholeTranscript.
 		const entryLimit = Math.max(1, Math.min(200, Math.trunc(limit)));
-		const projection = await fetchBackendStoryProjection(current.serverStoryId, entryLimit);
+		const projection = await fetchBackendStoryProjection(current.serverStoryId, entryLimit, options.timeoutMs ? { timeoutMs: options.timeoutMs } : {});
 		if (this.currentStory?.id !== current.id) return null;
 		if (!await this.applyCampaignProjection(projection, { entryLimit })) return null;
 		this.noteProjectionServedAt(projection.servedAt);
