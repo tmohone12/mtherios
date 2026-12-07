@@ -7,7 +7,7 @@ vi.mock('$lib/server/jobs/outbox', async original => ({ ...await original<typeof
 
 import { getLocationWorkspace, saveLocationWorkspace, validateLocationParent } from './locationRecords';
 import { LOCATION_PICTURE_MAX_BYTES, locationPictureUrl, locationSaveArgsSchema } from '$lib/contracts/locationLore';
-import { entities, statePatches, stories } from '$lib/server/db/schema';
+import { entities, facts, relationships, statePatches, stories } from '$lib/server/db/schema';
 
 const places = ['city', 'manse', 'room', 'harbor'].map(id => ({ id, storyId: 'story', type: 'location', status: 'active' }));
 const edge = (child: string, parent: string) => ({ id: `${child}-${parent}`, storyId: 'story', sourceEntityId: child, targetEntityId: parent, type: 'part-of', bidirectional: false, metadata: {} });
@@ -52,9 +52,20 @@ describe('location picture contract', () => {
 		expect(locationSaveArgsSchema.parse({ ...base, locationKind: 'room' }).picture).toBeUndefined();
 		expect(locationSaveArgsSchema.safeParse({ ...base, picture: `data:image/png;base64,${PNG}` }).success).toBe(true);
 	});
-	it('rejects anything that is not an http(s) address or a PNG, JPEG or WebP upload', () => {
-		for (const picture of ['', 'harbor.jpg', 'javascript:alert(1)', 'file:///c:/harbor.jpg', '/api/assets/x?projectId=p', 'data:image/gif;base64,R0lGODlh', 'data:image/svg+xml;base64,PHN2Zz4=', 'data:text/html;base64,PGI+', 'data:image/png,plain', `https://example.test/${'a'.repeat(2100)}`])
+	it('rejects anything that is not an https address or a PNG, JPEG or WebP upload', () => {
+		for (const picture of ['', 'harbor.jpg', 'http://example.test/harbor.jpg', 'HTTP://example.test/harbor.jpg', 'javascript:alert(1)', 'file:///c:/harbor.jpg', '/api/assets/x?projectId=p', 'data:image/gif;base64,R0lGODlh', 'data:image/svg+xml;base64,PHN2Zz4=', 'data:text/html;base64,PGI+', 'data:image/png,plain', `https://example.test/${'a'.repeat(2100)}`])
 			expect(locationSaveArgsSchema.safeParse({ ...base, picture }).success, picture.slice(0, 40)).toBe(false);
+	});
+	it('says why a plain http link is refused: the phone would block it as mixed content', () => {
+		const refused = locationSaveArgsSchema.safeParse({ ...base, picture: 'http://example.test/harbor.jpg' });
+		expect(refused.success).toBe(false);
+		const message = JSON.stringify(refused.error?.issues);
+		expect(message).toContain('starts with https://');
+		expect(message).toContain('http:// picture');
+		expect(locationSaveArgsSchema.safeParse({ ...base, picture: 'HTTPS://example.test/harbor.jpg' }).success).toBe(true);
+		// A link saved before the rule is still shown, and can still be cleared.
+		expect(locationPictureUrl({ state: { picture: 'http://example.test/old.png' } })).toBe('http://example.test/old.png');
+		expect(locationSaveArgsSchema.parse({ ...base, picture: null }).picture).toBe(null);
 	});
 	it('holds uploads to the 3,000,000-byte portrait limit', () => {
 		expect(LOCATION_PICTURE_MAX_BYTES).toBe(3_000_000);
@@ -76,15 +87,18 @@ describe('location picture contract', () => {
 
 describe('location picture saves', () => {
 	type Write = { table: unknown; values: Record<string, unknown> };
-	function database(options: { version?: number; state?: Record<string, unknown>; failPatch?: boolean } = {}) {
+	function database(options: { version?: number; state?: Record<string, unknown>; failPatch?: boolean; parent?: string } = {}) {
 		const story = { id: 'story', shelfId: 'shelf 1', serverVersion: options.version ?? 4, currentTurn: 9 };
 		const location = { id: 'room', storyId: 'story', type: 'location', name: 'Lantern Room', description: 'A round room.', status: 'active', visibility: 'public',
 			state: options.state ?? { locationKind: 'room', terrain: 'stone' }, metadata: {}, sourceEntryIds: [], sourcePatchIds: ['old_patch'], serverVersion: 3 };
 		const updates: Write[] = [], inserts: Write[] = [];
+		// The place being saved comes first; the city is there to be chosen as its parent.
+		const placeRows = [location, { ...location, id: 'city', name: 'Saltmere', state: { locationKind: 'city' } }];
+		const edgeRows = options.parent ? [{ ...edge('room', options.parent), sourcePatchIds: [] }] : [];
 		const select = () => {
 			let table: unknown;
 			const chain = { from(value: unknown) { table = value; return chain; }, where: () => chain, for: () => chain, limit: () => chain, orderBy: () => chain, innerJoin: () => chain,
-				then(resolve: (rows: unknown[]) => unknown, reject: (error: unknown) => unknown) { return Promise.resolve(table === stories ? [story] : table === entities ? [location] : []).then(resolve, reject); } };
+				then(resolve: (rows: unknown[]) => unknown, reject: (error: unknown) => unknown) { return Promise.resolve(table === stories ? [story] : table === entities ? placeRows : table === relationships ? edgeRows : []).then(resolve, reject); } };
 			return chain;
 		};
 		const tx = { select,
@@ -137,6 +151,82 @@ describe('location picture saves', () => {
 		expect(db.updates).toEqual([]);
 		expect(db.inserts).toEqual([]);
 		expect(mocks.importAsset).not.toHaveBeenCalled();
+	});
+
+	it('reports a stale revision as a typed conflict, like the other revision-checked saves', async () => {
+		database({ version: 6 });
+		await expect(saveLocationWorkspace('story', { locationId: 'room', expectedVersion: 4, locationKind: 'site' }))
+			.rejects.toMatchObject({ name: 'MutationError', code: 'REVISION_CONFLICT', details: { expected: 4, actual: 6 } });
+	});
+
+	describe('a save that changes nothing', () => {
+		const unchanged = async (db: ReturnType<typeof database>, save: Parameters<typeof saveLocationWorkspace>[1]) => {
+			const result = await saveLocationWorkspace('story', save);
+			// The story keeps its version, so nobody else with this place open is made stale.
+			expect(result).toEqual({ storyId: 'story', locationId: 'room', serverVersion: 4, patchId: null, unchanged: true });
+			expect(db.updates).toEqual([]);
+			expect(db.inserts).toEqual([]);
+			expect(mocks.vaultJob).not.toHaveBeenCalled();
+			expect(mocks.backendJob).not.toHaveBeenCalled();
+		};
+		it('leaves the story version alone when the same link is saved again', async () => {
+			await unchanged(database({ state: { locationKind: 'room', picture: 'https://example.test/harbor.jpg' } }), { locationId: 'room', expectedVersion: 4, picture: ' https://example.test/harbor.jpg ' });
+		});
+		it('leaves the story version alone when a place with no picture is cleared', async () => {
+			await unchanged(database(), { locationId: 'room', expectedVersion: 4, picture: null });
+		});
+		it('leaves the story version alone when the same kind and the same parent are saved again', async () => {
+			await unchanged(database({ parent: 'city' }), { locationId: 'room', expectedVersion: 4, locationKind: 'room', parentLocationId: 'city' });
+			await unchanged(database(), { locationId: 'room', expectedVersion: 4, parentLocationId: null });
+		});
+		it('still refuses a stale revision', async () => {
+			database({ version: 6, state: { locationKind: 'room', picture: 'https://example.test/harbor.jpg' } });
+			await expect(saveLocationWorkspace('story', { locationId: 'room', expectedVersion: 4, picture: 'https://example.test/harbor.jpg' })).rejects.toMatchObject({ code: 'REVISION_CONFLICT' });
+		});
+	});
+
+	describe('a save that changes one thing', () => {
+		const lore = { title: 'Lamp law', statement: 'The lamp is lit at dusk.', locationLore: { version: 1 as const, category: 'law' as const, scope: 'self' as const, origin: 'campaign' as const, salience: 'core' as const, exceptionToFactIds: [] } };
+		it('saves lore alone: one new fact, one patch, one version', async () => {
+			const db = database({ state: { locationKind: 'room', picture: ASSET_URL } });
+			const result = await saveLocationWorkspace('story', { locationId: 'room', expectedVersion: 4, lore });
+			expect(result).toMatchObject({ locationId: 'room', serverVersion: 5 });
+			expect(result.patchId).toMatch(/^location_patch_/);
+			expect(db.inserts.find(row => row.table === facts)!.values).toMatchObject({ subjectEntityId: 'room', title: 'Lamp law', statement: 'The lamp is lit at dusk.', serverVersion: 5 });
+			expect((db.inserts.find(row => row.table === statePatches)!.values.operations as unknown[]).length).toBe(1);
+			// Lore does not touch the place record, so its picture is not rewritten.
+			expect(db.entityState()).toBeUndefined();
+			expect(db.updates.find(row => row.table === stories)!.values).toMatchObject({ serverVersion: 5 });
+			expect(mocks.vaultJob).toHaveBeenCalledTimes(1);
+		});
+		it('saves a parent alone', async () => {
+			const db = database();
+			const result = await saveLocationWorkspace('story', { locationId: 'room', expectedVersion: 4, parentLocationId: 'city' });
+			expect(result).toMatchObject({ serverVersion: 5 });
+			expect(db.inserts.find(row => row.table === relationships)!.values).toMatchObject({ sourceEntityId: 'room', targetEntityId: 'city', type: 'part-of' });
+			expect(db.inserts.find(row => row.table === statePatches)!.values.operations).toEqual([{ op: 'replace', path: '/locations/room/parent', before: [], value: 'city' }]);
+			expect(db.entityState()).toBeUndefined();
+		});
+		it('removes a parent alone', async () => {
+			const db = database({ parent: 'city' });
+			const result = await saveLocationWorkspace('story', { locationId: 'room', expectedVersion: 4, parentLocationId: null });
+			expect(result).toMatchObject({ serverVersion: 5 });
+			expect(db.updates.find(row => row.table === relationships)!.values.metadata).toMatchObject({ validToTurn: 9 });
+			expect(db.inserts.find(row => row.table === statePatches)!.values.operations).toEqual([{ op: 'replace', path: '/locations/room/parent', before: ['city'], value: null }]);
+		});
+		it('saves a picture alone and bumps the version once', async () => {
+			const db = database({ state: { locationKind: 'room', picture: 'https://example.test/old.jpg' } });
+			const result = await saveLocationWorkspace('story', { locationId: 'room', expectedVersion: 4, picture: 'https://example.test/new.jpg' });
+			expect(result).toMatchObject({ serverVersion: 5 });
+			expect(result.patchId).toMatch(/^location_patch_/);
+			expect(db.entityState()).toEqual({ locationKind: 'room', picture: 'https://example.test/new.jpg' });
+			expect(db.updates.find(row => row.table === stories)!.values).toMatchObject({ serverVersion: 5 });
+		});
+		it('a new kind beside an unchanged picture records only the kind', async () => {
+			const db = database({ state: { locationKind: 'room', picture: 'https://example.test/harbor.jpg' } });
+			await saveLocationWorkspace('story', { locationId: 'room', expectedVersion: 4, locationKind: 'site', picture: 'https://example.test/harbor.jpg' });
+			expect(db.inserts.find(row => row.table === statePatches)!.values.operations).toEqual([{ op: 'replace', path: '/entities/room/state/locationKind', before: 'room', value: 'site' }]);
+		});
 	});
 
 	it('stores an upload as a game image asset and saves only its address', async () => {

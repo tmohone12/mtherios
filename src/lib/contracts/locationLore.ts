@@ -22,8 +22,10 @@ export type LocationPictureInput =
 	| { kind: 'invalid'; message: string };
 
 /**
- * Reads what a location save was given as its picture: an http(s) image address, or an uploaded file as a
+ * Reads what a location save was given as its picture: an https image address, or an uploaded file as a
  * data: URL. Sizes come from the base64 length, so a multi-megabyte upload is never scanned by a pattern.
+ * A new link must be https: the app is served over HTTPS, where a browser blocks an http:// picture as mixed
+ * content. A link stored before this rule is still shown (`locationPictureUrl`).
  */
 export function readLocationPictureInput(raw: string): LocationPictureInput {
 	if (raw.startsWith('data:')) {
@@ -39,7 +41,8 @@ export function readLocationPictureInput(raw: string): LocationPictureInput {
 		return { kind: 'upload', mediaType, bytesBase64 };
 	}
 	const url = raw.length <= 2100 ? raw.trim() : raw;
-	if (!url || url.length > 2000 || !/^https?:\/\/[^\s]+$/i.test(url)) return { kind: 'invalid', message: 'Enter an image address that starts with http:// or https://.' };
+	if (/^http:\/\//i.test(url)) return { kind: 'invalid', message: 'Enter an image address that starts with https://. An http:// picture would be blocked, because this app is opened over a secure connection.' };
+	if (!url || url.length > 2000 || !/^https:\/\/[^\s]+$/i.test(url)) return { kind: 'invalid', message: 'Enter an image address that starts with https://.' };
 	return { kind: 'url', url };
 }
 
@@ -69,7 +72,7 @@ export const locationSaveArgsSchema = z.object({
 	expectedVersion: z.number().int().nonnegative(),
 	parentLocationId: z.string().min(1).nullable().optional(),
 	locationKind: locationKindSchema.optional(),
-	/** Left out keeps the current picture; null clears it; a string is an http(s) address or an uploaded data: URL. */
+	/** Left out keeps the current picture; null clears it; a string is an https address or an uploaded data: URL. */
 	picture: locationPictureSchema.nullable().optional(),
 	lore: z.object({
 		id: z.string().min(1).optional(),
