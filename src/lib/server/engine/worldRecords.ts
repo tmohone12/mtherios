@@ -9,6 +9,8 @@ import { enqueueBackendJob, enqueueStoryVaultSyncJob } from '$lib/server/jobs/ou
 import type { RecordPatchRequest } from '$lib/contracts/engine';
 import { memoryImportanceSchema, memoryNodeTypeSchema, memoryVisibilitySchema } from '$lib/contracts/memory';
 import { playerCapabilitiesSchema, playerCapabilitiesUpdateSchema, readPlayerCapabilities } from '$lib/contracts/playerCapabilities';
+import { placementIndex, placementWriteTouches, playerPlacementState, settleCharacterPlacement, type PlacementIndex } from '$lib/contracts/characterPlacement';
+import { isPlayerCharacterRecord } from '$lib/contracts/gameplayEffects';
 
 type JsonRecord = Record<string, unknown>;
 function asObject(value: unknown): JsonRecord {
@@ -831,6 +833,32 @@ async function validateRecordReferences(tx: Pick<ReturnType<typeof getDb>, 'exec
 	}
 }
 
+/** The story's places for the shared placement rule (contracts/characterPlacement), read inside the caller's transaction. */
+async function placementIndexFor(tx: Pick<ReturnType<typeof getDb>, 'execute'>, storyId: string): Promise<PlacementIndex> {
+	const rows = await tx.execute(sql`
+		select e.id, e.name, e.state,
+			coalesce((select jsonb_agg(a.alias) from entity_aliases a where a.story_id = e.story_id and a.entity_id = e.id), '[]'::jsonb) as aliases
+		from entities e
+		where e.story_id = ${storyId} and e.type = 'location'
+		limit 5000
+	`) as unknown as JsonRecord[];
+	return placementIndex(rows.map(row => ({ id: String(row.id), name: String(row.name ?? ''), aliases: [...asArray(asObject(row.state).aliases), ...asArray(row.aliases)] })));
+}
+
+/** The player character stands where the story is: an edit of the story's current location carries the player record along. */
+async function movePlayerToStoryLocation(tx: Pick<ReturnType<typeof getDb>, 'execute'>, storyId: string, locationId: string, serverVersion: number, updatedAt: string) {
+	const index = await placementIndexFor(tx, storyId);
+	if (!index.byId.has(locationId)) return;
+	const rows = await tx.execute(sql`select id, state, metadata from entities where story_id = ${storyId} and type = 'character' limit 5000`) as unknown as JsonRecord[];
+	for (const row of rows) {
+		if (!isPlayerCharacterRecord(row)) continue;
+		const state = asObject(row.state);
+		const next = playerPlacementState(state, locationId, index);
+		if (next === state) continue;
+		await tx.execute(sql`update entities set state = ${JSON.stringify(next)}::jsonb, server_version = ${serverVersion}, updated_at = ${updatedAt} where story_id = ${storyId} and id = ${String(row.id)}`);
+	}
+}
+
 export async function patchWorldRecord(storyId: string, type: string, recordId: string, request: RecordPatchRequest, actor: MutationActor = { role: 'client', id: 'local-client' }, transaction?: Parameters<Parameters<ReturnType<typeof getDb>['transaction']>[0]>[0]) {
 	request = recordPatchRequestSchema.parse(request);
 	const spec = specFor(type);
@@ -881,6 +909,15 @@ export async function patchWorldRecord(storyId: string, type: string, recordId: 
 				const provided = asObject(settingEdit.value).agentTools;
 				if (provided !== undefined && JSON.stringify(provided) !== JSON.stringify(currentAgentTools)) throw new MutationError('INVALID_FIELD', 'Edit agent preferences through settings.agent.save.');
 				settingEdit.value = { ...asObject(settingEdit.value), agentTools: currentAgentTools };
+			}
+		}
+		// A character's place is settled in the write that touches it: the id follows the text, or is cleared.
+		const stateEdit = editable.find(item => item.key === 'state' && item.column === 'state');
+		if (stateEdit && spec.table === 'entities' && existing.type === 'character') {
+			const supplied = asObject(request.updates.state);
+			const written = request.jsonMode === 'replace' ? {} : { text: Object.hasOwn(supplied, 'currentLocation'), id: Object.hasOwn(supplied, 'currentLocationId') };
+			if (placementWriteTouches(existing.state, stateEdit.value, written)) {
+				stateEdit.value = settleCharacterPlacement(existing.state, asObject(stateEdit.value), await placementIndexFor(tx, String(existing.story_id)), written);
 			}
 		}
 		const capabilityEdit = editable.find(item => item.key === 'playerCapabilities');
@@ -1013,6 +1050,8 @@ export async function patchWorldRecord(storyId: string, type: string, recordId: 
 			where ${sql.raw(q(spec.idColumn))} = ${recordId}
 			returning *
 		`);
+		const movedTo = type === 'stories' ? editable.find(item => item.column === 'current_location_id')?.value : null;
+		if (typeof movedTo === 'string' && movedTo && movedTo !== existing.current_location_id) await movePlayerToStoryLocation(tx, recordStoryId, movedTo, serverVersion, updatedAt);
 		await queueManualRecordPatchJobs({ storyId: recordStoryId, serverVersion, type, recordId }, tx);
 		return {
 			storyId: recordStoryId,

@@ -157,6 +157,27 @@ export function resolveCharacterPlacement(state: unknown, index: PlacementIndex,
 	return { ...base, locationId: null, reason: 'text-unresolved' };
 }
 
+/** Which of the two fields a write supplied. A field left out counts as written when its value changed. */
+export type PlacementWrite = { text?: boolean; id?: boolean };
+
+function placementWrite(previous: unknown, next: unknown, written: PlacementWrite) {
+	const before = readPlacementState(previous);
+	const after = readPlacementState(next);
+	const textChanged = nameKey(before.text ?? '') !== nameKey(after.text ?? '');
+	const idChanged = before.id !== after.id;
+	return { textChanged, idChanged, textWritten: written.text ?? textChanged, idWritten: written.id ?? idChanged };
+}
+
+/** Whether a write touches a character's place at all, so callers can skip loading the story's locations. */
+export function placementWriteTouches(previous: unknown, next: unknown, written: PlacementWrite = {}): boolean {
+	const write = placementWrite(previous, next, written);
+	return write.textWritten || write.idWritten;
+}
+
+function textAgreesWith(text: string, location: PlacementLocation, index: PlacementIndex): boolean {
+	return resolveLocationReference(index, text).locationId === location.id || textNamesLocation(text, location);
+}
+
 /**
  * The state to save after a write that may have touched a character's place. `previous` is the stored
  * state and `next` the merged state about to be stored; `written` says which of the two fields the write
@@ -166,16 +187,13 @@ export function resolveCharacterPlacement(state: unknown, index: PlacementIndex,
  * text still describes, or null. It never keeps pointing at the previous place. A write of the id alone
  * to a real location is taken at its word and the text follows it.
  */
-export function settleCharacterPlacement<T extends State>(previous: unknown, next: T, index: PlacementIndex, written: { text?: boolean; id?: boolean } = {}): T {
-	const before = readPlacementState(previous);
+export function settleCharacterPlacement<T extends State>(previous: unknown, next: T, index: PlacementIndex, written: PlacementWrite = {}): T {
+	const { textChanged, idChanged, textWritten, idWritten } = placementWrite(previous, next, written);
+	if (!textWritten && !idWritten) return next;
 	const after = readPlacementState(next);
-	const textChanged = nameKey(before.text ?? '') !== nameKey(after.text ?? '');
-	const idChanged = before.id !== after.id;
-	if (!(written.text ?? textChanged) && !(written.id ?? idChanged)) return next;
 	const target = after.id ? index.byId.get(after.id) : undefined;
-	if ((written.id ?? idChanged) && idChanged && !textChanged && target) {
-		const agrees = !after.text || resolveLocationReference(index, after.text).locationId === target.id || textNamesLocation(after.text, target);
-		return agrees && after.text ? next : { ...next, currentLocation: target.name };
+	if (idWritten && idChanged && !textChanged && target) {
+		return after.text && textAgreesWith(after.text, target, index) ? next : { ...next, currentLocation: target.name };
 	}
 	const locationId = resolveCharacterPlacement(next, index).locationId;
 	const stored = (next as State).currentLocationId;
@@ -183,9 +201,15 @@ export function settleCharacterPlacement<T extends State>(previous: unknown, nex
 	return { ...next, currentLocationId: locationId };
 }
 
-/** The player character's state once the story's current location is `location`. */
-export function playerPlacementState<T extends State>(state: T, location: PlacementLocation): T {
+/**
+ * The player character's state once the story's current location is `locationId`. Words that already
+ * mean or name that place are kept ("the Sword Court, by the gate"); anything else is replaced by its name.
+ */
+export function playerPlacementState<T extends State>(state: T, locationId: string, index: PlacementIndex): T {
+	const location = index.byId.get(locationId);
+	if (!location) return state;
 	const current = readPlacementState(state);
-	if (current.id === location.id && current.text && nameKey(current.text) === nameKey(location.name)) return state;
-	return { ...state, currentLocation: location.name, currentLocationId: location.id };
+	const textFits = Boolean(current.text) && textAgreesWith(current.text!, location, index);
+	if (current.id === location.id && textFits) return state;
+	return { ...state, currentLocation: textFits ? current.text : location.name, currentLocationId: location.id };
 }

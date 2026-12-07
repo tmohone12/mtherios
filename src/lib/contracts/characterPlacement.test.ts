@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
 	placementIndex,
+	placementWriteTouches,
 	playerPlacementState,
 	readPlacementState,
 	resolveCharacterPlacement,
@@ -185,13 +186,32 @@ describe('settleCharacterPlacement', () => {
 
 describe('playerPlacementState', () => {
 	it('writes both the name and the id of the story location', () => {
-		const state = { currentLocation: 'The Sword Court', currentLocationId: 'loc_guards_quay', isProtagonist: true };
-		expect(playerPlacementState(state, { id: 'loc_sword_court', name: 'The Sword Court' })).toEqual({ currentLocation: 'The Sword Court', currentLocationId: 'loc_sword_court', isProtagonist: true });
+		const state = { currentLocation: 'The Guard\'s Quay', currentLocationId: 'loc_guards_quay', isProtagonist: true };
+		expect(playerPlacementState(state, 'loc_sword_court', index)).toEqual({ currentLocation: 'The Sword Court', currentLocationId: 'loc_sword_court', isProtagonist: true });
+		expect(playerPlacementState({}, 'loc_sword_court', index)).toEqual({ currentLocation: 'The Sword Court', currentLocationId: 'loc_sword_court' });
 	});
 
-	it('returns the same object when the player is already recorded there', () => {
+	it('keeps words that already mean or name that place and repairs only the id', () => {
+		expect(playerPlacementState({ currentLocation: 'The Sword Court', currentLocationId: 'loc_guards_quay' }, 'loc_sword_court', index))
+			.toEqual({ currentLocation: 'The Sword Court', currentLocationId: 'loc_sword_court' });
+		expect(playerPlacementState({ currentLocation: 'the Sword Court, by the gate' }, 'loc_sword_court', index))
+			.toEqual({ currentLocation: 'the Sword Court, by the gate', currentLocationId: 'loc_sword_court' });
+	});
+
+	it('returns the same object when the player is already recorded there or the id is no location', () => {
 		const state = { currentLocation: 'the sword court', currentLocationId: 'loc_sword_court' };
-		expect(playerPlacementState(state, { id: 'loc_sword_court', name: 'The Sword Court' })).toBe(state);
+		expect(playerPlacementState(state, 'loc_sword_court', index)).toBe(state);
+		expect(playerPlacementState(state, 'loc_gone', index)).toBe(state);
+	});
+});
+
+describe('placementWriteTouches', () => {
+	it('is false for a write that leaves the place alone and true once either field is written or changed', () => {
+		const state = { currentLocation: 'The Sword Court', currentLocationId: 'loc_sword_court' };
+		expect(placementWriteTouches(state, { ...state, mood: 'calm' })).toBe(false);
+		expect(placementWriteTouches(state, state, { text: true })).toBe(true);
+		expect(placementWriteTouches(state, { ...state, currentLocationId: 'loc_red_keep' })).toBe(true);
+		expect(placementWriteTouches(null, { currentLocation: 'The Sword Court' })).toBe(true);
 	});
 });
 

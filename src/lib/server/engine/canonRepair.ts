@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { settlePlacementForWrite } from './characterPlacement';
 import { isDeepStrictEqual } from 'node:util';
 import { and, asc, eq, ilike, inArray, or, sql } from 'drizzle-orm';
 import { getDb } from '$lib/server/db/client';
@@ -433,7 +434,7 @@ async function applyCharacterContextUpdateProposal(tx: Tx, input: {
 	const sourceEventIds = unique([...(entity.sourceEventIds ?? []), ...(input.proposal.sourceEventIds ?? [])]);
 	const sourcePatchIds = unique([...(entity.sourcePatchIds ?? []), ...(input.proposal.sourcePatchIds ?? []), input.proposal.id]);
 	await tx.update(entities).set({
-		state,
+		state: await settlePlacementForWrite(tx, input.storyId, entity.state, state),
 		...(typeof proposedState.bio === 'string' && proposedState.bio.trim() ? { description: proposedState.bio.trim() } : {}),
 		...(typeof proposedState.description === 'string' && proposedState.description.trim() ? { description: proposedState.description.trim() } : {}),
 		metadata: {
@@ -593,7 +594,8 @@ async function applyCharacterReferenceProposal(tx: Tx, input: {
 	const chapterState = hasPopulatedCharacterCandidate(input.proposal) && !asString(payload.state.bio).trim()
 		? { ...payload.state, bio: payload.description ?? '' }
 		: payload.state;
-	const state = existing ? mergeCharacterReferenceState(asRecord(existing.state), chapterState) : chapterState;
+	const state = await settlePlacementForWrite(tx, input.storyId, existing?.state ?? {},
+		existing ? mergeCharacterReferenceState(asRecord(existing.state), chapterState) : chapterState);
 	const metadata = {
 		...asRecord(existing?.metadata),
 		createdFrom: existing ? asRecord(existing?.metadata).createdFrom : 'character_reference_review',

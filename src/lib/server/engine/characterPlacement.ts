@@ -1,0 +1,83 @@
+/**
+ * Server side of the shared placement rule (contracts/characterPlacement): loads a story's places and
+ * settles a character's `currentLocation` / `currentLocationId` inside the write that touches them.
+ * Every path that saves character state calls settlePlacementForWrite, so a new place written as text
+ * can no longer leave the id pointing at the previous one.
+ */
+import { and, eq } from 'drizzle-orm';
+import { isPlayerCharacterRecord } from '$lib/contracts/gameplayEffects';
+import {
+	placementIndex,
+	placementWriteTouches,
+	playerPlacementState,
+	settleCharacterPlacement,
+	type PlacementIndex,
+	type PlacementWrite,
+} from '$lib/contracts/characterPlacement';
+import type { getDb } from '$lib/server/db/client';
+import { entities, entityAliases } from '$lib/server/db/schema';
+
+type PlacementReader = Pick<ReturnType<typeof getDb>, 'select'>;
+type PlacementWriter = Pick<ReturnType<typeof getDb>, 'select' | 'update'>;
+type State = Record<string, unknown>;
+
+function asRecord(value: unknown): State {
+	return value && typeof value === 'object' && !Array.isArray(value) ? value as State : {};
+}
+
+function stringList(value: unknown): string[] {
+	return Array.isArray(value) ? value.filter((item): item is string => typeof item === 'string' && item.trim().length > 0) : [];
+}
+
+/** Every location record of the story with its aliases (state.aliases and the alias table). */
+export async function loadPlacementIndex(db: PlacementReader, storyId: string): Promise<PlacementIndex> {
+	const rows = (await db.select({ id: entities.id, type: entities.type, name: entities.name, state: entities.state })
+		.from(entities).where(and(eq(entities.storyId, storyId), eq(entities.type, 'location'))).limit(5000))
+		.filter(row => row.type === 'location');
+	if (!rows.length) return placementIndex([]);
+	const ids = new Set(rows.map(row => row.id));
+	const aliasRows = await db.select({ entityId: entityAliases.entityId, alias: entityAliases.alias })
+		.from(entityAliases).where(eq(entityAliases.storyId, storyId)).limit(50000);
+	const aliases = new Map<string, string[]>();
+	for (const row of aliasRows) {
+		if (ids.has(row.entityId) && typeof row.alias === 'string') aliases.set(row.entityId, [...(aliases.get(row.entityId) ?? []), row.alias]);
+	}
+	return placementIndex(rows.map(row => ({ id: row.id, name: row.name, aliases: [...stringList(asRecord(row.state).aliases), ...(aliases.get(row.id) ?? [])] })));
+}
+
+/**
+ * The character state to store. `previous` is the stored state, `next` the state about to replace it.
+ * The story's locations are read only when the write touches the place; pass `index` to reuse one read.
+ */
+export async function settlePlacementForWrite<T extends State>(db: PlacementReader, storyId: string, previous: unknown, next: T, options: {
+	written?: PlacementWrite;
+	index?: () => Promise<PlacementIndex>;
+} = {}): Promise<T> {
+	if (!placementWriteTouches(previous, next, options.written)) return next;
+	const index = await (options.index ? options.index() : loadPlacementIndex(db, storyId));
+	return settleCharacterPlacement(previous, next, index, options.written);
+}
+
+/**
+ * The player character stands where the story is: after the story's current location changes, write that
+ * place onto the player record(s). Returns the ids it changed.
+ */
+export async function movePlayerToStoryLocation(db: PlacementWriter, input: {
+	storyId: string; locationId: string | null | undefined; serverVersion: number; now: string; index?: PlacementIndex;
+}): Promise<string[]> {
+	if (!input.locationId) return [];
+	const index = input.index ?? await loadPlacementIndex(db, input.storyId);
+	if (!index.byId.has(input.locationId)) return [];
+	const rows = (await db.select().from(entities).where(and(eq(entities.storyId, input.storyId), eq(entities.type, 'character'))).limit(5000))
+		.filter(row => row.type === 'character' && isPlayerCharacterRecord(row));
+	const moved: string[] = [];
+	for (const row of rows) {
+		const state = asRecord(row.state);
+		const next = playerPlacementState(state, input.locationId, index);
+		if (next === state) continue;
+		await db.update(entities).set({ state: next, serverVersion: input.serverVersion, updatedAt: input.now })
+			.where(and(eq(entities.storyId, input.storyId), eq(entities.id, row.id)));
+		moved.push(row.id);
+	}
+	return moved;
+}
