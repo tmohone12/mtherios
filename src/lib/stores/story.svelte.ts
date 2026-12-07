@@ -34,7 +34,7 @@ import { projectItemState } from '$lib/utils/itemProjection';
 import { playerCapabilitiesSchema, readPlayerCapabilities, type PlayerCapabilities, type PlayerCapabilitiesInput } from '$lib/contracts/playerCapabilities';
 import { readableMemorySummary } from '$lib/services/ai/context/mtheriosSummaryFormat';
 import type { Story, StoryEntry, Character, Location, Item, Entry, EntryRelationship, ConversationMemoryEntry, WorldEvent, FactionEntryState, CharacterEntryState, LocationEntryState, ItemEntryState, EmbeddedImage, Agreement, FactionActionRecord, RumorRecord, Arc, Saga, Chapter, Scheme, StoryThread } from '$lib/types';
-import { projectionReconciliationPlan, staleWindowEntryIds } from './backendProjectionSync';
+import { projectionReconciliationPlan, staleWindowEntryIds, windowHoldsWholeTranscript } from './backendProjectionSync';
 import { latestStoredContextReceipt } from '$lib/services/backendTurnContext';
 import { importLocalStoryToBackend, pullBackendChanges, pushPendingBackendOps, queueBackendSyncOp } from '$lib/services/backendMemory';
 import { openEngineEventStream, streamEventAlreadyLoaded, type EngineStreamEvent, type EngineStreamSubscription } from '$lib/services/engineStream';
@@ -617,19 +617,30 @@ class StoryStore {
 		}
 	}
 
-	private async applyCampaignProjection(projection: CampaignProjection): Promise<void> {
+	/**
+	 * Applies a server projection to the open story. `entryLimit` is the number of passages the request asked for,
+	 * when known (windowHoldsWholeTranscript). Returns false when the projection was dropped: it belongs to another
+	 * story, or the player opened another story while it was being applied.
+	 */
+	private async applyCampaignProjection(projection: CampaignProjection, options: { entryLimit?: number | null } = {}): Promise<boolean> {
 		if (!this.currentStory?.serverStoryId || this.currentStory.serverStoryId !== asString(projection.story.id, this.currentStory.serverStoryId)) {
-			return;
+			return false;
 		}
+		// Every await below can outlast a story switch; a result for the story that was open must not reach the next one.
+		const storyId = this.currentStory.id;
+		const serverStoryId = this.currentStory.serverStoryId;
+		const stillOpen = (): boolean => this.currentStory?.id === storyId && this.currentStory.serverStoryId === serverStoryId;
 		this.campaignProjection = projection;
 		const entries = projection.entries
 			.map((row) => this.serverEntryToLocal(row))
 			.filter((entry): entry is StoryEntry => Boolean(entry));
 		await bulkPutStoryEntries(entries);
+		if (!stillOpen()) return false;
 		// Passages deleted on another device (or taken back by a rewrite there) leave this one too.
 		const projectedVersion = asNumber(asRecord(projection.story).serverVersion, Number.NaN);
-		const staleIds = new Set(await this.entriesGoneFromServer(entries, projection.counts.entries, projectedVersion));
-		if (!this.currentStory) return;
+		const wholeTranscript = windowHoldsWholeTranscript(projection.entries.length, options.entryLimit);
+		const staleIds = new Set(await this.entriesGoneFromServer(entries, wholeTranscript, projectedVersion));
+		if (!stillOpen()) return false;
 		const kept = staleIds.size > 0 ? this.entries.filter((entry) => !staleIds.has(entry.id)) : this.entries;
 		this.entries = mergeControlSurfaceEntryWindow(kept, entries, {
 			limit: DEFAULT_CONTROL_SURFACE_ENTRY_WINDOW,
@@ -662,6 +673,7 @@ class StoryStore {
 				bulkPutLocations(projectedLocations),
 				bulkPutItems(projectedItems),
 			]);
+			if (!stillOpen()) return false;
 			// One merge per list: replacing a reactive list once per record cost ~n² proxied reads for the whole cast.
 			this.lorebookEntries = mergeProjectedById(this.lorebookEntries, projectedLoreEntries);
 			this.characters = mergeProjectedById(this.characters, projectedCharacters);
@@ -678,10 +690,11 @@ class StoryStore {
 			.map((row) => this.serverSagaToLocal(row))
 			.filter((saga): saga is Saga => Boolean(saga));
 		const [localChapters, localArcs, localSagas] = await Promise.all([
-			getChapters(this.currentStory.id),
-			getArcs(this.currentStory.id),
-			getSagas(this.currentStory.id),
+			getChapters(storyId),
+			getArcs(storyId),
+			getSagas(storyId),
 		]);
+		if (!stillOpen()) return false;
 		const chapterPlan = projectionReconciliationPlan(localChapters, chapters, projection.counts.chapters);
 		const arcPlan = projectionReconciliationPlan(localArcs, arcs, projection.counts.arcs);
 		const sagaPlan = projectionReconciliationPlan(localSagas, sagas, projection.counts.sagas);
@@ -691,7 +704,10 @@ class StoryStore {
 			bulkPutArcs(arcPlan.upserts),
 			bulkPutSagas(sagaPlan.upserts),
 		]);
-		const serverVersion = asNumber(projection.story.serverVersion, this.currentStory.serverVersion ?? 1);
+		if (!stillOpen()) return false;
+		// The version never goes back: a projection read before a turn this browser already applied would otherwise
+		// make the next equally old projection look current (entriesGoneFromServer).
+		const serverVersion = Math.max(asNumber(projection.story.serverVersion, this.currentStory.serverVersion ?? 1), this.currentStory.serverVersion ?? 0);
 		const projectedMetadata = asRecord(storyRow.metadata);
 		const projectedSettings = storyRow.settings == null
 			? null
@@ -732,10 +748,11 @@ class StoryStore {
 			serverVersion,
 			syncStatus: 'synced',
 		});
+		return stillOpen();
 	}
 
 	/** The loaded passages a fresh projection shows the server no longer has (staleWindowEntryIds), removed from the browser copy. */
-	private async entriesGoneFromServer(projected: StoryEntry[], totalCount: number, projectedVersion: number): Promise<string[]> {
+	private async entriesGoneFromServer(projected: StoryEntry[], windowIsWholeTranscript: boolean, projectedVersion: number): Promise<string[]> {
 		const current = this.currentStory;
 		if (!current || this.entries.length === 0) return [];
 		// An edit of this device that has not reached the server (pending, or refused and waiting for repair) keeps everything.
@@ -744,7 +761,7 @@ class StoryStore {
 			.catch(() => true);
 		if (this.currentStory?.id !== current.id) return [];
 		const staleIds = staleWindowEntryIds(this.entries, projected, {
-			totalCount,
+			windowIsWholeTranscript,
 			projectionIsCurrent: Number.isFinite(projectedVersion) && projectedVersion >= (this.currentStory.serverVersion ?? 0),
 			hasPendingLocalOps,
 		});
@@ -755,9 +772,12 @@ class StoryStore {
 	async refreshCampaignProjection(limit = INITIAL_TRANSCRIPT_LOAD_LIMIT): Promise<CampaignProjection | null> {
 		const current = this.currentStory;
 		if (!current?.serverStoryId) return null;
-		const projection = await fetchBackendStoryProjection(current.serverStoryId, limit);
+		// The server returns at most 200 passages (clampLimit in projections.ts); asking for more would make a full
+		// window look like the whole story to windowHoldsWholeTranscript.
+		const entryLimit = Math.max(1, Math.min(200, Math.trunc(limit)));
+		const projection = await fetchBackendStoryProjection(current.serverStoryId, entryLimit);
 		if (this.currentStory?.id !== current.id) return null;
-		await this.applyCampaignProjection(projection);
+		if (!await this.applyCampaignProjection(projection, { entryLimit })) return null;
 		this.noteProjectionServedAt(projection.servedAt);
 		return projection;
 	}
@@ -1968,7 +1988,7 @@ class StoryStore {
 			if (serverStoryId) {
 				try {
 					const projection = await fetchBackendStoryProjection(serverStoryId, INITIAL_TRANSCRIPT_LOAD_LIMIT);
-					if (this.currentStory?.id === current.id) await this.applyCampaignProjection(projection);
+					if (this.currentStory?.id === current.id) await this.applyCampaignProjection(projection, { entryLimit: INITIAL_TRANSCRIPT_LOAD_LIMIT });
 				} catch (error) {
 					console.warn('[Story] backend campaign projection unavailable; continuing with sync changes:', error);
 				}
@@ -2017,8 +2037,16 @@ class StoryStore {
 		if (!this.currentStory || this.currentStory.id !== submittedStoryId) return response;
 		const current = this.currentStory;
 		try {
+			// Raised before the first await: the new passages go into memory at once, and a refresh that read the
+			// story before this turn was saved must look older than them for as long as they are being stored
+			// (entriesGoneFromServer), or it would delete the reply the player is about to read.
+			this.currentStory = {
+				...this.currentStory,
+				serverVersion: Math.max(response.serverVersion, this.currentStory.serverVersion ?? 0),
+			};
 			await this.mirrorBackendEntries(response.entries);
 			await this.applyBackendSyncChanges(response.syncChanges);
+			if (this.currentStory?.id !== current.id) return response;
 			this.lastTurnPerformance = response.performance;
 			this.lastContextReceipt = response.contextReceipt;
 			this.currentStory = {
