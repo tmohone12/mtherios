@@ -14,6 +14,10 @@
 		noun: PictureNoun;
 		/** Accessible name of the trigger, such as the sentence a screen reader reads for the button. */
 		changeLabel: string;
+		/** Visible trigger text; defaults to the noun. */
+		triggerText?: string;
+		triggerVariant?: 'secondary' | 'ghost';
+		triggerTitle?: string;
 		hasPicture: boolean;
 		urlOpen: boolean;
 		urlDraft: string;
@@ -36,7 +40,7 @@
 		onsettings: (target: 'agents' | 'image-model') => void;
 	};
 
-	let { name, noun, changeLabel, hasPicture, urlOpen = $bindable(), urlDraft = $bindable(), saving, generating, disabled, generatePending = false,
+	let { name, noun, changeLabel, triggerText, triggerVariant = 'secondary', triggerTitle, hasPicture, urlOpen = $bindable(), urlDraft = $bindable(), saving, generating, disabled, generatePending = false,
 		message = '', error = '', accept = 'image/*', onfile, ongenerate, onopenurl, onsaveurl, onclear, onsettings }: Props = $props();
 
 	let fileInput = $state<HTMLInputElement | null>(null);
@@ -48,7 +52,7 @@
 <div class="portrait-menu">
 	<Menu label="{name} {noun}">
 		{#snippet trigger({ props })}
-			<Button variant="secondary" size="sm" icon={ImagePlus} loading={busy} aria-label={changeLabel} {...props}>{noun === 'portrait' ? 'Portrait' : 'Picture'}</Button>
+			<Button variant={triggerVariant} size="sm" icon={ImagePlus} loading={busy} aria-label={changeLabel} title={triggerTitle} {...props}>{triggerText ?? (noun === 'portrait' ? 'Portrait' : 'Picture')}</Button>
 		{/snippet}
 		<MenuItem label="Generate {noun}" icon={Sparkles} disabled={blocked || generatePending} onselect={ongenerate} />
 		<MenuItem label="Upload image" icon={Camera} hint="Up to 3 MB" disabled={blocked} onselect={() => fileInput?.click()} />

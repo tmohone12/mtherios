@@ -1345,6 +1345,8 @@ export interface UISettings {
   readerFocus?: boolean
   /** Desktop rail collapsed to icons. */
   railCollapsed?: boolean
+  /** Reader: the "In this scene" strip, speaker portraits beside dialogue and the Add portrait offer. On unless false. */
+  storyPortraits?: boolean
   autoScroll: boolean
   showScrollToTop: boolean
   showScrollToBottom: boolean

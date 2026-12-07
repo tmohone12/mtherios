@@ -19,6 +19,9 @@
 	import SceneImage, { imageJobState } from './SceneImage.svelte';
 	import WorldPanel from './WorldPanel.svelte';
 	import WorldClockChip from './WorldClockChip.svelte';
+	import SceneCast from './SceneCast.svelte';
+	import { dropBrokenSpeakerPortrait, speakerPortraitLookup } from './sceneCast';
+	import { entityVisibilityIndex } from './world/playerVisibility';
 	import StoryMemoryPanel from '$lib/components/memory/StoryMemoryPanel.svelte';
 	import WorldExplorer from '$lib/components/database/WorldExplorer.svelte';
 	import MapFramework from '$lib/components/map/MapFramework.svelte';
@@ -26,7 +29,7 @@
 	import { SCROLL_FOLLOW_THRESHOLD, nextTuckState, pickReadingAnchor, readingAnchorShift, type ReadingAnchor } from './readerScroll';
 	import { DEFAULT_CONTROL_SURFACE_ENTRY_WINDOW } from '$lib/stores/promptEntries';
 	import { deleteStoryEverywhere } from '$lib/services/serverStories';
-	import { formatNarrative } from '$lib/utils/narrativeHtml';
+	import { formatNarrative, type FormatNarrativeOptions } from '$lib/utils/narrativeHtml';
 	import { gmTurnReceiptSchema, turnContextReceiptSchema, type GmTurnReceipt } from '$lib/contracts/memory';
 	import { Button, ConfirmDialog, Field, IconButton, Menu, MenuItem, MenuLabel, MenuSeparator, Meter, Notice, Sheet, media, sentinel } from '$lib/components/ui';
 	import { ArrowLeft, ArrowDown, Compass, Dices, Loader2, Image, Download, FileArchive, Focus, Minimize2, PenLine, Trash2, EllipsisVertical, ScrollText, Settings, Sparkles } from 'lucide-svelte';
@@ -386,6 +389,13 @@
 
 		return [...names];
 	});
+	/**
+	 * A portrait beside each speaker's first line in a passage, only for characters the player may know (sceneCast.ts).
+	 * Off with the reader preference "Portraits in the story".
+	 */
+	const narrativeOptions = $derived<FormatNarrativeOptions>(settings.uiSettings.storyPortraits !== false
+		? { speakerPortrait: speakerPortraitLookup(story.characters, entityVisibilityIndex(story.campaignProjection?.entities)) }
+		: {});
 
 	function getGmTurnReceipt(entry: StoryEntry): GmTurnReceipt | null {
 		const metadata = entry.metadata as unknown as Record<string, unknown> | null;
@@ -839,7 +849,7 @@
 									</div>
 								{/if}
 							{/each}
-							<div class="prose-mtherios">{@html formatNarrative(entry.content, dialogueSpeakers)}</div>
+							<div class="prose-mtherios" onerrorcapture={dropBrokenSpeakerPortrait}>{@html formatNarrative(entry.content, dialogueSpeakers, narrativeOptions)}</div>
 							{#if legacyImage}
 								<SceneImage
 									state={legacyImage.imageData ? 'complete' : legacyImage.status === 'failed' ? 'failed' : legacyImage.status === 'generating' ? 'generating' : 'queued'}
@@ -893,6 +903,8 @@
 						ondismiss={() => { imageError = null; enrichmentErrors = []; }}
 					/>
 				{/if}
+				<!-- "In this scene": who is present, at the foot of the transcript. Focus mode keeps to the prose. -->
+				{#if !focusActive}<SceneCast />{/if}
 			</div>
 		{/if}
 	</div>
