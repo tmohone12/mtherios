@@ -918,23 +918,27 @@ export async function markBackendJobComplete(job: ClaimedBackendJob, metadataPat
 }
 
 const BACKEND_JOB_CONTENTION_DELAY_MS = 10_000;
-const BACKEND_JOB_CONTENTION_DEFERRAL_LIMIT = 6;
+const BACKEND_JOB_CONTENTION_WINDOW_MINUTES = 10;
 
-/** Refund a contended claim up to the limit, preserving the job's inputs and durable receipts. */
+/** Refund contended claims for a bounded interval, preserving the job's inputs and durable receipts. */
 export async function deferClaimedBackendJob(job: ClaimedBackendJob, reason: string) {
 	const now = Date.now();
+	const nowIso = new Date(now).toISOString();
+	const expiredBefore = new Date(now - BACKEND_JOB_CONTENTION_WINDOW_MINUTES * 60_000).toISOString();
 	const count = sql`coalesce((${backendJobs.metadata}->>'contentionDeferrals')::integer, 0)`;
-	const exhausted = sql`${count} >= ${BACKEND_JOB_CONTENTION_DEFERRAL_LIMIT}`;
-	const error = `Contention deferral limit reached after ${BACKEND_JOB_CONTENTION_DEFERRAL_LIMIT} deferrals (${reason}).`;
+	const startedAt = sql`coalesce(${backendJobs.metadata}->>'contentionStartedAt', ${nowIso}::text)`;
+	const exhausted = sql`(${startedAt})::timestamptz <= ${expiredBefore}::timestamptz`;
+	const error = `Contention deferral window expired after ${BACKEND_JOB_CONTENTION_WINDOW_MINUTES} minutes (${reason}).`;
 	const [updated] = await getDb().update(backendJobs).set({
 		status: sql`case when ${exhausted} then 'failed' else 'retry' end`,
 		attemptCount: sql`greatest(0, ${backendJobs.attemptCount} - 1)`,
-		metadata: sql`${backendJobs.metadata} || jsonb_build_object('contentionDeferrals', least(${count} + 1, ${BACKEND_JOB_CONTENTION_DEFERRAL_LIMIT}))`,
+		metadata: sql`${backendJobs.metadata} || jsonb_build_object('contentionStartedAt', ${startedAt},
+			'contentionDeferrals', case when ${exhausted} then ${count} else ${count} + 1 end)`,
 		lastError: sql`case when ${exhausted} then ${error} else ${backendJobs.lastError} end`,
 		runAfter: sql`case when ${exhausted} then ${backendJobs.runAfter} else ${new Date(now + BACKEND_JOB_CONTENTION_DELAY_MS).toISOString()}::timestamptz end`,
 		lockedAt: null,
 		lockedBy: null,
-		updatedAt: new Date(now).toISOString(),
+		updatedAt: nowIso,
 	}).where(claimedBackendJobWhere(job)).returning({ storyId: backendJobs.storyId, attemptCount: backendJobs.attemptCount, status: backendJobs.status });
 	// The in-process lane already wakes when its next job is due. Standalone/manual runs
 	// must notify it too, in case it last looked while this row was still locked.
