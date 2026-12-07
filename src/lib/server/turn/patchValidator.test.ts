@@ -1041,6 +1041,19 @@ describe('applyValidatedTurnUpdate', () => {
 			expect(state.state).toMatchObject({ currentLocation: 'Old Mill', currentLocationId: 'entity_mill', currentAction: 'Grinding flour' });
 		});
 
+		it('keeps the id when a turn restates the same descriptive text', async () => {
+			// Words that name no record beside an id they do not name: reconcile leaves this for review, and a turn
+			// that only repeats the words must not clear the id either.
+			const miraInLoft = { ...miraAtMill, state: { currentLocation: 'The miller\'s loft above the wheel', currentLocationId: 'entity_mill' } };
+			const mock = createDbMock({ entityRows: [miraInLoft, bridge, mill] });
+			dbMocks.getDb.mockReturnValue(mock.db);
+			await run({ characters: [{ name: 'Mira', entityId: 'entity_mira', currentLocation: 'the miller\'s loft above the wheel', currentAction: 'Sleeping' }] }, 'Mira sleeps in the loft.');
+			const writes = mock.insertCalls.filter(call => call.table === entities).map(call => call.value as Record<string, unknown>).filter(row => row.id === 'entity_mira');
+			expect(writes.length).toBeGreaterThan(0);
+			for (const write of writes) expect(write.state).toMatchObject({ currentLocationId: 'entity_mill', currentAction: 'Sleeping' });
+			expect(mock.updateCalls.filter(call => call.table === entities && call.value.state)).toHaveLength(0);
+		});
+
 		it('resolves a place that the same turn creates', async () => {
 			const mock = createDbMock({ persistEntities: true, entityRows: [miraAtMill, bridge, mill] });
 			dbMocks.getDb.mockReturnValue(mock.db);

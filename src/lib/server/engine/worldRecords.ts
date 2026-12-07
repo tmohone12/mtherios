@@ -911,14 +911,11 @@ export async function patchWorldRecord(storyId: string, type: string, recordId: 
 				settingEdit.value = { ...asObject(settingEdit.value), agentTools: currentAgentTools };
 			}
 		}
-		// A character's place is settled in the write that touches it: the id follows the text, or is cleared.
+		// A character's place is settled in the write that changes it: the id follows the new text, or is cleared.
+		// An edit that sends the same text and id back (a whole-state save) changes neither.
 		const stateEdit = editable.find(item => item.key === 'state' && item.column === 'state');
-		if (stateEdit && spec.table === 'entities' && existing.type === 'character') {
-			const supplied = asObject(request.updates.state);
-			const written = request.jsonMode === 'replace' ? {} : { text: Object.hasOwn(supplied, 'currentLocation'), id: Object.hasOwn(supplied, 'currentLocationId') };
-			if (placementWriteTouches(existing.state, stateEdit.value, written)) {
-				stateEdit.value = settleCharacterPlacement(existing.state, asObject(stateEdit.value), await placementIndexFor(tx, String(existing.story_id)), written);
-			}
+		if (stateEdit && spec.table === 'entities' && existing.type === 'character' && placementWriteTouches(existing.state, stateEdit.value)) {
+			stateEdit.value = settleCharacterPlacement(existing.state, asObject(stateEdit.value), await placementIndexFor(tx, String(existing.story_id)));
 		}
 		const capabilityEdit = editable.find(item => item.key === 'playerCapabilities');
 		if (capabilityEdit) {

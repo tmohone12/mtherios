@@ -39,7 +39,7 @@ import { applyGameplayEffects, hasGameplayEffects } from './gameplayEffects';
 import { isPlayerCharacterRecord, quoteInSource, removeMisplacedMechanics, type GameplayEffectReceipt } from '$lib/contracts/gameplayEffects';
 import { boundCharacterIdentity } from '$lib/server/engine/characterContinuity';
 import { appendCharacterDevelopments, readCharacterDevelopments } from '$lib/contracts/automaticCharacterUpdate';
-import { settleCharacterPlacement, type PlacementIndex } from '$lib/contracts/characterPlacement';
+import { placementWriteTouches, settleCharacterPlacement, type PlacementIndex } from '$lib/contracts/characterPlacement';
 import { loadPlacementIndex, movePlayerToStoryLocation, settlePlacementForWrite } from '$lib/server/engine/characterPlacement';
 
 type TurnPersistenceDb = Pick<ReturnType<typeof getDb>, 'delete' | 'insert' | 'select' | 'update'>;
@@ -741,12 +741,13 @@ async function upsertEntity(
 		sourceEntryId: sourceEntryIds[0],
 		timestamp: createdAt,
 	});
-	// A turn writes where someone is as text. The id is settled in the same write (contracts/characterPlacement):
-	// the place the text names, or none. It never keeps pointing at the previous place.
+	// A turn writes where someone is as text. When that text changes, the id is settled in the same write
+	// (contracts/characterPlacement): the place the new text names, or none; it never keeps pointing at the
+	// previous place. A turn that restates the same words changes nothing: the id stays as it is.
 	if (type === 'character') {
-		const placeWritten = typeof state.currentLocation === 'string';
-		nextState = await settlePlacementForWrite(db, storyId, existing?.state ?? {}, nextState, { written: { text: placeWritten, id: false }, index: options.placementIndex });
-		if (placeWritten && !nextState.currentLocationId) options.unplacedCharacterIds?.add(entityId);
+		const placeChanged = placementWriteTouches(existing?.state ?? {}, nextState);
+		nextState = await settlePlacementForWrite(db, storyId, existing?.state ?? {}, nextState, { index: options.placementIndex });
+		if (placeChanged && !nextState.currentLocationId) options.unplacedCharacterIds?.add(entityId);
 	}
 	const metadata = {
 		...(existing?.metadata as Record<string, unknown> | null ?? {}),

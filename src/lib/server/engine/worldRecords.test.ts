@@ -128,6 +128,15 @@ describe('patchWorldRecord', () => {
 			expect(mock.queries().find(query => query.sql.startsWith('\n\t\t\tupdate "entities"'))?.params).toContain(JSON.stringify({ currentLocation: 'The Sword Court', currentLocationId: 'loc_court' }));
 		});
 
+		it('keeps the id, without reading the story\'s locations, when an edit sends the same text and id back', async () => {
+			// Reconcile leaves this pair for review; an edit that restates it must not clear the id.
+			const state = { currentLocation: 'Magister Illyrio Mopatis\'s manse in Pentos', currentLocationId: 'loc_illyrio' };
+			const mock = mockTx([[npc(state)], [{ server_version: 5 }], [{ id: 'npc' }]]);
+			await patchWorldRecord('story_alpha', 'characters', 'npc', { expectedVersion: 4, updates: { state: { ...state, mood: 'wary' } }, reason: 'Mood' });
+			expect(mock.execute).toHaveBeenCalledTimes(3);
+			expect(mock.queries().find(query => query.sql.startsWith('\n\t\t\tupdate "entities"'))?.params).toContain(JSON.stringify({ ...state, mood: 'wary' }));
+		});
+
 		it('names the place when only the id is written', async () => {
 			const mock = mockTx([[npc({ currentLocation: 'The Guard\'s Quay', currentLocationId: 'loc_quay' })], locations, [{ server_version: 5 }], [{ id: 'npc' }]]);
 			await patchWorldRecord('story_alpha', 'characters', 'npc', { expectedVersion: 4, updates: { state: { currentLocationId: 'loc_court' } }, reason: 'Moved' });
