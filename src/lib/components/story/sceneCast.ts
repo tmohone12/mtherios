@@ -120,8 +120,36 @@ export function usablePortrait(portrait: string | null | undefined): string | nu
 
 // ── Speaker portraits ──
 
-/** One short blob: address per uploaded portrait, by character id. */
+/**
+ * One short blob: address per uploaded portrait, by character id. `source` is the upload the address was made
+ * from: the one copy of that string kept here, always the same string object the character record holds.
+ */
 const speakerPortraitUrls = new Map<string, { source: string; url: string | null }>();
+
+function dropSpeakerPortraitUrl(characterId: string): void {
+	const cached = speakerPortraitUrls.get(characterId);
+	if (cached?.url) URL.revokeObjectURL(cached.url);
+	speakerPortraitUrls.delete(characterId);
+}
+
+/**
+ * The cached address for this character if it was made from this very upload; otherwise the stale address is
+ * revoked (the portrait was replaced by another upload or a URL, or cleared) and null is returned.
+ *
+ * A projection refresh hands back every portrait as a new string object with the same content, and comparing two
+ * separate four-megabyte strings reads all of both. So on a match the cache takes the new object in place of the
+ * old one: the next comparison is of a string with itself, which costs nothing, and the old copy can be freed.
+ */
+function cachedSpeakerPortraitUrl(characterId: string, portrait: string | null): { url: string | null } | null {
+	const cached = speakerPortraitUrls.get(characterId);
+	if (!cached) return null;
+	if (portrait !== null && cached.source === portrait) {
+		cached.source = portrait;
+		return cached;
+	}
+	dropSpeakerPortraitUrl(characterId);
+	return null;
+}
 
 function dataPortraitUrl(source: string): string | null {
 	const prefix = DATA_IMAGE_PREFIX.exec(source);
@@ -144,22 +172,17 @@ function dataPortraitUrl(source: string): string | null {
  */
 function speakerPortraitSrc(characterId: string, record: string | null): string | null {
 	const portrait = usablePortrait(record);
+	const cached = cachedSpeakerPortraitUrl(characterId, portrait);
+	if (cached) return cached.url;
 	if (!portrait || !DATA_IMAGE_PREFIX.test(portrait)) return portrait;
-	const cached = speakerPortraitUrls.get(characterId);
-	if (cached?.source === portrait) return cached.url;
-	if (cached?.url) URL.revokeObjectURL(cached.url);
 	const url = dataPortraitUrl(portrait);
 	speakerPortraitUrls.set(characterId, { source: portrait, url });
 	return url;
 }
 
-/** Frees the blob: addresses of every character not in `keepIds` (all of them when omitted, as on a story change). */
-export function releaseSpeakerPortraitUrls(keepIds?: ReadonlySet<string>): void {
-	for (const [id, cached] of speakerPortraitUrls) {
-		if (keepIds?.has(id)) continue;
-		if (cached.url) URL.revokeObjectURL(cached.url);
-		speakerPortraitUrls.delete(id);
-	}
+/** Frees every blob: address made for a speaker portrait: the reader is going away, or portraits were turned off. */
+export function releaseSpeakerPortraitUrls(): void {
+	for (const id of [...speakerPortraitUrls.keys()]) dropSpeakerPortraitUrl(id);
 }
 
 /**
@@ -173,8 +196,12 @@ export function speakerPortraitLookup(
 	visibilityIndex: ReadonlyMap<string, string>,
 ): (speaker: string) => string | null | undefined {
 	const byName = new Map<string, Character | null>();
-	// Addresses made for characters that are gone (another story, a deleted record) are freed here.
-	releaseSpeakerPortraitUrls(new Set(characters.map(character => character.id)));
+	// Each rebuild settles the addresses already made against the records as they are now, so one is freed as soon
+	// as its upload is replaced or cleared or its character is hidden or gone (another story, a deleted record),
+	// not only if that character happens to speak again.
+	const uploads = new Map<string, string | null>();
+	for (const character of characters) if (visibleToPlayer(character, visibilityIndex)) uploads.set(character.id, usablePortrait(character.portrait));
+	for (const id of [...speakerPortraitUrls.keys()]) cachedSpeakerPortraitUrl(id, uploads.get(id) ?? null);
 	for (const character of characters) {
 		const key = nameOf(character).toLowerCase();
 		if (!key) continue;
@@ -185,6 +212,20 @@ export function speakerPortraitLookup(
 		const character = byName.get(speaker.trim().toLowerCase());
 		return character ? speakerPortraitSrc(character.id, character.portrait) : undefined;
 	};
+}
+
+/**
+ * The `formatNarrative` options for the reader: the speaker lookup while "Portraits in the story" is on. Turning
+ * the preference off frees every address made so far, since no passage shows one any more.
+ */
+export function speakerPortraitOptions(
+	enabled: boolean,
+	characters: readonly Character[],
+	visibilityIndex: ReadonlyMap<string, string>,
+): { speakerPortrait?: (speaker: string) => string | null | undefined } {
+	if (enabled) return { speakerPortrait: speakerPortraitLookup(characters, visibilityIndex) };
+	releaseSpeakerPortraitUrls();
+	return {};
 }
 
 /**

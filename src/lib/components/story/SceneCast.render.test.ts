@@ -1,11 +1,12 @@
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { render } from 'svelte/server';
 import { story } from '$lib/stores/story.svelte';
 import { settings } from '$lib/stores/settings.svelte';
 import { storyUi } from '$lib/stores/storyUi.svelte';
 import type { Character, Location, Story, StoryEntry } from '$lib/types';
 import type { CampaignProjection } from '$lib/contracts/engine';
-import { releaseSpeakerPortraitUrls } from './sceneCast';
+import { entityVisibilityIndex } from './world/playerVisibility';
+import { releaseSpeakerPortraitUrls, speakerPortraitLookup } from './sceneCast';
 import SceneCast from './SceneCast.svelte';
 import StoryView from './StoryView.svelte';
 import WorldSheet from './WorldSheet.svelte';
@@ -180,6 +181,27 @@ describe('portraits in the story reader', () => {
 			expect(body).toMatch(/<img src="blob:[^"]{1,160}" alt="Mira" width="28"/);
 			// The strip holds the upload itself, once.
 			expect(body.split(upload).length - 1).toBe(1);
+		});
+
+		it('frees the blob: addresses when the preference is off and when the reader goes away', () => {
+			const revoke = vi.spyOn(URL, 'revokeObjectURL');
+			try {
+				const upload = `data:image/png;base64,${'QUJD'.repeat(500)}`;
+				story.characters = story.characters.map(row => row.id === 'mira' ? { ...row, portrait: upload } : row);
+				// A server render ends by destroying the component, as leaving the story does in the browser.
+				const address = /<img src="(blob:[^"]+)" alt="Mira"/.exec(render(StoryView).body)?.[1];
+				expect(address).toBeTruthy();
+				expect(revoke).toHaveBeenCalledExactlyOnceWith(address);
+
+				revoke.mockClear();
+				const kept = speakerPortraitLookup(story.characters, entityVisibilityIndex(story.campaignProjection?.entities))('Mira');
+				expect(kept).toMatch(/^blob:/);
+				settings.uiSettings.storyPortraits = false;
+				expect(render(StoryView).body).not.toContain('blob:');
+				expect(revoke).toHaveBeenCalledWith(kept);
+			} finally {
+				revoke.mockRestore();
+			}
 		});
 	});
 

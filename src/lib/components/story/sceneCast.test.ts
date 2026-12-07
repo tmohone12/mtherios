@@ -1,7 +1,7 @@
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { Character } from '$lib/types';
 import { entityVisibilityIndex } from './world/playerVisibility';
-import { dropBrokenSpeakerPortrait, isCharacterPresent, portraitNudgeTarget, releaseSpeakerPortraitUrls, sceneCast, speakerPortraitLookup, usablePortrait } from './sceneCast';
+import { dropBrokenSpeakerPortrait, isCharacterPresent, portraitNudgeTarget, releaseSpeakerPortraitUrls, sceneCast, speakerPortraitLookup, speakerPortraitOptions, usablePortrait } from './sceneCast';
 
 const character = (overrides: Partial<Character>): Character => ({
 	id: 'npc', storyId: 'story', branchId: null, name: 'Mira', description: null, traits: [], relationship: 'ally', status: 'active',
@@ -218,6 +218,97 @@ describe('speakerPortraitLookup', () => {
 		const present = records.map(record => ({ ...record, metadata: { isPresent: true } }));
 		expect(sceneCast([player, ...present], noIndex, 'Dock').map(member => member.id)).toEqual(['pc', 'a']);
 		expect(sceneCast([{ ...player, name: null as unknown as string }, ...present], noIndex, 'Dock').map(member => member.id)).toEqual(['a']);
+	});
+});
+
+describe('the blob: address of an uploaded portrait', () => {
+	const upload = `data:image/png;base64,${'QUJD'.repeat(200)}`;
+	const mira = (portrait: string | null) => [character({ id: 'a', name: 'Mira', portrait })];
+	let revoke: ReturnType<typeof vi.spyOn>;
+	beforeEach(() => { revoke = vi.spyOn(URL, 'revokeObjectURL'); });
+	afterEach(() => {
+		releaseSpeakerPortraitUrls();
+		revoke.mockRestore();
+	});
+	const made = () => {
+		const address = speakerPortraitLookup(mira(upload), noIndex)('Mira');
+		expect(address).toMatch(/^blob:/);
+		expect(revoke).not.toHaveBeenCalled();
+		return address;
+	};
+
+	it('is revoked when the upload is replaced by a URL, whether or not the character speaks again', () => {
+		const address = made();
+		const lookup = speakerPortraitLookup(mira('/api/assets/mira.png'), noIndex);
+		expect(revoke).toHaveBeenCalledExactlyOnceWith(address);
+		expect(lookup('Mira')).toBe('/api/assets/mira.png');
+		expect(revoke).toHaveBeenCalledTimes(1);
+	});
+
+	it('is revoked when the portrait is cleared', () => {
+		const address = made();
+		expect(speakerPortraitLookup(mira(null), noIndex)('Mira')).toBeNull();
+		expect(revoke).toHaveBeenCalledExactlyOnceWith(address);
+	});
+
+	it('is revoked when the upload is replaced by another upload', () => {
+		const address = made();
+		const next = speakerPortraitLookup(mira('data:image/png;base64,QUJE'), noIndex)('Mira');
+		expect(revoke).toHaveBeenCalledExactlyOnceWith(address);
+		expect(next).toMatch(/^blob:/);
+		expect(next).not.toBe(address);
+	});
+
+	it('is revoked when the character becomes hidden or goes', () => {
+		const address = made();
+		speakerPortraitLookup([character({ id: 'a', name: 'Mira', portrait: upload, metadata: { canonicalVisibility: 'secret' } })], noIndex);
+		expect(revoke).toHaveBeenCalledExactlyOnceWith(address);
+		revoke.mockClear();
+		const again = made();
+		speakerPortraitLookup([], noIndex);
+		expect(revoke).toHaveBeenCalledExactlyOnceWith(again);
+	});
+
+	it('is kept while the same upload stays, and revoked when the Portraits in the story preference is turned off', () => {
+		const address = made();
+		const on = speakerPortraitOptions(true, mira(upload), noIndex);
+		expect(on.speakerPortrait?.('Mira')).toBe(address);
+		expect(revoke).not.toHaveBeenCalled();
+		expect(speakerPortraitOptions(false, mira(upload), noIndex)).toEqual({});
+		expect(revoke).toHaveBeenCalledExactlyOnceWith(address);
+	});
+
+	it('is revoked when the reader is destroyed', () => {
+		const address = made();
+		releaseSpeakerPortraitUrls();
+		expect(revoke).toHaveBeenCalledExactlyOnceWith(address);
+		releaseSpeakerPortraitUrls();
+		expect(revoke).toHaveBeenCalledTimes(1);
+	});
+
+	it('compares a multi-megabyte upload once after a refresh, not once a speaker a passage', () => {
+		// A projection refresh hands back the same portrait as a new string object. Buffer makes flat, separate copies.
+		const big = Buffer.from(`data:image/png;base64,${'QUJD'.repeat(1_000_000)}`, 'latin1');
+		const copy = () => big.toString('latin1');
+		const first = speakerPortraitLookup(mira(copy()), noIndex)('Mira');
+		// What one comparison of two separate copies costs on this machine.
+		const left = copy(), right = copy();
+		let equal = 0;
+		const calibrationStart = performance.now();
+		for (let index = 0; index < 5; index += 1) equal += Number(left === right);
+		const oneCompare = (performance.now() - calibrationStart) / 5;
+		expect(equal).toBe(5);
+
+		const refreshed = mira(copy());
+		const lookup = speakerPortraitLookup(refreshed, noIndex);
+		const answers = new Set<string | null | undefined>();
+		const start = performance.now();
+		for (let index = 0; index < 500; index += 1) answers.add(lookup('Mira'));
+		const elapsed = performance.now() - start;
+		expect([...answers]).toEqual([first]);
+		// 500 full comparisons before the fix; none after the rebuild adopted the new string.
+		expect(elapsed).toBeLessThan(Math.max(5, oneCompare * 100));
+		expect(revoke).not.toHaveBeenCalled();
 	});
 });
 
