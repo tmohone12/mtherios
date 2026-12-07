@@ -79,6 +79,22 @@ async function persistedActorPacket(storyId:string,factionId:string){
   events:await db.select().from(storyEvents).where(eq(storyEvents.storyId,storyId)) as any,
   obligations:await db.select().from(agreements).where(eq(agreements.storyId,storyId)) as any,relationships:await db.select().from(relationships).where(eq(relationships.storyId,storyId)) as any,plan:null});
 }
+integration('a faction departure wins over a contradictory join for the same character',async()=>{
+ const f=await fixture(),db=getDb(),factionEntity=f.key+'_faction',member=f.key+'_supplier_owner',entry=f.key+'_departure';
+ const narration='The League steward left the Granary League.';
+ await db.execute(sql`insert into entities(id,story_id,type,name) values(${factionEntity},${f.key},'faction','Granary League')`);
+ await db.execute(sql`update factions set entity_id=${factionEntity},member_entity_ids=${JSON.stringify([member])}::jsonb where id=${f.supplier}`);
+
+ await db.execute(sql`insert into faction_memberships(id,story_id,faction_id,entity_id,role,status) values(${f.key+'_steward_membership'},${f.key},${f.supplier},${member},'member','active')`);
+ await db.execute(sql`insert into story_entries(id,story_id,type,content,position) values(${entry},${f.key},'narration',${narration},10)`);
+ const parsed=parseTurnUpdate({update:{lorebook_entries:[{name:'Granary League',type:'faction',description:'A relief league.',known_members:['League steward'],members_left:['League steward']}]}});
+ expect(parsed.warnings).toEqual([]);
+ await applyValidatedTurnUpdate({storyId:f.key,playerEntryId:entry+'_player',assistantEntryId:entry,narration,update:parsed.update,parseWarnings:[],retrievedMemoryIds:[],serverVersion:10,mode:'supplemental',timelineTurn:10},{enqueueProjectionJobs:false});
+ const [faction]=await db.select().from(factions).where(eq(factions.id,f.supplier));
+ expect(faction.memberEntityIds).toEqual([]);
+ const memberships=await db.select().from(factionMemberships).where(eq(factionMemberships.factionId,f.supplier));
+ expect(memberships).toEqual([expect.objectContaining({entityId:member,status:'former'})]);
+},30000);
 integration('persists complete relief negotiation, holds transit, settles once, expires concession and preserves private presentation',async()=>{
  const f=await fixture();
  expect(await advanceNegotiation(f.key,'offer',adapter)).toMatchObject({status:'offer'});
