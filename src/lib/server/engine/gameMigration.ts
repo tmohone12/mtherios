@@ -61,7 +61,7 @@ export async function migrateGame(input:unknown,preview=false){
     const storyImages=await tx.execute(sql`select id,client_turn_id,call_id,asset_id from story_image_cards where project_id=${request.projectId} and game_id=${request.gameId} order by id`);
     const folders=await tx.execute(sql`select * from content_folders where project_id=${request.projectId} and game_id=${request.gameId} order by id`);
     const canonical=await tx.execute(sql`select * from canonical_content where project_id=${request.projectId} and game_id=${request.gameId} order by id`);
-    const portraitEntities=await tx.execute(sql`select id,state,metadata from entities where story_id=${request.gameId} and type='character' order by id`);
+    const portraitEntities=await tx.execute(sql`select id,state,metadata from entities where story_id=${request.gameId} and type in ('character','location') order by id`);
     const portraitPatches=await tx.execute(sql`select id,operations from state_patches where story_id=${request.gameId} order by id`);
     const portraitProposals=await tx.execute(sql`select id,operations,metadata from patch_proposals where story_id=${request.gameId} order by id`);
     const portraitSource={projectId:request.projectId,gameId:request.gameId};
@@ -69,7 +69,7 @@ export async function migrateGame(input:unknown,preview=false){
       ...portraitProposals.flatMap(row=>[row.operations,row.metadata]),...jobs.map(row=>row.metadata)],portraitSource);
     const portraitAssets=portraitIds.size?await tx.execute(sql`select id from assets where project_id=${request.projectId} and game_id=${request.gameId}
       and id in (${sql.join([...portraitIds].map(id=>sql`${id}`),sql`,`)})`):[];
-    if(portraitAssets.length!==portraitIds.size)conflicts.push('A generated portrait references an unavailable game asset.');
+    if(portraitAssets.length!==portraitIds.size)conflicts.push('A portrait or location picture references an unavailable game asset.');
     const revisions=await tx.execute(sql`select id,revision from content_types where project_id in (${request.projectId},${request.destinationProjectId}) order by id`);
     const expectedSnapshot=createHash('sha256').update(JSON.stringify({request:{...request,expectedSnapshot:undefined},projects,story,jobs,turns,source,destination,rows,storyImages,folders,canonical,portraitEntities,portraitPatches,portraitProposals,portraitAssets,revisions,destinationGames})).digest('hex');
     const summary={gameId:request.gameId,destinationProjectId:request.destinationProjectId,expectedSnapshot,compatible:!conflicts.length,conflicts,counts:{gameDocuments:gameItems.length,sharedDocuments:dependencies.length,types:types.length,folders:folders.length,canonical:canonical.length,storyImages:storyImages.length},dependencies:dependencies.map(r=>({id:r.id,title:r.title,folder:r.folder})),availableShared:shared.map(r=>({id:r.id,title:r.title,folder:r.folder})),notice:'Game and canonical identities remain unchanged. Only selected and referenced shared documents are copied with new IDs. Other source shared content stays behind; destination project settings and shared content apply after the move.'};
