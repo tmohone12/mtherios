@@ -7,6 +7,7 @@
  * name nor a portrait. The protagonist always shows: the player plays them.
  */
 import type { Character } from '$lib/types';
+import { sameScenePlace } from '$lib/utils/scenePlace';
 import { isPlayerVisible } from './world/playerVisibility';
 
 export interface CastMember {
@@ -30,17 +31,44 @@ function visibleToPlayer(character: Character, visibilityIndex: ReadonlyMap<stri
 	return isPlayerCharacter(character) || isPlayerVisible(character, visibilityIndex);
 }
 
+/** The current place: its record id and name, or just a name. */
+export type ScenePlace = { id?: string | null; name: string } | string;
+
+/** Where the record puts a character, read in the server's order (recordedLocationName in server/turn/sceneCast.ts). */
+function recordedPlace(metadata: Row): string {
+	for (const key of ['currentLocation', 'location', 'lastSeenLocation', 'currentLocationId']) {
+		const value = metadata[key];
+		if (typeof value === 'string' && value.trim()) return value.trim();
+	}
+	return '';
+}
+
 /**
- * Whether a character is in the current scene. The engine's presence flags (character state `isPresent` /
- * `present`, copied into metadata by the story store) decide when either is set. Only a record with no flag
- * at all (a browser-only or older story) falls back to its last known place matching the current one.
+ * Whether a character is in the current scene, by the rule the server uses to choose the narrator's scene cast
+ * (promptPacket.ts `presentEntities`, sceneCast.ts `detectSceneCast`), as far as the browser's data allows:
+ *
+ * - A present flag (`isPresent`, else `present`, copied into metadata by the story store) counts only while the
+ *   record names no place or names the current one. The flag is cleared only in passing and goes stale, so a
+ *   record that places the character somewhere else outweighs it.
+ * - Without a true flag, an active character whose record names the current place is present. Drafted and
+ *   imported characters start with the flag false.
+ *
+ * A recorded place is a name or a location id; names are compared with the server's `sameScenePlace`.
+ *
+ * Where this differs from the server: the browser has no date for a character record, so it cannot require, as
+ * the server does, that a record placing someone here was written during the current scene, nor let a record
+ * older than the scene yield to the prose. It does not read the narration, so a character the prose names is not
+ * added and an "alone with" scene does not drop the others. The place is the story's current location record,
+ * not the latest narration header. With no current place only a true flag counts.
  */
-export function isCharacterPresent(character: Pick<Character, 'metadata'>, currentLocationName: string | null | undefined): boolean {
+export function isCharacterPresent(character: Pick<Character, 'metadata' | 'status'>, currentPlace: ScenePlace | null | undefined): boolean {
 	const metadata = metadataOf(character);
-	if (metadata.isPresent === true || metadata.present === true) return true;
-	if (typeof metadata.isPresent === 'boolean' || typeof metadata.present === 'boolean') return false;
-	if (!currentLocationName) return false;
-	return metadata.lastSeenLocation === currentLocationName || metadata.currentLocation === currentLocationName;
+	const flag = typeof metadata.isPresent === 'boolean' ? metadata.isPresent : typeof metadata.present === 'boolean' ? metadata.present : null;
+	const place = typeof currentPlace === 'string' ? { id: null, name: currentPlace } : currentPlace ?? null;
+	const recorded = recordedPlace(metadata);
+	const here = Boolean(recorded && place?.name) && (recorded === place!.id || sameScenePlace(recorded, place!.name));
+	if (flag === true) return here || !recorded || !place?.name;
+	return here && character.status === 'active';
 }
 
 /**
@@ -50,11 +78,11 @@ export function isCharacterPresent(character: Pick<Character, 'metadata'>, curre
 export function sceneCast(
 	characters: readonly Character[],
 	visibilityIndex: ReadonlyMap<string, string>,
-	currentLocationName: string | null | undefined,
+	currentPlace: ScenePlace | null | undefined,
 ): CastMember[] {
 	const member = (character: Character, isPlayer: boolean): CastMember => ({ id: character.id, name: character.name, portrait: character.portrait || null, isPlayer });
 	const others = characters
-		.filter(character => !isPlayerCharacter(character) && character.status === 'active' && isPlayerVisible(character, visibilityIndex) && isCharacterPresent(character, currentLocationName))
+		.filter(character => !isPlayerCharacter(character) && character.status === 'active' && isPlayerVisible(character, visibilityIndex) && isCharacterPresent(character, currentPlace))
 		.map(character => member(character, false));
 	if (others.length === 0) return [];
 	const player = characters.find(isPlayerCharacter);

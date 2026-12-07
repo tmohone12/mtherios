@@ -183,6 +183,25 @@ describe('portraits in the story reader', () => {
 		});
 	});
 
+	describe('the World panel Present list', () => {
+		it('follows the record of where a character is, not a stale flag', () => {
+			story.characters = story.characters.map(row => row.id === 'mira' ? { ...row, metadata: { ...row.metadata, currentLocation: 'Keep' } }
+				: row.id === 'away' ? { ...row, metadata: { ...row.metadata, currentLocation: 'loc' } } : row);
+			const { body } = render(WorldSheet, { props: { tab: 'scene' } });
+			expect(body).toContain('aria-label="Open Odette"');
+			expect(body).toContain('aria-label="Open Brom Tarn"');
+			expect(body).not.toContain('aria-label="Open Mira"');
+		});
+
+		it('lists every active character the player knows while no current place is recorded, as it did before the strip', () => {
+			story.locations = [];
+			const { body } = render(WorldSheet, { props: { tab: 'scene' } });
+			expect(body).toContain('aria-label="Open Odette"');
+			expect(body).toContain('aria-label="Open Mira"');
+			for (const marker of HIDDEN_MARKERS) expect(body).not.toContain(marker);
+		});
+	});
+
 	describe('opening a character from the strip', () => {
 		it('opens the World panel on that character, in the Player view', () => {
 			storyUi.openWorld('player', 'scene', { characterId: 'mira' });

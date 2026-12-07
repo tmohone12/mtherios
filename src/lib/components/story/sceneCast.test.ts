@@ -12,20 +12,54 @@ const player = character({ id: 'pc', name: 'Torren Sand', relationship: 'self' }
 const noIndex = entityVisibilityIndex([]);
 
 describe('isCharacterPresent', () => {
-	it('trusts the engine presence flags over the last seen place', () => {
+	const dock = { id: 'loc_dock', name: 'Dock' };
+
+	it('counts a present flag when the record names no place, or names the current one', () => {
 		expect(isCharacterPresent(character({ metadata: { isPresent: true } }), 'Dock')).toBe(true);
-		expect(isCharacterPresent(character({ metadata: { present: true, isPresent: false } }), 'Dock')).toBe(true);
-		expect(isCharacterPresent(character({ metadata: { isPresent: false, lastSeenLocation: 'Dock' } }), 'Dock')).toBe(false);
-		expect(isCharacterPresent(character({ metadata: { present: false, currentLocation: 'Dock' } }), 'Dock')).toBe(false);
+		expect(isCharacterPresent(character({ metadata: { present: true } }), 'Dock')).toBe(true);
+		expect(isCharacterPresent(character({ metadata: { isPresent: true, currentLocation: 'Dock' } }), 'Dock')).toBe(true);
+		expect(isCharacterPresent(character({ metadata: { isPresent: true, lastSeenLocation: 'dock' } }), dock)).toBe(true);
+		// Extraction records a place as its id as often as its name.
+		expect(isCharacterPresent(character({ metadata: { isPresent: true, currentLocation: 'loc_dock' } }), dock)).toBe(true);
 	});
 
-	it('falls back to the last seen place only for a record with no presence flag', () => {
+	it('does not let a stale present flag outweigh a record that places the character somewhere else', () => {
+		expect(isCharacterPresent(character({ metadata: { isPresent: true, currentLocation: 'Keep' } }), 'Dock')).toBe(false);
+		expect(isCharacterPresent(character({ metadata: { present: true, lastSeenLocation: 'Keep' } }), 'Dock')).toBe(false);
+		expect(isCharacterPresent(character({ metadata: { isPresent: true, currentLocation: 'loc_keep' } }), dock)).toBe(false);
+		// The newest record of where they are wins over where they were last seen, in the server's order.
+		expect(isCharacterPresent(character({ metadata: { isPresent: true, currentLocation: 'Keep', lastSeenLocation: 'Dock' } }), 'Dock')).toBe(false);
+	});
+
+	it('reads isPresent before present, as the server does', () => {
+		expect(isCharacterPresent(character({ metadata: { present: true, isPresent: false } }), 'Dock')).toBe(false);
+		expect(isCharacterPresent(character({ metadata: { present: false, isPresent: true } }), 'Dock')).toBe(true);
+	});
+
+	it('counts an active character recorded at the current place whatever the flag says', () => {
+		// Drafted and imported characters start with isPresent false.
+		expect(isCharacterPresent(character({ metadata: { isPresent: false, lastSeenLocation: 'Dock' } }), 'Dock')).toBe(true);
+		expect(isCharacterPresent(character({ metadata: { present: false, currentLocation: 'Dock' } }), 'Dock')).toBe(true);
 		expect(isCharacterPresent(character({ metadata: { lastSeenLocation: 'Dock' } }), 'Dock')).toBe(true);
-		expect(isCharacterPresent(character({ metadata: { currentLocation: 'Dock' } }), 'Dock')).toBe(true);
+		expect(isCharacterPresent(character({ metadata: { currentLocation: 'loc_dock' } }), dock)).toBe(true);
+		expect(isCharacterPresent(character({ metadata: { location: 'Dock' } }), 'Dock')).toBe(true);
+		expect(isCharacterPresent(character({ status: 'inactive', metadata: { isPresent: false, currentLocation: 'Dock' } }), 'Dock')).toBe(false);
 		expect(isCharacterPresent(character({ metadata: { lastSeenLocation: 'Keep' } }), 'Dock')).toBe(false);
-		// With no current place and no flag nothing says who is here: an empty strip, not the whole cast.
-		expect(isCharacterPresent(character({ metadata: { lastSeenLocation: 'Dock' } }), null)).toBe(false);
+		expect(isCharacterPresent(character({ metadata: { isPresent: false } }), 'Dock')).toBe(false);
 		expect(isCharacterPresent(character({ metadata: null }), 'Dock')).toBe(false);
+	});
+
+	it('matches a place the way the server does: a spot within the current place is the same place', () => {
+		const stair = { id: 'loc_stair', name: 'The Palace of the Triarchs - The Triarchs\' Stair' };
+		expect(isCharacterPresent(character({ metadata: { isPresent: true, currentLocation: 'The Palace of the Triarchs - The Triarchs\' Stair, the upper flight' } }), stair)).toBe(true);
+		expect(isCharacterPresent(character({ metadata: { isPresent: true, currentLocation: 'The Palace of the Triarchs - The Hall of the Three Thrones' } }), stair)).toBe(false);
+	});
+
+	it('with no current place, only a present flag says who is here', () => {
+		expect(isCharacterPresent(character({ metadata: { isPresent: true, currentLocation: 'Keep' } }), null)).toBe(true);
+		// No flag and no current place: an empty strip, not the whole cast.
+		expect(isCharacterPresent(character({ metadata: { lastSeenLocation: 'Dock' } }), null)).toBe(false);
+		expect(isCharacterPresent(character({ metadata: { isPresent: false, lastSeenLocation: 'Dock' } }), undefined)).toBe(false);
 	});
 });
 
@@ -40,6 +74,15 @@ describe('sceneCast', () => {
 			{ id: 'pc', name: 'Torren Sand', portrait: null, isPlayer: true },
 			{ id: 'a', name: 'Mira', portrait: '/api/assets/mira.png', isPlayer: false },
 		]);
+	});
+
+	it('drops a flagged character the record places elsewhere and keeps an unflagged one recorded here', () => {
+		const cast = sceneCast([
+			player,
+			character({ id: 'stale', name: 'Stale', metadata: { isPresent: true, currentLocation: 'Keep' } }),
+			character({ id: 'draft', name: 'Draft', metadata: { isPresent: false, currentLocation: 'loc_dock' } }),
+		], noIndex, { id: 'loc_dock', name: 'Dock' });
+		expect(cast.map(member => member.name)).toEqual(['Torren Sand', 'Draft']);
 	});
 
 	it('is empty when nobody but the player is present', () => {

@@ -91,8 +91,8 @@
 		...activeCharacters.filter(character => characterMetadata(character).partyMember === true),
 	]);
 	const availablePartyCharacters = $derived(activeCharacters.filter(character => characterMetadata(character).partyMember !== true));
-	/** The same presence rule as the reader's "In this scene" strip (sceneCast.ts). */
-	const presentCharacters = $derived(activeCharacters.filter(character => isCharacterPresent(character, currentLocation?.name)));
+	/** The same presence rule as the reader's "In this scene" strip (sceneCast.ts); with no current place recorded, everyone the player knows. */
+	const presentCharacters = $derived(activeCharacters.filter(character => !currentLocation || isCharacterPresent(character, currentLocation)));
 	const visibleMeters = $derived((story.currentStory?.meters ?? []).filter(meter => meter.visible));
 	const visiblePlaces = $derived(story.locations.filter(location => location.current || (location.visited && isPlayerVisible(location, visibilityIndex))));
 	const factionReferences = $derived(story.lorebookEntries.filter(entry => entry.type === 'faction' && !entry.deleted && isPlayerVisible(entry, visibilityIndex)));

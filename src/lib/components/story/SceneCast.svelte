@@ -27,10 +27,10 @@
 	/** How long the name stays after a long press ends. */
 	const NAME_LINGER_MS = 1600;
 
-	const currentLocationName = $derived(story.locations.find(location => location.current)?.name ?? null);
+	const currentPlace = $derived(story.locations.find(location => location.current) ?? null);
 	/** Settings > Interface > "Portraits in the story" turns the whole strip off. */
 	const enabled = $derived(settings.uiSettings.storyPortraits !== false);
-	const cast = $derived(enabled ? sceneCast(story.characters, entityVisibilityIndex(story.campaignProjection?.entities), currentLocationName) : []);
+	const cast = $derived(enabled ? sceneCast(story.characters, entityVisibilityIndex(story.campaignProjection?.entities), currentPlace) : []);
 	/** The one character "Add portrait" is offered for; the store record, because PortraitMenu saves through it. */
 	const nudgeTargetId = $derived(portraitNudgeTarget(cast)?.id ?? null);
 	const nudgeCharacter = $derived(nudgeTargetId ? story.characters.find(character => character.id === nudgeTargetId) ?? null : null);
