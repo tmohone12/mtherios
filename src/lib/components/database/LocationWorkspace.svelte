@@ -1,12 +1,14 @@
 <script lang="ts">
 	import { onMount, onDestroy } from 'svelte';
-	import { locationKindSchema, locationLoreSchema, type LocationLore, type LocationLoreContext } from '$lib/contracts/locationLore';
+	import { locationKindSchema, locationLoreSchema, locationPictureUrl, type LocationLore, type LocationLoreContext } from '$lib/contracts/locationLore';
+	import { uuid } from '$lib/utils/uuid';
 	import LocationMapEditor from './LocationMapEditor.svelte';
+	import LocationPicture from './LocationPicture.svelte';
 	import { Button, Disclosure, Notice } from '$lib/components/ui';
 	import { ChevronRight, Pencil, Plus } from 'lucide-svelte';
 	type Row = Record<string, unknown>;
 	type Fact = { id: string; title: string; statement: string; status: string; metadata: Row; sourceEntryIds: string[]; sourceEventIds: string[]; sourcePatchIds: string[] };
-	type Workspace = { location: { id: string; name: string; state: Row }; storyVersion: number; currentTurn: number; context: LocationLoreContext; children: Array<{ id: string; name: string }>; nextCursor: string | null; ownFacts: Fact[] };
+	type Workspace = { location: { id: string; name: string; state: Row }; pictureUrl?: string | null; projectId?: string; storyVersion: number; currentTurn: number; context: LocationLoreContext; children: Array<{ id: string; name: string }>; nextCursor: string | null; ownFacts: Fact[] };
 	let { locationId, gameId, runCommand, navigate, openSource, onDirty }: {
 		locationId: string;
 		gameId: string;
@@ -19,6 +21,7 @@
 	let loading = $state(true);
 	let saving = $state(false);
 	let mapDirty = $state(false);
+	let pictureBusy = $state(false);
 	let error = $state('');
 	let editingHierarchy = $state(false);
 	let kind = $state('');
@@ -31,7 +34,9 @@
 	let editor = $state<{ id?: string; title: string; statement: string; locationLore: LocationLore; validFromTurn: number; validToTurn: number | null } | null>(null);
 	let alive = true;
 	let request = 0;
-	const dirty = $derived(editingHierarchy || editor !== null || saving || mapDirty);
+	/** Another edit in progress here; the picture waits for it, and it waits for the picture. */
+	const editing = $derived(editingHierarchy || editor !== null || saving || mapDirty);
+	const dirty = $derived(editing || pictureBusy);
 	const orderedFacts = $derived([...(data?.context.facts ?? [])].sort((a, b) =>
 		Number(b.lore.salience === 'core') - Number(a.lore.salience === 'core')
 		|| Number(b.lore.origin === 'campaign') - Number(a.lore.origin === 'campaign')
@@ -76,6 +81,19 @@
 		} catch (caught) { if (alive) error = caught instanceof Error ? caught.message : String(caught); }
 		finally { if (alive) saving = false; }
 	}
+	/** Saves the picture alone through the location save and its revision check; null clears it. Rejects with the server's reason. */
+	async function savePicture(picture: string | null): Promise<void> {
+		if (!data) throw new Error('Open this place again before changing its picture.');
+		await runCommand('world.location.save', { locationId, expectedVersion: data.storyVersion, picture, reason: picture === null ? 'Cleared the location picture.' : 'Set the location picture.' });
+		await reload();
+	}
+	/** One generated picture, only when the menu asks. The server reads the place and builds the request; the browser sends no prompt. */
+	async function generatePicture(): Promise<{ applied?: boolean; reason?: string }> {
+		if (!data?.projectId) throw new Error('Save this story to the server before generating a picture.');
+		const result = await runCommand('image.location.request', { projectId: data.projectId, gameId, locationId, callId: uuid() });
+		await reload();
+		return (result.imageResult ?? {}) as { applied?: boolean; reason?: string };
+	}
 	function editFact(fact?: Fact) {
 		if (!data || saving) return;
 		const parsed = locationLoreSchema.safeParse(fact?.metadata.locationLore);
@@ -98,6 +116,8 @@
 	{#if error}<Notice tone="danger">{error}</Notice>{/if}
 	{#if loading && !data}<p class="note">Loading this place and its lore…</p>{/if}
 	{#if data}
+		<LocationPicture name={data.location.name} pictureUrl={data.pictureUrl ?? locationPictureUrl(data.location)} disabled={editing || loading}
+			onsave={savePicture} ongenerate={generatePicture} onbusy={(busy) => { pictureBusy = busy; }} />
 		<nav aria-label="Containing places" class="breadcrumbs">
 			{#each data.context.chain as place, index}
 				{#if index > 0}<ChevronRight size={12} aria-hidden="true" />{/if}
