@@ -1,7 +1,11 @@
 import { and, asc, eq, inArray } from 'drizzle-orm';
 import { getDb } from '$lib/server/db/client';
 import { entities, facts, relationships, sourceRefs, statePatches, stories } from '$lib/server/db/schema';
-import { locationSaveArgsSchema, locationWorkspaceArgsSchema } from '$lib/contracts/locationLore';
+import { createHash } from 'node:crypto';
+import { locationPictureUrl, locationSaveArgsSchema, locationWorkspaceArgsSchema, readLocationPictureInput } from '$lib/contracts/locationLore';
+import { cleanupImportedImageAssets, imageMediaType, importImageAsset } from './imageAssets';
+import { MutationError } from './mutationSafety';
+import { portraitAssetUrl } from './portraitAssetPortability';
 import { isEffectiveContainment, loadLocationLore } from '$lib/server/memory/locationLore';
 import { enqueueBackendJob, enqueueStoryVaultSyncJob } from '$lib/server/jobs/outbox';
 import type { z } from 'zod';
@@ -29,6 +33,18 @@ export function validateLocationParent(input: { storyId: string; childId: string
 	}
 }
 
+/** Checks an uploaded picture before any transaction opens: real image bytes of the type the upload claims. */
+function readPictureChange(raw: string | null | undefined) {
+	if (raw == null) return null;
+	const picture = readLocationPictureInput(raw);
+	if (picture.kind === 'invalid') throw new MutationError('INVALID_IMAGE', picture.message);
+	if (picture.kind === 'url') return picture;
+	const bytes = Buffer.from(picture.bytesBase64, 'base64');
+	if (bytes.toString('base64') !== picture.bytesBase64) throw new MutationError('INVALID_IMAGE', 'That picture file could not be read.');
+	if (imageMediaType(bytes) !== picture.mediaType) throw new MutationError('INVALID_IMAGE', 'That file is not the image type it claims to be. Choose a PNG, JPEG or WebP image.');
+	return { ...picture, sha256: createHash('sha256').update(bytes).digest('hex') };
+}
+
 export async function getLocationWorkspace(storyId: string, rawArgs: z.input<typeof locationWorkspaceArgsSchema>) {
 	const args = locationWorkspaceArgsSchema.parse(rawArgs);
 	const db = getDb();
@@ -52,7 +68,8 @@ export async function getLocationWorkspace(storyId: string, rawArgs: z.input<typ
 		.map(row => ({ id: row.location.id, name: row.location.name, kind: record(row.location.state).locationKind ?? null }));
 	const ownFacts = await db.select().from(facts).where(and(eq(facts.storyId, storyId), eq(facts.subjectEntityId, location.id), inArray(facts.visibility, ['public', 'player_known'])))
 		.orderBy(asc(facts.id));
-	return { location, storyVersion: story.serverVersion, currentTurn: story.currentTurn, context,
+	// The picture travels with the location, so no second request is needed to know a place has one.
+	return { location, pictureUrl: locationPictureUrl(location), projectId: story.shelfId, storyVersion: story.serverVersion, currentTurn: story.currentTurn, context,
 		children: children.slice(offset, offset + 50), nextCursor: children.length > offset + 50 ? String(offset + 50) : null,
 		ownFacts: ownFacts.filter(fact => record(fact.metadata).visibility !== 'secret' && record(fact.metadata).nonCanon !== true),
 	};
@@ -60,7 +77,10 @@ export async function getLocationWorkspace(storyId: string, rawArgs: z.input<typ
 
 export async function saveLocationWorkspace(storyId: string, rawArgs: z.input<typeof locationSaveArgsSchema>) {
 	const args = locationSaveArgsSchema.parse(rawArgs);
-	const result = await getDb().transaction(async tx => {
+	const pictureChange = readPictureChange(args.picture);
+	// Files written for an upload are removed again if the transaction does not commit.
+	const createdAssetKeys: string[] = [];
+	try { return await getDb().transaction(async tx => {
 		// All hierarchy and lore mutations share one lock and revision boundary.
 		const [story] = await tx.select().from(stories).where(eq(stories.id, storyId)).for('update').limit(1);
 		if (!story) throw new Error('Story not found.');
@@ -93,12 +113,29 @@ export async function saveLocationWorkspace(storyId: string, rawArgs: z.input<ty
 				operations.push({ op: 'replace', path: `/locations/${location.id}/parent`, before: previous.map(edge => edge.targetEntityId), value: args.parentLocationId });
 			}
 		}
+		// Kind and picture share the state column, so one save writes both from the same starting state.
+		const state = { ...record(location.state) };
+		let stateChanged = false;
 		if (args.locationKind !== undefined) {
-			const state = { ...record(location.state), locationKind: args.locationKind };
-			await tx.update(entities).set({ state, sourcePatchIds: sourceIds(location.sourcePatchIds, [patchId]), serverVersion: version, updatedAt: timestamp }).where(eq(entities.id, location.id));
+			state.locationKind = args.locationKind;
+			stateChanged = true;
 			operations.push({ op: 'replace', path: `/entities/${location.id}/state/locationKind`, before: record(location.state).locationKind ?? null, value: args.locationKind });
 			changed.push({ table: 'entities', id: location.id, field: 'state.locationKind' });
 		}
+		if (args.picture !== undefined) {
+			const before = typeof state.picture === 'string' && state.picture ? state.picture : null;
+			// An upload becomes a game image asset, the same storage generated portraits use; state holds its address only.
+			const value = !pictureChange ? null : pictureChange.kind === 'url' ? pictureChange.url
+				: portraitAssetUrl(await importImageAsset(tx, { projectId: story.shelfId, gameId: storyId, mediaType: pictureChange.mediaType,
+					sha256: pictureChange.sha256, bytesBase64: pictureChange.bytesBase64, visibility: 'public', createdKeys: createdAssetKeys }), { projectId: story.shelfId, gameId: storyId });
+			if (value !== before || Object.hasOwn(state, 'picture') !== (value !== null)) {
+				if (value === null) delete state.picture; else state.picture = value;
+				stateChanged = true;
+				operations.push({ op: value === null ? 'remove' : 'replace', path: `/entities/${location.id}/state/picture`, before, value });
+				changed.push({ table: 'entities', id: location.id, field: 'state.picture' });
+			}
+		}
+		if (stateChanged) await tx.update(entities).set({ state, sourcePatchIds: sourceIds(location.sourcePatchIds, [patchId]), serverVersion: version, updatedAt: timestamp }).where(eq(entities.id, location.id));
 		if (args.lore) {
 			const draft = args.lore;
 			const validFromTurn = draft.validFromTurn ?? story.currentTurn;
@@ -135,6 +172,8 @@ export async function saveLocationWorkspace(storyId: string, rawArgs: z.input<ty
 		await enqueueBackendJob({ storyId, type: 'index_canonical_records', dedupeKey: `location-lore-index-${storyId}-${version}`,
 			payload: { recordTypes: ['entities', 'relationships', 'facts'], reason: 'location_lore_edit' }, maxAttempts: 3 }, tx);
 		return { storyId, locationId: location.id, serverVersion: version, patchId };
-	});
-	return result;
+	}); } catch (error) {
+		await cleanupImportedImageAssets(createdAssetKeys);
+		throw error;
+	}
 }

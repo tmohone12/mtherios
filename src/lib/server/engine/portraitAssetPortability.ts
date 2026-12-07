@@ -44,6 +44,22 @@ export function remapPortraitAssetUrls<T>(value: T, source: Scope, destination: 
   return visit(value) as T;
 }
 
+/**
+ * Every stored value that can name a portable picture: character portraits, location pictures, and the
+ * change history that still names a replaced one. Other record types are not scanned.
+ */
+export function pictureAssetSources(input: {
+  entities: ReadonlyArray<{ type: string; state: unknown }>;
+  patches: ReadonlyArray<{ operations: unknown }>;
+  proposals: ReadonlyArray<{ operations: unknown; metadata: unknown }>;
+}): unknown[] {
+  return [
+    ...input.entities.filter(row => row.type === 'character' || row.type === 'location').map(row => row.state),
+    ...input.patches.map(row => row.operations),
+    ...input.proposals.flatMap(row => [row.operations, row.metadata]),
+  ];
+}
+
 export async function exportPortraitAssets(scope: Scope, values: unknown[]) {
   const ids = collectPortraitAssetIds(values, scope);
   if (ids.size > 500) throw new Error('Too many portrait assets for one bundle.');

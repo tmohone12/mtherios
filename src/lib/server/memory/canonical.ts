@@ -5,7 +5,7 @@ import { boundCharacterIdentity } from '$lib/server/engine/characterContinuity';
 import { exportContentSnapshot } from '$lib/server/engine/content';
 import { exportStoryImageCards } from '$lib/server/engine/storyImageCards';
 import { exportLocationMapAssets } from '$lib/server/engine/locationMapPortability';
-import { exportPortraitAssets } from '$lib/server/engine/portraitAssetPortability';
+import { exportPortraitAssets, pictureAssetSources } from '$lib/server/engine/portraitAssetPortability';
 import { and, asc, desc, eq, gt, gte, inArray, lt, ne, sql } from 'drizzle-orm';
 import { getDb } from '$lib/server/db/client';
 import { playerCapabilitiesSchema, readPlayerCapabilities } from '$lib/contracts/playerCapabilities';
@@ -2962,11 +2962,9 @@ async function exportBackendStorySnapshot(storyId: string, db: Tx) {
 		authoredContent: await exportContentSnapshot(db, { projectId: story.shelfId, gameId: storyId }),
 		storyImages: await exportStoryImageCards(db, story.shelfId, storyId),
 		locationMapAssets: await exportLocationMapAssets(story.shelfId, storyId, [...locationMapRows.map(row => row.map), ...locationMapRevisionRows.map(row => row.location_map_revisions.snapshot)]),
-		portraitAssets: await exportPortraitAssets({ projectId: story.shelfId, gameId: storyId }, [
-			...entityRows.filter(row => row.type === 'character').map(row => row.state),
-			...patchRows.map(row => row.operations),
-			...patchProposalRows.flatMap(row => [row.operations, row.metadata]),
-		]),
+		// Character portraits and location pictures share one asset list in the bundle.
+		portraitAssets: await exportPortraitAssets({ projectId: story.shelfId, gameId: storyId },
+			pictureAssetSources({ entities: entityRows, patches: patchRows, proposals: patchProposalRows })),
 		story: exportStoryRow(story),
 		storyEntries: entryRows.map(exportEntryRow),
 		characters: [],

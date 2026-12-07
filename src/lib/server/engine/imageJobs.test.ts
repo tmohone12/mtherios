@@ -229,3 +229,58 @@ test('replaying an applied portrait job does not patch or generate twice', async
   expect(mocks.store).not.toHaveBeenCalled();
   expect(mocks.patch).not.toHaveBeenCalled();
 });
+
+test('location picture jobs reject a changed place before provider spend', async () => {
+  mocks.execute.mockResolvedValueOnce([{ server_version: 8, status: 'active', state: {} }]);
+  await expect(processImageJob({ id: 'job_place_stale', projectId: 'project_1', storyId: 'game_1', payload: {
+    kind: 'location_picture', prompt: 'Saved place', locationId: 'location_1', expectedEntityVersion: 7,
+  } })).rejects.toMatchObject({ code: 'REVISION_CONFLICT' });
+  mocks.execute.mockResolvedValueOnce([]);
+  await expect(processImageJob({ id: 'job_place_gone', projectId: 'project_1', storyId: 'game_1', payload: {
+    kind: 'location_picture', prompt: 'Saved place', locationId: 'location_1', expectedEntityVersion: 7,
+  } })).rejects.toMatchObject({ code: 'SCOPE_DENIED' });
+  await expect(processImageJob({ id: 'job_place_incomplete', projectId: 'project_1', storyId: 'game_1', payload: {
+    kind: 'location_picture', prompt: 'Saved place', expectedEntityVersion: 7,
+  } })).rejects.toMatchObject({ code: 'INVALID_IMAGE' });
+  expect(mocks.generate).not.toHaveBeenCalled();
+  expect(mocks.store).not.toHaveBeenCalled();
+});
+
+test('location picture completion saves the asset address on the place at the captured revision', async () => {
+  mocks.execute.mockResolvedValueOnce([{ server_version: 7, status: 'active', state: { locationKind: 'city' } }]).mockResolvedValue([]);
+  const result = await processImageJob({ id: 'job_place', projectId: 'project_1', storyId: 'game_1', payload: {
+    kind: 'location_picture', prompt: 'Saved place', locationId: 'location_1', expectedEntityVersion: 7,
+  } });
+  const url = '/api/assets/asset_1?projectId=project_1&gameId=game_1';
+  expect(mocks.store).toHaveBeenCalledWith(expect.objectContaining({ visibility: 'public', originJobId: 'job_place' }));
+  expect(mocks.patch).toHaveBeenCalledExactlyOnceWith('game_1', 'locations', 'location_1',
+    expect.objectContaining({ updates: { state: { picture: url } }, expectedVersion: 7, jsonMode: 'merge' }),
+    expect.objectContaining({ role: 'client' }));
+  expect(result).toMatchObject({ assetId: 'asset_1', applied: true, url });
+});
+
+test('a late location picture cannot overwrite a newer edit, and a replay does not generate twice', async () => {
+  mocks.execute.mockResolvedValueOnce([{ server_version: 7, status: 'active', state: {} }]).mockResolvedValue([]);
+  mocks.patch.mockRejectedValueOnce(new MutationError('REVISION_CONFLICT', 'The place changed.'));
+  expect(await processImageJob({ id: 'job_place_late', projectId: 'project_1', storyId: 'game_1', payload: {
+    kind: 'location_picture', prompt: 'Saved place', locationId: 'location_1', expectedEntityVersion: 7,
+  } })).toMatchObject({ assetId: 'asset_1', applied: false, reason: 'location_changed' });
+  vi.clearAllMocks();
+  mocks.settings.mockResolvedValue({ effective: { gmImages: true, assistantImages: true, automaticCovers: false } });
+  mocks.find.mockResolvedValue({ id: 'asset_1', visibility: 'public' });
+  const url = '/api/assets/asset_1?projectId=project_1&gameId=game_1';
+  mocks.execute.mockResolvedValueOnce([{ server_version: 8, status: 'active', state: { picture: url } }]).mockResolvedValue([]);
+  expect(await processImageJob({ id: 'job_place_replay', projectId: 'project_1', storyId: 'game_1', payload: {
+    kind: 'location_picture', prompt: 'Saved place', locationId: 'location_1', expectedEntityVersion: 7,
+  } })).toMatchObject({ assetId: 'asset_1', applied: true, url });
+  expect(mocks.generate).not.toHaveBeenCalled();
+  expect(mocks.patch).not.toHaveBeenCalled();
+});
+
+test('location pictures obey the same image switch as portraits', async () => {
+  mocks.settings.mockResolvedValue({ effective: { gmImages: false, assistantImages: true, automaticCovers: true } });
+  await expect(processImageJob({ id: 'job_place_off', projectId: 'project_1', storyId: 'game_1', payload: {
+    kind: 'location_picture', prompt: 'Saved place', locationId: 'location_1', expectedEntityVersion: 7,
+  } })).rejects.toMatchObject({ code: 'IMAGE_DISABLED' });
+  expect(mocks.generate).not.toHaveBeenCalled();
+});

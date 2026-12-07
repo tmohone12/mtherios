@@ -1,6 +1,13 @@
-import { describe, expect, it } from 'vitest';
-import { validateLocationParent } from './locationRecords';
-import { locationSaveArgsSchema } from '$lib/contracts/locationLore';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+
+const mocks = vi.hoisted(() => ({ getDb: vi.fn(), importAsset: vi.fn(), cleanup: vi.fn(), vaultJob: vi.fn(), backendJob: vi.fn() }));
+vi.mock('$lib/server/db/client', () => ({ getDb: mocks.getDb }));
+vi.mock('./imageAssets', async original => ({ ...await original<typeof import('./imageAssets')>(), importImageAsset: mocks.importAsset, cleanupImportedImageAssets: mocks.cleanup }));
+vi.mock('$lib/server/jobs/outbox', async original => ({ ...await original<typeof import('$lib/server/jobs/outbox')>(), enqueueStoryVaultSyncJob: mocks.vaultJob, enqueueBackendJob: mocks.backendJob }));
+
+import { getLocationWorkspace, saveLocationWorkspace, validateLocationParent } from './locationRecords';
+import { LOCATION_PICTURE_MAX_BYTES, locationPictureUrl, locationSaveArgsSchema } from '$lib/contracts/locationLore';
+import { entities, statePatches, stories } from '$lib/server/db/schema';
 
 const places = ['city', 'manse', 'room', 'harbor'].map(id => ({ id, storyId: 'story', type: 'location', status: 'active' }));
 const edge = (child: string, parent: string) => ({ id: `${child}-${parent}`, storyId: 'story', sourceEntityId: child, targetEntityId: parent, type: 'part-of', bidirectional: false, metadata: {} });
@@ -30,5 +37,137 @@ describe('canonical location parent validation', () => {
 		expect(locationSaveArgsSchema.safeParse({ locationId: 'room', expectedVersion: 2 }).success).toBe(false);
 		expect(locationSaveArgsSchema.safeParse({ locationId: 'room', expectedVersion: 2, parentLocationId: 'city', state: { parentId: 'other' } }).success).toBe(false);
 		expect(locationSaveArgsSchema.parse({ locationId: 'room', expectedVersion: 2, parentLocationId: null }).parentLocationId).toBe(null);
+	});
+});
+
+const PNG = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVQIHWP4z8DwHwAFgAI/ScL/nwAAAABJRU5ErkJggg==';
+const ASSET_ID = '11111111-2222-4333-8444-555555555555';
+const ASSET_URL = `/api/assets/${ASSET_ID}?projectId=shelf%201&gameId=story`;
+
+describe('location picture contract', () => {
+	const base = { locationId: 'room', expectedVersion: 2 };
+	it('accepts a picture as the only change, and null as an explicit clear', () => {
+		expect(locationSaveArgsSchema.parse({ ...base, picture: 'https://example.test/harbor.jpg' }).picture).toBe('https://example.test/harbor.jpg');
+		expect(locationSaveArgsSchema.parse({ ...base, picture: null }).picture).toBe(null);
+		expect(locationSaveArgsSchema.parse({ ...base, locationKind: 'room' }).picture).toBeUndefined();
+		expect(locationSaveArgsSchema.safeParse({ ...base, picture: `data:image/png;base64,${PNG}` }).success).toBe(true);
+	});
+	it('rejects anything that is not an http(s) address or a PNG, JPEG or WebP upload', () => {
+		for (const picture of ['', 'harbor.jpg', 'javascript:alert(1)', 'file:///c:/harbor.jpg', '/api/assets/x?projectId=p', 'data:image/gif;base64,R0lGODlh', 'data:image/svg+xml;base64,PHN2Zz4=', 'data:text/html;base64,PGI+', 'data:image/png,plain', `https://example.test/${'a'.repeat(2100)}`])
+			expect(locationSaveArgsSchema.safeParse({ ...base, picture }).success, picture.slice(0, 40)).toBe(false);
+	});
+	it('holds uploads to the 3,000,000-byte portrait limit', () => {
+		expect(LOCATION_PICTURE_MAX_BYTES).toBe(3_000_000);
+		const atLimit = `data:image/jpeg;base64,${'A'.repeat(4_000_000)}`;
+		expect(locationSaveArgsSchema.safeParse({ ...base, picture: atLimit }).success).toBe(true);
+		const over = locationSaveArgsSchema.safeParse({ ...base, picture: `data:image/jpeg;base64,${'A'.repeat(4_000_004)}` });
+		expect(over.success).toBe(false);
+		expect(JSON.stringify(over.error?.issues)).toContain('3 MB or smaller');
+		// 3,000,001 bytes: one more byte than the limit, written with padding.
+		expect(locationSaveArgsSchema.safeParse({ ...base, picture: `data:image/jpeg;base64,${'A'.repeat(4_000_000)}AA==` }).success).toBe(false);
+	});
+	it('reads a picture address from a location record and never returns stored bytes', () => {
+		expect(locationPictureUrl({ state: { picture: ASSET_URL } })).toBe(ASSET_URL);
+		expect(locationPictureUrl({ state: { picture: 'https://example.test/a.png' } })).toBe('https://example.test/a.png');
+		for (const location of [null, undefined, {}, { state: null }, { state: { picture: '' } }, { state: { picture: `data:image/png;base64,${PNG}` } }, { state: { picture: 7 } }])
+			expect(locationPictureUrl(location)).toBe(null);
+	});
+});
+
+describe('location picture saves', () => {
+	type Write = { table: unknown; values: Record<string, unknown> };
+	function database(options: { version?: number; state?: Record<string, unknown>; failPatch?: boolean } = {}) {
+		const story = { id: 'story', shelfId: 'shelf 1', serverVersion: options.version ?? 4, currentTurn: 9 };
+		const location = { id: 'room', storyId: 'story', type: 'location', name: 'Lantern Room', description: 'A round room.', status: 'active', visibility: 'public',
+			state: options.state ?? { locationKind: 'room', terrain: 'stone' }, metadata: {}, sourceEntryIds: [], sourcePatchIds: ['old_patch'], serverVersion: 3 };
+		const updates: Write[] = [], inserts: Write[] = [];
+		const select = () => {
+			let table: unknown;
+			const chain = { from(value: unknown) { table = value; return chain; }, where: () => chain, for: () => chain, limit: () => chain, orderBy: () => chain, innerJoin: () => chain,
+				then(resolve: (rows: unknown[]) => unknown, reject: (error: unknown) => unknown) { return Promise.resolve(table === stories ? [story] : table === entities ? [location] : []).then(resolve, reject); } };
+			return chain;
+		};
+		const tx = { select,
+			update: (table: unknown) => ({ set: (values: Record<string, unknown>) => ({ where: async () => { updates.push({ table, values }); } }) }),
+			insert: (table: unknown) => ({ values: async (values: Record<string, unknown>) => {
+				if (options.failPatch && table === statePatches) throw new Error('patch insert failed');
+				inserts.push({ table, values });
+			} }) };
+		mocks.getDb.mockReturnValue({ select, transaction: (fn: (value: typeof tx) => Promise<unknown>) => fn(tx) });
+		const entityState = () => updates.filter(row => row.table === entities).at(-1)?.values.state as Record<string, unknown> | undefined;
+		return { updates, inserts, entityState };
+	}
+	beforeEach(() => {
+		vi.clearAllMocks();
+		mocks.importAsset.mockImplementation(async (_tx: unknown, input: { createdKeys: string[] }) => { input.createdKeys.push(`${ASSET_ID}.png`); return ASSET_ID; });
+	});
+
+	it('saves an image address on the location state and records the change', async () => {
+		const db = database();
+		const result = await saveLocationWorkspace('story', { locationId: 'room', expectedVersion: 4, picture: ' https://example.test/harbor.jpg ' });
+		expect(result).toMatchObject({ locationId: 'room', serverVersion: 5 });
+		expect(db.entityState()).toEqual({ locationKind: 'room', terrain: 'stone', picture: 'https://example.test/harbor.jpg' });
+		const patch = db.inserts.find(row => row.table === statePatches)!.values;
+		expect(patch.operations).toEqual([{ op: 'replace', path: '/entities/room/state/picture', before: null, value: 'https://example.test/harbor.jpg' }]);
+		expect(mocks.importAsset).not.toHaveBeenCalled();
+	});
+
+	it('keeps the picture when a save leaves it out', async () => {
+		const db = database({ state: { locationKind: 'room', picture: ASSET_URL } });
+		await saveLocationWorkspace('story', { locationId: 'room', expectedVersion: 4, locationKind: 'building' });
+		expect(db.entityState()).toEqual({ locationKind: 'building', picture: ASSET_URL });
+	});
+
+	it('clears the picture on an explicit null and leaves the rest of the state alone', async () => {
+		const db = database({ state: { locationKind: 'room', picture: ASSET_URL } });
+		await saveLocationWorkspace('story', { locationId: 'room', expectedVersion: 4, picture: null });
+		expect(db.entityState()).toEqual({ locationKind: 'room' });
+		expect(db.inserts.find(row => row.table === statePatches)!.values.operations).toEqual([{ op: 'remove', path: '/entities/room/state/picture', before: ASSET_URL, value: null }]);
+	});
+
+	it('applies a kind and a picture from one save together', async () => {
+		const db = database();
+		await saveLocationWorkspace('story', { locationId: 'room', expectedVersion: 4, locationKind: 'site', picture: 'https://example.test/a.webp' });
+		expect(db.entityState()).toEqual({ locationKind: 'site', terrain: 'stone', picture: 'https://example.test/a.webp' });
+	});
+
+	it('rejects a stale revision before anything is stored', async () => {
+		const db = database({ version: 6 });
+		await expect(saveLocationWorkspace('story', { locationId: 'room', expectedVersion: 4, picture: `data:image/png;base64,${PNG}` })).rejects.toThrow('changed since this location was opened');
+		expect(db.updates).toEqual([]);
+		expect(db.inserts).toEqual([]);
+		expect(mocks.importAsset).not.toHaveBeenCalled();
+	});
+
+	it('stores an upload as a game image asset and saves only its address', async () => {
+		const db = database();
+		await saveLocationWorkspace('story', { locationId: 'room', expectedVersion: 4, picture: `data:image/png;base64,${PNG}` });
+		expect(mocks.importAsset).toHaveBeenCalledExactlyOnceWith(expect.anything(), expect.objectContaining({ projectId: 'shelf 1', gameId: 'story', mediaType: 'image/png', bytesBase64: PNG, visibility: 'public' }));
+		expect(db.entityState()).toEqual({ locationKind: 'room', terrain: 'stone', picture: ASSET_URL });
+		expect(JSON.stringify([db.updates.map(row => row.values), db.inserts.map(row => row.values)])).not.toContain('base64');
+		expect(mocks.cleanup).not.toHaveBeenCalled();
+	});
+
+	it('rejects an upload whose bytes are not the image type it claims', async () => {
+		const db = database();
+		const text = Buffer.from('not an image at all').toString('base64');
+		await expect(saveLocationWorkspace('story', { locationId: 'room', expectedVersion: 4, picture: `data:image/png;base64,${text}` })).rejects.toMatchObject({ code: 'INVALID_IMAGE' });
+		await expect(saveLocationWorkspace('story', { locationId: 'room', expectedVersion: 4, picture: `data:image/jpeg;base64,${PNG}` })).rejects.toMatchObject({ code: 'INVALID_IMAGE' });
+		expect(mocks.importAsset).not.toHaveBeenCalled();
+		expect(db.updates).toEqual([]);
+	});
+
+	it('removes the stored file when the save fails after the upload was written', async () => {
+		database({ failPatch: true });
+		await expect(saveLocationWorkspace('story', { locationId: 'room', expectedVersion: 4, picture: `data:image/png;base64,${PNG}` })).rejects.toThrow('patch insert failed');
+		expect(mocks.cleanup).toHaveBeenCalledExactlyOnceWith([`${ASSET_ID}.png`]);
+	});
+
+	it('reads the picture address and project with the location, in the one workspace request', async () => {
+		database({ state: { locationKind: 'room', picture: ASSET_URL } });
+		const withPicture = await getLocationWorkspace('story', { locationId: 'room' });
+		expect(withPicture).toMatchObject({ pictureUrl: ASSET_URL, projectId: 'shelf 1', storyVersion: 4 });
+		database();
+		expect((await getLocationWorkspace('story', { locationId: 'room' })).pictureUrl).toBe(null);
 	});
 });

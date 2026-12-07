@@ -4,15 +4,16 @@
 	 * Shared by the Player and GM views. It keeps no portrait draft: every save goes straight to the story
 	 * store, and callers show character.portrait from the store. Only the URL text field has local state.
 	 * A save sends the portrait alone, so the character's party role and membership are left as they are.
+	 * The menu markup and the file checks are shared with location pictures (PictureMenu.svelte, pictureMenu.ts).
 	 */
 	import { onDestroy, untrack } from 'svelte';
-	import { Camera, ImagePlus, Link2, Save, Settings, Sparkles, Trash2 } from 'lucide-svelte';
 	import { readBackendPortraitImageStatus, requestBackendPortraitImage, type BackendPortraitJobStatus } from '$lib/services/backendAgentRuns';
 	import { app } from '$lib/stores/app.svelte';
 	import { story } from '$lib/stores/story.svelte';
 	import { uuid } from '$lib/utils/uuid';
 	import type { Character } from '$lib/types';
-	import { Button, Menu, MenuItem, MenuSeparator } from '$lib/components/ui';
+	import PictureMenu from './PictureMenu.svelte';
+	import { editablePictureUrl, pictureFileError, readPictureFile } from './pictureMenu';
 
 	type Props = {
 		character: Character;
@@ -30,7 +31,6 @@
 	let urlOpen = $state(false);
 	let urlDraft = $state('');
 	let job = $state<BackendPortraitJobStatus | null>(null);
-	let fileInput = $state<HTMLInputElement | null>(null);
 
 	const characterId = $derived(character.id);
 	const gameId = $derived(story.currentStory?.serverStoryId ?? '');
@@ -84,31 +84,21 @@
 		const file = input.files?.[0];
 		input.value = '';
 		if (!file) return;
-		if (!file.type.startsWith('image/')) {
-			portraitError = 'Choose an image file.';
-			return;
-		}
-		if (file.size > 3_000_000) {
-			portraitError = 'Portrait files must be 3 MB or smaller.';
+		const invalid = pictureFileError(file, 'portrait');
+		if (invalid) {
+			portraitError = invalid;
 			return;
 		}
 		try {
-			const portrait = await new Promise<string>((resolve, reject) => {
-				const reader = new FileReader();
-				reader.onload = () => resolve(String(reader.result ?? ''));
-				reader.onerror = () => reject(new Error('Could not read that portrait.'));
-				reader.readAsDataURL(file);
-			});
-			await savePortrait(portrait);
+			await savePortrait(await readPictureFile(file, new FileReader(), 'Could not read that portrait.'));
 		} catch (error) {
 			portraitError = error instanceof Error ? error.message : 'Could not read that portrait.';
 		}
 	}
 
 	function openUrlEditor() {
-		const current = character.portrait ?? '';
 		// An uploaded portrait is a multi-megabyte data: URL; only a real address is worth editing.
-		urlDraft = current.startsWith('data:') ? '' : current;
+		urlDraft = editablePictureUrl(character.portrait);
 		portraitError = '';
 		urlOpen = true;
 	}
@@ -166,46 +156,23 @@
 	});
 </script>
 
-<div class="portrait-menu">
-	<Menu label="{character.name} portrait">
-		{#snippet trigger({ props })}
-			<Button variant="secondary" size="sm" icon={ImagePlus} loading={busy} aria-label="Change {character.name}'s portrait" {...props}>Portrait</Button>
-		{/snippet}
-		<MenuItem label="Generate portrait" icon={Sparkles} disabled={blocked || jobPending} onselect={() => generatePortrait()} />
-		<MenuItem label="Upload image" icon={Camera} hint="Up to 3 MB" disabled={blocked} onselect={() => fileInput?.click()} />
-		<MenuItem label="Paste image URL" icon={Link2} disabled={blocked} onselect={openUrlEditor} />
-		{#if character.portrait}
-			<MenuSeparator />
-			<MenuItem label="Clear portrait" icon={Trash2} tone="danger" disabled={blocked} onselect={() => clearPortrait()} />
-		{/if}
-	</Menu>
-	<input bind:this={fileInput} class="sr-only" type="file" accept="image/*" tabindex="-1" aria-hidden="true" onchange={(event) => void loadPortraitFile(event)} />
-	{#if urlOpen}
-		<form class="url-editor" onsubmit={(event) => { event.preventDefault(); void savePortraitUrl(); }}>
-			<input class="ui-input" type="text" inputmode="url" autocomplete="off" bind:value={urlDraft} aria-label="{character.name} portrait URL" placeholder="https://…" />
-			<div class="url-actions">
-				<Button type="submit" variant="primary" size="sm" icon={Save} loading={saving} disabled={disabled || !urlDraft.trim()}>Save</Button>
-				<Button variant="ghost" size="sm" onclick={() => urlOpen = false}>Cancel</Button>
-			</div>
-		</form>
-	{/if}
-	{#if jobMessage}<p class="ui-hint" role="status">{jobMessage}</p>{/if}
-	{#if portraitError}
-		{@const isDisabled = /disabled/i.test(portraitError)}
-		<div class="portrait-error-block">
-			<p class="ui-error" role="alert">{portraitError}</p>
-			{#if /disabled|configure|provider|model|credits|404|402/i.test(portraitError)}
-				<Button variant="ghost" size="sm" icon={Settings} onclick={() => isDisabled ? app.openSettings('agents') : app.openSettings('models', 'image')}>
-					{isDisabled ? 'Enable images' : 'Image model settings'}
-				</Button>
-			{/if}
-		</div>
-	{/if}
-</div>
-
-<style>
-	.portrait-menu { display: grid; justify-items: start; gap: var(--space-2); min-width: 0; }
-	.portrait-error-block { display: grid; justify-items: start; gap: var(--space-1); min-width: 0; }
-	.url-editor { display: grid; justify-self: stretch; gap: var(--space-2); min-width: 0; }
-	.url-actions { display: flex; flex-wrap: wrap; gap: var(--space-2); }
-</style>
+<PictureMenu
+	name={character.name}
+	noun="portrait"
+	changeLabel="Change {character.name}'s portrait"
+	hasPicture={Boolean(character.portrait)}
+	bind:urlOpen
+	bind:urlDraft
+	{saving}
+	{generating}
+	{disabled}
+	generatePending={jobPending}
+	message={jobMessage}
+	error={portraitError}
+	onfile={(event) => void loadPortraitFile(event)}
+	ongenerate={() => void generatePortrait()}
+	onopenurl={openUrlEditor}
+	onsaveurl={() => void savePortraitUrl()}
+	onclear={() => void clearPortrait()}
+	onsettings={(target) => target === 'agents' ? app.openSettings('agents') : app.openSettings('models', 'image')}
+/>
