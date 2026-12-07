@@ -1,6 +1,6 @@
 <script lang="ts">
 	import { Send, Hand, MessageSquare, Brain, PenLine, Eye, Drama, Dices, Square, Loader2, ChevronDown, ScanSearch, RotateCcw } from 'lucide-svelte';
-	import { onMount } from 'svelte';
+	import { onMount, untrack } from 'svelte';
 	import { story } from '$lib/stores/story.svelte';
 	import { settings } from '$lib/stores/settings.svelte';
 	import { storyUi } from '$lib/stores/storyUi.svelte';
@@ -427,6 +427,20 @@
 		const localStoryId = draftStoryId;
 		const timer = setTimeout(() => void refreshAgentRun(snapshot.gameId, snapshot.id, localStoryId), runPollDelayMs(pollFailures));
 		return () => clearTimeout(timer);
+	});
+
+	// The story stream leaves a followed run's result to this composer (it would otherwise refetch the whole
+	// projection for it) and reports the moment the run is saved, so the passage does not wait for the next poll.
+	$effect(() => {
+		story.followedAgentRunId = activeAgentRun && agentRun ? agentRun.id : null;
+		return () => { story.followedAgentRunId = null; };
+	});
+	$effect(() => {
+		const signal = story.agentRunSignal;
+		if (!signal) return;
+		untrack(() => {
+			if (agentRun?.id === signal.runId && ['running', 'committing'].includes(agentRun.status)) void refreshAgentRun(agentRun.gameId, agentRun.id, draftStoryId);
+		});
 	});
 
 	async function refreshAgentRun(gameId: string, runId: string, localStoryId: string): Promise<void> {

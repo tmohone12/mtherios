@@ -34,7 +34,7 @@ import { projectItemState } from '$lib/utils/itemProjection';
 import { playerCapabilitiesSchema, readPlayerCapabilities, type PlayerCapabilities, type PlayerCapabilitiesInput } from '$lib/contracts/playerCapabilities';
 import { readableMemorySummary } from '$lib/services/ai/context/mtheriosSummaryFormat';
 import type { Story, StoryEntry, Character, Location, Item, Entry, EntryRelationship, ConversationMemoryEntry, WorldEvent, FactionEntryState, CharacterEntryState, LocationEntryState, ItemEntryState, EmbeddedImage, Agreement, FactionActionRecord, RumorRecord, Arc, Saga, Chapter, Scheme, StoryThread } from '$lib/types';
-import { projectionReconciliationPlan } from './backendProjectionSync';
+import { projectionReconciliationPlan, staleWindowEntryIds } from './backendProjectionSync';
 import { latestStoredContextReceipt } from '$lib/services/backendTurnContext';
 import { importLocalStoryToBackend, pullBackendChanges, pushPendingBackendOps, queueBackendSyncOp } from '$lib/services/backendMemory';
 import { openEngineEventStream, streamEventAlreadyLoaded, type EngineStreamEvent, type EngineStreamSubscription } from '$lib/services/engineStream';
@@ -296,8 +296,16 @@ class StoryStore {
 	private _engineStream: EngineStreamSubscription | null = null;
 	private _engineProjectionRefreshTimer: ReturnType<typeof setTimeout> | null = null;
 	private _engineProjectionRefreshInFlight = false;
+	/** A refresh was asked for while one was in flight; it runs once that one ends. */
+	private _engineProjectionRefreshAgain = false;
 	/** Server time (ms) the loaded projection was read; stream events from before then are already in it. */
 	private _projectionServedAt: number | null = null;
+	/** The story version of the last full projection applied; a connect status ahead of it means a catch-up is due. */
+	private _projectionVersion: number | null = null;
+	/** The run the composer is following. It applies that turn's result itself, so the stream need not refetch for it. */
+	followedAgentRunId: string | null = null;
+	/** The latest run the stream reported as finished; the composer following it asks for its result at once. */
+	agentRunSignal = $state.raw<{ runId: string; status: string; at: number } | null>(null);
 	lastTurnPerformance = $state<TurnPerformanceSummary | null>(null);
 	lastContextReceipt = $state<TurnContextReceipt | null>(null);
 
@@ -465,7 +473,11 @@ class StoryStore {
 		try {
 			this.campaignProjection = bootstrap.projection ?? null;
 			this._projectionServedAt = null;
-			if (bootstrap.projection) this.noteProjectionServedAt((bootstrap as Served<BootstrapResponse>).servedAt);
+			this._projectionVersion = null;
+			if (bootstrap.projection) {
+				this.noteProjectionServedAt((bootstrap as Served<BootstrapResponse>).servedAt);
+				this._projectionVersion = asNumber(asRecord(bootstrap.projection.story).serverVersion, bootstrap.serverVersion);
+			}
 			const projectionEntryRows = bootstrap.projection?.entries?.length ? bootstrap.projection.entries : bootstrap.entries;
 			const entries = projectionEntryRows
 				.map((row) => this.serverEntryToLocal(row))
@@ -614,11 +626,17 @@ class StoryStore {
 			.map((row) => this.serverEntryToLocal(row))
 			.filter((entry): entry is StoryEntry => Boolean(entry));
 		await bulkPutStoryEntries(entries);
-		this.entries = mergeControlSurfaceEntryWindow(this.entries, entries, {
+		// Passages deleted on another device (or taken back by a rewrite there) leave this one too.
+		const projectedVersion = asNumber(asRecord(projection.story).serverVersion, Number.NaN);
+		const staleIds = new Set(await this.entriesGoneFromServer(entries, projection.counts.entries, projectedVersion));
+		if (!this.currentStory) return;
+		const kept = staleIds.size > 0 ? this.entries.filter((entry) => !staleIds.has(entry.id)) : this.entries;
+		this.entries = mergeControlSurfaceEntryWindow(kept, entries, {
 			limit: DEFAULT_CONTROL_SURFACE_ENTRY_WINDOW,
 			anchor: 'newest',
 		});
-		this.promptEntries = mergePromptEntryWindow(this.promptEntries, entries);
+		this.promptEntries = mergePromptEntryWindow(removePromptEntriesById(this.promptEntries, staleIds), entries);
+		if (Number.isFinite(projectedVersion)) this._projectionVersion = projectedVersion;
 		this.entryCount = Math.max(projection.counts.entries, this.entries.length);
 		this.lastContextReceipt = latestStoredContextReceipt(this.entries, this.currentStory.serverStoryId) ?? this.lastContextReceipt;
 		this.oldestLoadedEntryPosition = this.entries[0]?.position ?? null;
@@ -716,6 +734,24 @@ class StoryStore {
 		});
 	}
 
+	/** The loaded passages a fresh projection shows the server no longer has (staleWindowEntryIds), removed from the browser copy. */
+	private async entriesGoneFromServer(projected: StoryEntry[], totalCount: number, projectedVersion: number): Promise<string[]> {
+		const current = this.currentStory;
+		if (!current || this.entries.length === 0) return [];
+		// An edit of this device that has not reached the server (pending, or refused and waiting for repair) keeps everything.
+		const hasPendingLocalOps = await getSyncOpsForStory(current.id)
+			.then((ops) => ops.some((op) => op.status !== 'applied'))
+			.catch(() => true);
+		if (this.currentStory?.id !== current.id) return [];
+		const staleIds = staleWindowEntryIds(this.entries, projected, {
+			totalCount,
+			projectionIsCurrent: Number.isFinite(projectedVersion) && projectedVersion >= (this.currentStory.serverVersion ?? 0),
+			hasPendingLocalOps,
+		});
+		await Promise.all(staleIds.map((id) => deleteStoryEntry(id).catch((error) => console.warn('[Story] stale passage not removed from the browser copy:', error))));
+		return staleIds;
+	}
+
 	async refreshCampaignProjection(limit = INITIAL_TRANSCRIPT_LOAD_LIMIT): Promise<CampaignProjection | null> {
 		const current = this.currentStory;
 		if (!current?.serverStoryId) return null;
@@ -772,6 +808,12 @@ class StoryStore {
 					this.queueEngineProjectionRefresh(localStoryId, generation);
 				},
 				onError: (error) => this.recordEngineStreamError(error, localStoryId, generation),
+				// The stream reconnects by itself; each new connection opens with the server's status and replay,
+				// which onRefreshRequested turns into one catch-up refresh when the server is ahead.
+				onConnectionChange: (connected) => {
+					if (!this.isCurrentLoad(localStoryId, generation)) return;
+					this.engineStreamStatus = { ...this.engineStreamStatus, connected, error: connected ? null : this.engineStreamStatus.error };
+				},
 			});
 			this.engineStreamStatus = {
 				...this.engineStreamStatus,
@@ -789,6 +831,8 @@ class StoryStore {
 			this._engineProjectionRefreshTimer = null;
 		}
 		this._engineProjectionRefreshInFlight = false;
+		this._engineProjectionRefreshAgain = false;
+		this.agentRunSignal = null;
 		this._engineStream?.close();
 		this._engineStream = null;
 		this.engineStreamStatus = emptyEngineStreamStatus();
@@ -797,6 +841,10 @@ class StoryStore {
 
 	private recordEngineStreamEvent(event: EngineStreamEvent, localStoryId: string, generation: number): void {
 		if (!this.isCurrentLoad(localStoryId, generation)) return;
+		const finishedRun = event.type === 'state.changed' ? asRecord(event.data.agentRun) : null;
+		if (finishedRun && typeof finishedRun.runId === 'string') {
+			this.agentRunSignal = { runId: finishedRun.runId, status: asString(finishedRun.status), at: Date.now() };
+		}
 		if (event.type === 'gm.activity') {
 			const stage = asString(event.data.stage);
 			const label = asString(event.data.label);
@@ -847,12 +895,27 @@ class StoryStore {
 	}
 
 	private projectionAlreadyCovers(event: EngineStreamEvent): boolean {
-		return streamEventAlreadyLoaded(event, { servedAt: this._projectionServedAt, counts: this.campaignProjection?.counts ?? null });
+		return streamEventAlreadyLoaded(event, {
+			servedAt: this._projectionServedAt,
+			counts: this.campaignProjection?.counts ?? null,
+			projectionVersion: this._projectionVersion,
+			storyVersion: this.currentStory?.serverVersion ?? null,
+			followedRunId: this.followedAgentRunId,
+		});
 	}
 
-	private queueEngineProjectionRefresh(localStoryId: string, generation: number): void {
+	/**
+	 * One projection refresh for any number of stream events: a burst is gathered for 200 ms, only one request runs
+	 * at a time, and a change that arrives while it runs is not dropped but refreshed once more after it (a second
+	 * later, so a busy story costs at most one request at a time).
+	 */
+	private queueEngineProjectionRefresh(localStoryId: string, generation: number, delayMs = 200): void {
 		if (!this.isCurrentLoad(localStoryId, generation)) return;
 		this.engineStreamStatus = { ...this.engineStreamStatus, refreshPending: true };
+		if (this._engineProjectionRefreshInFlight) {
+			this._engineProjectionRefreshAgain = true;
+			return;
+		}
 		if (this._engineProjectionRefreshTimer) return;
 		this._engineProjectionRefreshTimer = setTimeout(() => {
 			this._engineProjectionRefreshTimer = null;
@@ -862,11 +925,15 @@ class StoryStore {
 				.catch((error) => this.recordEngineStreamError(error, localStoryId, generation))
 				.finally(() => {
 					this._engineProjectionRefreshInFlight = false;
-					if (this.isCurrentLoad(localStoryId, generation)) {
-						this.engineStreamStatus = { ...this.engineStreamStatus, refreshPending: false };
+					if (!this.isCurrentLoad(localStoryId, generation)) return;
+					if (this._engineProjectionRefreshAgain) {
+						this._engineProjectionRefreshAgain = false;
+						this.queueEngineProjectionRefresh(localStoryId, generation, 1_000);
+						return;
 					}
+					this.engineStreamStatus = { ...this.engineStreamStatus, refreshPending: false };
 				});
-		}, 200);
+		}, delayMs);
 	}
 
 	private serverEntityToLorebookEntry(row: JsonRecord): Entry | null {
