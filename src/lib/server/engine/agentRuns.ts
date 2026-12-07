@@ -22,6 +22,7 @@ import { hasGmNpcNameMarker, resolveGmNpcNames } from '$lib/server/turn/gmNpcNam
 import { settleStoryForTurn } from '$lib/server/jobs/turnJobs';
 import { countTokens } from '$lib/utils/tokens';
 import { executeEngineCommand } from './command';
+import { publishEngineEvent } from './events';
 import { actorBriefArgsSchema, getActorDecisionView } from './gmTools';
 import { requireResolvedServiceProfile, resolveServiceGeneration } from './llmSettings';
 import { generationAttemptResult, recordGenerationApiCalls, reuseGenerationResult } from './generationAccounting';
@@ -1641,4 +1642,10 @@ async function completeTurn(run: Row, options: ProcessServerTurnOptions = {}) {
     await tx.execute(sql`update agent_runs set status='completed',result=${JSON.stringify({ turn })}::jsonb,lease_until=null,revision=revision+1,updated_at=now() where id=${run.id}`);
     await event(tx, text(run.id), 'run.completed', { clientTurnId: run.client_turn_id, serverVersion: turn.serverVersion });
   });
+  // The turn is saved. A run started with `wait: false` (every browser turn) returns before this point, so without
+  // this event another device with the story open would not learn of the new passage. Never fails the turn.
+  try {
+    publishEngineEvent({ storyId: text(run.game_id), type: 'state.changed',
+      data: { agentRun: { runId: text(run.id), clientTurnId: text(run.client_turn_id), status: 'completed' }, serverVersion: turn.serverVersion } });
+  } catch (error) { console.warn('[Agent run] completion event failed:', error); }
 }

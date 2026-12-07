@@ -8,6 +8,9 @@ import {
 	parseEngineStreamEvent,
 	shouldRefreshCampaignProjection,
 	streamEventAlreadyLoaded,
+	streamReconnectDelayMs,
+	STREAM_FOREGROUND_RECONNECT_MS,
+	STREAM_SILENCE_MS,
 } from './engineStream';
 
 const projection = {
@@ -371,5 +374,178 @@ describe('stream refreshes the loaded projection already covers', () => {
 		expect(streamEventAlreadyLoaded(at('campaign.status', later, { counts: { ...counts, entries: 11 } }), { servedAt, counts })).toBe(false);
 		expect(streamEventAlreadyLoaded(at('campaign.status', later, {}), { servedAt, counts })).toBe(false);
 		expect(streamEventAlreadyLoaded(at('campaign.status', later, { counts }), { servedAt, counts: null })).toBe(false);
+	});
+});
+
+describe('stream refreshes for a second device', () => {
+	const servedAt = Date.parse('2026-06-05T12:00:00.000Z');
+	const later = '2026-06-05T12:00:05.000Z';
+	const at = (type: string, data: Record<string, unknown> = {}) => ({ ...event(type, data), createdAt: later });
+	const counts = { entries: 10, entities: 4, events: 3, memoryNodes: 2, chapters: 1, arcs: 0, sagas: 0 };
+	const finishedTurn = at('state.changed', { agentRun: { runId: 'run_1', clientTurnId: 'turn_1', status: 'completed' }, serverVersion: 9 });
+
+	it('refreshes when a turn finishes anywhere and when another device edits or deletes', () => {
+		expect(shouldRefreshCampaignProjection(finishedTurn)).toBe(true);
+		expect(shouldRefreshCampaignProjection(at('command.succeeded', { command: 'sync.push', projectionChanges: { sync: { serverVersion: 9, appliedOpCount: 1 } } }))).toBe(true);
+	});
+
+	it('does not refetch because another device only read', () => {
+		expect(shouldRefreshCampaignProjection(at('command.succeeded', { command: 'sync.pull', projectionChanges: { sync: { serverVersion: 9, changeCount: 0 } } }))).toBe(false);
+	});
+
+	it('refreshes on connect when the server is ahead of the loaded projection even though the counts match (an edit)', () => {
+		expect(streamEventAlreadyLoaded(at('campaign.status', { counts, serverVersion: 9 }), { servedAt, counts, projectionVersion: 8 })).toBe(false);
+		expect(streamEventAlreadyLoaded(at('campaign.status', { counts, serverVersion: 9 }), { servedAt, counts, projectionVersion: 9 })).toBe(true);
+		// An older server sends no version: the counts decide, as before.
+		expect(streamEventAlreadyLoaded(at('campaign.status', { counts }), { servedAt, counts, projectionVersion: 8 })).toBe(true);
+		// A projection whose version is unknown cannot claim to cover a versioned status.
+		expect(streamEventAlreadyLoaded(at('campaign.status', { counts, serverVersion: 9 }), { servedAt, counts })).toBe(false);
+	});
+
+	it('leaves a finished turn to the composer that is following it, and to a story that already holds it', () => {
+		expect(streamEventAlreadyLoaded(finishedTurn, { servedAt, counts, followedRunId: 'run_1' })).toBe(true);
+		expect(streamEventAlreadyLoaded(finishedTurn, { servedAt, counts, storyVersion: 9 })).toBe(true);
+		expect(streamEventAlreadyLoaded(finishedTurn, { servedAt, counts, storyVersion: 8, followedRunId: 'run_other' })).toBe(false);
+	});
+});
+
+describe('reconnecting the story stream', () => {
+	class Clock {
+		time = 1_000_000;
+		private nextId = 1;
+		private timers = new Map<number, { at: number; run: () => void }>();
+		now = () => this.time;
+		setTimeout = (run: () => void, ms: number) => { const id = this.nextId++; this.timers.set(id, { at: this.time + ms, run }); return id; };
+		clearTimeout = (id: unknown) => { this.timers.delete(id as number); };
+		advance(ms: number) {
+			const end = this.time + ms;
+			for (;;) {
+				const due = [...this.timers.entries()].filter(([, timer]) => timer.at <= end).sort((a, b) => a[1].at - b[1].at)[0];
+				if (!due) break;
+				this.timers.delete(due[0]);
+				this.time = due[1].at;
+				due[1].run();
+			}
+			this.time = end;
+		}
+		get pending() { return this.timers.size; }
+	}
+
+	function harness() {
+		const clock = new Clock();
+		const sources: FakeEventSource[] = [];
+		const seen: string[] = [];
+		const connection: boolean[] = [];
+		let reconnected = 0;
+		const lifecycle = { foreground: (_hiddenMs: number) => {}, online: () => {}, released: false };
+		const subscription = openEngineEventStream({
+			storyId: 'story_alpha',
+			eventSourceFactory: (url) => { const source = new FakeEventSource(url); sources.push(source); return source; },
+			clock,
+			lifecycle: { subscribe: (handlers) => { lifecycle.foreground = handlers.foreground; lifecycle.online = handlers.online; return () => { lifecycle.released = true; }; } },
+			onEvent: (engineEvent) => seen.push(engineEvent.id),
+			onConnectionChange: (connected) => connection.push(connected),
+			onReconnected: () => { reconnected += 1; },
+		});
+		const live = () => sources[sources.length - 1];
+		const emit = (id: string, type = 'engine.heartbeat') => live().emit(type, { ...event(type, {}), id });
+		return { clock, sources, seen, connection, lifecycle, subscription, live, emit, reconnects: () => reconnected };
+	}
+
+	it('waits longer after each failed attempt, up to half a minute', () => {
+		expect([0, 1, 2, 3, 4, 5, 6, 60].map(streamReconnectDelayMs)).toEqual([1_000, 2_000, 4_000, 8_000, 16_000, 30_000, 30_000, 30_000]);
+	});
+
+	it('opens a new connection after an error instead of staying closed', () => {
+		const h = harness();
+		h.emit('a');
+		expect(h.connection).toEqual([true]);
+		h.live().emit('error', {});
+		expect(h.sources[0].closed).toBe(true);
+		expect(h.connection).toEqual([true, false]);
+		expect(h.sources).toHaveLength(1);
+		h.clock.advance(1_000);
+		expect(h.sources).toHaveLength(2);
+		// Still failing: the next attempt waits twice as long.
+		h.live().emit('error', {});
+		h.clock.advance(1_999);
+		expect(h.sources).toHaveLength(2);
+		h.clock.advance(1);
+		expect(h.sources).toHaveLength(3);
+		expect(h.reconnects()).toBe(0);
+		h.emit('b', 'engine.connected');
+		expect(h.connection).toEqual([true, false, true]);
+		expect(h.reconnects()).toBe(1);
+		// A working connection starts the backoff over.
+		h.live().emit('error', {});
+		h.clock.advance(1_000);
+		expect(h.sources).toHaveLength(4);
+		h.subscription.close();
+	});
+
+	it('reconnects when the server falls silent (iOS drops a backgrounded stream without an error)', () => {
+		const h = harness();
+		h.emit('a');
+		h.clock.advance(STREAM_SILENCE_MS - 1);
+		expect(h.sources).toHaveLength(1);
+		h.clock.advance(1);
+		expect(h.sources).toHaveLength(2);
+		expect(h.sources[0].closed).toBe(true);
+		h.subscription.close();
+	});
+
+	it('stays connected while heartbeats keep arriving', () => {
+		const h = harness();
+		for (let beat = 0; beat < 10; beat += 1) { h.emit(`beat_${beat}`); h.clock.advance(15_000); }
+		expect(h.sources).toHaveLength(1);
+		h.subscription.close();
+	});
+
+	it('reconnects at once on return to the foreground after a real absence, and not after a glance away', () => {
+		const h = harness();
+		h.emit('a');
+		h.lifecycle.foreground(STREAM_FOREGROUND_RECONNECT_MS - 1);
+		expect(h.sources).toHaveLength(1);
+		h.lifecycle.foreground(STREAM_FOREGROUND_RECONNECT_MS);
+		expect(h.sources).toHaveLength(2);
+		expect(h.sources[0].closed).toBe(true);
+		h.subscription.close();
+	});
+
+	it('reconnects at once when the network returns during a backoff wait', () => {
+		const h = harness();
+		h.live().emit('error', {});
+		expect(h.sources).toHaveLength(1);
+		h.lifecycle.online();
+		expect(h.sources).toHaveLength(2);
+		// The cancelled backoff timer must not open a third connection.
+		h.clock.advance(5_000);
+		expect(h.sources).toHaveLength(2);
+		h.subscription.close();
+	});
+
+	it('does not deliver a replayed event twice after reconnecting', () => {
+		const h = harness();
+		h.emit('evt_1', 'state.changed');
+		h.emit('evt_2', 'state.changed');
+		h.live().emit('error', {});
+		h.clock.advance(1_000);
+		h.emit('evt_2', 'state.changed');
+		h.emit('evt_3', 'state.changed');
+		expect(h.seen).toEqual(['evt_1', 'evt_2', 'evt_3']);
+		h.subscription.close();
+	});
+
+	it('stops for good when closed', () => {
+		const h = harness();
+		h.emit('a');
+		h.live().emit('error', {});
+		h.subscription.close();
+		expect(h.lifecycle.released).toBe(true);
+		expect(h.clock.pending).toBe(0);
+		h.clock.advance(120_000);
+		h.lifecycle.foreground(60_000);
+		h.lifecycle.online();
+		expect(h.sources).toHaveLength(1);
 	});
 });

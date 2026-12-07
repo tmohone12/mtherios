@@ -90,7 +90,7 @@ type ServerRunSnapshot = { clientTurnId: string; status: string };
 
 export type ServerTurnStart<Run extends ServerRunSnapshot> =
 	| { kind: 'run'; run: Run; restoreDraft: boolean; storyChanged: boolean }
-	| { kind: 'failed'; error: unknown; storyChanged: boolean };
+	| { kind: 'failed'; error: unknown; storyChanged: boolean; /** The move was sent and the server could not be asked whether it arrived. */ unconfirmed: boolean };
 
 /**
  * Starts one server turn and decides what the composer should do with the result.
@@ -106,17 +106,78 @@ export async function startServerTurn<Run extends ServerRunSnapshot>(input: {
 	start: (request: { storyId: string; localVersion: number; clientTurnId: string }) => Promise<Run>;
 	current: (serverStoryId: string) => Promise<Run | null>;
 }): Promise<ServerTurnStart<Run>> {
+	let sent = false;
 	try {
 		const prepared = await input.prepare();
+		sent = true;
 		const run = await input.start({ storyId: prepared.serverStoryId, localVersion: prepared.serverVersion, clientTurnId: input.clientTurnId });
 		return { kind: 'run', run, restoreDraft: run.status === 'failed' || run.status === 'cancelled', storyChanged: !input.stillSelected() };
 	} catch (error) {
-		const recovered = await input.current(input.serverStoryId).catch(() => null);
+		let asked = true;
+		const recovered = await input.current(input.serverStoryId).catch(() => { asked = false; return null; });
 		if (recovered?.clientTurnId === input.clientTurnId) {
 			return { kind: 'run', run: recovered, restoreDraft: recovered.status === 'failed' || recovered.status === 'cancelled', storyChanged: !input.stillSelected() };
 		}
-		return { kind: 'failed', error, storyChanged: !input.stillSelected() };
+		return { kind: 'failed', error, storyChanged: !input.stillSelected(), unconfirmed: sent && !asked };
 	}
+}
+
+/**
+ * A move that was sent while the connection dropped: the server may be playing it. Until that is known the
+ * composer keeps the text and refuses to send, so the same move is never played twice.
+ */
+export interface UnconfirmedTurn {
+	clientTurnId: string;
+	text: string;
+	actionType: ActionType;
+}
+
+export function encodeUnconfirmedTurn(turn: UnconfirmedTurn): string {
+	return JSON.stringify({ clientTurnId: turn.clientTurnId, text: turn.text, actionType: turn.actionType });
+}
+
+export function decodeUnconfirmedTurn(value: string | null | undefined): UnconfirmedTurn | null {
+	if (!value) return null;
+	try {
+		const parsed = JSON.parse(value) as Partial<UnconfirmedTurn>;
+		return parsed && typeof parsed.clientTurnId === 'string' && parsed.clientTurnId && typeof parsed.text === 'string' && ACTION_TYPES.has(parsed.actionType as ActionType)
+			? { clientTurnId: parsed.clientTurnId, text: parsed.text, actionType: parsed.actionType as ActionType }
+			: null;
+	} catch {
+		return null;
+	}
+}
+
+export type UnconfirmedTurnResolution<Run extends ServerRunSnapshot> =
+	| { kind: 'run'; run: Run }
+	| { kind: 'saved' }
+	| { kind: 'not_received' };
+
+/**
+ * What became of an unconfirmed move, once the server answers. `current` is the story's current run and
+ * `savedEntryIds` the transcript as the server now has it: a turn saves its passage as `narration_<clientTurnId>`.
+ */
+export function resolveUnconfirmedTurn<Run extends ServerRunSnapshot>(input: {
+	clientTurnId: string;
+	current: Run | null;
+	savedEntryIds: Iterable<string>;
+}): UnconfirmedTurnResolution<Run> {
+	if (input.current?.clientTurnId === input.clientTurnId) return { kind: 'run', run: input.current };
+	const passageId = `narration_${input.clientTurnId}`;
+	for (const id of input.savedEntryIds) if (id === passageId) return { kind: 'saved' };
+	return { kind: 'not_received' };
+}
+
+const RUN_POLL_MS = 2_000;
+const RUN_POLL_MAX_MS = 15_000;
+
+/**
+ * How long to wait before asking for a running turn's status again. `failures` counts the requests in a row that
+ * did not reach the server; the wait doubles from the second one and the composer never stops asking.
+ */
+export function runPollDelayMs(failures: number): number {
+	const count = Math.max(0, Math.trunc(failures));
+	return count <= 1 ? RUN_POLL_MS : Math.min(RUN_POLL_MAX_MS, RUN_POLL_MS * 2 ** (count - 1));
 }
 
 const SHORTHAND_COMMANDS: Record<string, string> = {

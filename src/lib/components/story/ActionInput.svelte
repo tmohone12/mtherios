@@ -1,6 +1,6 @@
 <script lang="ts">
 	import { Send, Hand, MessageSquare, Brain, PenLine, Eye, Drama, Dices, Square, Loader2, ChevronDown, ScanSearch, RotateCcw } from 'lucide-svelte';
-	import { onMount } from 'svelte';
+	import { onMount, untrack } from 'svelte';
 	import { story } from '$lib/stores/story.svelte';
 	import { settings } from '$lib/stores/settings.svelte';
 	import { storyUi } from '$lib/stores/storyUi.svelte';
@@ -10,6 +10,7 @@
 	import { buildBackendClientContext as buildBackendClientContextHint } from '$lib/services/backendClientContext';
 	import { parseRollCommand, rollDice, formatRollText } from '$lib/utils/dice';
 	import { imageUsageCostLabel } from '$lib/utils/imageUsage';
+	import { setReloadBlocker } from '$lib/utils/pwa';
 	import { deleteSetting, getSetting, setSetting } from '$lib/services/database';
 	import { Button, Disclosure, IconButton, Menu, MenuItem, Notice, Sheet, autoGrow, media, type IconComponent } from '$lib/components/ui';
 	import { shouldUseTerminalEngineTurn } from './engineTurnRouting';
@@ -17,7 +18,7 @@
 	import ResearchEvidenceCard from './ResearchEvidenceCard.svelte';
 	import RunActivity from './RunActivity.svelte';
 	import SceneImage, { imageJobState } from './SceneImage.svelte';
-	import { agentActivityLabel, buildActionContent, decodeActionDraft, encodeActionDraft, failedDraftRestoreTarget, stackComposerNotices, startServerTurn, turnActionTypeForInput, turnStatusKind, type ActionType, type ComposerNoticeTone } from './actionInput';
+	import { agentActivityLabel, buildActionContent, decodeActionDraft, decodeUnconfirmedTurn, encodeActionDraft, encodeUnconfirmedTurn, failedDraftRestoreTarget, resolveUnconfirmedTurn, runPollDelayMs, stackComposerNotices, startServerTurn, turnActionTypeForInput, turnStatusKind, type ActionType, type ComposerNoticeTone, type UnconfirmedTurn } from './actionInput';
 
 	type InjectedInput = string | { text: string; actionType?: string; rewrite?: { entryId: string } };
 	const COMPOSER_ACTION_TYPES: readonly ActionType[] = ['do', 'say', 'think', 'story', 'pov', 'free'];
@@ -52,6 +53,15 @@
 	/** The player's note to the GM for the rewritten reply; kept until a rewritten move is on its way. */
 	let rewriteNote = $state('');
 	let pendingSubmission = $state.raw<{ runId: string; storyId: string; revision: number; text: string; actionType: ActionType } | null>(null);
+	/** Status requests in a row that did not reach the server; the wait between them grows and they never stop. */
+	let pollFailures = $state(0);
+	/** A move sent while the connection dropped. Sending is held until the server says whether it arrived. */
+	let unconfirmedTurn = $state.raw<(UnconfirmedTurn & { serverStoryId: string; storyId: string }) | null>(null);
+	let unconfirmedChecks = $state(0);
+	/** The pending-turn lookup failed on load; the next return to the foreground or the network repeats it. */
+	let restoreFailed = false;
+	let restoreErrorText = '';
+	let syncingTurn = false;
 	let modeSheetOpen = $state(false);
 	/** The phone composer rests as one row while empty and unfocused; the blur is deferred so a tap lands before the row collapses. */
 	let fieldFocused = $state(false);
@@ -90,6 +100,10 @@
 
 	function draftKey(storyId: string): string {
 		return `narratorDraft:${storyId}`;
+	}
+
+	function unconfirmedKey(serverStoryId: string): string {
+		return `mythengine:unconfirmed-turn:${serverStoryId}`;
 	}
 
 	function previewSettingsKey(): string {
@@ -182,22 +196,107 @@
 		const localStoryId = draftStoryId;
 		const version = ++agentLoadVersion;
 		agentRun = null;
+		pollFailures = 0;
+		unconfirmedChecks = 0;
+		restoreFailed = false;
+		unconfirmedTurn = null;
 		if (!serverStoryId || !localStoryId) return;
-		agentRestoring = true;
-		void (async () => {
-			try {
-				const current = await currentBackendAgentRun(serverStoryId);
-				const storedId = localStorage.getItem(`mythengine:agent-run:${serverStoryId}`);
-				const recovered = current ?? (storedId ? await getBackendAgentRun(serverStoryId, storedId) : null);
-				if (version !== agentLoadVersion || draftStoryId !== localStoryId) return;
-				if (recovered) await acceptAgentRun(recovered, localStoryId);
-			} catch (error) {
-				if (version === agentLoadVersion) turnError = `Could not restore the pending turn: ${error instanceof Error ? error.message : String(error)}`;
-			} finally {
-				if (version === agentLoadVersion) agentRestoring = false;
-			}
-		})();
+		const stored = decodeUnconfirmedTurn(localStorage.getItem(unconfirmedKey(serverStoryId)));
+		if (stored) unconfirmedTurn = { ...stored, serverStoryId, storyId: localStoryId };
+		void restoreAgentRun(serverStoryId, localStoryId, version);
 	});
+
+	/** Finds the story's pending or latest turn after a load, and again after a failed lookup. */
+	async function restoreAgentRun(serverStoryId: string, localStoryId: string, version: number): Promise<void> {
+		agentRestoring = true;
+		try {
+			const current = await currentBackendAgentRun(serverStoryId);
+			const storedId = localStorage.getItem(`mythengine:agent-run:${serverStoryId}`);
+			const recovered = current ?? (storedId ? await getBackendAgentRun(serverStoryId, storedId) : null);
+			if (version !== agentLoadVersion || draftStoryId !== localStoryId) return;
+			restoreFailed = false;
+			if (restoreErrorText && turnError === restoreErrorText) turnError = null;
+			if (recovered) await acceptAgentRun(recovered, localStoryId);
+			if (unconfirmedTurn) await settleUnconfirmedTurn({ current });
+		} catch (error) {
+			if (version !== agentLoadVersion) return;
+			restoreFailed = true;
+			restoreErrorText = `Could not restore the pending turn: ${error instanceof Error ? error.message : String(error)}`;
+			turnError = restoreErrorText;
+		} finally {
+			if (version === agentLoadVersion) agentRestoring = false;
+		}
+	}
+
+	function clearUnconfirmedTurn(serverStoryId: string): void {
+		localStorage.removeItem(unconfirmedKey(serverStoryId));
+		if (unconfirmedTurn?.serverStoryId === serverStoryId) unconfirmedTurn = null;
+		unconfirmedChecks = 0;
+	}
+
+	/** Empties the composer when it still holds exactly the move the server turned out to have. */
+	async function dropDraftIfUnchanged(storyId: string, text: string): Promise<void> {
+		if (draftStoryId !== storyId) return;
+		if (inputValue === text) { setInputDraft(''); return; }
+		if (draftEdited) return;
+		const stored = decodeActionDraft(await getSetting(draftKey(storyId)).catch(() => null));
+		if (draftStoryId === storyId && !draftEdited && stored.text === text) setInputDraft('');
+	}
+
+	/**
+	 * Asks the server what became of a move sent while the connection dropped: follow its run, show its saved
+	 * passage, or (only when the server has no trace of it) let the player send it again.
+	 */
+	async function settleUnconfirmedTurn(known?: { current: BackendAgentRun | null }): Promise<void> {
+		const pending = unconfirmedTurn;
+		if (!pending || draftStoryId !== pending.storyId || story.currentStory?.serverStoryId !== pending.serverStoryId) return;
+		// The transcript is still loading; the retry below asks again in a moment.
+		if (story.hydratingWorld) { unconfirmedChecks += 1; return; }
+		try {
+			const current = known ? known.current : await currentBackendAgentRun(pending.serverStoryId);
+			let outcome = resolveUnconfirmedTurn({ clientTurnId: pending.clientTurnId, current, savedEntryIds: [] });
+			if (outcome.kind !== 'run') {
+				// Not the current run: the transcript tells whether it was played before a later turn.
+				await story.refreshCampaignProjection();
+				if (unconfirmedTurn !== pending || draftStoryId !== pending.storyId) return;
+				outcome = resolveUnconfirmedTurn({ clientTurnId: pending.clientTurnId, current, savedEntryIds: story.entries.map(entry => entry.id) });
+			}
+			if (unconfirmedTurn !== pending || draftStoryId !== pending.storyId) return;
+			clearUnconfirmedTurn(pending.serverStoryId);
+			// No trace of it on the server: the text is still in the box and can be sent now.
+			if (outcome.kind === 'not_received') return;
+			await dropDraftIfUnchanged(pending.storyId, pending.text);
+			if (outcome.kind !== 'run') return;
+			if (['running', 'awaiting_input', 'committing'].includes(outcome.run.status)) {
+				followedAgentRunId = outcome.run.id;
+				pendingSubmission = { runId: outcome.run.id, storyId: pending.storyId, revision: draftRevision, text: pending.text, actionType: pending.actionType };
+			}
+			await acceptAgentRun(outcome.run, pending.storyId);
+		} catch {
+			// Still unreachable: the effect below asks again, and so does the next return to the foreground.
+			unconfirmedChecks += 1;
+		}
+	}
+
+	$effect(() => {
+		if (!unconfirmedTurn) return;
+		const timer = setTimeout(() => void syncTurnNow(), runPollDelayMs(unconfirmedChecks + 1));
+		return () => clearTimeout(timer);
+	});
+
+	/** Back in the foreground or back online: ask the server now instead of waiting out a timer. */
+	async function syncTurnNow(): Promise<void> {
+		const serverStoryId = backendStoryId, localStoryId = draftStoryId;
+		if (!serverStoryId || !localStoryId || syncingTurn) return;
+		syncingTurn = true;
+		try {
+			if (unconfirmedTurn) await settleUnconfirmedTurn();
+			else if (agentRun && ['running', 'awaiting_input', 'committing'].includes(agentRun.status)) await refreshAgentRun(agentRun.gameId, agentRun.id, localStoryId);
+			else if (restoreFailed && !agentRestoring) await restoreAgentRun(serverStoryId, localStoryId, agentLoadVersion);
+		} finally {
+			syncingTurn = false;
+		}
+	}
 
 	// Listen for injected text from suggestion/choice chips
 	$effect(() => {
@@ -227,7 +326,7 @@
 		story.currentStory?.syncStatus === 'offline' &&
 		!story.engineStreamStatus.connected,
 	));
-	const sendBlocked = $derived(!online || localOnlyStory || importingStory || story.hydratingWorld || storyServerUnavailable || agentRestoring || agentBusy || (agentRun !== null && ['running', 'awaiting_input', 'committing'].includes(agentRun.status)));
+	const sendBlocked = $derived(!online || localOnlyStory || importingStory || story.hydratingWorld || storyServerUnavailable || agentRestoring || agentBusy || unconfirmedTurn !== null || (agentRun !== null && ['running', 'awaiting_input', 'committing'].includes(agentRun.status)));
 	const activeAgentRun = $derived(agentRun !== null && ['running', 'awaiting_input', 'committing'].includes(agentRun.status));
 	const pendingInteraction = $derived(agentRun?.interactions.find(interaction => interaction.status === 'pending'));
 	/** The status line shows only while a turn is in progress; finished turns live in the transcript. */
@@ -280,6 +379,8 @@
 		}
 		if (previewError) notices.push({ key: 'preview-error', tone: 'warning', text: `Context preview failed: ${previewError}`, dismiss: () => { previewError = null; } });
 		if (!online) notices.push({ key: 'offline', tone: 'warning', text: 'Offline — your draft is saved; reconnect to send.' });
+		if (unconfirmedTurn) notices.push({ key: 'unconfirmed', tone: 'warning', title: 'Checking whether your move arrived', text: 'The connection dropped while it was being sent. It will not be played twice; sending opens again as soon as the story server answers.' });
+		else if (activeAgentRun && pollFailures >= 2) notices.push({ key: 'run-reconnecting', tone: 'info', text: 'Reconnecting. Your turn keeps running on the story server and its passage will appear here.' });
 		if (showEndedRun && endedRun.status === 'cancelled') {
 			notices.push({ key: `run-${endedRun.id}`, tone: 'info', title: 'Turn stopped', text: endedRun.error ?? 'You can prepare another move below.', run: endedRun, dismiss: dismissEndedRun });
 		}
@@ -318,17 +419,42 @@
 		}
 	}
 
+	// Follows a running turn. The turn runs on the server whether or not this page can reach it: a status request
+	// that fails (a locked phone, a dropped tunnel) is repeated with a growing wait instead of ending the follow.
 	$effect(() => {
 		const snapshot = agentRun;
 		if (!snapshot || !['running', 'committing'].includes(snapshot.status)) return;
 		const localStoryId = draftStoryId;
-		const timer = setTimeout(() => {
-			void getBackendAgentRun(snapshot.gameId, snapshot.id)
-				.then(next => acceptAgentRun(next, localStoryId))
-				.catch(error => { if (draftStoryId === localStoryId) turnError = error instanceof Error ? error.message : String(error); });
-		}, 2000);
+		const timer = setTimeout(() => void refreshAgentRun(snapshot.gameId, snapshot.id, localStoryId), runPollDelayMs(pollFailures));
 		return () => clearTimeout(timer);
 	});
+
+	// The story stream leaves a followed run's result to this composer (it would otherwise refetch the whole
+	// projection for it) and reports the moment the run is saved, so the passage does not wait for the next poll.
+	$effect(() => {
+		story.followedAgentRunId = activeAgentRun && agentRun ? agentRun.id : null;
+		return () => { story.followedAgentRunId = null; };
+	});
+	$effect(() => {
+		const signal = story.agentRunSignal;
+		if (!signal) return;
+		untrack(() => {
+			if (agentRun?.id === signal.runId && ['running', 'committing'].includes(agentRun.status)) void refreshAgentRun(agentRun.gameId, agentRun.id, draftStoryId);
+		});
+	});
+
+	async function refreshAgentRun(gameId: string, runId: string, localStoryId: string): Promise<void> {
+		try {
+			const next = await getBackendAgentRun(gameId, runId);
+			pollFailures = 0;
+			await acceptAgentRun(next, localStoryId);
+		} catch (error) {
+			if (draftStoryId !== localStoryId || agentRun?.id !== runId) return;
+			pollFailures += 1;
+			// An unreachable server is shown as "reconnecting", not as a failed turn.
+			if (!isTerminalReachabilityError(error)) turnError = error instanceof Error ? error.message : String(error);
+		}
+	}
 
 	// The newest passage's Turn details shows the run that wrote it.
 	$effect(() => {
@@ -337,6 +463,13 @@
 	});
 
 	$effect(() => () => clearTimeout(fieldBlurTimer));
+
+	// An update never reloads the page by itself under a running turn or unsent text (PwaLifecycle.svelte).
+	$effect(() => {
+		setReloadBlocker('turn', startingTurn || activeAgentRun);
+		setReloadBlocker('draft', inputValue.trim().length > 0);
+		return () => { setReloadBlocker('turn', false); setReloadBlocker('draft', false); };
+	});
 
 	const agentStreamRunId = $derived(agentRun && ['running', 'awaiting_input', 'committing'].includes(agentRun.status) ? agentRun.id : '');
 	const agentStreamGameId = $derived(agentRun && ['running', 'awaiting_input', 'committing'].includes(agentRun.status) ? agentRun.gameId : '');
@@ -353,9 +486,7 @@
 			localStorage.setItem(cursorKey, String(event.seq));
 		}, () => {
 			if (agentRun?.id !== runId) return;
-			const localStoryId = draftStoryId;
-			void getBackendAgentRun(gameId, runId).then(snapshot => acceptAgentRun(snapshot, localStoryId))
-				.catch(error => { if (agentRun?.id === runId) turnError = error instanceof Error ? error.message : String(error); });
+			void refreshAgentRun(gameId, runId, draftStoryId);
 		});
 		return () => stream.close();
 	});
@@ -399,12 +530,21 @@
 
 	onMount(() => {
 		online = navigator.onLine;
-		const updateOnline = () => online = navigator.onLine;
+		const updateOnline = () => {
+			online = navigator.onLine;
+			if (online) void syncTurnNow();
+		};
+		// iOS suspends a backgrounded app: its timers and requests stop, the server's turn does not.
+		const resume = () => { if (document.visibilityState === 'visible') void syncTurnNow(); };
 		window.addEventListener('online', updateOnline);
 		window.addEventListener('offline', updateOnline);
+		window.addEventListener('pageshow', resume);
+		document.addEventListener('visibilitychange', resume);
 		return () => {
 			window.removeEventListener('online', updateOnline);
 			window.removeEventListener('offline', updateOnline);
+			window.removeEventListener('pageshow', resume);
+			document.removeEventListener('visibilitychange', resume);
 		};
 	});
 
@@ -645,6 +785,14 @@
 				if (!completedBackendAgentTurn(outcome.run)) {
 					localStorage.setItem(`mythengine:agent-run:${outcome.run.gameId}`, outcome.run.id);
 					if (!outcome.restoreDraft) pendingSubmission = { runId: outcome.run.id, storyId: submittedStoryId, revision: submittedDraftRevision, text: submittedInput, actionType: submittedActionType };
+				}
+			} else if (outcome.unconfirmed) {
+				// Sent, and the server could not be asked whether it arrived: hold sending until it answers.
+				console.warn('[ServerTurn] The connection dropped while the move was being sent; checking before it can be sent again:', outcome.error);
+				localStorage.setItem(unconfirmedKey(serverStoryId), encodeUnconfirmedTurn({ clientTurnId, text: submittedInput, actionType: submittedActionType }));
+				if (!outcome.storyChanged) {
+					unconfirmedChecks = 0;
+					unconfirmedTurn = { clientTurnId, text: submittedInput, actionType: submittedActionType, serverStoryId, storyId: submittedStoryId };
 				}
 			} else {
 				const message = outcome.error instanceof Error ? outcome.error.message : String(outcome.error);

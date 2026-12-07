@@ -25,6 +25,7 @@ import { narrationGenerationOptions, narratorChangesInstruction, renderNarration
 // The turn's final message as processServerTurn builds it: the action, specialist blocks, then the change-list request.
 const narrationPrompt = (...parts: string[]) => [...parts, narratorChangesInstruction({ oocMode: false })].filter(Boolean).join('\n\n');
 import { agentRunHash } from './agentRunHash';
+import { subscribeEngineEvents } from './events';
 import { generateLocalNpcName } from './localNpcNames';
 import { recordGenerationApiCalls } from './generationAccounting';
 import { embedMemoryText } from '$lib/server/memory/embeddings';
@@ -357,6 +358,28 @@ describe('durable production GM Pi owner with scripted transport', () => {
     expect(mocks.logs.mock.calls.map(([row]) => row.operation)).toEqual(['turn.pi.investigation']);
     expect(completed.result).toMatchObject({ turn: { narration: 'The bridge keeper honors the promise.' } });
     expect(canonicalCommits).toBe(1);
+  });
+  it('tells every device with the story open when the turn is saved', async () => {
+    mocks.settings.mockImplementation(async () => ({ effective: { ...shippedAgentSettings, gmLed: false, gmQuestions: true }, sources: {} }));
+    scripted(response('The bridge keeper honors the promise.'));
+    mocks.process.mockImplementation(async (_request: unknown, options: Row) => {
+      const prompt = narrationPrompt(turn.playerText, renderNarrationSpecialistContext(options.narrationSpecialists, options.agentRunObservations));
+      const generated = await options.generateNarration({ ...narration, system: 'GM fixture', systemDynamic: '', prompt });
+      canonicalCommits++;
+      return { narration: generated.text, serverVersion: 7 };
+    });
+    const published: Row[] = [];
+    const unsubscribe = subscribeEngineEvents('game', event => published.push(event));
+    const other: Row[] = [];
+    const unsubscribeOther = subscribeEngineEvents('another_game', event => other.push(event));
+    try {
+      const completed = await startAgentRun({ turn }, 'game');
+      expect(completed.status, String(completed.error)).toBe('completed');
+      const saved = published.filter(event => event.type === 'state.changed' && event.data.agentRun);
+      expect(saved).toHaveLength(1);
+      expect(saved[0].data).toEqual({ agentRun: { runId: completed.id, clientTurnId: turn.clientTurnId, status: 'completed' }, serverVersion: 7 });
+      expect(other.filter(event => event.type === 'state.changed')).toHaveLength(0);
+    } finally { unsubscribe(); unsubscribeOther(); }
   });
   it('follows four dependent source calls and retains native results through final narration', async () => {
     scripted(response('', [call('search', 'search', { kind: 'source', query: 'promise' })]),

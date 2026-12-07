@@ -46,3 +46,19 @@ export function readingAnchorShift(anchor: ReadingAnchor, currentTop: number, vi
 	const shift = currentTop - viewportTop - anchor.offset;
 	return Math.abs(shift) < 0.5 ? 0 : shift;
 }
+
+/** Space left above a turn's first new line when it is brought to the top of the reader. */
+export const ARRIVAL_TOP_MARGIN = 12;
+
+/**
+ * Where the reader scrolls when a turn's text arrives and it was following the end. Scrolling to the end of a
+ * passage longer than the screen leaves the reader at its last line, hunting upward for the first: the first new
+ * line (the player's move) goes to the top instead and the reader scrolls down as they read. Text that fits on
+ * the screen is shown whole, at the end. `firstNewOffsetTop` is measured from the top of the scrolled content;
+ * null when the new text cannot be found.
+ */
+export function arrivalScrollTop(input: { clientHeight: number; scrollHeight: number; firstNewOffsetTop: number | null }): number {
+	const end = Math.max(0, input.scrollHeight - input.clientHeight);
+	if (input.firstNewOffsetTop === null) return end;
+	return Math.min(end, Math.max(0, input.firstNewOffsetTop - ARRIVAL_TOP_MARGIN));
+}

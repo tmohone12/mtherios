@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { agentActivityLabel, buildActionContent, decodeActionDraft, encodeActionDraft, failedDraftRestoreTarget, stackComposerNotices, startServerTurn, turnActionTypeForInput, turnStatusKind } from './actionInput';
+import { agentActivityLabel, buildActionContent, decodeActionDraft, decodeUnconfirmedTurn, encodeActionDraft, encodeUnconfirmedTurn, failedDraftRestoreTarget, resolveUnconfirmedTurn, runPollDelayMs, stackComposerNotices, startServerTurn, turnActionTypeForInput, turnStatusKind } from './actionInput';
 
 describe('action input helpers', () => {
 	it('round-trips private draft mode and reads legacy text drafts', () => {
@@ -97,20 +97,71 @@ describe('server turn start', () => {
 	it('fails without adopting another turn that happens to be active', async () => {
 		const error = new Error('connection reset');
 		const { input } = harness({ start: async () => { throw error; }, current: async () => run('running', 'other_turn') });
-		await expect(startServerTurn(input)).resolves.toEqual({ kind: 'failed', error, storyChanged: false });
+		await expect(startServerTurn(input)).resolves.toEqual({ kind: 'failed', error, storyChanged: false, unconfirmed: false });
 	});
 
 	it('does not start a run when pending edits cannot be synced first', async () => {
 		const error = new Error('Resolve backend sync conflicts before submitting another backend turn.');
 		const { input, calls } = harness({ prepare: async () => { throw error; } });
-		await expect(startServerTurn(input)).resolves.toEqual({ kind: 'failed', error, storyChanged: false });
+		await expect(startServerTurn(input)).resolves.toEqual({ kind: 'failed', error, storyChanged: false, unconfirmed: false });
 		expect(calls.start).toEqual([]);
 	});
 
 	it('keeps the original failure when the recovery lookup also fails', async () => {
 		const error = new Error('Terminal request failed: 503');
 		const { input } = harness({ start: async () => { throw error; }, current: async () => { throw new Error('offline'); } });
-		await expect(startServerTurn(input)).resolves.toEqual({ kind: 'failed', error, storyChanged: false });
+		await expect(startServerTurn(input)).resolves.toMatchObject({ kind: 'failed', error, storyChanged: false });
+	});
+
+	it('marks the move unconfirmed when it was sent and the server could not be asked whether it arrived', async () => {
+		const { input } = harness({ start: async () => { throw new TypeError('Load failed'); }, current: async () => { throw new TypeError('Load failed'); } });
+		await expect(startServerTurn(input)).resolves.toMatchObject({ kind: 'failed', unconfirmed: true });
+	});
+
+	it('knows the move did not arrive when the server answers without it', async () => {
+		const { input } = harness({ start: async () => { throw new TypeError('Load failed'); }, current: async () => null });
+		await expect(startServerTurn(input)).resolves.toMatchObject({ kind: 'failed', unconfirmed: false });
+	});
+});
+
+describe('a move whose arrival is unknown', () => {
+	type Run = { id: string; clientTurnId: string; status: string };
+	const run = (clientTurnId: string, status = 'running'): Run => ({ id: `run_${clientTurnId}`, clientTurnId, status });
+
+	it('follows the run the server started for it instead of sending it again', () => {
+		expect(resolveUnconfirmedTurn({ clientTurnId: 'turn_1', current: run('turn_1'), savedEntryIds: [] })).toEqual({ kind: 'run', run: run('turn_1') });
+		expect(resolveUnconfirmedTurn({ clientTurnId: 'turn_1', current: run('turn_1', 'completed'), savedEntryIds: [] })).toEqual({ kind: 'run', run: run('turn_1', 'completed') });
+	});
+
+	it('recognises its saved passage after a later turn replaced it as the current run', () => {
+		expect(resolveUnconfirmedTurn({ clientTurnId: 'turn_1', current: run('turn_2', 'completed'), savedEntryIds: ['user_turn_1', 'narration_turn_1', 'narration_turn_2'] })).toEqual({ kind: 'saved' });
+		expect(resolveUnconfirmedTurn({ clientTurnId: 'turn_1', current: null, savedEntryIds: new Set(['narration_turn_1']) })).toEqual({ kind: 'saved' });
+	});
+
+	it('lets the player send again only when the server has no trace of it', () => {
+		expect(resolveUnconfirmedTurn({ clientTurnId: 'turn_1', current: null, savedEntryIds: ['narration_turn_0'] })).toEqual({ kind: 'not_received' });
+		expect(resolveUnconfirmedTurn({ clientTurnId: 'turn_1', current: run('turn_2'), savedEntryIds: [] })).toEqual({ kind: 'not_received' });
+	});
+
+	it('survives a relaunch through storage and ignores damaged values', () => {
+		const saved = { clientTurnId: 'turn_1', text: 'open the gate', actionType: 'do' as const };
+		expect(decodeUnconfirmedTurn(encodeUnconfirmedTurn(saved))).toEqual(saved);
+		expect(decodeUnconfirmedTurn(null)).toBeNull();
+		expect(decodeUnconfirmedTurn('{"clientTurnId":""}')).toBeNull();
+		expect(decodeUnconfirmedTurn('{"clientTurnId":"a","text":"x","actionType":"dance"}')).toBeNull();
+		expect(decodeUnconfirmedTurn('nope')).toBeNull();
+	});
+});
+
+describe('following a running turn', () => {
+	it('asks every two seconds, then backs off while the server cannot be reached, and never stops', () => {
+		expect(runPollDelayMs(0)).toBe(2_000);
+		expect(runPollDelayMs(1)).toBe(2_000);
+		expect(runPollDelayMs(2)).toBe(4_000);
+		expect(runPollDelayMs(3)).toBe(8_000);
+		expect(runPollDelayMs(4)).toBe(15_000);
+		expect(runPollDelayMs(40)).toBe(15_000);
+		expect(runPollDelayMs(-3)).toBe(2_000);
 	});
 });
 

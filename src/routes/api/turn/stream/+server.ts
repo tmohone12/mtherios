@@ -24,6 +24,9 @@ export const POST: RequestHandler = async ({ request }) => {
 				const parsed = turnRequestSchema.parse(body);
 				enqueue('start', { storyId: parsed.storyId, clientTurnId: parsed.clientTurnId });
 				enqueue('status', { stage: 'processing' });
+				// The turn is a durable agent run: a client that goes away (a locked phone, a dropped connection) stops
+				// reading, not the paid turn. `agent.run.cancel` is the only way to stop it; the same client turn ID
+				// returns the same run when the request is sent again.
 				const result = await executeTurnSubmitCommand(parsed, {
 					agentTurnOptions: {
 						onGmActivity: (activity) => {
@@ -36,7 +39,6 @@ export const POST: RequestHandler = async ({ request }) => {
 								text,
 							});
 						},
-						signal: request.signal,
 					},
 				});
 				if ('status' in result) enqueue('pending', result);
