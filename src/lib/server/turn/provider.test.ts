@@ -1067,4 +1067,26 @@ describe('narrator prompt-cache prefix', () => {
 		expect(requests[0].body.messages.at(-1).content).toContain('Scene.');
 		expect(result.usage.cachedInputTokens).toBe(9500);
 	});
+
+	it('sends a Vertex connection with an API key to the native endpoint and reads the reply as usual', async () => {
+		stubFetch({ responseId: 'resp_1', candidates: [{ finishReason: 'STOP', content: { role: 'model', parts: [{ text: 'The hall is quiet.' }] } }],
+			usageMetadata: { promptTokenCount: 1200, candidatesTokenCount: 40, thoughtsTokenCount: 10, cachedContentTokenCount: 900, totalTokenCount: 1250 } });
+		const result = await generateServerTextWithMetrics({
+			profile: { providerType: 'google-vertex', apiKey: 'vertex-key' } as any,
+			model: 'gemini-2.5-flash', system: 'You are the narrator.', prompt: 'I walk in.', reasoningEffort: 'low', maxTokens: 800, maxRetries: 0,
+			messages: [{ role: 'assistant', content: 'The gate stands open.' }],
+		});
+		expect(requests).toHaveLength(1);
+		expect(requests[0].url).toBe('https://aiplatform.googleapis.com/v1/publishers/google/models/gemini-2.5-flash:generateContent');
+		expect(requests[0].headers).toEqual({ 'Content-Type': 'application/json', 'x-goog-api-key': 'vertex-key' });
+		expect(requests[0].body.systemInstruction.parts[0].text).toBe('You are the narrator.');
+		expect(requests[0].body.contents.map((content: { role: string }) => content.role)).toEqual(['user', 'model', 'user']);
+		expect(requests[0].body.contents.at(-1).parts[0].text).toBe('I walk in.');
+		expect(requests[0].body.generationConfig).toMatchObject({ maxOutputTokens: 800, thinkingConfig: { thinkingBudget: 1024 } });
+		expect(requests[0].body).not.toHaveProperty('messages');
+		expect(result.text).toBe('The hall is quiet.');
+		expect(result.finishReason).toBe('stop');
+		expect(result.endpoint).toBe('https://aiplatform.googleapis.com/v1/publishers/google/models/gemini-2.5-flash:generateContent');
+		expect(result.usage).toMatchObject({ inputTokens: 1200, outputTokens: 50, cachedInputTokens: 900, reasoningTokens: 10 });
+	});
 });

@@ -52,7 +52,8 @@ function context(overrides: Partial<WorldChronicleContext> = {}, payload: Partia
 			{ id: 'thread_oath', status: 'open', significance: 'major', description: 'Aric swore to find his sister.', playerOwned: true }],
 		factions: [{ id: 'faction_guild', name: 'Salt Guild', pressure: 4, standing: null, goals: [{ id: 'goal_tolls', goal: 'Raise the river tolls.', secret: false }], projects: [] }],
 		agendas: [],
-		forecasts: [{ id: 'forecast_unrest', development: 'Bread riots in Varn.', condition: 'grain stays scarce', uncertainty: null }],
+		forecasts: [{ id: 'forecast_unrest', development: 'Bread riots in Varn.', condition: 'grain stays scarce',
+			unless: null, earliest: null, invalidateWhen: null, uncertainty: null }],
 		recentEvents: [{ id: 'event_1', type: 'faction_move', title: 'Guild seizes a barge', body: 'The Salt Guild seized a grain barge.', worldTime: 'Day 3' }],
 		pendingDrafts: [],
 		currentLocation: 'Varn',
@@ -98,6 +99,18 @@ describe('world chronicle prompt', () => {
 		expect(prompt).toContain('[current] The regent rules from Ostmere.');
 		expect(prompt).toContain('<canon_timeline>');
 		expect(prompt).not.toContain('the recent dialogue continues from there');
+	});
+
+	it('carries the Director’s timing, blocking conditions and uncertainty into the Chronicle', () => {
+		const { prompt } = buildWorldChroniclePrompt(context({ forecasts: [{
+			id: 'forecast_unrest', development: 'Bread riots in Varn.', condition: 'grain stays scarce',
+			unless: 'relief ships arrive', earliest: 'after the next market day',
+			invalidateWhen: 'the granary is restocked', uncertainty: 'merchants may accept rationing',
+		}] }));
+		for (const detail of ['grain stays scarce', 'relief ships arrive', 'after the next market day', 'the granary is restocked', 'merchants may accept rationing']) {
+			expect(prompt).toContain(detail);
+		}
+		expect(prompt).toContain('Skip a forecast if its conditions are not established');
 	});
 
 	it('scales the count with span and eventfulness and the new share with creativity', () => {

@@ -6,8 +6,9 @@
 	 * A save sends the portrait alone, so the character's party role and membership are left as they are.
 	 */
 	import { onDestroy, untrack } from 'svelte';
-	import { Camera, ImagePlus, Link2, Save, Sparkles, Trash2 } from 'lucide-svelte';
+	import { Camera, ImagePlus, Link2, Save, Settings, Sparkles, Trash2 } from 'lucide-svelte';
 	import { readBackendPortraitImageStatus, requestBackendPortraitImage, type BackendPortraitJobStatus } from '$lib/services/backendAgentRuns';
+	import { app } from '$lib/stores/app.svelte';
 	import { story } from '$lib/stores/story.svelte';
 	import { uuid } from '$lib/utils/uuid';
 	import type { Character } from '$lib/types';
@@ -189,11 +190,22 @@
 		</form>
 	{/if}
 	{#if jobMessage}<p class="ui-hint" role="status">{jobMessage}</p>{/if}
-	{#if portraitError}<p class="ui-error" role="alert">{portraitError}</p>{/if}
+	{#if portraitError}
+		{@const isDisabled = /disabled/i.test(portraitError)}
+		<div class="portrait-error-block">
+			<p class="ui-error" role="alert">{portraitError}</p>
+			{#if /disabled|configure|provider|model|credits|404|402/i.test(portraitError)}
+				<Button variant="ghost" size="sm" icon={Settings} onclick={() => isDisabled ? app.openSettings('agents') : app.openSettings('models', 'image')}>
+					{isDisabled ? 'Enable images' : 'Image model settings'}
+				</Button>
+			{/if}
+		</div>
+	{/if}
 </div>
 
 <style>
 	.portrait-menu { display: grid; justify-items: start; gap: var(--space-2); min-width: 0; }
+	.portrait-error-block { display: grid; justify-items: start; gap: var(--space-1); min-width: 0; }
 	.url-editor { display: grid; justify-self: stretch; gap: var(--space-2); min-width: 0; }
 	.url-actions { display: flex; flex-wrap: wrap; gap: var(--space-2); }
 </style>

@@ -45,6 +45,22 @@ test('scene validation rejects dropped, unavailable or duplicate actors and over
   expect(() => validateSceneImagePrompt(oversized, { prompt: 'x'.repeat(6000), participantIds: ids }, '')).toThrow('No participants were truncated');
 });
 
+test('scene validation does not falsely require offscreen characters mentioned in a complex sentence', () => {
+  const complex: SceneImageContext = {
+    narration: 'Mira pauses by the brazier, thinking of the decree King Viserys issued years ago before she turns toward the rainy window.',
+    recentNarration: [],
+    location: { name: 'Storm Harbor' },
+    characters: [
+      { id: 'mira', name: 'Mira', state: { appearance: 'copper braid' } },
+      { id: 'viserys', name: 'King Viserys', state: { appearance: 'silver hair' } },
+    ],
+  };
+  const result = validateSceneImagePrompt(complex, { prompt: 'Mira stands beside a warm brazier near a rainy window.', participantIds: ['mira'] }, '');
+  expect(result.participantIds).toEqual(['mira']);
+  expect(result.prompt).toContain('Include Mira');
+  expect(result.prompt).not.toContain('Include King Viserys');
+});
+
 test('canonical scene projection reads metadata bio and excludes hidden memory', () => {
   expect(sceneCharacterState({ appearance: 'red scales', beliefs: ['secret'], eventMemory: { knows: ['secret'] } }, { background: 'A winged dragon' }))
     .toEqual({ appearance: 'red scales', bio: 'A winged dragon' });

@@ -1,4 +1,4 @@
-import { advanceNegotiation, reviewFactionIntentions, reviewGardener } from '$lib/server/factions/workflow';
+import { advanceNegotiation, isFactionLaneHold, reviewFactionIntentions, reviewGardener } from '$lib/server/factions/workflow';
 import { serviceTierOption } from '$lib/contracts/modelTasks';
 import { validateProjectAgentSettings } from '$lib/server/engine/agentSettings';
 import { processImageJob } from '$lib/server/engine/imageJobs';
@@ -24,7 +24,7 @@ import {
 import { getMtheriosAppConfig } from '$lib/server/app/config';
 import { getStoryVaultStatus, materializeStoryVault, type StoryVaultStatus } from '$lib/server/wiki/storyVault';
 import { indexWiki } from '$lib/server/wiki/wikiCore';
-import { claimBackendJobs, enqueueBackendJob, enqueueChapterSummaryJob, enqueuePlotBrainJob, enqueueStoryVaultSyncJob, enqueueTurnProjectionJobs, backendJobFailureIsRetryable, enqueueTurnStateExtractionJob, markBackendJobComplete, markBackendJobFailed, turnStateSourceFingerprint, type BackendJobType } from './outbox';
+import { claimBackendJobs, deferClaimedBackendJob, enqueueBackendJob, enqueueChapterSummaryJob, enqueuePlotBrainJob, enqueueStoryVaultSyncJob, enqueueTurnProjectionJobs, backendJobFailureIsRetryable, enqueueTurnStateExtractionJob, markBackendJobComplete, markBackendJobFailed, turnStateSourceFingerprint, type BackendJobType } from './outbox';
 import { refreshSceneCheckpoint } from '$lib/server/memory/sceneCheckpoint';
 import { indexCanonicalRecords } from '$lib/server/engine/canonicalSearch';
 import { recordApiCallLog } from '$lib/server/engine/apiCallLogs';
@@ -356,7 +356,7 @@ export interface BackendJobTimingReport {
 	storyId: string | null;
 	projectId?: string;
 	type: string;
-	status: 'completed' | 'failed';
+	status: 'completed' | 'deferred' | 'failed';
 	durationMs: number;
 	phases: TimingEntry[];
 }
@@ -429,7 +429,7 @@ export interface MemoryStageFreshnessReport {
 	optionalIndex: MemoryStageFreshness;
 }
 
-type BackendJobStatusEventStatus = 'running' | 'completed' | 'failed';
+type BackendJobStatusEventStatus = 'running' | BackendJobTimingReport['status'];
 
 type FactionPressureReason = {
 	eventId: string;
@@ -993,8 +993,8 @@ export function joinChapterCharacterPatches(summary: ChapterCharacterContextPatc
 	return { state: { eventMemory: { did, saw } }, sourceEventIds: uniqueStrings([...summary.sourceEventIds, ...events.sourceEventIds]), did, saw };
 }
 
-async function bumpStoryVersion(storyId: string): Promise<number> {
-	const [row] = await getDb()
+async function bumpStoryVersion(storyId: string, db: Pick<ReturnType<typeof getDb>, 'update'> = getDb()): Promise<number> {
+	const [row] = await db
 		.update(stories)
 		.set({
 			serverVersion: sql`${stories.serverVersion} + 1`,
@@ -1362,6 +1362,7 @@ async function upsertFactionPressureMemoryNode(input: {
 
 async function updateFactionPressure(job: BackendJobRow, recorder?: TimingRecorder): Promise<Record<string, unknown>> {
 	const pressure = await scoreFactionPressure(job, recorder);
+	if (asRecord(job.payload).decayOnly === true) return pressure;
 	// Due projects become reviewable proposals, keyed by a project fingerprint, so a repeat writes nothing.
 	const factionProjectAudit = await timePhase(recorder, 'job.update_faction_pressure.faction_projects', {}, () => auditDueFactionProjects({
 		storyId: job.storyId,
@@ -1372,10 +1373,8 @@ async function updateFactionPressure(job: BackendJobRow, recorder?: TimingRecord
 async function scoreFactionPressure(job: BackendJobRow, recorder?: TimingRecorder): Promise<Record<string, unknown>> {
 	const payload = asRecord(job.payload);
 	const eventIds = asStringArray(payload.eventIds);
-	const rows = await timePhase(recorder, 'job.update_faction_pressure.load_events', { eventIds: eventIds.length }, () => loadEventRows(job.storyId, eventIds));
-	if (rows.length === 0) {
-		return { updatedFactions: 0, eventCount: 0, reason: 'no_events' };
-	}
+	// A quiet cadence is not a request to rescore the story's recent event history.
+	const rows = payload.decayOnly === true ? [] : await timePhase(recorder, 'job.update_faction_pressure.load_events', { eventIds: eventIds.length }, () => loadEventRows(job.storyId, eventIds));
 
 	const [allFactionRows, goalAnchors, projectAnchors, resourceAnchors] = await timePhase(recorder, 'job.update_faction_pressure.load_factions', {}, () => Promise.all([
 		getDb().select().from(factions).where(eq(factions.storyId, job.storyId)).orderBy(asc(factions.name)),
@@ -1396,8 +1395,8 @@ async function scoreFactionPressure(job: BackendJobRow, recorder?: TimingRecorde
 		isWorldSimEligibleFaction(faction, faction.entityId ? factionEntityById.get(faction.entityId) : null)
 		&& (factionIsOperational(faction, normalizedAnchorIds.has(faction.id))
 			|| rows.some((row) => eventMentionsFaction(row, faction))));
-	if (factionRows.length === 0) {
-		return { updatedFactions: 0, eventCount: rows.length, reason: allFactionRows.length > 0 ? 'no_operational_factions' : 'no_factions' };
+	if (allFactionRows.length === 0) {
+		return { updatedFactions: 0, eventCount: rows.length, reason: 'no_factions' };
 	}
 
 	const now = nowIso();
@@ -1442,16 +1441,22 @@ async function scoreFactionPressure(job: BackendJobRow, recorder?: TimingRecorde
 		sourceEventIds: string[];
 	} => Boolean(item)));
 
-	if (changedFactions.length === 0) {
+	// Cool untouched factions independently of whether this batch added any pressure.
+	const touched = new Set(changedFactions.map((change) => change.faction.id));
+	const cooling = allFactionRows.filter((faction) => !touched.has(faction.id) && faction.pressure > 0
+		&& (turnsSince(faction) >= 3 || typeof asRecord(faction.metadata).pressureTurn !== 'number'));
+	if (changedFactions.length === 0 && cooling.length === 0) {
 		return {
 			updatedFactions: 0,
 			eventCount: rows.length,
 			changes: [],
-			reason: 'no_new_matching_events',
+			reason: rows.length === 0 ? 'no_events' : factionRows.length === 0 ? 'no_operational_factions' : 'no_new_matching_events',
 		};
 	}
 
-	const serverVersion = await timePhase(recorder, 'job.update_faction_pressure.bump_version', {}, () => bumpStoryVersion(job.storyId));
+	const serverVersion = changedFactions.length > 0
+		? await timePhase(recorder, 'job.update_faction_pressure.bump_version', {}, () => bumpStoryVersion(job.storyId))
+		: 0;
 	const concurrency = readGenerationConcurrency();
 	const changes = await timePhase(recorder, 'job.update_faction_pressure.persist_factions', {
 		changedFactions: changedFactions.length,
@@ -1493,18 +1498,24 @@ async function scoreFactionPressure(job: BackendJobRow, recorder?: TimingRecorde
 			reasons: reasons.map((reason) => reason.reason),
 		};
 	}));
-	// Powers this turn's events did not touch cool too, once they are a few turns stale.
-	const touched = new Set(changedFactions.map((change) => change.faction.id));
-	const cooling = allFactionRows.filter((faction) => !touched.has(faction.id) && faction.pressure > 0
-		&& (turnsSince(faction) >= 3 || typeof asRecord(faction.metadata).pressureTurn !== 'number'));
-	for (const faction of cooling) {
-		await getDb().update(factions).set({
-			pressure: cooledPressure(faction),
-			metadata: { ...asRecord(faction.metadata), pressureTurn },
-			serverVersion,
-			updatedAt: now,
-		}).where(and(eq(factions.storyId, job.storyId), eq(factions.id, faction.id)));
-	}
+	const cooledFactions = cooling.length === 0 ? 0 : await getDb().transaction(async (tx) => {
+		// Turn persistence locks the story before reading factions. Hold the same lock through
+		// cooling so a turn cannot write back metadata read before the cursor advances.
+		const coolingVersion = await bumpStoryVersion(job.storyId, tx);
+		let count = 0;
+		for (const faction of cooling) {
+			// A write that committed before we acquired the lock wins over our earlier snapshot.
+			const cooled = await tx.update(factions).set({
+				pressure: cooledPressure(faction),
+				metadata: sql`${factions.metadata} || jsonb_build_object('pressureTurn', ${pressureTurn}::integer)`,
+				serverVersion: coolingVersion,
+				updatedAt: now,
+			}).where(and(eq(factions.storyId, job.storyId), eq(factions.id, faction.id), eq(factions.serverVersion, faction.serverVersion)))
+				.returning({ id: factions.id });
+			count += cooled.length;
+		}
+		return count;
+	});
 	const highestPressure = Math.max(...changes.map((change) => change.pressure));
 	const [currentStory] = highestPressure >= 70 && payload.deferWorldTick !== true
 		? await getDb().select({ currentTurn: stories.currentTurn }).from(stories).where(eq(stories.id, job.storyId)).limit(1)
@@ -1525,6 +1536,7 @@ async function scoreFactionPressure(job: BackendJobRow, recorder?: TimingRecorde
 
 	return {
 		updatedFactions: changes.length,
+		cooledFactions,
 		eventCount: rows.length,
 		changes,
 		worldTickJobId,
@@ -1658,12 +1670,17 @@ export function eligibleNpcBackgroundActors(rows: EntityRow[], narration: string
 }
 
 async function evaluateWorldSimTick(job: BackendJobRow, recorder?: TimingRecorder): Promise<Record<string, unknown>> {
- const payload = asRecord(job.payload);
- // Settlement uses an independent immutable step receipt; a GM cue never settles it.
- const settlement = await advanceNegotiation(job.storyId, stableId('step', [job.id]).slice(0, 50));
- const review = await reviewFactionIntentions(job.storyId, job.id, asStringArray(payload.materialFactionIds));
- if (payload.planAfterTick === true) await enqueuePlotBrainJob({ storyId: job.storyId, trigger: 'scheduled_refresh', scopeId: job.id, skipIfPlanned: true });
- return { ...review, settlement, createdEvents: 0 };
+	const payload = asRecord(job.payload);
+	// A retry after a blocked review must reuse the same immutable settlement receipt.
+	// Hash the entire ID: long campaign IDs otherwise consume the whole step ID before its unique suffix.
+	const settlementStepId = `step_${createHash('sha256').update(job.id).digest('hex').slice(0, 40)}`;
+	const settlement = await advanceNegotiation(job.storyId, settlementStepId);
+	if (isFactionLaneHold(settlement)) return { ...settlement, settlement, createdEvents: 0 };
+	const review = await reviewFactionIntentions(job.storyId, job.id, asStringArray(payload.materialFactionIds));
+	if (!isFactionLaneHold(review) && payload.planAfterTick === true) {
+		await enqueuePlotBrainJob({ storyId: job.storyId, trigger: 'scheduled_refresh', scopeId: job.id, skipIfPlanned: true });
+	}
+	return { ...review, settlement, createdEvents: 0 };
 }
 
 async function loadMemoryNodesForEmbedding(job: BackendJobRow, limit = 100) {
@@ -4480,6 +4497,15 @@ async function runClaimedJob(job: AnyBackendJobRow): Promise<{
 			: campaignJob ? await processBackendJob(campaignJob, recorder)
 				: job.type === 'validate_agent_settings' ? await validateProjectAgentSettings(job.projectId)
 					: (() => { throw new Error('Campaign job requires a game.'); })();
+		if ((job.type === 'evaluate_world_sim_tick' || job.type === 'plan_plot_brain') && isFactionLaneHold(result)) {
+			const deferred = await timePhase(recorder, 'job.defer', { reason: result.reason }, () => deferClaimedBackendJob(job, result.reason));
+			if (deferred?.status === 'failed') {
+				publishBackendJobStatus({ ...job, attemptCount: deferred.attemptCount }, 'failed', { error: deferred.error });
+				return { completed: false, error: deferred.error, result, timing: jobTimingReport(job, 'failed', recorder.timings) };
+			}
+			if (deferred) publishBackendJobStatus({ ...job, attemptCount: deferred.attemptCount }, 'deferred', { result });
+			return { completed: false, result, timing: jobTimingReport(job, 'deferred', recorder.timings) };
+		}
 		await timePhase(recorder, 'job.mark_complete', {}, () => markBackendJobComplete(job));
 		if (job.type === 'extract_turn_state' && campaignJob) {
 			await reconcileDeferredExtractionReceipt(campaignJob, deferredExtractionTerminalReceiptStatus(result), { result });
@@ -4530,7 +4556,7 @@ export async function runDueBackendJobs(workerId = `worker_${Date.now()}`, limit
 			const result = await runClaimedJob(job);
 			timings.push(result.timing);
 			if (result.completed) completed += 1;
-			else failed.push({ jobId: job.id, error: result.error ?? 'unknown error' });
+			else if (result.timing.status === 'failed') failed.push({ jobId: job.id, error: result.error ?? 'unknown error' });
 		}
 	});
 	return { claimed: jobs.length, completed, failed, timings };

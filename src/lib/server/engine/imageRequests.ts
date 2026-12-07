@@ -5,7 +5,7 @@ import { getDb } from '$lib/server/db/client';
 import { completeDirectImageRequest, reserveDirectImageRequest } from './imageJobs';
 import { readAgentDocument } from './agentSettings';
 import { resolveApiKeyRef } from './llmSettings';
-import { isImageProfile } from './imageProvider';
+import { imageCostLimitError, isImageProfile } from './imageProvider';
 import { sceneCharacterState } from './sceneImagePrompt';
 import { MutationError } from './mutationSafety';
 import { imageTaskSetting } from './modelSettings';
@@ -26,9 +26,8 @@ export async function configuredImageModel(tx: Tx): Promise<string> {
     typeof profile.model !== 'string' || !isImageProfile(String(profile.provider_type), profile.model) ||
     !resolveApiKeyRef(typeof profile.api_key_ref === 'string' ? profile.api_key_ref : null))
     throw new MutationError('IMAGE_UNAVAILABLE', 'Configure an enabled image generation service and key before requesting an image.');
-  const maxImageCostUsd = Number(process.env.MYTHENGINE_IMAGE_MAX_COST_USD);
-  if (profile.provider_type === 'nanogpt' && !(Number.isFinite(maxImageCostUsd) && maxImageCostUsd > 0))
-    throw new MutationError('IMAGE_UNAVAILABLE', 'Set MYTHENGINE_IMAGE_MAX_COST_USD before requesting NanoGPT images.');
+  const limitError = imageCostLimitError(String(profile.provider_type), Number(process.env.MYTHENGINE_IMAGE_MAX_COST_USD));
+  if (limitError) throw new MutationError('IMAGE_UNAVAILABLE', limitError);
   return profile.model;
 }
 

@@ -131,6 +131,22 @@ describe('server turn prompt character context', () => {
 		const changed = buildServerTurnPrompt(ctx, packet('I ask Maera about the offer.'), 'entry_current', { playerAction: 'I ask Maera about the offer.', presentNpcIds: ['npc_maera'] });
 		expect(changed.stableContext).toBe(prefix);
 	});
+	it('does not borrow the primary scene’s faction cue for an unresolved parallel POV', () => {
+		const ctx = context();
+		ctx.story.metadata = { factionWorkflow: { attempts: [{
+			id: 'study_offer', status: 'intended', factionName: 'Belaerys household',
+			actorEntityIds: ['npc_maera'], locationId: 'loc_study',
+			intention: { action: 'Offer shelter.', motive: 'PRIMARY_ONLY_MOTIVE', manner: 'Quietly.', basis: ['old_kindness'], limits: ['The ally may decline.'], opposition: 'Consent is unresolved.' },
+		}] } };
+		const options = { playerAction: 'Continue Addam’s scene.', presentNpcIds: ['npc_maera'] };
+		expect(buildServerTurnPrompt(ctx, packet(), 'entry_current', options).factionCueSelection?.cardId).toBe('study_offer');
+		ctx.scenePov = { character: 'Addam Velaryon', direction: null };
+		ctx.sceneLocationId = null;
+		const parallel = buildServerTurnPrompt(ctx, packet(), 'entry_current', options);
+		expect(parallel.factionCueSelection).toBeUndefined();
+		expect(parallel.dynamicPrompt).not.toContain('PRIMARY_ONLY_MOTIVE');
+	});
+
 	it('keeps a scene bystander available to dialogue without sending their full card to the narrator', () => {
 		const ctx = context();
 		ctx.recentEntries[1].content += ' Addam Velaryon sits near the door.';

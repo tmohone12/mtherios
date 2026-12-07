@@ -53,7 +53,11 @@ integration('gates explicit image tools, resolves a game file, and deduplicates 
         (${itemId},${projectId},${gameId},${typeId},'Hero','people','hero','{}'::jsonb),
         (${secondItemId},${projectId},${gameId},${typeId},'Hero','rivals','rival','{}'::jsonb),
         (${otherItemId},${projectId},${otherGameId},${typeId},'Hero','people','hero','{}'::jsonb)`);
-      await tx.execute(sql`update llm_service_settings set provider_type='openai',model='gpt-image-1',api_key_ref='env:MYTHENGINE_IMAGE_TEST_KEY',enabled=true where service_id='imageGeneration'`);
+      const profileId = `profile_${randomUUID()}`;
+      await tx.execute(sql`insert into model_profiles(id,name,provider_type,model,api_key_ref)
+        values(${profileId},'Image fixture','openai','gpt-image-1','env:MYTHENGINE_IMAGE_TEST_KEY')`);
+      await tx.execute(sql`insert into model_roles(role,profile_id) values('image',${profileId})
+        on conflict(role) do update set profile_id=excluded.profile_id`);
 
       const assistant = await reserveExplicitImage(tx, { role: 'assistant', projectId, gameId: null, runId: 'assistant-run', callId: 'first-image', conversationId: 'conversation', prompt: 'A moonlit gate' });
       expect(assistant.isNew).toBe(true);
@@ -90,10 +94,15 @@ integration('gates explicit image tools, resolves a game file, and deduplicates 
       for (const detail of ['moonlit gate', 'Storm Harbor', 'Copper lanterns', 'scarred left cheek', 'copper braid']) expect(scenePrompt).toContain(detail);
       expect(scenePrompt).not.toContain('Hidden enemy');
       expect(scenePrompt).not.toContain('Untrusted browser scene');
-      await tx.execute(sql`update llm_service_settings set provider_type='openrouter',model='qwen/qwen-image-3-pro' where service_id='imageGeneration'`);
-      const router = await reserveExplicitImage(tx, { role: 'assistant', projectId, gameId: null, runId: 'assistant-run', callId: 'router-image', prompt: 'A third gate' });
+      await tx.execute(sql`update model_profiles set provider_type='openrouter',model='qwen/qwen-image-3-pro' where id=${profileId}`);
+      const routerRequest = { role: 'assistant', projectId, gameId: null, runId: 'assistant-run', callId: 'router-image', prompt: 'A third gate' } as const;
+      await expect(reserveExplicitImage(tx, routerRequest)).rejects.toThrow('MYTHENGINE_IMAGE_MAX_COST_USD');
+      await expect(reserveManualSceneImageInTransaction(tx, manualRequest)).rejects.toThrow('MYTHENGINE_IMAGE_MAX_COST_USD');
+      process.env.MYTHENGINE_IMAGE_MAX_COST_USD = '0.05';
+      const router = await reserveExplicitImage(tx, routerRequest);
       expect(router.isNew).toBe(true);
-      await tx.execute(sql`update llm_service_settings set provider_type='nanogpt',model='z-image-base' where service_id='imageGeneration'`);
+      delete process.env.MYTHENGINE_IMAGE_MAX_COST_USD;
+      await tx.execute(sql`update model_profiles set provider_type='nanogpt',model='z-image-base' where id=${profileId}`);
       await expect(reserveExplicitImage(tx, { role: 'assistant', projectId, gameId: null, runId: 'assistant-run', callId: 'no-cap', prompt: 'A second gate' })).rejects.toThrow('MYTHENGINE_IMAGE_MAX_COST_USD');
       process.env.MYTHENGINE_IMAGE_MAX_COST_USD = '0.02';
       const nano = await reserveExplicitImage(tx, { role: 'assistant', projectId, gameId: null, runId: 'assistant-run', callId: 'nano-image', prompt: 'A second gate' });

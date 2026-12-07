@@ -923,6 +923,33 @@ export async function searchCanonicalWorld(input: {
 	};
 }
 
+/**
+ * The characters whose records sit closest to a piece of text, by embedding alone: "the old blind maester" finds
+ * Maester Aemon, whom no name match would. Measured on The Black Walls and the test game (2026-12-01, bekko 384d):
+ * the character a line is about scores 0.37 to 0.53, a line about no one tops out near 0.27, and lines that only
+ * share a subject with a record (a candle, a gate) reach 0.33 to 0.38. The scores overlap, so 0.34 is only a floor:
+ * the caller decides what a match is worth (sceneFloor.ts `selectFloorCast`).
+ * Returns nothing when embeddings are off; a missing index throws, for the caller to treat as no result.
+ */
+export async function searchRelevantCharacters(input: { storyId: string; query: string; limit?: number; minScore?: number }): Promise<Array<{ id: string; name: string; score: number }>> {
+	const query = input.query.trim();
+	const config = memoryEmbeddingConfig();
+	if (!query || !config) return [];
+	const limit = Math.max(1, Math.min(12, Math.trunc(input.limit ?? 6)));
+	const minScore = input.minScore ?? 0.34;
+	const vector = validateMemoryEmbeddingVector(await embedMemoryText(query, config), config.dimensions);
+	const rows = await searchPoints(canonicalSearchCollection(input.storyId), vector, limit * 2, input.storyId, 'characters');
+	const seen = new Set<string>();
+	return rows.flatMap((row) => {
+		const payload = row.payload && typeof row.payload === 'object' ? row.payload as JsonRecord : {};
+		const id = payload.recordId;
+		const score = Number(row.score ?? 0);
+		if (typeof id !== 'string' || !id || seen.has(id) || !(score >= minScore)) return [];
+		seen.add(id);
+		return [{ id, name: typeof payload.title === 'string' ? payload.title : '', score }];
+	}).slice(0, limit);
+}
+
 export async function searchIndexStatus(storyId: string) {
 	return getDb()
 		.select()

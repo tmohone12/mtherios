@@ -217,3 +217,11 @@ describe('GM-led turn context', () => {
 		expect(gmLedInstruction({ tools: [] })).not.toContain('Write only the passage');
 	});
 });
+
+describe('the GM-led instruction and the cast\'s reactions', () => {
+	it('tells the GameMaster to follow the weighed reactions only where they are decided', () => {
+		expect(gmLedInstruction({ tools: [], npcReactionsDecided: true })).toContain('<scene_floor>');
+		expect(gmLedInstruction({ tools: [], npcReactionsDecided: true })).toContain('<npc_reactions>');
+		expect(gmLedInstruction({ tools: [] })).not.toContain('<scene_floor>');
+	});
+});

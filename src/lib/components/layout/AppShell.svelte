@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { Activity, BookOpen, Compass, Database, Ellipsis, FileText, LibraryBig, PanelLeft, Plus, ScrollText, Settings } from 'lucide-svelte';
+	import { Activity, BookOpen, Compass, Database, Ellipsis, FileText, LibraryBig, Map as MapIcon, PanelLeft, Plus, ScrollText, Settings } from 'lucide-svelte';
 	import { MediaQuery } from 'svelte/reactivity';
 	import { app, workspaceLabels, type StoryTab, type WorkspacePanel } from '$lib/stores/app.svelte';
 	import { story } from '$lib/stores/story.svelte';
@@ -49,6 +49,7 @@
 		{ id: 'play', label: 'Story', icon: BookOpen },
 		{ id: 'lore', label: 'Lore', icon: Database },
 		{ id: 'chapters', label: 'Chapters', icon: ScrollText },
+		{ id: 'map', label: 'Map', icon: MapIcon },
 	];
 	const workspaceTabs = $derived([
 		...workspaceItems.map(item => ({ id: item.id, label: workspaceLabels[item.id], icon: item.icon, active: activePanel === item.id, onclick: () => selectPanel(item.id) })),

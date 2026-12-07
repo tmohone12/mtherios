@@ -21,6 +21,7 @@
 	import WorldClockChip from './WorldClockChip.svelte';
 	import StoryMemoryPanel from '$lib/components/memory/StoryMemoryPanel.svelte';
 	import WorldExplorer from '$lib/components/database/WorldExplorer.svelte';
+	import MapFramework from '$lib/components/map/MapFramework.svelte';
 	import { exportChapterMemory, exportStoryJson, exportWikiVault } from './storyExports';
 	import { SCROLL_FOLLOW_THRESHOLD, nextTuckState, pickReadingAnchor, readingAnchorShift, type ReadingAnchor } from './readerScroll';
 	import { DEFAULT_CONTROL_SURFACE_ENTRY_WINDOW } from '$lib/stores/promptEntries';
@@ -590,7 +591,7 @@
 		return false;
 	}
 
-	function selectWorkspaceTab(tab: 'play' | 'lore' | 'chapters') {
+	function selectWorkspaceTab(tab: 'play' | 'lore' | 'chapters' | 'map') {
 		if (tab !== workspaceTab && !canLeaveLore()) return;
 		app.selectStoryTab(tab);
 	}
@@ -720,6 +721,7 @@
 			</div>
 			<div class="story-tools">
 				{#if !media.phone}
+					<IconButton label={loadingImage ? 'Generating scene image…' : 'Generate scene image'} icon={Image} disabled={loadingImage || story.entries.length === 0} onclick={() => void generateSceneImage()} />
 					{#if wide.current}
 						<Button variant="ghost" icon={Compass} aria-label="Open World" aria-expanded={storyUi.worldOpen} onclick={() => storyUi.openWorld()}>World</Button>
 					{:else}
@@ -768,6 +770,10 @@
 	{:else if workspaceTab === 'lore'}
 		<div class="min-h-0 flex-1 overflow-hidden">
 			<WorldExplorer storyId={story.currentStory?.serverStoryId ?? story.currentStory?.id ?? null} title="Lore" onDirtyChange={updateLoreDirty} />
+		</div>
+	{:else if workspaceTab === 'map'}
+		<div class="min-h-0 flex-1 overflow-hidden">
+			<MapFramework gameId={story.currentStory?.serverStoryId ?? null} onDirtyChange={updateLoreDirty} />
 		</div>
 	{:else}
 	<!-- Story entries -->
@@ -877,10 +883,12 @@
 					<SceneImage state="generating" live />
 				{/if}
 				{#if imageError || enrichmentErrors.length}
+					{@const combinedImageError = imageError ?? enrichmentErrors.map(error => error.replace(/^ImageGen:\s*(?:Error:\s*)?/, '')).join(' ')}
 					<SceneImage
 						state="failed"
 						live
-						error={imageError ?? enrichmentErrors.map(error => error.replace(/^ImageGen:\s*(?:Error:\s*)?/, '')).join(' ')}
+						error={combinedImageError}
+						onopensettings={() => /disabled/i.test(combinedImageError) ? app.openSettings('agents') : app.openSettings('models', 'image')}
 						onretry={loadingImage || story.entries.length === 0 ? undefined : () => { imageError = null; enrichmentErrors = []; void generateSceneImage(); }}
 						ondismiss={() => { imageError = null; enrichmentErrors = []; }}
 					/>

@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import {
 	CAP_DIALOGUE_FLOOR_EXCHANGES,
 	CAP_DIALOGUE_STEP_EXCHANGES,
+	CONTEXT_DROP_ORDER,
 	DEFAULT_TURN_INPUT_TOKEN_CAP,
 	capDialogue,
 	contextBlocksToDrop,
@@ -92,7 +93,7 @@ describe('capDialogue', () => {
 
 describe('contextBlocksToDrop', () => {
 	const blocks = [
-		{ id: 'retrievedMemory' as const, chars: 3_000 },
+		{ id: 'timelineBrief' as const, chars: 3_000 },
 		{ id: 'wiki' as const, chars: 2_000 },
 		{ id: 'factionCanon' as const, chars: 3_000 },
 		{ id: 'sceneContinuity' as const, chars: 4_000 },
@@ -105,8 +106,12 @@ describe('contextBlocksToDrop', () => {
 
 	it('drops in the listed order, wiki first and scene continuity last, and stops as soon as it fits', () => {
 		expect(contextBlocksToDrop(blocks, 20_000, 19_000)).toEqual(['wiki']);
-		expect(contextBlocksToDrop(blocks, 20_000, 14_000)).toEqual(['wiki', 'factionCanon', 'retrievedMemory']);
-		expect(contextBlocksToDrop(blocks, 20_000, 0)).toEqual(['wiki', 'factionCanon', 'retrievedMemory', 'sceneContinuity']);
+		expect(contextBlocksToDrop(blocks, 20_000, 14_000)).toEqual(['wiki', 'factionCanon', 'timelineBrief']);
+		expect(contextBlocksToDrop(blocks, 20_000, 0)).toEqual(['wiki', 'factionCanon', 'timelineBrief', 'sceneContinuity']);
+	});
+
+	it('never lists retrieved memory as droppable', () => {
+		expect(CONTEXT_DROP_ORDER).not.toContain('retrievedMemory');
 	});
 
 	it('skips a block that is empty this turn', () => {

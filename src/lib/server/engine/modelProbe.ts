@@ -5,6 +5,7 @@ import { fetchAnthropicModels, fetchOpenAICompatibleModels } from '$lib/services
 import { PROVIDERS, type ProviderConfig } from '$lib/services/ai/sdk/providers/config';
 import { generateServerTextWithMetrics, type ServerGenerationOptions, type ServerGenerationResult } from '$lib/server/turn/provider';
 import type { ProviderType } from '$lib/types';
+import { usesGeminiNative } from '$lib/server/ai/geminiNative';
 import { listGoogleAgentModels } from './googleAgentProxy';
 import { apiKeyRefSource, resolveApiKeyRef } from './llmEnvironment';
 import { environmentDefaultConnections, loadModelSettings, type ModelSettingsSnapshot } from './modelSettings';
@@ -41,7 +42,7 @@ const MESSAGE_LIMIT = 300;
  */
 const KEY_CHECKED_MODEL_LISTS = new Set(['anthropic', 'openai', 'groq', 'xai', 'deepseek', 'mistral', 'google-ai-studio']);
 /** No usable catalog check: one 1-token request is the only way to prove the key. */
-const GENERATION_CHECKED = new Set(['anthropic-proxy', 'z-ai']);
+const GENERATION_CHECKED = new Set(['anthropic-proxy', 'z-ai', 'google-vertex']);
 // OpenRouter's /models is public. Its key-check endpoint (/key or /auth/key) is not confirmed
 // in this code base, so an OpenRouter key is reported as not checked unless `verify` succeeds.
 
@@ -69,7 +70,7 @@ function connectionProblem(providerType: string, baseUrl: string | null): string
 	if (!provider) return `Unknown provider "${providerType}".`;
 	const given = baseUrl?.trim() ?? '';
 	if (providerType === 'google' && !given) return 'Google AI needs a base URL here. Use Google AI Studio for Google\'s default endpoint.';
-	if ((providerType === 'google-vertex' || providerType === 'openai-compatible') && !given) return `${provider.name} needs a base URL.`;
+	if (providerType === 'openai-compatible' && !given) return `${provider.name} needs a base URL.`;
 	if (providerType === 'google-agent-platform') return null;
 	const url = effectiveBaseUrl(providerType, baseUrl);
 	if (url.startsWith('/')) return `${provider.name} uses a browser-only relative URL (${url}). Enter the provider's full https:// URL.`;
@@ -190,6 +191,8 @@ export async function probeModelConnection(raw: unknown, deps: ModelProbeDeps = 
 			state.responded = true;
 			return listed.data.map(model => model.id);
 		}
+		// An API key cannot list Google Cloud's models; the one-word request below is what checks it.
+		if (usesGeminiNative(providerType, args.baseUrl)) return [...provider.fallbackModels];
 		return fetchOpenAICompatibleModels(base, key, fetcher);
 	};
 

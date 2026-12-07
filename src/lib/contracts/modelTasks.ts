@@ -121,7 +121,7 @@ export function isRolePrimaryTask(taskId: string): boolean {
 }
 
 /** Providers the image task can call; the server image paths and the Image picker share this list. */
-export const IMAGE_PROVIDER_TYPES = ['openai', 'nanogpt', 'openrouter'] as const;
+export const IMAGE_PROVIDER_TYPES = ['openai', 'nanogpt', 'openrouter', 'google-ai-studio', 'google-vertex'] as const;
 export type ImageProviderType = typeof IMAGE_PROVIDER_TYPES[number];
 
 export function isImageProviderType(providerType: string): providerType is ImageProviderType {

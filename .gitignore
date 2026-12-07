@@ -46,3 +46,9 @@ mythengine.config.json
 
 # Local test transform cache
 /.vite-test-cache/
+
+# Private atlas packs and legacy local map artwork. Not licensed for repo distribution.
+/static/maps/presets/
+/static/maps/known-world.webp
+/static/maps/westeros.webp
+/static/maps/essos.webp

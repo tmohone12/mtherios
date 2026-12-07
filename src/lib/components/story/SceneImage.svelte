@@ -11,9 +11,9 @@
 </script>
 
 <script lang="ts">
-	import { AlertTriangle, Image as ImageIcon, RefreshCw, Trash2, X } from 'lucide-svelte';
+	import { AlertTriangle, Image as ImageIcon, Maximize2, RefreshCw, Settings, Trash2, X } from 'lucide-svelte';
 	import PrivateImagePreview from '$lib/components/content/PrivateImagePreview.svelte';
-	import { Button, IconButton } from '$lib/components/ui';
+	import { Button, IconButton, Sheet } from '$lib/components/ui';
 
 	type Props = {
 		state: SceneImageState;
@@ -34,6 +34,7 @@
 		ondismiss?: () => void;
 		onremove?: () => void;
 		onretry?: () => void;
+		onopensettings?: () => void;
 	};
 
 	let {
@@ -51,24 +52,33 @@
 		ondismiss,
 		onremove,
 		onretry,
+		onopensettings,
 	}: Props = $props();
 
+	let lightboxOpen = $state(false);
 	const showImage = $derived(imageState === 'complete' && Boolean(src));
 	const showPrivate = $derived(imageState === 'complete' && !src && Boolean(assetId && projectId));
+	const needsSettings = $derived(Boolean(onopensettings && error && /disabled|configure|provider|model|credits|404|402/i.test(error)));
 </script>
 
-{#if showImage}
+{#if showImage && src}
 	<figure class="scene-image reveal-host">
-		<img src={src} {alt} class="scene-image-img" loading="lazy" />
-		{#if onregenerate || onremove || ondismiss}
-			<div class="scene-image-actions reveal">
-				{#if onregenerate}<IconButton label="Regenerate image" icon={RefreshCw} variant="solid" size="sm" onclick={onregenerate} />{/if}
-				{#if onremove}<IconButton label="Remove image" icon={Trash2} variant="solid" size="sm" onclick={onremove} />{/if}
-				{#if ondismiss}<IconButton label="Dismiss image" icon={X} variant="solid" size="sm" onclick={ondismiss} />{/if}
-			</div>
-		{/if}
+		<button type="button" class="scene-image-trigger" aria-label="View full-size {label.toLowerCase()}" onclick={() => (lightboxOpen = true)}>
+			<img {src} {alt} class="scene-image-img" loading="lazy" />
+		</button>
+		<div class="scene-image-actions reveal">
+			<IconButton label="View full size" icon={Maximize2} variant="solid" size="sm" onclick={() => (lightboxOpen = true)} />
+			{#if onregenerate}<IconButton label="Regenerate image" icon={RefreshCw} variant="solid" size="sm" onclick={onregenerate} />{/if}
+			{#if onremove}<IconButton label="Remove image" icon={Trash2} variant="solid" size="sm" onclick={onremove} />{/if}
+			{#if ondismiss}<IconButton label="Dismiss image" icon={X} variant="solid" size="sm" onclick={ondismiss} />{/if}
+		</div>
 		{#if caption}<figcaption class="scene-image-caption reveal">{caption}</figcaption>{/if}
 	</figure>
+	<Sheet open={lightboxOpen} onClose={() => (lightboxOpen = false)} side="center" size="xl" title={label} subtitle={caption ?? undefined}>
+		<div class="scene-lightbox">
+			<img {src} {alt} class="scene-lightbox-img" decoding="async" />
+		</div>
+	</Sheet>
 {:else if showPrivate && assetId && projectId}
 	<div class="scene-image-status">
 		<ImageIcon size={16} class="scene-image-icon" aria-hidden="true" />
@@ -95,8 +105,9 @@
 				<span>{label} ready{caption ? ` · ${caption}` : ''}</span>
 			{/if}
 		</div>
-		{#if imageState === 'failed' && (onretry || ondismiss)}
+		{#if imageState === 'failed' && (onretry || ondismiss || needsSettings)}
 			<div class="scene-image-row-actions">
+				{#if needsSettings && onopensettings}<Button variant="secondary" size="sm" icon={Settings} onclick={onopensettings}>Image settings</Button>{/if}
 				{#if onretry}<Button variant="ghost" size="sm" onclick={onretry}>Retry</Button>{/if}
 				{#if ondismiss}<IconButton label="Dismiss" icon={X} size="sm" onclick={ondismiss} />{/if}
 			</div>
@@ -105,8 +116,11 @@
 {/if}
 
 <style>
-	.scene-image { position: relative; margin: 0; overflow: hidden; border-radius: var(--r-lg); background: var(--bg-secondary); }
+	.scene-image { position: relative; margin: 0; overflow: hidden; border: var(--border-w) solid var(--border-secondary); border-radius: var(--r-lg); background: var(--bg-secondary); box-shadow: var(--elevation-overlay); }
+	.scene-image-trigger { display: block; width: 100%; padding: 0; border: 0; background: transparent; cursor: zoom-in; }
 	.scene-image-img { display: block; width: 100%; height: auto; max-height: 80vh; object-fit: contain; }
+	.scene-lightbox { display: flex; justify-content: center; min-width: 0; }
+	.scene-lightbox-img { display: block; max-width: 100%; max-height: min(82dvh, 48rem); border-radius: var(--r-lg); object-fit: contain; }
 	.scene-image-actions { position: absolute; top: var(--space-2); right: var(--space-2); display: flex; gap: var(--space-1); }
 	/* Overlay controls sit on artwork, so they take an opaque surface rather than a tint. */
 	.scene-image-actions :global(.ui-icon-btn) { background: color-mix(in srgb, var(--bg-elevated) 90%, transparent); color: var(--text-primary); }

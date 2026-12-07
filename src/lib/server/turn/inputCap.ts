@@ -7,8 +7,9 @@
  * budget below is in characters.
  *
  * What is never shortened: the narrator instructions, the canon timeline and settled campaign facts (the cached
- * prefix), the player's current state, the scene, the cards of the characters in it, due events and player
- * corrections. When those alone pass the cap the request goes out over it and the receipt says by how much.
+ * prefix), the player's current state, the scene, the cards of the characters in it, due events, player
+ * corrections and retrieved memory (at most 2,400 tokens; it is the only way an old passage reaches the narrator,
+ * and the cap left it out of 127 of 300 turns of The Black Walls, 2026-12-01 to 12-03). When those alone pass the cap the request goes out over it and the receipt says by how much.
  *
  * What is shortened, in this order:
  *   1. The oldest dialogue of the chapter window, in steps of `CAP_DIALOGUE_STEP_EXCHANGES` exchanges and never
@@ -29,7 +30,6 @@ const CONTEXT_SHARE_MAX_CHARS = 36_000;
 export const CONTEXT_DROP_ORDER = [
 	'wiki',
 	'factionCanon',
-	'retrievedMemory',
 	'timelineBrief',
 	'agreements',
 	'presentEntities',

@@ -103,9 +103,12 @@ export type NegotiationAdapters = {
 const actorContextSchema=z.object({relationships:z.array(z.object({id:canonicalId,sourceEntityId:canonicalId,targetEntityId:canonicalId,type:text,label:z.string().max(240),strength:z.number(),sourceIds:z.array(canonicalId).max(4)}).strict()).max(4).optional(),verification:z.object({status:z.enum(['pending','received','expired','contradictory','unknown']),expectedDay:day,deadlineDay:day,claim:z.object({eventId:canonicalId,text:z.string().max(360)}).strict().nullable()}).strict().optional(),owner:z.object({id:canonicalId,name:text,personality:z.string().max(240),currentGoal:z.string().max(240),constraint:z.string().max(240)}).strict(),
  project:z.object({id:canonicalId,objectiveId:canonicalId,objective:z.string().max(500),priority:z.number(),urgency:z.string().max(240).nullable(),constraints:z.array(z.string().max(240)).max(3),phase:z.string().max(80),nextStep:z.string().max(240),sourceIds:z.array(canonicalId).max(8)}).strict().nullable()}).strict();
 export type NegotiationActorContext=z.infer<typeof actorContextSchema>;
+// One deadline for both sequential calls: up to 75s for reasoning, 30s for local Kev,
+// and 5s for settings resolution, validation, and request accounting.
+export const RELIEF_NEGOTIATION_INFERENCE_TIMEOUT_MS = 110_000;
 const stepSchema = z.object({
 	id: id.max(50), actorId: id, day, expectedRevision: day,
-	enabled: z.boolean().default(false), timeoutMs: z.number().int().min(1).max(30_000).default(1000),
+	enabled: z.boolean().default(false), timeoutMs: z.number().int().min(1).max(RELIEF_NEGOTIATION_INFERENCE_TIMEOUT_MS).default(1000),
 	// The persistent adapter supplies these only after canonical source validation. Legacy authored negotiations retain their existing policy.
 	execution:z.object({command:z.enum(['advance','dispatch','cancel']),confirmedOutcome:z.enum(['delivered','failed']).nullable(),observedDay:day.nullable().optional(),sourceIds:z.array(canonicalId).max(8),actorContext:actorContextSchema.optional(),verificationSatisfied:z.boolean().optional()}).strict().optional(),
 }).strict();

@@ -1573,7 +1573,10 @@ export function buildServerTurnPrompt(
 	const presentation = metadata.factionPresentation && typeof metadata.factionPresentation === 'object' && !Array.isArray(metadata.factionPresentation)
 		? metadata.factionPresentation as { sceneKey?: unknown; observedSceneKey?: unknown; sourceKeys?: unknown;
 			attemptedSourceKey?: unknown; attemptEntryId?: unknown; attemptStatus?: unknown } : {};
-	const sceneScope = [ctx.sceneLocationId ?? ctx.story.currentLocationId ?? '',
+	// An unresolved parallel scene has no grounded location; do not borrow the primary scene's pressure.
+	const suppressStrategicPressure = options.suppressStrategicPressure || (!!ctx.scenePov && !ctx.sceneLocationId);
+	const strategicLocationId = ctx.scenePov ? ctx.sceneLocationId ?? null : ctx.sceneLocationId ?? ctx.story.currentLocationId;
+	const sceneScope = [strategicLocationId ?? '',
 		ctx.sceneCheckpoint?.branchId ?? 'primary'].join('|');
 	const sameSceneAttempt = typeof presentation.attemptEntryId === 'string'
 		&& ctx.sceneCheckpoint?.sourceEntryIds.includes(presentation.attemptEntryId);
@@ -1582,8 +1585,8 @@ export function buildServerTurnPrompt(
 		? presentation.sceneKey : `${sceneScope}|${ctx.sceneCheckpoint?.scene ?? ''}`;
 	const pendingSourceKey = typeof presentation.attemptedSourceKey === 'string'
 		&& presentation.attemptStatus !== 'not_surfaced' ? presentation.attemptedSourceKey : null;
-	const legacyCue = options.suppressStrategicPressure ? null : selectStrategicSceneCue(strategicFrame, {
-		playerAction: options.playerAction ?? '', locationId: ctx.sceneLocationId ?? ctx.story.currentLocationId,
+	const legacyCue = suppressStrategicPressure ? null : selectStrategicSceneCue(strategicFrame, {
+		playerAction: options.playerAction ?? '', locationId: strategicLocationId,
 		actorIds: ctx.entities.filter(entity => lookupMentionsEntity(options.playerAction ?? '', entity)).map(entity => entity.id),
 		usedSourceKeys: [
 			...(Array.isArray(presentation.sourceKeys) ? presentation.sourceKeys.filter((value): value is string => typeof value === 'string') : []),
@@ -1594,16 +1597,16 @@ export function buildServerTurnPrompt(
 		sceneAlreadyUsed: presentation.sceneKey === sceneKey
 			&& (presentation.observedSceneKey ?? presentation.sceneKey) === sceneKey,
 	});
- const projectCue = options.suppressStrategicPressure ? null : projectAdjudicationBrief(ctx.factionProjects ?? [],ctx.sceneLocationId ?? ctx.story.currentLocationId,
+ const projectCue = suppressStrategicPressure ? null : projectAdjudicationBrief(ctx.factionProjects ?? [],strategicLocationId,
   [...new Set([...(options.presentNpcIds ?? []),...ctx.entities.filter(entity=>lookupMentionsEntity(options.playerAction??'',entity)).map(entity=>entity.id)])],
   [...(Array.isArray(presentation.sourceKeys)?presentation.sourceKeys.filter((value):value is string=>typeof value==='string'):[]),...(pendingSourceKey?[pendingSourceKey]:[])],
   presentation.sceneKey===sceneKey&&(presentation.observedSceneKey??presentation.sceneKey)===sceneKey);
- const intentCue = options.suppressStrategicPressure ? null : projectCue ?? intentionBrief(metadata, ctx.sceneLocationId ?? ctx.story.currentLocationId,
+ const intentCue = suppressStrategicPressure ? null : projectCue ?? intentionBrief(metadata, strategicLocationId,
   [...new Set([...(options.presentNpcIds ?? []), ...ctx.entities.filter(entity => lookupMentionsEntity(options.playerAction ?? '', entity)).map(entity => entity.id)])],
   [...(Array.isArray(presentation.sourceKeys) ? presentation.sourceKeys.filter((value): value is string => typeof value === 'string') : []), ...(pendingSourceKey ? [pendingSourceKey] : [])],
   presentation.sceneKey === sceneKey && (presentation.observedSceneKey ?? presentation.sceneKey) === sceneKey);
  const selectedCue = intentCue ? { cardId: intentCue.id, sourceKey: intentCue.sourceKey, mode: 'direct' as const } : legacyCue;
-	const strategicPlotPressure = intentCue ? capture('factionCue', intentCue.id, intentCue.text) : !options.suppressStrategicPressure
+	const strategicPlotPressure = intentCue ? capture('factionCue', intentCue.id, intentCue.text) : !suppressStrategicPressure
 		&& strategicFrame && selectedCue
 		? capture('factionCue', selectedCue.cardId,
 			compactBlock(`${buildStrategicNarratorBlock(strategicFrame, selectedCue.cardId)}\nScene delivery: ${selectedCue.mode === 'ambient'
@@ -2073,7 +2076,8 @@ export function buildServerTurnPrompt(
 		strategicPlotPressure,
 		{ drop: 'threads', text: threadLines.length ? `Unresolved threads touching this scene (background reference; let them shape what people here know and want, and introduce no new hook unless the action or an immediate established effect calls for it):\n${threadLines.join('\n')}` : '' },
 		{ drop: 'timelineBrief', text: gmTimelineBrief || (eventLines.length ? `Recent source-linked events:\n${eventLines.join('\n')}` : '') },
-		{ drop: 'retrievedMemory', text: retrievedMemory },
+		// Never dropped by the input cap: recall is bounded by its own token budget.
+		retrievedMemory,
 		{ stable: canonTimeline },
 		{ stable: authoredReference },
 		{ drop: 'wiki', text: terminalWikiContext },

@@ -1106,6 +1106,12 @@ export const gmTurnReceiptSchema = z.object({
 		actors: z.array(z.object({ id: z.string(), name: z.string(), role: z.enum(['answer', 'speak', 'gesture', 'silent', 'undecided']),
 			confidence: z.number().nullable(), reason: z.string().nullable(), heldBack: z.boolean() }).strict()).max(8),
 		adherence: z.object({ spoke: z.array(z.string()), unexpected: z.array(z.string()), missing: z.array(z.string()) }).strict().nullable(),
+		/** GM-led turns: characters the embedding search matched to the action, and whether each joined the cast. */
+		semantic: z.array(z.object({ id: z.string(), name: z.string(), score: z.number(), onFloor: z.boolean() }).strict()).max(8).optional(),
+		/** GM-led turns: how the leading cast first responds, as the Decisions model weighed it. */
+		reactions: z.array(z.object({ id: z.string(), name: z.string(), stance: z.enum(['agree', 'condition', 'deflect', 'refuse', 'oppose']),
+			strength: z.enum(['settled', 'leaning', 'torn']), alternative: z.enum(['agree', 'condition', 'deflect', 'refuse', 'oppose']).nullable(),
+			odds: z.record(z.string(), z.number()) }).strict()).max(3).optional(),
 	}).strict().nullable().default(null),
 	/**
 	 * The preset's situational sections this turn: ids sent to the narrator, ids held back, and whether the

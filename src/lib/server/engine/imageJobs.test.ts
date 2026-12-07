@@ -7,7 +7,7 @@ vi.mock('$lib/server/db/client', () => ({ getDb: () => ({ execute: mocks.execute
 vi.mock('./agentSettings', () => ({ getAgentSettings: mocks.settings }));
 vi.mock('./llmSettings', () => ({ resolveServiceGeneration: mocks.service }));
 vi.mock('./imageAssets', () => ({ assertImageOriginActive: mocks.assertOrigin, findImageAssetForJob: mocks.find, storeImageAsset: mocks.store, selectContentCover: mocks.select }));
-vi.mock('./imageProvider', () => ({ generateOpenAiImage: mocks.generate }));
+vi.mock('./imageProvider', async original => ({ ...await original<typeof import('./imageProvider')>(), generateOpenAiImage: mocks.generate }));
 vi.mock('./storyImageCards', () => ({ recordStoryImageCard: mocks.record, recordManualStoryImageCard: mocks.recordManual }));
 vi.mock('./worldRecords', () => ({ patchWorldRecord: mocks.patch }));
 vi.mock('./sceneImagePrompt', async importOriginal => ({ ...await importOriginal<typeof import('./sceneImagePrompt')>(), generateSceneImagePrompt: mocks.scene }));
@@ -67,6 +67,20 @@ test('scene job sends and persists the agent prompt before calling the image pro
   mocks.scene.mockClear();
   await processImageJob({ id: 'scene_job', projectId: 'project_1', storyId: 'game_1', payload: { ...payload, scenePromptPrepared: true, prompt: 'Saved compiled scene' } });
   expect(mocks.scene).not.toHaveBeenCalled();
+});
+
+test('an existing OpenRouter scene job without a cap stops before either model runs', async () => {
+  vi.stubEnv('MYTHENGINE_IMAGE_MAX_COST_USD', undefined);
+  try {
+    mocks.execute.mockResolvedValue([{ id: 'turn_1' }]);
+    mocks.service.mockResolvedValue({ profile: { providerType: 'openrouter', apiKey: 'fixture-key' }, setting: { model: 'google/gemini-2.5-flash-image' } });
+    await expect(processImageJob({ id: 'scene_no_cap', projectId: 'project_1', storyId: 'game_1', payload: {
+      kind: 'manual_scene', prompt: 'Awaiting prompt', sceneContext: { narration: 'Ember lands.', location: null, characters: [] },
+      browserOrigin: { clientTurnId: 'turn_1', callId: 'call_1' },
+    } })).rejects.toThrow('MYTHENGINE_IMAGE_MAX_COST_USD');
+    expect(mocks.scene).not.toHaveBeenCalled();
+    expect(mocks.generate).not.toHaveBeenCalled();
+  } finally { vi.unstubAllEnvs(); }
 });
 
 test('invalid scene-agent output fails before image-provider spend', async () => {
