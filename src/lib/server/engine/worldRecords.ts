@@ -9,7 +9,7 @@ import { enqueueBackendJob, enqueueStoryVaultSyncJob } from '$lib/server/jobs/ou
 import type { RecordPatchRequest } from '$lib/contracts/engine';
 import { memoryImportanceSchema, memoryNodeTypeSchema, memoryVisibilitySchema } from '$lib/contracts/memory';
 import { playerCapabilitiesSchema, playerCapabilitiesUpdateSchema, readPlayerCapabilities } from '$lib/contracts/playerCapabilities';
-import { placementIndex, placementWriteTouches, playerPlacementState, settleCharacterPlacement, type PlacementIndex } from '$lib/contracts/characterPlacement';
+import { isLivePlace, placementIndex, placementWriteTouches, playerPlacementState, settleCharacterPlacement, type PlacementIndex } from '$lib/contracts/characterPlacement';
 import { isPlayerCharacterRecord } from '$lib/contracts/gameplayEffects';
 
 type JsonRecord = Record<string, unknown>;
@@ -833,16 +833,16 @@ async function validateRecordReferences(tx: Pick<ReturnType<typeof getDb>, 'exec
 	}
 }
 
-/** The story's places for the shared placement rule (contracts/characterPlacement), read inside the caller's transaction. */
+/** The story's live places for the shared placement rule (contracts/characterPlacement), read inside the caller's transaction. */
 async function placementIndexFor(tx: Pick<ReturnType<typeof getDb>, 'execute'>, storyId: string): Promise<PlacementIndex> {
 	const rows = await tx.execute(sql`
-		select e.id, e.name, e.state,
+		select e.id, e.name, e.status, e.state, e.metadata,
 			coalesce((select jsonb_agg(a.alias) from entity_aliases a where a.story_id = e.story_id and a.entity_id = e.id), '[]'::jsonb) as aliases
 		from entities e
 		where e.story_id = ${storyId} and e.type = 'location'
 		limit 5000
 	`) as unknown as JsonRecord[];
-	return placementIndex(rows.map(row => ({ id: String(row.id), name: String(row.name ?? ''), aliases: [...asArray(asObject(row.state).aliases), ...asArray(row.aliases)] })));
+	return placementIndex(rows.filter(isLivePlace).map(row => ({ id: String(row.id), name: String(row.name ?? ''), aliases: [...asArray(asObject(row.state).aliases), ...asArray(row.aliases)] })));
 }
 
 /** The player character stands where the story is: an edit of the story's current location carries the player record along. */

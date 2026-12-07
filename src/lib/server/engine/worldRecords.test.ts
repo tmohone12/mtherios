@@ -121,6 +121,13 @@ describe('patchWorldRecord', () => {
 			expect(queries.some(query => /insert into "?entities/i.test(query.sql))).toBe(false);
 		});
 
+		it('resolves a name past a merged duplicate that still carries it', async () => {
+			const merged = { id: 'loc_court_dupe', name: 'The Sword Court', status: 'inactive', metadata: { mergedInto: 'loc_court' }, state: {}, aliases: [] };
+			const mock = mockTx([[npc({ currentLocation: 'The Guard\'s Quay', currentLocationId: 'loc_quay' })], [...locations, merged], [{ server_version: 5 }], [{ id: 'npc' }]]);
+			await patchWorldRecord('story_alpha', 'characters', 'npc', { expectedVersion: 4, updates: { state: { currentLocation: 'The Sword Court' } }, reason: 'Moved' });
+			expect(mock.queries().find(query => query.sql.startsWith('\n\t\t\tupdate "entities"'))?.params).toContain(JSON.stringify({ currentLocation: 'The Sword Court', currentLocationId: 'loc_court' }));
+		});
+
 		it('names the place when only the id is written', async () => {
 			const mock = mockTx([[npc({ currentLocation: 'The Guard\'s Quay', currentLocationId: 'loc_quay' })], locations, [{ server_version: 5 }], [{ id: 'npc' }]]);
 			await patchWorldRecord('story_alpha', 'characters', 'npc', { expectedVersion: 4, updates: { state: { currentLocationId: 'loc_court' } }, reason: 'Moved' });

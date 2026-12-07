@@ -2,7 +2,7 @@ import { and, desc, eq, inArray, or, sql } from 'drizzle-orm';
 import { z } from 'zod';
 import { readPlayerCapabilities } from '$lib/contracts/playerCapabilities';
 import { readNpcAgency } from '$lib/contracts/npcAgency';
-import { placementIndex, resolveCharacterPlacement, resolveLocationReference, type PlacementIndex } from '$lib/contracts/characterPlacement';
+import { isLivePlace, placementIndex, resolveCharacterPlacement, resolveLocationReference, type PlacementIndex } from '$lib/contracts/characterPlacement';
 import { isPlayerCharacterRecord } from '$lib/contracts/gameplayEffects';
 import { getDb } from '$lib/server/db/client';
 import { loadLocationLore } from '$lib/server/memory/locationLore';
@@ -527,12 +527,12 @@ export function buildActorBrief(data: GmToolData, rawArgs: ActorBriefArgs): Evid
 
 const locationIndexes = new WeakMap<GmToolData, PlacementIndex>();
 
-/** The story's places as the shared placement rule reads them (contracts/characterPlacement). */
+/** The story's live places as the shared placement rule reads them (contracts/characterPlacement). */
 function locationIndex(data: GmToolData): PlacementIndex {
 	let index = locationIndexes.get(data);
 	if (!index) {
 		const aliases = aliasMap(data);
-		index = placementIndex(data.entities.filter((row) => row.type === 'location').map((row) => ({
+		index = placementIndex(data.entities.filter((row) => row.type === 'location' && isLivePlace(row)).map((row) => ({
 			id: row.id, name: row.name, aliases: [...strings(asRecord(row.state).aliases, 40), ...(aliases.get(row.id) ?? [])],
 		})));
 		locationIndexes.set(data, index);

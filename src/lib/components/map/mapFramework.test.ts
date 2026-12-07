@@ -233,6 +233,24 @@ describe('buildMapRoster', () => {
 		expect(names(peopleAt(buildMapRoster({ characters: hidden, locations, entities, mode: 'explore' }), 'loc_court'))).toEqual(['Aurion']);
 	});
 
+	it('places people past a merged, retired or deleted duplicate that still carries the name', () => {
+		const dupes = [
+			...locations,
+			location('loc_court_dupe', 'The Sword Court'),
+			location('loc_quay_dupe', 'The Guard\'s Quay', { metadata: { mergedInto: 'loc_quay' } }),
+			location('loc_steel_dupe', 'The Street of Steel', { deleted: true }),
+		];
+		const rows = [...entities, { id: 'loc_court_dupe', type: 'location', visibility: 'player_known', status: 'inactive', metadata: { mergedInto: 'loc_court' }, state: {} }];
+		const roster = buildMapRoster({
+			characters: [person('a', 'Ana', { metadata: { currentLocation: 'The Sword Court', currentLocationId: 'loc_court_dupe' } }), person('b', 'Bo', { metadata: { currentLocation: 'the guard\'s quay' } }), person('c', 'Cy', { metadata: { currentLocation: 'The Street of Steel' } })],
+			locations: dupes, entities: rows.filter(row => row.type === 'location'), mode: 'edit',
+		});
+		expect(names(peopleAt(roster, 'loc_court'))).toEqual(['Ana']);
+		expect(names(peopleAt(roster, 'loc_quay'))).toEqual(['Bo']);
+		expect(names(peopleAt(roster, 'loc_steel'))).toEqual(['Cy']);
+		expect(roster.unknown).toEqual([]);
+	});
+
 	it('reads the place from character metadata when there is no projected row, and aliases from both sources', () => {
 		const roster = buildMapRoster({
 			characters: [person('a', 'Ana', { metadata: { currentLocation: 'steel street' } }), person('b', 'Bo', { metadata: { currentLocation: 'the smiths\' row', currentLocationId: 'loc_quay' } })],

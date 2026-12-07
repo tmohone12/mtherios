@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
+	isLivePlace,
 	placementIndex,
 	placementWriteTouches,
 	playerPlacementState,
@@ -231,6 +232,30 @@ describe('playerPlacementState', () => {
 		const state = { currentLocation: 'the sword court', currentLocationId: 'loc_sword_court' };
 		expect(playerPlacementState(state, 'loc_sword_court', index)).toBe(state);
 		expect(playerPlacementState(state, 'loc_gone', index)).toBe(state);
+	});
+});
+
+describe('isLivePlace', () => {
+	it('leaves out a record that was merged away, retired or deleted', () => {
+		expect(isLivePlace({ status: 'active', metadata: {} })).toBe(true);
+		expect(isLivePlace({})).toBe(true);
+		expect(isLivePlace({ status: null, metadata: null })).toBe(true);
+		expect(isLivePlace({ status: 'inactive' })).toBe(false);
+		expect(isLivePlace({ status: 'Archived' })).toBe(false);
+		expect(isLivePlace({ status: 'deleted' })).toBe(false);
+		expect(isLivePlace({ status: 'active', metadata: { mergedInto: 'loc_kept' } })).toBe(false);
+		expect(isLivePlace({ status: 'active', deleted: true })).toBe(false);
+	});
+
+	it('keeps a merged duplicate from making the kept record\'s name ambiguous', () => {
+		const rows = [
+			{ id: 'loc_kept', name: 'The Sword Court', status: 'active', metadata: {} },
+			{ id: 'loc_dupe', name: 'The Sword Court', status: 'inactive', metadata: { mergedInto: 'loc_kept' } },
+		];
+		expect(resolveLocationReference(placementIndex(rows), 'The Sword Court').locationId).toBeNull();
+		const live = placementIndex(rows.filter(isLivePlace));
+		expect(resolveLocationReference(live, 'The Sword Court').locationId).toBe('loc_kept');
+		expect(resolveCharacterPlacement({ currentLocation: 'The Sword Court', currentLocationId: 'loc_dupe' }, live)).toMatchObject({ locationId: 'loc_kept', reason: 'text-resolved' });
 	});
 });
 

@@ -88,6 +88,20 @@ function namesOf(location: PlacementLocation): string[] {
 	return [location.name, ...(location.aliases ?? [])].filter((name): name is string => typeof name === 'string' && name.trim().length > 0);
 }
 
+const DEAD_PLACE_STATUSES = new Set(['inactive', 'archived', 'deleted']);
+
+/**
+ * Whether a location record may be the answer to "where is this character": not merged into another record
+ * (metadata.mergedInto), not inactive, archived or deleted. Every index is built from live places only, so a
+ * merged duplicate that still carries the name neither makes that name ambiguous nor takes a character with it.
+ */
+export function isLivePlace(row: { status?: unknown; metadata?: unknown; deleted?: unknown }): boolean {
+	if (row.deleted === true) return false;
+	if (typeof row.status === 'string' && DEAD_PLACE_STATUSES.has(row.status.trim().toLowerCase())) return false;
+	const metadata = row.metadata && typeof row.metadata === 'object' && !Array.isArray(row.metadata) ? row.metadata as State : {};
+	return !(typeof metadata.mergedInto === 'string' && metadata.mergedInto);
+}
+
 export function placementIndex(locations: Iterable<PlacementLocation>): PlacementIndex {
 	const byId = new Map<string, PlacementLocation>();
 	const names = new Map<string, string[]>();

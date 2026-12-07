@@ -230,6 +230,18 @@ describe('deterministic GM tools', () => {
 		expect(actor).toEqual(expect.objectContaining({ currentLocation: 'loc_court', reachability: 'yes', travelTime: 0 }));
 	});
 
+	it('resolves a place name past a merged duplicate that still carries it', () => {
+		const data = fixture();
+		const court = data.entities.find(row => row.id === 'loc_court')!;
+		data.entities.push({ ...court, id: 'loc_court_dupe', status: 'inactive', metadata: { mergedInto: 'loc_court' } });
+		const mira = data.entities.find(row => row.id === 'npc_mira')!;
+		mira.state = { ...(mira.state as object), currentLocation: 'Harbor Court', currentLocationId: 'loc_court_dupe' };
+		const result = buildSceneCheck(data, { locationName: 'Harbor Court', actorIds: ['npc_mira'], actorNames: [], availableMinutes: 30 }).data as any;
+
+		expect(result.targetLocation).toEqual(expect.objectContaining({ id: 'loc_court' }));
+		expect(result.actors[0]).toEqual(expect.objectContaining({ currentLocation: 'loc_court', reachability: 'yes', travelTime: 0 }));
+	});
+
 	it('builds a bounded relationship web with faction membership edges', () => {
 		const result = buildRelationshipWeb(fixture(), { actorNames: ['Mira'], actorIds: [], depth: 2 });
 		const data = result.data as any;

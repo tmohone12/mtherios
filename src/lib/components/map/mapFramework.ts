@@ -1,5 +1,5 @@
 import type { LocationMapBody } from '$lib/contracts/locationMap';
-import { placementIndex, readPlacementState, resolveCharacterPlacement } from '$lib/contracts/characterPlacement';
+import { isLivePlace, placementIndex, readPlacementState, resolveCharacterPlacement } from '$lib/contracts/characterPlacement';
 import { entityVisibilityIndex, isPlayerVisible } from '$lib/components/story/world/playerVisibility';
 import type { Character, Location } from '$lib/types';
 import { atlasPositionFor, type AtlasPreset } from './atlasPresets';
@@ -130,7 +130,9 @@ export function buildMapRoster(input: {
 	const rows = new Map((input.entities ?? []).flatMap(row => typeof row.id === 'string' ? [[row.id, row] as const] : []));
 	const visibility = entityVisibilityIndex(input.entities);
 	const playerView = input.mode === 'explore';
-	const index = placementIndex(input.locations.map(location => ({
+	// A merged, retired or deleted duplicate keeps its name; it must not make that name ambiguous or hold anyone.
+	const livePlaces = input.locations.filter(location => isLivePlace(location) && isLivePlace(rows.get(location.id) ?? {}));
+	const index = placementIndex(livePlaces.map(location => ({
 		id: location.id, name: location.name,
 		aliases: [...rowStrings(location.metadata?.aliases), ...rowStrings(rowRecord(rows.get(location.id)?.state).aliases)],
 	})));

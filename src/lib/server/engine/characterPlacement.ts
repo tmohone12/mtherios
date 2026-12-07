@@ -7,6 +7,7 @@
 import { and, eq } from 'drizzle-orm';
 import { isPlayerCharacterRecord } from '$lib/contracts/gameplayEffects';
 import {
+	isLivePlace,
 	placementIndex,
 	placementWriteTouches,
 	playerPlacementState,
@@ -29,11 +30,11 @@ function stringList(value: unknown): string[] {
 	return Array.isArray(value) ? value.filter((item): item is string => typeof item === 'string' && item.trim().length > 0) : [];
 }
 
-/** Every location record of the story with its aliases (state.aliases and the alias table). */
+/** Every live location record of the story (isLivePlace) with its aliases (state.aliases and the alias table). */
 export async function loadPlacementIndex(db: PlacementReader, storyId: string): Promise<PlacementIndex> {
-	const rows = (await db.select({ id: entities.id, type: entities.type, name: entities.name, state: entities.state })
+	const rows = (await db.select({ id: entities.id, type: entities.type, name: entities.name, status: entities.status, state: entities.state, metadata: entities.metadata })
 		.from(entities).where(and(eq(entities.storyId, storyId), eq(entities.type, 'location'))).limit(5000))
-		.filter(row => row.type === 'location');
+		.filter(row => row.type === 'location' && isLivePlace(row));
 	if (!rows.length) return placementIndex([]);
 	const ids = new Set(rows.map(row => row.id));
 	const aliasRows = await db.select({ entityId: entityAliases.entityId, alias: entityAliases.alias })
