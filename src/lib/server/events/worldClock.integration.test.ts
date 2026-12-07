@@ -73,7 +73,7 @@ integration('World Clock in disposable PostgreSQL', () => {
 		});
 	}, 30_000);
 
-	it('applies a turn once: delayed extraction and repeats never re-advance; OOC, thought and POV turns never move it', async () => {
+	it('does not re-advance on delayed extraction or OOC and thought turns, but shares forward POV time', async () => {
 		await fixture('Day 3 | 06:15', async storyId => {
 			await turn(storyId, { narration: '[ 🕰️ Time 06:45 | 🗓️ Day 3 | 📍 Location - Gate ]\nThe gate opens.' });
 			expect((await story(storyId)).currentWorldTime).toBe('Day 3 | 06:45');
@@ -81,17 +81,21 @@ integration('World Clock in disposable PostgreSQL', () => {
 			// The deferred classifier result for the same turn arrives later with its own duration.
 			await turn(storyId, { narration: '[ 🕰️ Time 06:45 | 🗓️ Day 3 | 📍 Location - Gate ]\nThe gate opens.', timeDelta: 'two hours', mode: 'supplemental', assistantEntryId });
 			expect((await story(storyId)).currentWorldTime).toBe('Day 3 | 06:45');
-			for (const variant of [{ playerMetadata: { actionType: 'ooc' }, narrationMetadata: { actionType: 'ooc' } }, { playerMetadata: { actionType: 'think' } },
-				{ playerMetadata: { narrativeMode: 'parallel_pov' }, narrationMetadata: { narrativeMode: 'parallel_pov' } }]) {
+			for (const variant of [{ playerMetadata: { actionType: 'ooc' }, narrationMetadata: { actionType: 'ooc' } }, { playerMetadata: { actionType: 'think' } }]) {
 				await turn(storyId, { narration: '[ 🕰️ Time 11:00 | 🗓️ Day 3 | 📍 Location - Tower ]\nElsewhere, time runs on.', timeDelta: 'four hours', ...variant });
+				expect((await story(storyId)).currentWorldTime).toBe('Day 3 | 06:45');
 			}
+			await turn(storyId, { narration: '[ 🕰️ Time 11:00 | 🗓️ Day 3 | 📍 Location - Tower ]\nElsewhere, time runs on.', timeDelta: 'four hours',
+				playerMetadata: { narrativeMode: 'parallel_pov' }, narrationMetadata: { narrativeMode: 'parallel_pov' } });
+			expect((await story(storyId)).currentWorldTime).toBe('Day 3 | 11:00');
 			// A narrated earlier time is not a rewind.
 			const backwards = await turn(storyId, { narration: '[ 🕰️ Time 05:00 | 🗓️ Day 3 | 📍 Location - Gate ]\nThe gate creaks.' });
 			expect(backwards.warnings.join(' ')).toContain('header_time_earlier_than_clock');
 			const after = await story(storyId);
-			expect(after.currentWorldTime).toBe('Day 3 | 06:45');
+			expect(after.currentWorldTime).toBe('Day 3 | 11:00');
 			expect(after.currentTurn).toBe(9);
-			expect((await changes(storyId)).filter(change => change.status === 'applied')).toHaveLength(1);
+			expect((await changes(storyId)).filter(change => change.status === 'applied').map(change => change.proposer).sort())
+			.toEqual(['gm_header', 'parallel_pov']);
 		});
 	}, 30_000);
 
