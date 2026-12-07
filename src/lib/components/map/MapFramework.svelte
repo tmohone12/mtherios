@@ -4,7 +4,7 @@
 	 * Combines a local atlas preset (matched to story locations and characters) with editable Local Maps
 	 * (`world.location.map.*`) featuring pan/zoom, layers, regions, pins, tokens, and history.
 	 * Both views show who is where from one roster (buildMapRoster, the shared placement rule): Explore is the
-	 * player's view and lists only people the player may know about; GM Edit lists everyone.
+	 * player's view and lists only the people and places the player may know about; GM Edit lists everything.
 	 */
 	import { onDestroy, untrack } from 'svelte';
 	import {
@@ -22,6 +22,7 @@
 		buildMapRoster,
 		clampUnit,
 		isObjectVisible,
+		mapPlacesFor,
 		peopleAt,
 		regionCentroid,
 		seedLocationPins,
@@ -93,8 +94,10 @@
 	let dragged = false;
 	let svgEl = $state<SVGSVGElement | null>(null);
 
-	// Derived canonical lists from the story store
-	const locations = $derived(story.locations);
+	// Derived canonical lists from the story store. Explore is the player's view and lists only the current
+	// place and places the player may know about; GM Edit lists every place.
+	const mapPlaces = $derived(mapPlacesFor(story.locations, story.campaignProjection?.entities, mode));
+	const locations = $derived(mapPlaces.places);
 	const currentLocation = $derived(locations.find((loc) => loc.current) ?? locations[0] ?? null);
 	const filteredLocations = $derived.by(() => {
 		const q = locationFilter.trim().toLocaleLowerCase();
@@ -138,11 +141,11 @@
 	// Derived Local Map state
 	const activeLayers = $derived(visibleLayerIds(map));
 	const allObjects = $derived([...map.regions, ...map.pins, ...map.tokens].sort((a, b) => a.order - b.order));
-	const visibleObjects = $derived(allObjects.filter((obj) => isObjectVisible(obj, activeLayers, mode)));
-	const visibleRegions = $derived(map.regions.filter((obj) => isObjectVisible(obj, activeLayers, mode)));
-	const visiblePins = $derived(map.pins.filter((obj) => isObjectVisible(obj, activeLayers, mode)));
+	const visibleObjects = $derived(allObjects.filter((obj) => isObjectVisible(obj, activeLayers, mode, mapPlaces.hiddenIds)));
+	const visibleRegions = $derived(map.regions.filter((obj) => isObjectVisible(obj, activeLayers, mode, mapPlaces.hiddenIds)));
+	const visiblePins = $derived(map.pins.filter((obj) => isObjectVisible(obj, activeLayers, mode, mapPlaces.hiddenIds)));
 	const visibleTokens = $derived(map.tokens.filter((obj) => isObjectVisible(obj, activeLayers, mode)));
-	const selected = $derived<MapObject | null>(allObjects.find((obj) => obj.id === selectedId) ?? null);
+	const selected = $derived<MapObject | null>((mode === 'explore' ? visibleObjects : allObjects).find((obj) => obj.id === selectedId) ?? null);
 	const isEmptyMap = $derived(map.regions.length === 0 && map.pins.length === 0 && map.tokens.length === 0);
 
 	const viewOptions = [
@@ -175,6 +178,16 @@
 			void loadLocationMap(locId, gid);
 		}
 	});
+
+	function switchMode(next: string) {
+		if (next === mode) return;
+		// Explore cannot show a place the player may not know about, so leaving GM Edit there would drop its edits.
+		if (next === 'explore' && (dirty || draftPoints.length > 0) && !mapPlacesFor(story.locations, story.campaignProjection?.entities, 'explore').places.some((loc) => loc.id === activeLocationId)) {
+			error = 'Save or discard your map edits before leaving GM Edit: Explore does not show this place.';
+			return;
+		}
+		mode = next as MapMode;
+	}
 
 	function switchView(next: string) {
 		if (next === viewKind) return;
@@ -520,7 +533,7 @@
 		<div class="map-bar-controls">
 			<Segmented label="Map view" size="sm" options={viewOptions} bind:value={() => viewKind, switchView} />
 			{#if viewKind === 'local'}
-				<Segmented label="Map mode" size="sm" options={modeOptions} bind:value={mode} />
+				<Segmented label="Map mode" size="sm" options={modeOptions} bind:value={() => mode, switchMode} />
 				{#if mode === 'edit'}
 					<Button variant="primary" size="sm" icon={Save} disabled={!dirty || busy || draftPoints.length > 0} onclick={saveMap}>
 						{busy ? 'Saving…' : 'Save map'}

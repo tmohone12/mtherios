@@ -78,6 +78,17 @@ describe('planPlacementReconcile', () => {
 		expect(plan.find(row => row.characterId === 'npc_euron')).toMatchObject({ currentId: null, proposedId: null });
 	});
 
+	it('treats nobody as the player when several records carry a player marker, and the named record when the story names one', () => {
+		const pair = [
+			character('pc_aurion', 'Aurion Belaerys', { isProtagonist: true, currentLocation: 'The Red Keep', currentLocationId: 'loc_red_keep' }),
+			character('npc_prompted', 'Envoy', { playerPrompt: 'You are the envoy.', currentLocation: 'The Silver Yard', currentLocationId: 'loc_silver_yard' }),
+		];
+		const unnamed = planPlacementReconcile(pair, index, 'loc_sword_court');
+		expect(unnamed.map(row => [row.isPlayer, row.action, row.proposedId])).toEqual([[false, 'none', 'loc_red_keep'], [false, 'none', 'loc_silver_yard']]);
+		const named = planPlacementReconcile(pair, index, 'loc_sword_court', 'pc_aurion');
+		expect(named.map(row => [row.isPlayer, row.action, row.proposedId])).toEqual([[true, 'repair', 'loc_sword_court'], [false, 'none', 'loc_silver_yard']]);
+	});
+
 	it('rewrites the player\'s text only when it does not already name the story location', () => {
 		const [fits] = planPlacementReconcile([character('pc', 'Aurion', { isProtagonist: true, currentLocation: 'the Sword Court, by the gate', currentLocationId: 'loc_red_keep' })], index, 'loc_sword_court');
 		expect(fits.patch).toEqual({ currentLocationId: 'loc_sword_court' });

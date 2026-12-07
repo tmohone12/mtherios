@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { emptyLocationMap } from '$lib/contracts/locationMap';
 import type { Character, Location } from '$lib/types';
 import { loadAtlasPreset, matchStoryToAtlas, parseAtlasPreset, searchAtlasPlaces } from './atlasPresets';
-import { buildMapRoster, clampUnit, isObjectVisible, peopleAt, regionCentroid, seedLocationPins, visibleLayerIds } from './mapFramework';
+import { buildMapRoster, clampUnit, isObjectVisible, mapPlacesFor, peopleAt, regionCentroid, seedLocationPins, visibleLayerIds } from './mapFramework';
 
 const fixture = {
 	version: 1, id: 'fixture', title: 'Copper Isles', subtitle: 'Fictional atlas',
@@ -89,6 +89,17 @@ describe('MapFramework helpers', () => {
 		expect(isObjectVisible({ layerId: 'base', visibility: 'gm' }, layers, 'edit')).toBe(true);
 	});
 
+	it('hides a public object linked to a place the player may not know about, in explore mode only', () => {
+		const layers = visibleLayerIds(emptyLocationMap());
+		const hidden = new Set(['loc_vault']);
+		const pin = { layerId: 'base', visibility: 'public' as const, locationId: 'loc_vault' };
+		expect(isObjectVisible(pin, layers, 'explore', hidden)).toBe(false);
+		expect(isObjectVisible(pin, layers, 'edit', hidden)).toBe(true);
+		expect(isObjectVisible({ ...pin, locationId: 'loc_court' }, layers, 'explore', hidden)).toBe(true);
+		expect(isObjectVisible({ ...pin, locationId: null }, layers, 'explore', hidden)).toBe(true);
+		expect(isObjectVisible(pin, layers, 'explore')).toBe(true);
+	});
+
 	it('respects layer visibility toggles', () => {
 		const map = emptyLocationMap();
 		map.layers[0].visible = false;
@@ -150,6 +161,44 @@ describe('MapFramework helpers', () => {
 		expect(pins.map(({ locationId, point }) => ({ locationId, point }))).toEqual([
 			{ locationId: 'keep-loc', point: { x: 0.1982, y: 0.1642 } },
 		]);
+	});
+});
+
+describe('mapPlacesFor', () => {
+	const location = (id: string, name: string, extra: Partial<Location> = {}) => ({ id, storyId: 's', name, description: null, visited: true, current: false, connections: [], metadata: null, branchId: null, ...extra }) as Location;
+	const locations = [
+		location('loc_court', 'The Sword Court'),
+		location('loc_vault', 'GM_ONLY_VAULT', { description: 'GM_ONLY_VAULT_DESC' }),
+		location('loc_crypt', 'SECRET_CRYPT', { metadata: { canonicalVisibility: 'secret' } }),
+		location('loc_cell', 'The Hidden Cell', { current: true }),
+		location('loc_local', 'A Browser-Only Place'),
+	];
+	const entities = [
+		{ id: 'loc_court', type: 'location', visibility: 'player_known' },
+		{ id: 'loc_vault', type: 'location', visibility: 'gm' },
+		{ id: 'loc_cell', type: 'location', visibility: 'gm' },
+	];
+
+	it('lists only the current place and places the player may know about in Explore', () => {
+		const explore = mapPlacesFor(locations, entities, 'explore');
+		expect(explore.places.map(place => place.id)).toEqual(['loc_court', 'loc_cell', 'loc_local']);
+		expect([...explore.hiddenIds].sort()).toEqual(['loc_crypt', 'loc_vault']);
+		expect(JSON.stringify(explore.places)).not.toContain('GM_ONLY_VAULT');
+	});
+
+	it('lists every place in GM Edit', () => {
+		const edit = mapPlacesFor(locations, entities, 'edit');
+		expect(edit.places).toEqual(locations);
+		expect(edit.hiddenIds.size).toBe(0);
+	});
+
+	it('keeps hidden places out of the atlas match and its search in Explore', () => {
+		const atlas = parseAtlasPreset({ ...fixture, places: [{ id: 'vault', name: 'GM_ONLY_VAULT', type: 'Ruin', point: { x: 0.5, y: 0.5 } }, { id: 'court', name: 'The Sword Court', type: 'Castle', point: { x: 0.2, y: 0.2 } }] }, 'fixture');
+		const matches = matchStoryToAtlas(atlas, mapPlacesFor(locations, entities, 'explore').places);
+		expect(matches.find(entry => entry.place.id === 'vault')?.matchedLocations).toEqual([]);
+		expect(matches.find(entry => entry.place.id === 'court')?.matchedLocations.map(place => place.id)).toEqual(['loc_court']);
+		expect(searchAtlasPlaces(matches, '', { storyOnly: true }).map(entry => entry.place.id)).toEqual(['court']);
+		expect(matchStoryToAtlas(atlas, mapPlacesFor(locations, entities, 'edit').places).find(entry => entry.place.id === 'vault')?.matchedLocations).toHaveLength(1);
 	});
 });
 
@@ -231,6 +280,24 @@ describe('buildMapRoster', () => {
 	it('always shows the player their own character, even when the record is marked GM-only', () => {
 		const hidden = characters.map(entry => entry.id === 'pc' ? { ...entry, metadata: { canonicalVisibility: 'gm' } } : entry);
 		expect(names(peopleAt(buildMapRoster({ characters: hidden, locations, entities, mode: 'explore' }), 'loc_court'))).toEqual(['Aurion']);
+	});
+
+	it('places people past a merged, retired or deleted duplicate that still carries the name', () => {
+		const dupes = [
+			...locations,
+			location('loc_court_dupe', 'The Sword Court'),
+			location('loc_quay_dupe', 'The Guard\'s Quay', { metadata: { mergedInto: 'loc_quay' } }),
+			location('loc_steel_dupe', 'The Street of Steel', { deleted: true }),
+		];
+		const rows = [...entities, { id: 'loc_court_dupe', type: 'location', visibility: 'player_known', status: 'inactive', metadata: { mergedInto: 'loc_court' }, state: {} }];
+		const roster = buildMapRoster({
+			characters: [person('a', 'Ana', { metadata: { currentLocation: 'The Sword Court', currentLocationId: 'loc_court_dupe' } }), person('b', 'Bo', { metadata: { currentLocation: 'the guard\'s quay' } }), person('c', 'Cy', { metadata: { currentLocation: 'The Street of Steel' } })],
+			locations: dupes, entities: rows.filter(row => row.type === 'location'), mode: 'edit',
+		});
+		expect(names(peopleAt(roster, 'loc_court'))).toEqual(['Ana']);
+		expect(names(peopleAt(roster, 'loc_quay'))).toEqual(['Bo']);
+		expect(names(peopleAt(roster, 'loc_steel'))).toEqual(['Cy']);
+		expect(roster.unknown).toEqual([]);
 	});
 
 	it('reads the place from character metadata when there is no projected row, and aliases from both sources', () => {

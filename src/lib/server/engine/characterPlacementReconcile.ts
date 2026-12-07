@@ -9,8 +9,7 @@
  * apply finds nothing to change.
  */
 import { and, asc, eq } from 'drizzle-orm';
-import { isPlayerCharacterRecord } from '$lib/contracts/gameplayEffects';
-import { playerPlacementState, readPlacementState, resolveCharacterPlacement, type PlacementIndex, type PlacementReason } from '$lib/contracts/characterPlacement';
+import { playerCharacterId, playerPlacementState, readPlacementState, resolveCharacterPlacement, type PlacementIndex, type PlacementReason } from '$lib/contracts/characterPlacement';
 import { engineCharacterPlacementReconcileArgsSchema } from '$lib/contracts/engine';
 import { getDb } from '$lib/server/db/client';
 import { entities, stories } from '$lib/server/db/schema';
@@ -44,12 +43,17 @@ function asRecord(value: unknown): State {
 	return value && typeof value === 'object' && !Array.isArray(value) ? value as State : {};
 }
 
-/** One row per character: what is recorded, what the shared rule arrives at, and whether that is a safe repair. */
-export function planPlacementReconcile(characters: readonly CharacterRow[], index: PlacementIndex, storyLocationId: string | null): PlacementReconcileRow[] {
+/**
+ * One row per character: what is recorded, what the shared rule arrives at, and whether that is a safe repair.
+ * `playerEntityId` is the story's settings.playerEntityId; the player is the one record playerCharacterId returns,
+ * so with several marked records and none named, nobody is moved to the story's location.
+ */
+export function planPlacementReconcile(characters: readonly CharacterRow[], index: PlacementIndex, storyLocationId: string | null, playerEntityId?: unknown): PlacementReconcileRow[] {
 	const nameOf = (id: string | null) => id ? index.byId.get(id)?.name ?? null : null;
+	const playerId = playerCharacterId(characters, playerEntityId);
 	return characters.map(character => {
 		const state = asRecord(character.state);
-		const isPlayer = isPlayerCharacterRecord(character);
+		const isPlayer = character.id === playerId;
 		const recorded = readPlacementState(state);
 		const placement = resolveCharacterPlacement(state, index, { isPlayer, storyLocationId });
 		const quoted = recorded.text ? `"${recorded.text}"` : 'no text';
@@ -117,12 +121,12 @@ export function planPlacementReconcile(characters: readonly CharacterRow[], inde
 type Reader = Parameters<typeof loadPlacementIndex>[0];
 
 async function readPlan(db: Reader, storyId: string) {
-	const [story] = await db.select({ id: stories.id, currentLocationId: stories.currentLocationId }).from(stories).where(eq(stories.id, storyId)).limit(1);
+	const [story] = await db.select({ id: stories.id, currentLocationId: stories.currentLocationId, settings: stories.settings }).from(stories).where(eq(stories.id, storyId)).limit(1);
 	if (!story) throw new Error(`Story not found: ${storyId}`);
 	const index = await loadPlacementIndex(db, storyId);
 	const characters = (await db.select().from(entities).where(and(eq(entities.storyId, storyId), eq(entities.type, 'character'))).orderBy(asc(entities.name)).limit(5000))
 		.filter(row => row.type === 'character');
-	return { storyLocationId: story.currentLocationId ?? null, plan: planPlacementReconcile(characters, index, story.currentLocationId ?? null) };
+	return { storyLocationId: story.currentLocationId ?? null, plan: planPlacementReconcile(characters, index, story.currentLocationId ?? null, asRecord(story.settings).playerEntityId) };
 }
 
 function report(storyId: string, applied: boolean, storyLocationId: string | null, plan: PlacementReconcileRow[], changed: Array<PlacementReconcileRow & { patchId: string | null; storyVersion: number | null }>) {

@@ -11,6 +11,8 @@
  * Part of a name, a similar name, or a name two records share resolves to nothing.
  */
 
+import { isPlayerCharacterRecord } from './gameplayEffects';
+
 export type PlacementLocation = { id: string; name: string; aliases?: readonly string[] | null };
 
 export type PlacementIndex = {
@@ -88,6 +90,36 @@ function namesOf(location: PlacementLocation): string[] {
 	return [location.name, ...(location.aliases ?? [])].filter((name): name is string => typeof name === 'string' && name.trim().length > 0);
 }
 
+const DEAD_PLACE_STATUSES = new Set(['inactive', 'archived', 'deleted']);
+
+/**
+ * Whether a location record may be the answer to "where is this character": not merged into another record
+ * (metadata.mergedInto), not inactive, archived or deleted. Every index is built from live places only, so a
+ * merged duplicate that still carries the name neither makes that name ambiguous nor takes a character with it.
+ */
+export function isLivePlace(row: { status?: unknown; metadata?: unknown; deleted?: unknown }): boolean {
+	if (row.deleted === true) return false;
+	if (typeof row.status === 'string' && DEAD_PLACE_STATUSES.has(row.status.trim().toLowerCase())) return false;
+	const metadata = row.metadata && typeof row.metadata === 'object' && !Array.isArray(row.metadata) ? row.metadata as State : {};
+	return !(typeof metadata.mergedInto === 'string' && metadata.mergedInto);
+}
+
+/**
+ * The one record that is the player character, or null. The record the story names (settings.playerEntityId)
+ * wins when it is one of the rows and was not merged away. Otherwise the marker set (isPlayerCharacterRecord)
+ * decides, and only when exactly one live record carries a marker: imports and older saves left markers such
+ * as a playerPrompt on other records, and a write that follows the story's location must never move two people.
+ */
+export function playerCharacterId(rows: Iterable<{ id: string; status?: unknown; state?: unknown; metadata?: unknown }>, configuredId?: unknown): string | null {
+	const list = [...rows];
+	if (typeof configuredId === 'string' && configuredId) {
+		const configured = list.find(row => row.id === configuredId);
+		if (configured && isLivePlace({ metadata: configured.metadata })) return configured.id;
+	}
+	const marked = list.filter(row => isLivePlace(row) && isPlayerCharacterRecord(row));
+	return marked.length === 1 ? marked[0].id : null;
+}
+
 export function placementIndex(locations: Iterable<PlacementLocation>): PlacementIndex {
 	const byId = new Map<string, PlacementLocation>();
 	const names = new Map<string, string[]>();
@@ -122,10 +154,18 @@ export function resolveLocationReference(index: PlacementIndex, value: unknown):
 	return UNRESOLVED;
 }
 
-/** Whether descriptive text names this place as whole words: a check on a recorded id, never a search. */
+/**
+ * Whether descriptive text names this place: a check on a recorded id, never a search. Only a record name of
+ * two or more words (after a leading article) counts inside a longer text ("the forge on the Street of Steel").
+ * A one-word name ("The Wall", "Dorne") or an alias inside a description is a mention, not a place: "Mole's
+ * Town, south of the Wall" is not at the Wall. Those agree only as the whole text, which resolves by name.
+ */
 function textNamesLocation(text: string, location: PlacementLocation): boolean {
-	const haystack = ` ${wordKey(text)} `;
-	return namesOf(location).map(wordKey).some(name => name.length >= 4 && haystack.includes(` ${name} `));
+	if (typeof location.name !== 'string') return false;
+	const name = wordKey(location.name);
+	const words = wordKey(text);
+	if (!name) return false;
+	return name === words || (name.includes(' ') && ` ${words} `.includes(` ${name} `));
 }
 
 export function readPlacementState(state: unknown): { text: string | null; id: string | null } {

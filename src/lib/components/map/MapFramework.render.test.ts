@@ -8,7 +8,7 @@ import MapPeople from './MapPeople.svelte';
 
 // Server render of the first paint (no effects run, so no map is fetched). It checks who the Local Maps view
 // lists where, and that the Explore (player) view never shows a GM-only person, place or note.
-const GM_MARKERS = ['GM_ONLY_SPY', 'GM_ONLY_UNPLACED', 'GM_NOTE_FORGE', 'Whereabouts unknown', 'Record still points at'];
+const GM_MARKERS = ['GM_ONLY_SPY', 'GM_ONLY_UNPLACED', 'GM_NOTE_FORGE', 'Whereabouts unknown', 'Record still points at', 'GM_ONLY_VAULT', 'SECRET_CRYPT'];
 
 const character = (overrides: Partial<Character>): Character => ({
 	id: 'npc', storyId: 'story_local', branchId: null, name: 'Mira', description: null, traits: [], relationship: 'ally', status: 'active',
@@ -19,7 +19,12 @@ const location = (id: string, name: string, current = false): Location =>
 
 function seedStory() {
 	story.currentStory = { id: 'story_local', serverStoryId: 'story_server', title: 'Test story', mode: 'adventure', createdAt: 1, updatedAt: 1 } as unknown as Story;
-	story.locations = [location('loc_court', 'The Sword Court', true), location('loc_quay', 'The Guards Quay'), location('loc_steel', 'The Street of Steel')];
+	story.locations = [
+		location('loc_court', 'The Sword Court', true), location('loc_quay', 'The Guards Quay'), location('loc_steel', 'The Street of Steel'),
+		// Places the player may not know about: one marked on the projected row, one on the record itself.
+		{ ...location('loc_vault', 'GM_ONLY_VAULT'), description: 'GM_ONLY_VAULT_DESC' },
+		{ ...location('loc_crypt', 'SECRET_CRYPT'), metadata: { canonicalVisibility: 'secret' } },
+	];
 	story.characters = [
 		character({ id: 'pc', name: 'Aurion Belaerys', relationship: 'self' }),
 		character({ id: 'ally', name: 'Marro Namerin', portrait: 'data:image/png;base64,AAAA' }),
@@ -37,6 +42,7 @@ function seedStory() {
 			{ id: 'spy', type: 'character', visibility: 'gm', state: { currentLocation: 'The Sword Court' } },
 			{ id: 'lost', type: 'character', visibility: 'player_known', state: { currentLocation: 'Somewhere on the Rhoyne', currentLocationId: 'loc_quay' } },
 			{ id: 'smith', type: 'character', visibility: 'player_known', state: { currentLocation: 'GM_NOTE_FORGE on the Street of Steel', currentLocationId: 'loc_steel' } },
+			{ id: 'loc_vault', type: 'location', visibility: 'gm', state: {} },
 		],
 	} as unknown as CampaignProjection;
 }
@@ -91,6 +97,21 @@ describe('Map tab people', () => {
 		// Once as a list entry (the avatar's label aside), and in no place's list.
 		expect(body.match(/>GM_ONLY_UNPLACED</g)).toHaveLength(1);
 		expect(unknown).not.toContain('Aurion Belaerys');
+	});
+
+	it('lists a hidden place in GM Edit and never in the Explore place rows, count or page', () => {
+		const explore = render(MapFramework, { props: { gameId: 'story_server', view: 'local', mode: 'explore' } }).body;
+		expect(placeRow(explore, 'The Guards Quay')).not.toBe('');
+		expect(placeRow(explore, 'GM_ONLY_VAULT')).toBe('');
+		expect(placeRow(explore, 'SECRET_CRYPT')).toBe('');
+		expect(explore).not.toContain('GM_ONLY_VAULT');
+		expect(explore).not.toContain('SECRET_CRYPT');
+		expect(explore).toMatch(/sidebar-count[^>]*>3</);
+
+		const edit = render(MapFramework, { props: { gameId: 'story_server', view: 'local', mode: 'edit' } }).body;
+		expect(placeRow(edit, 'GM_ONLY_VAULT')).not.toBe('');
+		expect(placeRow(edit, 'SECRET_CRYPT')).not.toBe('');
+		expect(edit).toMatch(/sidebar-count[^>]*>5</);
 	});
 
 	it('opens on the atlas by default without listing anyone before the atlas loads', () => {

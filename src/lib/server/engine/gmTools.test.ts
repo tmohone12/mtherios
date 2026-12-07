@@ -230,6 +230,31 @@ describe('deterministic GM tools', () => {
 		expect(actor).toEqual(expect.objectContaining({ currentLocation: 'loc_court', reachability: 'yes', travelTime: 0 }));
 	});
 
+	it('still resolves place names that differ only in punctuation, for the target, the actor and connections', () => {
+		const data = fixture();
+		const docks = data.entities.find(row => row.id === 'loc_docks')!;
+		docks.state = { connections: [{ targetLocationName: 'Harbor-Court.', travelTime: 45 }] };
+		const mira = data.entities.find(row => row.id === 'npc_mira')!;
+		mira.state = { ...(mira.state as object), currentLocation: 'Tide-Docks', currentLocationId: undefined };
+		const result = buildSceneCheck(data, { locationName: 'harbor court!', actorIds: ['npc_mira'], actorNames: [], availableMinutes: 60 });
+
+		expect((result.data as any).targetLocation).toEqual(expect.objectContaining({ id: 'loc_court' }));
+		expect((result.data as any).actors[0]).toEqual(expect.objectContaining({ reachability: 'yes', travelTime: 45, path: ['Tide Docks', 'Harbor Court'] }));
+		expect(result.unresolved).toEqual([]);
+	});
+
+	it('resolves a place name past a merged duplicate that still carries it', () => {
+		const data = fixture();
+		const court = data.entities.find(row => row.id === 'loc_court')!;
+		data.entities.push({ ...court, id: 'loc_court_dupe', status: 'inactive', metadata: { mergedInto: 'loc_court' } });
+		const mira = data.entities.find(row => row.id === 'npc_mira')!;
+		mira.state = { ...(mira.state as object), currentLocation: 'Harbor Court', currentLocationId: 'loc_court_dupe' };
+		const result = buildSceneCheck(data, { locationName: 'Harbor Court', actorIds: ['npc_mira'], actorNames: [], availableMinutes: 30 }).data as any;
+
+		expect(result.targetLocation).toEqual(expect.objectContaining({ id: 'loc_court' }));
+		expect(result.actors[0]).toEqual(expect.objectContaining({ currentLocation: 'loc_court', reachability: 'yes', travelTime: 0 }));
+	});
+
 	it('builds a bounded relationship web with faction membership edges', () => {
 		const result = buildRelationshipWeb(fixture(), { actorNames: ['Mira'], actorIds: [], depth: 2 });
 		const data = result.data as any;

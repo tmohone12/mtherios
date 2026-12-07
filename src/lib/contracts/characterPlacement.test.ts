@@ -1,6 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import {
+	isLivePlace,
 	placementIndex,
+	playerCharacterId,
 	placementWriteTouches,
 	playerPlacementState,
 	readPlacementState,
@@ -90,6 +92,35 @@ describe('resolveCharacterPlacement', () => {
 	it('does not trust an id the text neither resolves to nor names', () => {
 		expect(place({ currentLocation: 'The Qhaedar River-Court', currentLocationId: 'loc_silver_yard' })).toMatchObject({ locationId: null, reason: 'text-unresolved', recordedId: 'loc_silver_yard', recordedIdValid: true });
 		expect(place({ currentLocation: 'Magister Illyrio Mopatis\'s manse in Pentos', currentLocationId: 'loc_illyrio' }).locationId).toBeNull();
+	});
+
+	it('does not keep an id whose place the new text only mentions in passing', () => {
+		const mentions = placementIndex([
+			{ id: 'loc_wall', name: 'The Wall' },
+			{ id: 'loc_dorne', name: 'Dorne' },
+			{ id: 'loc_hall', name: 'The Hall' },
+			{ id: 'loc_keep', name: 'The Red Keep', aliases: ['Maegor', 'The Holdfast'] },
+		]);
+		const at = (currentLocation: string, currentLocationId: string) => resolveCharacterPlacement({ currentLocation, currentLocationId }, mentions);
+		expect(at('Mole\'s Town, south of the Wall', 'loc_wall')).toMatchObject({ locationId: null, reason: 'text-unresolved' });
+		expect(at('aboard a ship leaving Dorne', 'loc_dorne')).toMatchObject({ locationId: null, reason: 'text-unresolved' });
+		expect(at('the great hall of Harrenhal', 'loc_hall')).toMatchObject({ locationId: null, reason: 'text-unresolved' });
+		// An alias names the place only as the whole text, never as a word inside a description.
+		expect(at('a cell beneath Maegor', 'loc_keep').locationId).toBeNull();
+		expect(at('riding away from the Holdfast', 'loc_keep').locationId).toBeNull();
+		// A one-word name still agrees when it is the whole text, and a name of several words inside a description.
+		expect(at('the wall', 'loc_wall')).toMatchObject({ locationId: 'loc_wall', reason: 'id-and-text-agree' });
+		expect(at('Maegor', 'loc_keep')).toMatchObject({ locationId: 'loc_keep', reason: 'id-and-text-agree' });
+		expect(at('the Red Keep, in the queen\'s rooms', 'loc_keep')).toMatchObject({ locationId: 'loc_keep', reason: 'id-named-in-text' });
+	});
+
+	it('clears the id in a write whose new text only mentions the old place', () => {
+		const mentions = placementIndex([{ id: 'loc_wall', name: 'The Wall' }, { id: 'loc_dorne', name: 'Dorne' }]);
+		const previous = { currentLocation: 'The Wall', currentLocationId: 'loc_wall' };
+		expect(settleCharacterPlacement(previous, { ...previous, currentLocation: 'Mole\'s Town, south of the Wall' }, mentions))
+			.toEqual({ currentLocation: 'Mole\'s Town, south of the Wall', currentLocationId: null });
+		// The player moved to Dorne keeps words that are only its name, and loses words that merely mention it.
+		expect(playerPlacementState({ currentLocation: 'aboard a ship leaving Dorne' }, 'loc_dorne', mentions)).toEqual({ currentLocation: 'Dorne', currentLocationId: 'loc_dorne' });
 	});
 
 	it('does not pick a place from descriptive text when there is no id', () => {
@@ -202,6 +233,61 @@ describe('playerPlacementState', () => {
 		const state = { currentLocation: 'the sword court', currentLocationId: 'loc_sword_court' };
 		expect(playerPlacementState(state, 'loc_sword_court', index)).toBe(state);
 		expect(playerPlacementState(state, 'loc_gone', index)).toBe(state);
+	});
+});
+
+describe('isLivePlace', () => {
+	it('leaves out a record that was merged away, retired or deleted', () => {
+		expect(isLivePlace({ status: 'active', metadata: {} })).toBe(true);
+		expect(isLivePlace({})).toBe(true);
+		expect(isLivePlace({ status: null, metadata: null })).toBe(true);
+		expect(isLivePlace({ status: 'inactive' })).toBe(false);
+		expect(isLivePlace({ status: 'Archived' })).toBe(false);
+		expect(isLivePlace({ status: 'deleted' })).toBe(false);
+		expect(isLivePlace({ status: 'active', metadata: { mergedInto: 'loc_kept' } })).toBe(false);
+		expect(isLivePlace({ status: 'active', deleted: true })).toBe(false);
+	});
+
+	it('keeps a merged duplicate from making the kept record\'s name ambiguous', () => {
+		const rows = [
+			{ id: 'loc_kept', name: 'The Sword Court', status: 'active', metadata: {} },
+			{ id: 'loc_dupe', name: 'The Sword Court', status: 'inactive', metadata: { mergedInto: 'loc_kept' } },
+		];
+		expect(resolveLocationReference(placementIndex(rows), 'The Sword Court').locationId).toBeNull();
+		const live = placementIndex(rows.filter(isLivePlace));
+		expect(resolveLocationReference(live, 'The Sword Court').locationId).toBe('loc_kept');
+		expect(resolveCharacterPlacement({ currentLocation: 'The Sword Court', currentLocationId: 'loc_dupe' }, live)).toMatchObject({ locationId: 'loc_kept', reason: 'text-resolved' });
+	});
+});
+
+describe('playerCharacterId', () => {
+	const row = (id: string, state: Record<string, unknown>, extra: Record<string, unknown> = {}) => ({ id, status: 'active', state, metadata: {}, ...extra });
+	const aurion = row('pc_aurion', { isProtagonist: true });
+	const prompted = row('npc_prompted', { playerPrompt: 'You are the envoy.' });
+	const selfish = row('npc_self', { currentDisposition: 'self' });
+	const imported = row('npc_imported', {}, { metadata: { originalMetadata: { relationship: 'self' } } });
+	const npc = row('npc_mira', { relationship: { status: 'ally' } });
+
+	it('prefers the record the story names as the player', () => {
+		expect(playerCharacterId([aurion, prompted, selfish, imported, npc], 'pc_aurion')).toBe('pc_aurion');
+		expect(playerCharacterId([aurion, npc], 'npc_mira')).toBe('npc_mira');
+	});
+
+	it('falls back to the markers only when exactly one live record carries them', () => {
+		expect(playerCharacterId([aurion, npc])).toBe('pc_aurion');
+		expect(playerCharacterId([aurion, npc], null)).toBe('pc_aurion');
+		expect(playerCharacterId([aurion, prompted, npc])).toBeNull();
+		expect(playerCharacterId([selfish, imported])).toBeNull();
+		expect(playerCharacterId([npc])).toBeNull();
+		expect(playerCharacterId([])).toBeNull();
+	});
+
+	it('ignores merged and retired records, and a configured id that names none of the records', () => {
+		const mergedTwin = row('pc_old', { isProtagonist: true }, { status: 'inactive', metadata: { mergedInto: 'pc_aurion' } });
+		expect(playerCharacterId([aurion, mergedTwin, npc])).toBe('pc_aurion');
+		expect(playerCharacterId([aurion, mergedTwin], 'pc_old')).toBe('pc_aurion');
+		expect(playerCharacterId([aurion, npc], 'pc_missing')).toBe('pc_aurion');
+		expect(playerCharacterId([aurion, prompted], 'pc_missing')).toBeNull();
 	});
 });
 
