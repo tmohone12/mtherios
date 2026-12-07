@@ -2,8 +2,7 @@ import { and, desc, eq, inArray, or, sql } from 'drizzle-orm';
 import { z } from 'zod';
 import { readPlayerCapabilities } from '$lib/contracts/playerCapabilities';
 import { readNpcAgency } from '$lib/contracts/npcAgency';
-import { isLivePlace, placementIndex, resolveCharacterPlacement, resolveLocationReference, type PlacementIndex } from '$lib/contracts/characterPlacement';
-import { isPlayerCharacterRecord } from '$lib/contracts/gameplayEffects';
+import { isLivePlace, placementIndex, playerCharacterId, resolveCharacterPlacement, resolveLocationReference, type PlacementIndex } from '$lib/contracts/characterPlacement';
 import { getDb } from '$lib/server/db/client';
 import { loadLocationLore } from '$lib/server/memory/locationLore';
 import { isNarrativeTimelineEvent } from '$lib/server/events/timeline';
@@ -550,7 +549,8 @@ function resolveLocation(data: GmToolData, idValue?: string, nameValue?: string)
 function currentLocationValue(data: GmToolData, row: EntityRow): string | null {
 	const metadata = asRecord(row.metadata);
 	const state = { currentLocation: metadata.currentLocation, currentLocationId: metadata.currentLocationId, ...asRecord(row.state) };
-	const placement = resolveCharacterPlacement(state, locationIndex(data), { isPlayer: isPlayerCharacterRecord(row), storyLocationId: data.story.currentLocationId });
+	const playerId = playerCharacterId(data.entities.filter((entity) => entity.type === 'character'), asRecord(data.story.settings).playerEntityId);
+	const placement = resolveCharacterPlacement(state, locationIndex(data), { isPlayer: row.id === playerId, storyLocationId: data.story.currentLocationId });
 	return placement.locationId ?? text(placement.text, 240);
 }
 

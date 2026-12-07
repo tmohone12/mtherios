@@ -163,6 +163,34 @@ describe('patchWorldRecord', () => {
 		});
 	});
 
+	describe('the player character on a story location edit', () => {
+		const locations = [{ id: 'loc_quay', name: 'The Guard\'s Quay', state: {}, aliases: [] }, { id: 'loc_court', name: 'The Sword Court', state: {}, aliases: [] }];
+		const dialect = new PgDialect();
+		const atQuay = { currentLocation: 'The Guard\'s Quay', currentLocationId: 'loc_quay' };
+		const player = { id: 'pc', type: 'character', status: 'active', state: { isProtagonist: true, ...atQuay }, metadata: {} };
+		const prompted = { id: 'npc_prompted', type: 'character', status: 'active', state: { playerPrompt: 'You are the envoy.', ...atQuay }, metadata: {} };
+		async function moves(settings: Record<string, unknown>) {
+			const execute = vi.fn();
+			const story = { id: 'story_alpha', server_version: 8, current_location_id: 'loc_quay', settings };
+			for (const response of [[story], [{ id: 'loc_court' }], [{ server_version: 9 }], [{ ...story, current_location_id: 'loc_court' }], locations, [player, prompted]]) execute.mockResolvedValueOnce(response);
+			execute.mockResolvedValue([]);
+			const tx = { execute, insert: () => ({ values: async () => {} }) };
+			dbMocks.getDb.mockReturnValue({ transaction: (callback: (value: typeof tx) => Promise<unknown>) => callback(tx) });
+			await patchWorldRecord('story_alpha', 'stories', 'story_alpha', { expectedVersion: 8, updates: { currentLocationId: 'loc_court' }, reason: 'Travel' });
+			return execute.mock.calls.map(call => dialect.sqlToQuery(call[0])).filter(query => query.sql.includes('update entities set state'));
+		}
+
+		it('moves nobody when more than one record carries a player marker and the story names no player', async () => {
+			expect(await moves({})).toHaveLength(0);
+		});
+
+		it('moves only the record the story names as the player', async () => {
+			const moved = await moves({ playerEntityId: 'pc' });
+			expect(moved).toHaveLength(1);
+			expect(moved[0].params).toEqual(expect.arrayContaining(['pc']));
+		});
+	});
+
 	it('keeps review listings focused on actionable patch proposals', async () => {
 		const execute = vi.fn().mockResolvedValue([]);
 		dbMocks.getDb.mockReturnValue({ execute });

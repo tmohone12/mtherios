@@ -5,18 +5,18 @@
  * can no longer leave the id pointing at the previous one.
  */
 import { and, eq } from 'drizzle-orm';
-import { isPlayerCharacterRecord } from '$lib/contracts/gameplayEffects';
 import {
 	isLivePlace,
 	placementIndex,
 	placementWriteTouches,
+	playerCharacterId,
 	playerPlacementState,
 	settleCharacterPlacement,
 	type PlacementIndex,
 	type PlacementWrite,
 } from '$lib/contracts/characterPlacement';
 import type { getDb } from '$lib/server/db/client';
-import { entities, entityAliases } from '$lib/server/db/schema';
+import { entities, entityAliases, stories } from '$lib/server/db/schema';
 
 type PlacementReader = Pick<ReturnType<typeof getDb>, 'select'>;
 type PlacementWriter = Pick<ReturnType<typeof getDb>, 'select' | 'update'>;
@@ -61,18 +61,24 @@ export async function settlePlacementForWrite<T extends State>(db: PlacementRead
 
 /**
  * The player character stands where the story is: after the story's current location changes, write that
- * place onto the player record(s). Returns the ids it changed.
+ * place onto the one player record (playerCharacterId: the record the story names, else the only live record
+ * with a player marker; with none or several, nobody moves). Returns the ids it changed. Pass
+ * `playerEntityId` (the story's settings.playerEntityId, or null) to save the read of the story row.
  */
 export async function movePlayerToStoryLocation(db: PlacementWriter, input: {
-	storyId: string; locationId: string | null | undefined; serverVersion: number; now: string; index?: PlacementIndex;
+	storyId: string; locationId: string | null | undefined; serverVersion: number; now: string; index?: PlacementIndex; playerEntityId?: unknown;
 }): Promise<string[]> {
 	if (!input.locationId) return [];
 	const index = input.index ?? await loadPlacementIndex(db, input.storyId);
 	if (!index.byId.has(input.locationId)) return [];
-	const rows = (await db.select().from(entities).where(and(eq(entities.storyId, input.storyId), eq(entities.type, 'character'))).limit(5000))
-		.filter(row => row.type === 'character' && isPlayerCharacterRecord(row));
+	const configuredId = input.playerEntityId !== undefined ? input.playerEntityId
+		: asRecord((await db.select({ id: stories.id, settings: stories.settings }).from(stories).where(eq(stories.id, input.storyId)).limit(1))[0]?.settings).playerEntityId;
+	const characters = (await db.select().from(entities).where(and(eq(entities.storyId, input.storyId), eq(entities.type, 'character'))).limit(5000))
+		.filter(row => row.type === 'character');
+	const playerId = playerCharacterId(characters, configuredId);
 	const moved: string[] = [];
-	for (const row of rows) {
+	for (const row of characters) {
+		if (row.id !== playerId) continue;
 		const state = asRecord(row.state);
 		const next = playerPlacementState(state, input.locationId, index);
 		if (next === state) continue;

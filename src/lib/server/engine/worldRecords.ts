@@ -9,8 +9,7 @@ import { enqueueBackendJob, enqueueStoryVaultSyncJob } from '$lib/server/jobs/ou
 import type { RecordPatchRequest } from '$lib/contracts/engine';
 import { memoryImportanceSchema, memoryNodeTypeSchema, memoryVisibilitySchema } from '$lib/contracts/memory';
 import { playerCapabilitiesSchema, playerCapabilitiesUpdateSchema, readPlayerCapabilities } from '$lib/contracts/playerCapabilities';
-import { isLivePlace, placementIndex, placementWriteTouches, playerPlacementState, settleCharacterPlacement, type PlacementIndex } from '$lib/contracts/characterPlacement';
-import { isPlayerCharacterRecord } from '$lib/contracts/gameplayEffects';
+import { isLivePlace, placementIndex, placementWriteTouches, playerCharacterId, playerPlacementState, settleCharacterPlacement, type PlacementIndex } from '$lib/contracts/characterPlacement';
 
 type JsonRecord = Record<string, unknown>;
 function asObject(value: unknown): JsonRecord {
@@ -845,13 +844,19 @@ async function placementIndexFor(tx: Pick<ReturnType<typeof getDb>, 'execute'>, 
 	return placementIndex(rows.filter(isLivePlace).map(row => ({ id: String(row.id), name: String(row.name ?? ''), aliases: [...asArray(asObject(row.state).aliases), ...asArray(row.aliases)] })));
 }
 
-/** The player character stands where the story is: an edit of the story's current location carries the player record along. */
-async function movePlayerToStoryLocation(tx: Pick<ReturnType<typeof getDb>, 'execute'>, storyId: string, locationId: string, serverVersion: number, updatedAt: string) {
+/**
+ * The player character stands where the story is: an edit of the story's current location carries the one player
+ * record along (playerCharacterId: the record settings.playerEntityId names, else the only live record with a
+ * player marker; with none or several, nobody moves).
+ */
+async function movePlayerToStoryLocation(tx: Pick<ReturnType<typeof getDb>, 'execute'>, storyId: string, locationId: string, serverVersion: number, updatedAt: string, playerEntityId: unknown) {
 	const index = await placementIndexFor(tx, storyId);
 	if (!index.byId.has(locationId)) return;
-	const rows = await tx.execute(sql`select id, state, metadata from entities where story_id = ${storyId} and type = 'character' limit 5000`) as unknown as JsonRecord[];
+	const rows = (await tx.execute(sql`select id, status, state, metadata from entities where story_id = ${storyId} and type = 'character' limit 5000`) as unknown as JsonRecord[])
+		.map(row => ({ ...row, id: String(row.id) }));
+	const playerId = playerCharacterId(rows, playerEntityId);
 	for (const row of rows) {
-		if (!isPlayerCharacterRecord(row)) continue;
+		if (row.id !== playerId) continue;
 		const state = asObject(row.state);
 		const next = playerPlacementState(state, locationId, index);
 		if (next === state) continue;
@@ -1048,7 +1053,7 @@ export async function patchWorldRecord(storyId: string, type: string, recordId: 
 			returning *
 		`);
 		const movedTo = type === 'stories' ? editable.find(item => item.column === 'current_location_id')?.value : null;
-		if (typeof movedTo === 'string' && movedTo && movedTo !== existing.current_location_id) await movePlayerToStoryLocation(tx, recordStoryId, movedTo, serverVersion, updatedAt);
+		if (typeof movedTo === 'string' && movedTo && movedTo !== existing.current_location_id) await movePlayerToStoryLocation(tx, recordStoryId, movedTo, serverVersion, updatedAt, asObject((rows[0] as JsonRecord | undefined ?? existing).settings).playerEntityId);
 		await queueManualRecordPatchJobs({ storyId: recordStoryId, serverVersion, type, recordId }, tx);
 		return {
 			storyId: recordStoryId,

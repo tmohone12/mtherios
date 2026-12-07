@@ -29,6 +29,46 @@ function mockDb(input: { entityRows: Row[]; aliasRows?: Row[]; story?: Row }) {
 const place = (id: string, name: string, extra: Row = {}) => ({ id, storyId: 'story_1', type: 'location', name, status: 'active', state: {}, metadata: {}, ...extra });
 const person = (id: string, state: Row, extra: Row = {}) => ({ id, storyId: 'story_1', type: 'character', name: id, status: 'active', state, metadata: {}, ...extra });
 
+describe('movePlayerToStoryLocation', () => {
+	const places = [place('loc_court', 'The Sword Court'), place('loc_quay', 'The Guard\'s Quay')];
+	const atQuay = { currentLocation: 'The Guard\'s Quay', currentLocationId: 'loc_quay' };
+	const aurion = person('pc_aurion', { ...atQuay, isProtagonist: true });
+	const prompted = person('npc_prompted', { ...atQuay, playerPrompt: 'You are the envoy.' });
+	const selfish = person('npc_self', { ...atQuay, currentDisposition: 'self' });
+	const move = (db: Parameters<typeof movePlayerToStoryLocation>[0], playerEntityId?: unknown) =>
+		movePlayerToStoryLocation(db, { storyId: 'story_1', locationId: 'loc_court', serverVersion: 9, now: '2026-12-07T00:00:00.000Z', playerEntityId });
+
+	it('moves the one record that carries the player markers', async () => {
+		const { db, updates } = mockDb({ entityRows: [...places, aurion, person('npc_mira', atQuay)] });
+		expect(await move(db)).toEqual(['pc_aurion']);
+		expect(updates).toEqual([expect.objectContaining({ state: { isProtagonist: true, currentLocation: 'The Sword Court', currentLocationId: 'loc_court' }, serverVersion: 9 })]);
+	});
+
+	it('moves nobody when more than one record carries a player marker', async () => {
+		const { db, updates } = mockDb({ entityRows: [...places, aurion, prompted, selfish] });
+		expect(await move(db)).toEqual([]);
+		expect(updates).toEqual([]);
+	});
+
+	it('moves only the record the story names as the player', async () => {
+		const { db, updates } = mockDb({ entityRows: [...places, aurion, prompted, selfish] });
+		expect(await move(db, 'pc_aurion')).toEqual(['pc_aurion']);
+		expect(updates).toHaveLength(1);
+	});
+
+	it('reads the story setting itself when the caller does not pass it', async () => {
+		const { db, updates } = mockDb({ entityRows: [...places, aurion, prompted], story: { id: 'story_1', settings: { playerEntityId: 'pc_aurion' } } });
+		expect(await movePlayerToStoryLocation(db, { storyId: 'story_1', locationId: 'loc_court', serverVersion: 9, now: 'now' })).toEqual(['pc_aurion']);
+		expect(updates).toHaveLength(1);
+	});
+
+	it('does not count a merged twin as a second player', async () => {
+		const twin = person('pc_old', { ...atQuay, isProtagonist: true }, { status: 'inactive', metadata: { mergedInto: 'pc_aurion' } });
+		const { db } = mockDb({ entityRows: [...places, aurion, twin] });
+		expect(await move(db)).toEqual(['pc_aurion']);
+	});
+});
+
 describe('loadPlacementIndex', () => {
 	it('leaves out merged, inactive, archived and deleted location records', async () => {
 		const { db } = mockDb({

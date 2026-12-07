@@ -1077,6 +1077,21 @@ describe('applyValidatedTurnUpdate', () => {
 			expect(moves[0].value.state).toMatchObject({ currentLocation: 'Old Mill', currentLocationId: 'entity_mill', isProtagonist: true });
 		});
 
+		it('moves only the record the story names as the player when several carry a player marker, and nobody when it names none', async () => {
+			const aurion = { id: 'entity_aurion', storyId: 'story_1', type: 'character', name: 'Aurion', status: 'active', state: { isProtagonist: true, currentLocation: 'Ash Bridge', currentLocationId: 'entity_bridge' } };
+			const envoy = { id: 'entity_envoy', storyId: 'story_1', type: 'character', name: 'Envoy', status: 'active', state: { playerPrompt: 'You are the envoy.', currentLocation: 'Ash Bridge', currentLocationId: 'entity_bridge' } };
+			const stateMoves = (mock: ReturnType<typeof createDbMock>) => mock.updateCalls.filter(call => call.table === entities && (call.value.state as Record<string, unknown> | undefined)?.currentLocationId === 'entity_mill');
+			const unnamed = createDbMock({ entityRows: [aurion, envoy, bridge, mill] });
+			dbMocks.getDb.mockReturnValue(unnamed.db);
+			await run({ locations: [{ name: 'Old Mill', entityId: 'entity_mill', current: true }] }, 'Aurion walks into the Old Mill.');
+			expect(stateMoves(unnamed)).toHaveLength(0);
+
+			const named = createDbMock({ story: { ...storyRow, settings: { playerEntityId: 'entity_aurion' } } as never, entityRows: [aurion, envoy, bridge, mill] });
+			dbMocks.getDb.mockReturnValue(named.db);
+			await run({ locations: [{ name: 'Old Mill', entityId: 'entity_mill', current: true }] }, 'Aurion walks into the Old Mill.');
+			expect(stateMoves(named).map(call => call.value.state)).toEqual([expect.objectContaining({ isProtagonist: true, currentLocation: 'Old Mill' })]);
+		});
+
 		it('repairs a player record whose id lags behind the story location and writes nothing once it agrees', async () => {
 			const stale = { id: 'entity_aurion', storyId: 'story_1', type: 'character', name: 'Aurion', status: 'active', state: { isProtagonist: true, currentLocation: 'Ash Bridge', currentLocationId: 'entity_mill' } };
 			const first = createDbMock({ entityRows: [stale, bridge, mill] });

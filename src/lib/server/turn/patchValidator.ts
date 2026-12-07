@@ -1532,7 +1532,7 @@ export async function applyValidatedTurnUpdate(
 				}
 			}
 			if (primaryScene && nextCurrentLocationId) {
-				await movePlayerToStoryLocation(tx, { storyId: input.storyId, locationId: nextCurrentLocationId, serverVersion: input.serverVersion, now: createdAt, index });
+				await movePlayerToStoryLocation(tx, { storyId: input.storyId, locationId: nextCurrentLocationId, serverVersion: input.serverVersion, now: createdAt, index, playerEntityId: recordValue(story.settings).playerEntityId ?? null });
 			}
 		}
 		if (explicitlyPresentEntityIds.size > 0 && nextCurrentLocationId) {

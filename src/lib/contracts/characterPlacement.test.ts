@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import {
 	isLivePlace,
 	placementIndex,
+	playerCharacterId,
 	placementWriteTouches,
 	playerPlacementState,
 	readPlacementState,
@@ -256,6 +257,37 @@ describe('isLivePlace', () => {
 		const live = placementIndex(rows.filter(isLivePlace));
 		expect(resolveLocationReference(live, 'The Sword Court').locationId).toBe('loc_kept');
 		expect(resolveCharacterPlacement({ currentLocation: 'The Sword Court', currentLocationId: 'loc_dupe' }, live)).toMatchObject({ locationId: 'loc_kept', reason: 'text-resolved' });
+	});
+});
+
+describe('playerCharacterId', () => {
+	const row = (id: string, state: Record<string, unknown>, extra: Record<string, unknown> = {}) => ({ id, status: 'active', state, metadata: {}, ...extra });
+	const aurion = row('pc_aurion', { isProtagonist: true });
+	const prompted = row('npc_prompted', { playerPrompt: 'You are the envoy.' });
+	const selfish = row('npc_self', { currentDisposition: 'self' });
+	const imported = row('npc_imported', {}, { metadata: { originalMetadata: { relationship: 'self' } } });
+	const npc = row('npc_mira', { relationship: { status: 'ally' } });
+
+	it('prefers the record the story names as the player', () => {
+		expect(playerCharacterId([aurion, prompted, selfish, imported, npc], 'pc_aurion')).toBe('pc_aurion');
+		expect(playerCharacterId([aurion, npc], 'npc_mira')).toBe('npc_mira');
+	});
+
+	it('falls back to the markers only when exactly one live record carries them', () => {
+		expect(playerCharacterId([aurion, npc])).toBe('pc_aurion');
+		expect(playerCharacterId([aurion, npc], null)).toBe('pc_aurion');
+		expect(playerCharacterId([aurion, prompted, npc])).toBeNull();
+		expect(playerCharacterId([selfish, imported])).toBeNull();
+		expect(playerCharacterId([npc])).toBeNull();
+		expect(playerCharacterId([])).toBeNull();
+	});
+
+	it('ignores merged and retired records, and a configured id that names none of the records', () => {
+		const mergedTwin = row('pc_old', { isProtagonist: true }, { status: 'inactive', metadata: { mergedInto: 'pc_aurion' } });
+		expect(playerCharacterId([aurion, mergedTwin, npc])).toBe('pc_aurion');
+		expect(playerCharacterId([aurion, mergedTwin], 'pc_old')).toBe('pc_aurion');
+		expect(playerCharacterId([aurion, npc], 'pc_missing')).toBe('pc_aurion');
+		expect(playerCharacterId([aurion, prompted], 'pc_missing')).toBeNull();
 	});
 });
 
