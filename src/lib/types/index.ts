@@ -372,6 +372,8 @@ export interface Location {
   description: string | null
   visited: boolean
   current: boolean
+  /** Address of the place's one picture (a game image asset or an http(s) link); null or absent when it has none. */
+  picture?: string | null
   /** @deprecated Rich connection data lives in LocationEntryState.connections (lorebook). This field is unused. */
   connections: string[]
   metadata: Record<string, unknown> | null

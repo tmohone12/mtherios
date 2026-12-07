@@ -7,6 +7,7 @@
 import { AGREEMENT_STATUSES as AGREEMENT_STATUS_VALUES } from '$lib/contracts/agreements';
 import { readCampaignState } from '$lib/contracts/campaignState';
 import { automaticCharacterUpdate } from '$lib/contracts/automaticCharacterUpdate';
+import { locationPictureUrl } from '$lib/contracts/locationLore';
 import {
 	getStory, countStoryEntries, getRecentStoryEntries, getStoryEntriesBeforePosition, getLastStoryEntryPosition, getCharacters, getLocations, getItems,
 	getLorebookEntries, createStoryEntry, putStoryEntry, deleteStoryEntry, deleteStoryEntriesFromPosition,
@@ -990,6 +991,7 @@ class StoryStore {
 			description: asNullableString(row.description),
 			visited: current || asNumber(state.visitCount, 0) > 0 || asBoolean(state.visited),
 			current,
+			picture: locationPictureUrl(row),
 			connections: legacyConnections.length > 0 ? legacyConnections : asStringArray(state.connections),
 			metadata: asRecord(row.metadata),
 			branchId: null,

@@ -86,6 +86,8 @@
 	const availablePartyCharacters = $derived(activeCharacters.filter(character => characterMetadata(character).partyMember !== true));
 	const presentCharacters = $derived(activeCharacters.filter(character => !currentLocation || character.metadata?.lastSeenLocation === currentLocation.name));
 	const visibleMeters = $derived((story.currentStory?.meters ?? []).filter(meter => meter.visible));
+	/** Place pictures that failed to load, by place id, so the row falls back to its pin. */
+	const failedPlacePictures = $state<Record<string, string>>({});
 	const visiblePlaces = $derived(story.locations.filter(location => location.current || (location.visited && isPlayerVisible(location, visibilityIndex))));
 	const factionReferences = $derived(story.lorebookEntries.filter(entry => entry.type === 'faction' && !entry.deleted && isPlayerVisible(entry, visibilityIndex)));
 	/** The player's own faction first, then the strongest; the score orders the list and is never shown. */
@@ -612,7 +614,14 @@
 			<div class="row-list">
 				{#each visiblePlaces as location (location.id)}
 					<ListRow title={location.name} meta={location.current ? 'Current location' : 'Visited'} current={location.current}>
-						{#snippet leading()}<MapPin size={16} aria-hidden="true" />{/snippet}
+						{#snippet leading()}
+							<!-- A place's picture is shown only where canon lets the player see the place; a hidden current scene keeps the pin. -->
+							{#if location.picture && failedPlacePictures[location.id] !== location.picture && isPlayerVisible(location, visibilityIndex)}
+								<img class="place-thumb" src={location.picture} alt="" width="48" height="36" loading="lazy" decoding="async" onerror={() => { failedPlacePictures[location.id] = location.picture ?? ''; }} />
+							{:else}
+								<MapPin size={16} aria-hidden="true" />
+							{/if}
+						{/snippet}
 						{#snippet trailing()}<IconButton label="Open {location.name} in Lore" icon={Database} size="sm" onclick={() => openInLore('locations', location)} />{/snippet}
 						{#if location.description}<p class="line-clamp-3">{location.description}</p>{/if}
 					</ListRow>
@@ -753,6 +762,7 @@
 	.prose { color: var(--text-secondary); font-size: var(--fs-14); line-height: 1.6; white-space: pre-line; overflow-wrap: anywhere; }
 	.pill-row { display: flex; flex-wrap: wrap; gap: 6px; }
 	.row-list { display: grid; gap: var(--space-1); min-width: 0; }
+	.place-thumb { display: block; width: 48px; height: 36px; border-radius: var(--r-sm); background: var(--bg-tertiary); object-fit: cover; }
 	.faction-list { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--space-3); min-width: 0; }
 	.panel-footer { display: flex; justify-content: flex-start; }
 	.form-actions { display: flex; flex-wrap: wrap; gap: var(--space-2); }
