@@ -92,6 +92,35 @@ describe('resolveCharacterPlacement', () => {
 		expect(place({ currentLocation: 'Magister Illyrio Mopatis\'s manse in Pentos', currentLocationId: 'loc_illyrio' }).locationId).toBeNull();
 	});
 
+	it('does not keep an id whose place the new text only mentions in passing', () => {
+		const mentions = placementIndex([
+			{ id: 'loc_wall', name: 'The Wall' },
+			{ id: 'loc_dorne', name: 'Dorne' },
+			{ id: 'loc_hall', name: 'The Hall' },
+			{ id: 'loc_keep', name: 'The Red Keep', aliases: ['Maegor', 'The Holdfast'] },
+		]);
+		const at = (currentLocation: string, currentLocationId: string) => resolveCharacterPlacement({ currentLocation, currentLocationId }, mentions);
+		expect(at('Mole\'s Town, south of the Wall', 'loc_wall')).toMatchObject({ locationId: null, reason: 'text-unresolved' });
+		expect(at('aboard a ship leaving Dorne', 'loc_dorne')).toMatchObject({ locationId: null, reason: 'text-unresolved' });
+		expect(at('the great hall of Harrenhal', 'loc_hall')).toMatchObject({ locationId: null, reason: 'text-unresolved' });
+		// An alias names the place only as the whole text, never as a word inside a description.
+		expect(at('a cell beneath Maegor', 'loc_keep').locationId).toBeNull();
+		expect(at('riding away from the Holdfast', 'loc_keep').locationId).toBeNull();
+		// A one-word name still agrees when it is the whole text, and a name of several words inside a description.
+		expect(at('the wall', 'loc_wall')).toMatchObject({ locationId: 'loc_wall', reason: 'id-and-text-agree' });
+		expect(at('Maegor', 'loc_keep')).toMatchObject({ locationId: 'loc_keep', reason: 'id-and-text-agree' });
+		expect(at('the Red Keep, in the queen\'s rooms', 'loc_keep')).toMatchObject({ locationId: 'loc_keep', reason: 'id-named-in-text' });
+	});
+
+	it('clears the id in a write whose new text only mentions the old place', () => {
+		const mentions = placementIndex([{ id: 'loc_wall', name: 'The Wall' }, { id: 'loc_dorne', name: 'Dorne' }]);
+		const previous = { currentLocation: 'The Wall', currentLocationId: 'loc_wall' };
+		expect(settleCharacterPlacement(previous, { ...previous, currentLocation: 'Mole\'s Town, south of the Wall' }, mentions))
+			.toEqual({ currentLocation: 'Mole\'s Town, south of the Wall', currentLocationId: null });
+		// The player moved to Dorne keeps words that are only its name, and loses words that merely mention it.
+		expect(playerPlacementState({ currentLocation: 'aboard a ship leaving Dorne' }, 'loc_dorne', mentions)).toEqual({ currentLocation: 'Dorne', currentLocationId: 'loc_dorne' });
+	});
+
 	it('does not pick a place from descriptive text when there is no id', () => {
 		expect(place({ currentLocation: 'At sea aboard the Silence, in exile from the Red Keep' })).toMatchObject({ locationId: null, reason: 'text-unresolved' });
 	});

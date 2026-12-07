@@ -122,10 +122,18 @@ export function resolveLocationReference(index: PlacementIndex, value: unknown):
 	return UNRESOLVED;
 }
 
-/** Whether descriptive text names this place as whole words: a check on a recorded id, never a search. */
+/**
+ * Whether descriptive text names this place: a check on a recorded id, never a search. Only a record name of
+ * two or more words (after a leading article) counts inside a longer text ("the forge on the Street of Steel").
+ * A one-word name ("The Wall", "Dorne") or an alias inside a description is a mention, not a place: "Mole's
+ * Town, south of the Wall" is not at the Wall. Those agree only as the whole text, which resolves by name.
+ */
 function textNamesLocation(text: string, location: PlacementLocation): boolean {
-	const haystack = ` ${wordKey(text)} `;
-	return namesOf(location).map(wordKey).some(name => name.length >= 4 && haystack.includes(` ${name} `));
+	if (typeof location.name !== 'string') return false;
+	const name = wordKey(location.name);
+	const words = wordKey(text);
+	if (!name) return false;
+	return name === words || (name.includes(' ') && ` ${words} `.includes(` ${name} `));
 }
 
 export function readPlacementState(state: unknown): { text: string | null; id: string | null } {
