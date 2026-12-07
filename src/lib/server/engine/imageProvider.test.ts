@@ -127,6 +127,27 @@ test('an over-cap chat-only model sends no generation POST at all', async () => 
   expect(posts).toEqual([]);
 });
 
+test('an unbounded image token rate on a chat-only model sends no generation POST', async () => {
+  const model = 'openai/gpt-5-image';
+  const posts: string[] = [];
+  const fetchImpl = vi.fn<typeof fetch>(async (value, init) => {
+    const { pathname } = new URL(String(value));
+    if (init?.method === 'POST') {
+      posts.push(pathname);
+      return Response.json({ choices: [{ message: { images: [{ image_url: { url: `data:image/png;base64,${png.toString('base64')}` } }] } }] });
+    }
+    if (pathname === `/api/v1/images/models/${model}/endpoints`) return new Response(null, { status: 404 });
+    if (pathname === `/api/v1/models/${model}/endpoints`) {
+      return Response.json({ data: { id: model, endpoints: [{ supported_parameters: ['max_tokens'],
+        pricing: { prompt: '0.00001', completion: '0.00001', image_output: '0.00004' } }] } });
+    }
+    throw new Error(`Unexpected catalog URL: ${pathname}`);
+  });
+  await expect(generateOpenAiImage({ ...pricedOpenRouterInput, model, fetchImpl }))
+    .rejects.toThrow(/could not verify chat image pricing/i);
+  expect(posts).toEqual([]);
+});
+
 test('a malformed configured cap cannot silently disable OpenRouter price checks', async () => {
   const fetchImpl = vi.fn<typeof fetch>();
   await expect(generateOpenAiImage({ ...pricedOpenRouterInput, maxCostUsd: Number('invalid'), fetchImpl })).rejects.toThrow('MYTHENGINE_IMAGE_MAX_COST_USD');

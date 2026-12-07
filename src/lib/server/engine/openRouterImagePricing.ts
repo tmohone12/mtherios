@@ -68,8 +68,8 @@ export function openRouterChatImageCost(catalog: Record<string, unknown>, model:
     if (input == null || completion == null || output == null || request == null || imageToken == null || reasoning == null) return null;
     // Some providers report token rates in image_output. Don't use an unbounded or ambiguous billable unit.
     const fixed = model === OPENROUTER_FIXED_IMAGE_MODEL;
-    if (!fixed && (imageToken > 0 || (/^google\/gemini-.*image/.test(model) && output > 0))) return null;
-    const imageCost = fixed ? Math.max(output, imageToken) * FLASH_IMAGE_TOKENS : output;
+    if (!fixed && (imageToken > 0 || output > 0)) return null;
+    const imageCost = fixed ? Math.max(output, imageToken) * FLASH_IMAGE_TOKENS : 0;
     return request + input * promptTokenBound(prompt) + Math.max(completion, reasoning) * OPENROUTER_IMAGE_CHAT_MAX_TOKENS + imageCost;
   });
 }
