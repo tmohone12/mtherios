@@ -10,6 +10,7 @@
 	import { buildBackendClientContext as buildBackendClientContextHint } from '$lib/services/backendClientContext';
 	import { parseRollCommand, rollDice, formatRollText } from '$lib/utils/dice';
 	import { imageUsageCostLabel } from '$lib/utils/imageUsage';
+	import { setReloadBlocker } from '$lib/utils/pwa';
 	import { deleteSetting, getSetting, setSetting } from '$lib/services/database';
 	import { Button, Disclosure, IconButton, Menu, MenuItem, Notice, Sheet, autoGrow, media, type IconComponent } from '$lib/components/ui';
 	import { shouldUseTerminalEngineTurn } from './engineTurnRouting';
@@ -337,6 +338,13 @@
 	});
 
 	$effect(() => () => clearTimeout(fieldBlurTimer));
+
+	// An update never reloads the page by itself under a running turn or unsent text (PwaLifecycle.svelte).
+	$effect(() => {
+		setReloadBlocker('turn', startingTurn || activeAgentRun);
+		setReloadBlocker('draft', inputValue.trim().length > 0);
+		return () => { setReloadBlocker('turn', false); setReloadBlocker('draft', false); };
+	});
 
 	const agentStreamRunId = $derived(agentRun && ['running', 'awaiting_input', 'committing'].includes(agentRun.status) ? agentRun.id : '');
 	const agentStreamGameId = $derived(agentRun && ['running', 'awaiting_input', 'committing'].includes(agentRun.status) ? agentRun.gameId : '');
