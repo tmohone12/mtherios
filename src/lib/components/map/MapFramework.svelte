@@ -3,8 +3,10 @@
 	 * Interactive Map Framework (Beta).
 	 * Combines a local atlas preset (matched to story locations and characters) with editable Local Maps
 	 * (`world.location.map.*`) featuring pan/zoom, layers, regions, pins, tokens, and history.
+	 * Both views show who is where from one roster (buildMapRoster, the shared placement rule): Explore is the
+	 * player's view and lists only people the player may know about; GM Edit lists everyone.
 	 */
-	import { onDestroy } from 'svelte';
+	import { onDestroy, untrack } from 'svelte';
 	import {
 		Compass, Eye, EyeOff, Globe, History, Layers, Lock, Map as MapIcon, MapPin,
 		Maximize2, Navigation, Pentagon, Plus, RotateCcw, Save, Sparkles,
@@ -17,8 +19,10 @@
 	import { ASOIAF_PRESET_ID, loadAtlasPreset, matchStoryToAtlas, searchAtlasPlaces, type AtlasPreset } from './atlasPresets';
 	import {
 		MAP_DEFAULTS,
+		buildMapRoster,
 		clampUnit,
 		isObjectVisible,
+		peopleAt,
 		regionCentroid,
 		seedLocationPins,
 		visibleLayerIds,
@@ -26,6 +30,7 @@
 		type MapObject,
 		type MapTool,
 	} from './mapFramework';
+	import MapPeople from './MapPeople.svelte';
 
 	type Row = Record<string, unknown>;
 	type MapResult = {
@@ -41,13 +46,18 @@
 	let {
 		gameId = null,
 		onDirtyChange = (_dirty: boolean) => {},
+		view: initialView = 'atlas',
+		mode: initialMode = 'explore',
 	}: {
 		gameId?: string | null;
 		onDirtyChange?: (dirty: boolean) => void;
+		/** The view and mode the Map opens in; the user switches them from the bar. */
+		view?: ViewKind;
+		mode?: MapMode;
 	} = $props();
 
 	// Top-level view: World Atlas vs Canonical Local Map
-	let viewKind = $state<ViewKind>('atlas');
+	let viewKind = $state<ViewKind>(untrack(() => initialView));
 	let atlasPreset = $state<AtlasPreset | null>(null);
 	let atlasError = $state('');
 	let atlasLoadAttempt = $state(0);
@@ -58,9 +68,9 @@
 	let atlasType = $state('');
 
 	// Local map state
-	let activeLocationId = $state<string>('');
+	let chosenLocationId = $state<string>('');
 	let locationFilter = $state('');
-	let mode = $state<MapMode>('explore');
+	let mode = $state<MapMode>(untrack(() => initialMode));
 	let tool = $state<MapTool>('select');
 	let loaded = $state<MapResult | null>(null);
 	let map = $state<LocationMapBody>(emptyLocationMap());
@@ -91,9 +101,18 @@
 		if (!q) return locations;
 		return locations.filter((loc) => loc.name.toLocaleLowerCase().includes(q) || (loc.description ?? '').toLocaleLowerCase().includes(q));
 	});
+	// The place whose local map is open: the one the user chose, or the story's current location until they do.
+	const activeLocationId = $derived(locations.some((loc) => loc.id === chosenLocationId) ? chosenLocationId : currentLocation?.id ?? '');
 	const activeLocation = $derived(locations.find((loc) => loc.id === activeLocationId) ?? null);
 	const locationById = $derived(new Map(locations.map((loc) => [loc.id, loc])));
 	const characterById = $derived(new Map(story.characters.map((ch) => [ch.id, ch])));
+
+	// Who is where. Explore is the player's view (known people and places only); GM Edit shows everyone.
+	const roster = $derived(buildMapRoster({ characters: story.characters, locations, entities: story.campaignProjection?.entities, mode }));
+	const activePeople = $derived(peopleAt(roster, activeLocationId));
+	const playerLocation = $derived(roster.playerLocationId ? locationById.get(roster.playerLocationId) ?? null : null);
+	const playerIsHere = $derived(Boolean(activeLocationId) && activeLocationId === roster.playerLocationId);
+	const nobodyHere = $derived(mode === 'explore' ? 'Nobody you know of is here.' : 'Nobody is recorded here.');
 
 	// The manifest and artwork aren't fetched until this Map tab is mounted.
 	$effect(() => {
@@ -108,7 +127,7 @@
 		return () => controller.abort();
 	});
 
-	const atlasMatches = $derived(atlasPreset ? matchStoryToAtlas(atlasPreset, locations, story.characters) : []);
+	const atlasMatches = $derived(atlasPreset ? matchStoryToAtlas(atlasPreset, locations, roster.byLocation) : []);
 	const atlasTypes = $derived([...new Set(atlasMatches.map(entry => entry.place.type))].sort());
 	const atlasResults = $derived(searchAtlasPlaces(atlasMatches, atlasFilter, { type: atlasType, storyOnly: atlasStoryOnly }));
 	const atlasVisiblePins = $derived(atlasResults.flatMap(entry => entry.place.point ? [{ entry, point: entry.place.point }] : []));
@@ -148,14 +167,6 @@
 	});
 	onDestroy(() => onDirtyChange(false));
 
-	// Automatically select the story's current location on open or story switch.
-	$effect(() => {
-		const fallbackId = currentLocation?.id ?? '';
-		if (!activeLocationId && fallbackId) {
-			activeLocationId = fallbackId;
-		}
-	});
-
 	let loadNonce = 0;
 	$effect(() => {
 		const locId = activeLocationId;
@@ -179,7 +190,7 @@
 
 
 	function openLocalMapFor(locId: string) {
-		activeLocationId = locId;
+		chosenLocationId = locId;
 		viewKind = 'local';
 		resetViewport();
 	}
@@ -224,7 +235,7 @@
 			error = 'Save or discard your map edits before switching locations.';
 			return;
 		}
-		activeLocationId = locId;
+		chosenLocationId = locId;
 	}
 
 	function markDirty() {
@@ -502,8 +513,8 @@
 			<Pill tone="accent">Beta</Pill>
 			{#if viewKind === 'atlas' && atlasCurrentPin}
 				<Pill tone="success">You are near {atlasCurrentPin.place.name}</Pill>
-			{:else if viewKind === 'local' && activeLocation?.current}
-				<Pill tone="success">Current location</Pill>
+			{:else if viewKind === 'local' && playerIsHere}
+				<Pill tone="success">You are here</Pill>
 			{/if}
 		</div>
 		<div class="map-bar-controls">
@@ -562,7 +573,7 @@
 								{#if entry.place.point}<MapPin size={14} class="place-icon" aria-hidden="true" />{/if}
 								<span class="place-name">{entry.place.name}</span>
 								{#if !entry.place.point}<span class="sidebar-count" title="No verified position">No pin</span>
-								{:else if entry.isCurrent}<Pill tone="success">Here</Pill>
+								{:else if entry.isCurrent}<Pill tone="success">You are here</Pill>
 								{:else}<span class="sidebar-count">{entry.place.type}</span>{/if}
 							</button>
 						</li>
@@ -625,7 +636,7 @@
 								<ul class="atlas-linked-list">
 									{#each selectedAtlasEntry.matchedLocations as loc (loc.id)}
 										<li class="atlas-linked-item">
-											<div class="atlas-linked-head"><span class="atlas-linked-name">{loc.name}</span>{#if loc.current}<Pill tone="success">Here</Pill>{/if}</div>
+											<div class="atlas-linked-head"><span class="atlas-linked-name">{loc.name}</span>{#if loc.current}<Pill tone="success">You are here</Pill>{/if}</div>
 											{#if loc.description}<p class="inspector-desc">{loc.description}</p>{/if}
 											{#if gameId}<Button variant="secondary" size="sm" icon={MapPin} onclick={() => openLocalMapFor(loc.id)}>Open local map</Button>{/if}
 										</li>
@@ -635,10 +646,8 @@
 						{/if}
 						{#if selectedAtlasEntry.presentCharacters.length > 0}
 							<div class="atlas-block">
-								<h4>Characters spotted here</h4>
-								<div class="atlas-pills">
-									{#each selectedAtlasEntry.presentCharacters as ch (ch.id)}<Pill>{ch.name}</Pill>{/each}
-								</div>
+								<h4>People here</h4>
+								<MapPeople people={selectedAtlasEntry.presentCharacters} label="People at {place.name}" />
 							</div>
 						{/if}
 					</div>
@@ -671,6 +680,7 @@
 					<SearchInput label="Filter places" placeholder="Filter places" bind:value={locationFilter} />
 					<ul class="place-list">
 						{#each filteredLocations as loc (loc.id)}
+							{@const count = peopleAt(roster, loc.id).length}
 							<li>
 								<button
 									type="button"
@@ -680,7 +690,12 @@
 								>
 									<MapPin size={14} class="place-icon" aria-hidden="true" />
 									<span class="place-name">{loc.name}</span>
-									{#if loc.current}<span class="status-dot is-ready" title="Current location"></span>{/if}
+									{#if count > 0}
+										<span class="place-people" title="{count} {count === 1 ? 'person' : 'people'} here">
+											<Users size={12} aria-hidden="true" /><span aria-hidden="true">{count}</span><span class="sr-only">{count} {count === 1 ? 'person' : 'people'} here</span>
+										</span>
+									{/if}
+									{#if loc.id === roster.playerLocationId}<Pill tone="success">You</Pill>{/if}
 								</button>
 							</li>
 						{:else}
@@ -737,6 +752,17 @@
 						{/each}
 					</ul>
 				</div>
+
+				{#if mode === 'edit' && roster.unknown.length > 0}
+					<div class="sidebar-section">
+						<div class="sidebar-head">
+							<h3>Whereabouts unknown</h3>
+							<span class="sidebar-count">{roster.unknown.length}</span>
+						</div>
+						<p class="ui-hint">Their record names no place on file. Set where they are in Lore to put them on the map.</p>
+						<MapPeople people={roster.unknown} label="Whereabouts unknown" unplaced />
+					</div>
+				{/if}
 			</aside>
 
 			<!-- Local Map Canvas -->
@@ -757,6 +783,18 @@
 						{/if}
 					</div>
 				{/if}
+
+				<div class={['people-bar', playerIsHere && 'is-player-place']}>
+					<h3 class="people-bar-title">{playerIsHere ? 'You are here' : 'People here'}</h3>
+					{#if activePeople.length > 0}
+						<div class="people-bar-scroll"><MapPeople people={activePeople} label="People at {activeLocation?.name ?? 'this place'}" layout="row" /></div>
+					{:else}
+						<span class="people-bar-empty">{nobodyHere}</span>
+					{/if}
+					{#if playerLocation && !playerIsHere}
+						<Button variant="ghost" size="sm" icon={Navigation} onclick={() => selectLocation(playerLocation.id)}>You are at {playerLocation.name}</Button>
+					{/if}
+				</div>
 
 				<!-- svelte-ignore a11y_no_noninteractive_tabindex, a11y_no_noninteractive_element_interactions (The focused viewport supports keyboard pan, zoom, and reset.) -->
 				<div
@@ -858,19 +896,29 @@
 								{#each visiblePins as pin (pin.id)}
 									{@const cx = pin.point.x * 1000}
 									{@const cy = pin.point.y * 1000}
+									{@const here = peopleAt(roster, pin.locationId).length}
+									{@const playerHere = Boolean(pin.locationId) && pin.locationId === roster.playerLocationId}
 									<g
 										class="map-pin"
 										role="button"
 										tabindex="0"
-										aria-label="Pin {pin.label}"
+										aria-label="Pin {pin.label}{here > 0 ? `, ${here} ${here === 1 ? 'person' : 'people'} here` : ''}{playerHere ? ', you are here' : ''}"
+										class:is-player-place={playerHere}
 										class:is-selected={pin.id === selectedId}
 										transform={`translate(${cx}, ${cy})`}
 										onclick={(event) => selectObject(event, pin.id)}
 										onkeydown={(event) => { if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); selectedId = pin.id; } }}
 									>
+										{#if playerHere}<circle r="28" class="pin-beacon" />{/if}
 										<circle r="18" class="pin-halo" />
 										<circle r="10" fill={pin.color} class="pin-core" stroke-width="3" />
-										<text x="0" y="-22" text-anchor="middle" class="svg-label" font-size="16">{pin.label}</text>
+										<text x="0" y={playerHere ? -34 : -22} text-anchor="middle" class="svg-label" font-size="16">{pin.label}</text>
+										{#if here > 0}
+											<g class="pin-count" transform="translate(16, 14)" aria-hidden="true">
+												<circle r="12" />
+												<text x="0" y="5" text-anchor="middle" font-size="14">{here > 99 ? '99+' : here}</text>
+											</g>
+										{/if}
 									</g>
 								{/each}
 
@@ -1023,6 +1071,17 @@
 									</div>
 								</div>
 							{/if}
+							{#if selected.kind !== 'token' && selected.locationId && locationById.has(selected.locationId)}
+								{@const linkedPeople = peopleAt(roster, selected.locationId)}
+								<div class="atlas-block">
+									<h4>People here</h4>
+									{#if linkedPeople.length > 0}
+										<MapPeople people={linkedPeople} label="People at {locationById.get(selected.locationId)?.name ?? selected.label}" />
+									{:else}
+										<p class="ui-hint">{nobodyHere}</p>
+									{/if}
+								</div>
+							{/if}
 						</div>
 					{:else if mode === 'edit'}
 						<div class="inspector-section">
@@ -1077,6 +1136,14 @@
 	.place-row[aria-current='location'], .place-row[aria-pressed='true'], .object-row[aria-pressed='true'] { background: var(--accent-soft); color: var(--text-accent); }
 	.place-name, .object-label { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 	.place-row :global(.place-icon) { flex-shrink: 0; opacity: 0.8; }
+	.place-people { display: inline-flex; flex-shrink: 0; align-items: center; gap: 3px; color: var(--text-muted); font-size: var(--fs-12); font-variant-numeric: tabular-nums; }
+
+	.people-bar { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2) var(--space-3); min-height: var(--tap); padding: var(--space-2) var(--space-3); border-bottom: var(--border-w) solid var(--border-secondary); background: var(--bg-secondary); }
+	.people-bar.is-player-place { box-shadow: inset 3px 0 0 var(--success); }
+	.people-bar-title { flex-shrink: 0; margin: 0; color: var(--text-secondary); font: var(--weight-strong) var(--fs-12) / var(--lh-tight) var(--font-ui); }
+	.people-bar.is-player-place .people-bar-title { color: var(--success); }
+	.people-bar-scroll { flex: 1 1 12rem; min-width: 0; overflow-x: auto; overscroll-behavior-x: contain; }
+	.people-bar-empty { flex: 1 1 auto; min-width: 0; color: var(--text-muted); font-size: var(--fs-13); }
 
 	.map-stage { position: relative; display: flex; flex-direction: column; min-width: 0; min-height: 0; background: var(--bg-primary); }
 	.edit-toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); padding: var(--space-2) var(--space-3); border-bottom: var(--border-w) solid var(--border-secondary); background: var(--bg-secondary); }
@@ -1101,6 +1168,10 @@
 	.pin-halo { fill: var(--accent-soft); transition: opacity var(--dur-1) var(--ease-out); }
 	.pin-core, .token-core { stroke: var(--bg-primary); }
 	.is-selected .pin-core, .is-selected .token-core { stroke: var(--text-primary); stroke-width: 4; }
+	.pin-beacon { fill: var(--success-soft); stroke: var(--success); stroke-width: 2.5; }
+	.pin-count circle { fill: var(--bg-elevated); stroke: var(--text-accent); stroke-width: 2; }
+	.pin-count text { fill: var(--text-primary); font-family: var(--font-ui); font-weight: var(--weight-strong); font-variant-numeric: tabular-nums; pointer-events: none; }
+	.is-player-place .pin-count circle { stroke: var(--success); }
 
 	.atlas-dot { fill: var(--bg-elevated); stroke: var(--text-accent); transition: transform var(--dur-1) var(--ease-out); }
 	.atlas-pin.is-matched .atlas-dot { fill: var(--text-accent); stroke: var(--bg-primary); }
@@ -1130,7 +1201,6 @@
 	.atlas-linked-item { display: grid; gap: var(--space-2); padding: var(--space-3); border-radius: var(--r-md); background: var(--bg-tertiary); }
 	.atlas-linked-head { display: flex; align-items: center; justify-content: space-between; gap: var(--space-2); }
 	.atlas-linked-name { color: var(--text-primary); font-size: var(--fs-13); font-weight: var(--weight-medium); }
-	.atlas-pills { display: flex; flex-wrap: wrap; gap: 6px; }
 	.field { display: grid; gap: 4px; min-width: 0; }
 	.field-row { display: flex; gap: var(--space-3); }
 	.color-input { width: 3rem; height: var(--control-h); padding: 2px; border-radius: var(--r-md); background: transparent; }

@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { emptyLocationMap } from '$lib/contracts/locationMap';
 import type { Character, Location } from '$lib/types';
 import { loadAtlasPreset, matchStoryToAtlas, parseAtlasPreset, searchAtlasPlaces } from './atlasPresets';
-import { clampUnit, isObjectVisible, regionCentroid, seedLocationPins, visibleLayerIds } from './mapFramework';
+import { buildMapRoster, clampUnit, isObjectVisible, peopleAt, regionCentroid, seedLocationPins, visibleLayerIds } from './mapFramework';
 
 const fixture = {
 	version: 1, id: 'fixture', title: 'Copper Isles', subtitle: 'Fictional atlas',
@@ -27,7 +27,7 @@ it('loads one named preset on demand and rejects invalid positions and external 
 
 it('searches accents, apostrophes and aliases, filters by type, and keeps unmapped results unpositioned', () => {
 	const atlas = parseAtlasPreset(fixture, 'fixture');
-	const matched = matchStoryToAtlas(atlas, [], []);
+	const matched = matchStoryToAtlas(atlas, []);
 	expect(searchAtlasPlaces(matched, 'alders keep').map(row => row.place.id)).toEqual(['keep']);
 	expect(searchAtlasPlaces(matched, 'Old Keep').map(row => row.place.id)).toEqual(['keep']);
 	expect(searchAtlasPlaces(matched, 'alder').map(row => row.place.id)).toEqual(['ruin', 'keep']);
@@ -48,7 +48,7 @@ describe('common atlas place names', () => {
 		] }, 'fixture');
 		const story = [{ id: 'a', name: 'Inn' }, { id: 'b', name: 'The Inn' }, { id: 'c', name: 'Tower' },
 			{ id: 'd', name: 'Copper Lantern' }] as Location[];
-		const matched = matchStoryToAtlas(atlas, story, []);
+		const matched = matchStoryToAtlas(atlas, story);
 		expect(matched.map(entry => entry.matchedLocations.map(loc => loc.id))).toEqual([['d'], []]);
 		expect(searchAtlasPlaces(matched, 'The Inn').map(entry => entry.place.id)).toEqual(['inn']);
 		expect(searchAtlasPlaces(matched, 'Tower').map(entry => entry.place.id)).toEqual(['spire']);
@@ -58,7 +58,7 @@ describe('common atlas place names', () => {
 	it('matches names with or without a leading article and uses parenthesized names as aliases', () => {
 		const atlas = parseAtlasPreset({ ...fixture, places }, 'fixture');
 		const locations = [{ id: 'a', name: 'Steps', current: true }, { id: 'b', name: 'Saltmere' }, { id: 'c', name: 'Marsh' }] as Location[];
-		const matched = matchStoryToAtlas(atlas, locations, []);
+		const matched = matchStoryToAtlas(atlas, locations);
 		expect(matched.map(entry => entry.matchedLocations.map(loc => loc.id))).toEqual([['a'], ['b', 'c']]);
 		expect(searchAtlasPlaces(matched, 'Saltmere', { storyOnly: true }).map(entry => entry.place.id)).toEqual(['marsh']);
 		expect(seedLocationPins(locations, '', 'base', 0, atlas).map(pin => pin.point)).toEqual([
@@ -70,13 +70,13 @@ describe('common atlas place names', () => {
 		const shared = { id: 'crossing', name: 'The Crossing [Saltmere]', type: 'Town', point: { x: 0.8, y: 0.3 } };
 		const locations = [{ id: 'a', name: 'Saltmere', current: true }] as Location[];
 		const atlas = parseAtlasPreset({ ...fixture, places: [...places, shared] }, 'fixture');
-		const matched = matchStoryToAtlas(atlas, locations, []);
+		const matched = matchStoryToAtlas(atlas, locations);
 		expect(searchAtlasPlaces(matched, 'Saltmere').map(entry => entry.place.id)).toEqual(['crossing', 'marsh']);
 		expect(searchAtlasPlaces(matched, 'Saltmere', { storyOnly: true })).toEqual([]);
 		expect(seedLocationPins(locations, '', 'base', 0, atlas)).toEqual([]);
 		const canonical = { id: 'saltmere', name: 'Saltmere', type: 'Town', point: { x: 0.9, y: 0.6 } };
 		const exactAtlas = parseAtlasPreset({ ...fixture, places: [...places, shared, canonical] }, 'fixture');
-		expect(matchStoryToAtlas(exactAtlas, locations, []).filter(entry => entry.isCurrent).map(entry => entry.place.id)).toEqual(['saltmere']);
+		expect(matchStoryToAtlas(exactAtlas, locations).filter(entry => entry.isCurrent).map(entry => entry.place.id)).toEqual(['saltmere']);
 	});
 });
 
@@ -133,12 +133,15 @@ describe('MapFramework helpers', () => {
 			{ id: 'ruin-loc', name: 'Alder Ruin' } as Location,
 			{ id: 'false-match', name: 'Market', description: 'A trader once visited Alder’s Keep.' } as Location,
 		];
-		const matched = matchStoryToAtlas(
-			atlas, storyLocations,
-			[
-				{ id: 'ch_1', name: 'Tamsin', status: 'active', metadata: { lastSeenLocation: 'Alders Keep' } } as unknown as Character,
+		// People reach an atlas place only through the story location the shared placement rule puts them at.
+		const roster = buildMapRoster({
+			locations: storyLocations, mode: 'edit',
+			characters: [
+				{ id: 'ch_1', name: 'Tamsin', status: 'active', metadata: { currentLocation: 'old keep' } } as unknown as Character,
+				{ id: 'ch_2', name: 'Bren', status: 'active', metadata: { currentLocation: 'Alders Keep', lastSeenLocation: 'Old Keep' } } as unknown as Character,
 			],
-		);
+		});
+		const matched = matchStoryToAtlas(atlas, storyLocations, roster.byLocation);
 		expect(matched[0].isCurrent).toBe(true);
 		expect(matched[0].matchedLocations.map(loc => loc.id)).toEqual(['keep-loc']);
 		expect(matched[0].presentCharacters.map(ch => ch.name)).toEqual(['Tamsin']);
@@ -147,5 +150,95 @@ describe('MapFramework helpers', () => {
 		expect(pins.map(({ locationId, point }) => ({ locationId, point }))).toEqual([
 			{ locationId: 'keep-loc', point: { x: 0.1982, y: 0.1642 } },
 		]);
+	});
+});
+
+describe('buildMapRoster', () => {
+	const location = (id: string, name: string, extra: Partial<Location> = {}) => ({ id, storyId: 's', name, description: null, visited: true, current: false, connections: [], metadata: null, branchId: null, ...extra }) as Location;
+	const person = (id: string, name: string, extra: Partial<Character> = {}) => ({ id, storyId: 's', name, description: null, relationship: 'ally', traits: [], visualDescriptors: {}, portrait: null, status: 'active', metadata: { canonicalVisibility: 'player_known' }, branchId: null, ...extra }) as Character;
+	const locations = [
+		location('loc_court', 'The Sword Court', { current: true }),
+		location('loc_quay', 'The Guard\'s Quay'),
+		location('loc_steel', 'The Street of Steel', { metadata: { aliases: ['Steel Street'] } }),
+		location('loc_vault', 'The Hidden Vault'),
+	];
+	// Projected entity rows: the state the server stores, and each record's canonical visibility.
+	const entities = [
+		{ id: 'pc', type: 'character', visibility: 'player_known', state: { isProtagonist: true, currentLocation: 'The Sword Court', currentLocationId: 'loc_quay' } },
+		{ id: 'nyraea', type: 'character', visibility: 'player_known', state: { currentLocation: 'The Guard\'s Quay', currentLocationId: 'loc_court' } },
+		{ id: 'gendry', type: 'character', visibility: 'player_known', state: { currentLocation: 'Tobho Mott\'s forge on the Street of Steel', currentLocationId: 'loc_steel' } },
+		{ id: 'spy', type: 'character', visibility: 'gm', state: { currentLocation: 'the sword court' } },
+		{ id: 'marro', type: 'character', visibility: 'player_known', state: { currentLocation: 'The Qhaedar River-Court', currentLocationId: 'loc_quay' } },
+		{ id: 'jon', type: 'character', visibility: 'player_known', state: {} },
+		{ id: 'keeper', type: 'character', visibility: 'player_known', state: { currentLocationId: 'loc_vault' } },
+		{ id: 'dead', type: 'character', visibility: 'player_known', state: { currentLocation: 'The Sword Court' } },
+		{ id: 'loc_vault', type: 'location', visibility: 'gm', state: {} },
+		{ id: 'loc_steel', type: 'location', visibility: 'player_known', state: { aliases: ['The Smiths\' Row'] } },
+	];
+	const characters = [
+		person('nyraea', 'Nyraea', { portrait: 'data:image/png;base64,AAAA' }),
+		person('pc', 'Aurion', { relationship: 'self' }),
+		person('gendry', 'Gendry'),
+		person('spy', 'GM_ONLY_SPY', { metadata: { canonicalVisibility: 'gm' } }),
+		person('marro', 'Marro'),
+		person('jon', 'Jon Arryn'),
+		person('keeper', 'Vault Keeper'),
+		person('dead', 'Dead Man', { status: 'deceased' }),
+	];
+	const names = (people: Array<{ name: string }>) => people.map(entry => entry.name);
+
+	it('places everyone by the shared rule in GM Edit mode, the player first', () => {
+		const roster = buildMapRoster({ characters, locations, entities, mode: 'edit' });
+		expect(roster.playerLocationId).toBe('loc_court');
+		// The player's stale id (the quay) and Nyraea's stale id (the court) are both ignored: the text is newer.
+		expect(names(peopleAt(roster, 'loc_court'))).toEqual(['Aurion', 'GM_ONLY_SPY']);
+		expect(peopleAt(roster, 'loc_court')[0]).toMatchObject({ id: 'pc', isPlayer: true });
+		expect(names(peopleAt(roster, 'loc_quay'))).toEqual(['Nyraea']);
+		expect(peopleAt(roster, 'loc_quay')[0]).toMatchObject({ portrait: 'data:image/png;base64,AAAA', isPlayer: false });
+		expect(peopleAt(roster, 'loc_steel')).toEqual([expect.objectContaining({ name: 'Gendry', note: 'Tobho Mott\'s forge on the Street of Steel' })]);
+		expect(names(peopleAt(roster, 'loc_vault'))).toEqual(['Vault Keeper']);
+		expect(peopleAt(roster, 'loc_nowhere')).toEqual([]);
+	});
+
+	it('lists characters with no resolvable place once, under unknown, in GM Edit mode only', () => {
+		const roster = buildMapRoster({ characters, locations, entities, mode: 'edit' });
+		expect(roster.unknown).toEqual([
+			expect.objectContaining({ name: 'Jon Arryn', note: null, lastPlace: null }),
+			expect.objectContaining({ name: 'Marro', note: 'The Qhaedar River-Court', lastPlace: 'The Guard\'s Quay' }),
+		]);
+		const placed = [...roster.byLocation.values()].flat().map(entry => entry.id);
+		expect(placed.filter(id => roster.unknown.some(entry => entry.id === id))).toEqual([]);
+		expect(new Set(placed).size).toBe(placed.length);
+		expect(buildMapRoster({ characters, locations, entities, mode: 'explore' }).unknown).toEqual([]);
+	});
+
+	it('leaves out people who are dead or gone', () => {
+		const roster = buildMapRoster({ characters, locations, entities, mode: 'edit' });
+		expect(JSON.stringify([...roster.byLocation.values(), roster.unknown])).not.toContain('Dead Man');
+	});
+
+	it('shows the player view only the people and places the player may know about', () => {
+		const roster = buildMapRoster({ characters, locations, entities, mode: 'explore' });
+		expect(names(peopleAt(roster, 'loc_court'))).toEqual(['Aurion']);
+		expect(names(peopleAt(roster, 'loc_quay'))).toEqual(['Nyraea']);
+		// A known person standing in a GM-only place is not placed for the player.
+		expect(peopleAt(roster, 'loc_vault')).toEqual([]);
+		expect(JSON.stringify([...roster.byLocation])).not.toContain('GM_ONLY_SPY');
+		// The words a turn recorded are GM notes; the player view gets names only.
+		expect(peopleAt(roster, 'loc_steel')).toEqual([expect.objectContaining({ name: 'Gendry', note: null })]);
+	});
+
+	it('always shows the player their own character, even when the record is marked GM-only', () => {
+		const hidden = characters.map(entry => entry.id === 'pc' ? { ...entry, metadata: { canonicalVisibility: 'gm' } } : entry);
+		expect(names(peopleAt(buildMapRoster({ characters: hidden, locations, entities, mode: 'explore' }), 'loc_court'))).toEqual(['Aurion']);
+	});
+
+	it('reads the place from character metadata when there is no projected row, and aliases from both sources', () => {
+		const roster = buildMapRoster({
+			characters: [person('a', 'Ana', { metadata: { currentLocation: 'steel street' } }), person('b', 'Bo', { metadata: { currentLocation: 'the smiths\' row', currentLocationId: 'loc_quay' } })],
+			locations, entities: entities.filter(row => row.type === 'location'), mode: 'edit',
+		});
+		expect(names(peopleAt(roster, 'loc_steel'))).toEqual(['Ana', 'Bo']);
+		expect(names(peopleAt(buildMapRoster({ characters: [person('a', 'Ana', { metadata: { currentLocation: 'steel street' } })], locations, mode: 'edit' }), 'loc_steel'))).toEqual(['Ana']);
 	});
 });
