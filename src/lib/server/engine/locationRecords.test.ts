@@ -52,9 +52,20 @@ describe('location picture contract', () => {
 		expect(locationSaveArgsSchema.parse({ ...base, locationKind: 'room' }).picture).toBeUndefined();
 		expect(locationSaveArgsSchema.safeParse({ ...base, picture: `data:image/png;base64,${PNG}` }).success).toBe(true);
 	});
-	it('rejects anything that is not an http(s) address or a PNG, JPEG or WebP upload', () => {
-		for (const picture of ['', 'harbor.jpg', 'javascript:alert(1)', 'file:///c:/harbor.jpg', '/api/assets/x?projectId=p', 'data:image/gif;base64,R0lGODlh', 'data:image/svg+xml;base64,PHN2Zz4=', 'data:text/html;base64,PGI+', 'data:image/png,plain', `https://example.test/${'a'.repeat(2100)}`])
+	it('rejects anything that is not an https address or a PNG, JPEG or WebP upload', () => {
+		for (const picture of ['', 'harbor.jpg', 'http://example.test/harbor.jpg', 'HTTP://example.test/harbor.jpg', 'javascript:alert(1)', 'file:///c:/harbor.jpg', '/api/assets/x?projectId=p', 'data:image/gif;base64,R0lGODlh', 'data:image/svg+xml;base64,PHN2Zz4=', 'data:text/html;base64,PGI+', 'data:image/png,plain', `https://example.test/${'a'.repeat(2100)}`])
 			expect(locationSaveArgsSchema.safeParse({ ...base, picture }).success, picture.slice(0, 40)).toBe(false);
+	});
+	it('says why a plain http link is refused: the phone would block it as mixed content', () => {
+		const refused = locationSaveArgsSchema.safeParse({ ...base, picture: 'http://example.test/harbor.jpg' });
+		expect(refused.success).toBe(false);
+		const message = JSON.stringify(refused.error?.issues);
+		expect(message).toContain('starts with https://');
+		expect(message).toContain('http:// picture');
+		expect(locationSaveArgsSchema.safeParse({ ...base, picture: 'HTTPS://example.test/harbor.jpg' }).success).toBe(true);
+		// A link saved before the rule is still shown, and can still be cleared.
+		expect(locationPictureUrl({ state: { picture: 'http://example.test/old.png' } })).toBe('http://example.test/old.png');
+		expect(locationSaveArgsSchema.parse({ ...base, picture: null }).picture).toBe(null);
 	});
 	it('holds uploads to the 3,000,000-byte portrait limit', () => {
 		expect(LOCATION_PICTURE_MAX_BYTES).toBe(3_000_000);
