@@ -39,9 +39,12 @@
 	const busy = $derived(saving || generating);
 	const blocked = $derived(disabled || busy);
 	const jobPending = $derived(['queued', 'retry', 'running'].includes(job?.status ?? ''));
+	/** Whether a generation was started from this menu for this character since it was shown. */
+	let startedHere = $state(false);
 	const jobMessage = $derived.by(() => {
 		if (generating) return 'Generating image…';
-		if (!job) return '';
+		// The reader's "Add portrait" offer reports only what the reader just asked for, never an older job's outcome.
+		if (!job || (mode === 'add' && !startedHere)) return '';
 		if (job.status === 'failed') return job.error || 'Portrait generation failed.';
 		if (job.imageResult?.reason === 'character_changed') return 'The character changed during generation; the newer portrait was kept.';
 		return job.imageResult?.applied ? 'Portrait ready.' : '';
@@ -129,6 +132,7 @@
 		if (blocked) return;
 		const id = character.id;
 		setBusy('generating', true, id);
+		startedHere = true;
 		portraitError = '';
 		try {
 			const current = story.currentStory;
@@ -161,6 +165,7 @@
 		const game = gameId;
 		untrack(() => {
 			job = null;
+			startedHere = false;
 			urlOpen = false;
 			portraitError = '';
 			if (game) void refreshPortraitJob(id).catch(() => undefined);
