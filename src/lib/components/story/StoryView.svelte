@@ -389,8 +389,13 @@
 
 		return [...names];
 	});
-	/** A portrait beside each speaker's first line in a passage, only for characters the player may know (sceneCast.ts). */
-	const narrativeOptions = $derived<FormatNarrativeOptions>({ speakerPortrait: speakerPortraitLookup(story.characters, entityVisibilityIndex(story.campaignProjection?.entities)) });
+	/**
+	 * A portrait beside each speaker's first line in a passage, only for characters the player may know (sceneCast.ts).
+	 * Off with the reader preference "Portraits in the story".
+	 */
+	const narrativeOptions = $derived<FormatNarrativeOptions>(settings.uiSettings.storyPortraits !== false
+		? { speakerPortrait: speakerPortraitLookup(story.characters, entityVisibilityIndex(story.campaignProjection?.entities)) }
+		: {});
 
 	function getGmTurnReceipt(entry: StoryEntry): GmTurnReceipt | null {
 		const metadata = entry.metadata as unknown as Record<string, unknown> | null;

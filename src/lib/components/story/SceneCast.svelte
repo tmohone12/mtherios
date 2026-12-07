@@ -8,11 +8,14 @@
 	 * PortraitMenu (generate, upload, image URL) for that character. Nothing is generated without a tap on
 	 * "Generate portrait" inside that menu, because generating costs money.
 	 *
+	 * Off entirely when the reader preference "Portraits in the story" (uiSettings.storyPortraits) is off.
+	 *
 	 * Player-facing: the cast comes from sceneCast(), which applies the World panel's player-visibility rule,
 	 * so a hidden character contributes neither a name nor a face.
 	 */
 	import { onDestroy } from 'svelte';
 	import { story } from '$lib/stores/story.svelte';
+	import { settings } from '$lib/stores/settings.svelte';
 	import { storyUi } from '$lib/stores/storyUi.svelte';
 	import { Avatar } from '$lib/components/ui';
 	import { entityVisibilityIndex } from './world/playerVisibility';
@@ -25,7 +28,9 @@
 	const NAME_LINGER_MS = 1600;
 
 	const currentLocationName = $derived(story.locations.find(location => location.current)?.name ?? null);
-	const cast = $derived(sceneCast(story.characters, entityVisibilityIndex(story.campaignProjection?.entities), currentLocationName));
+	/** Settings > Interface > "Portraits in the story" turns the whole strip off. */
+	const enabled = $derived(settings.uiSettings.storyPortraits !== false);
+	const cast = $derived(enabled ? sceneCast(story.characters, entityVisibilityIndex(story.campaignProjection?.entities), currentLocationName) : []);
 	/** The one character "Add portrait" is offered for; the store record, because PortraitMenu saves through it. */
 	const nudgeTargetId = $derived(portraitNudgeTarget(cast)?.id ?? null);
 	const nudgeCharacter = $derived(nudgeTargetId ? story.characters.find(character => character.id === nudgeTargetId) ?? null : null);

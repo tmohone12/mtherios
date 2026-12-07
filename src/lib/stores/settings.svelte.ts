@@ -161,6 +161,7 @@ class SettingsStore {
 		sidebarWidth: 380,
 		readerFocus: false,
 		railCollapsed: false,
+		storyPortraits: true,
 		autoScroll: true,
 		showScrollToTop: true,
 		showScrollToBottom: true,
@@ -335,6 +336,8 @@ class SettingsStore {
 		this.uiSettings.fontSize = normalizeFontSize(this.uiSettings.fontSize);
 		this.uiSettings.readerFocus = this.uiSettings.readerFocus === true;
 		this.uiSettings.railCollapsed = this.uiSettings.railCollapsed === true;
+		// On by default, and for settings saved before the preference existed.
+		this.uiSettings.storyPortraits = this.uiSettings.storyPortraits !== false;
 		this.uiSettings.recentDialogueTokens = normalizeRecentDialogueTokens(this.uiSettings.recentDialogueTokens);
 		this.uiSettings.recentDialogueTurns = normalizeRecentDialogueTurns(this.uiSettings.recentDialogueTurns);
 		this.uiSettings.maxMessages = this.clampNumber(this.uiSettings.maxMessages, 1, 1000, 250);

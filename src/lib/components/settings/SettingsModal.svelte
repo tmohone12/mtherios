@@ -578,6 +578,8 @@
 						</div>
 						<Switch class="setting-switch" label="Auto-scroll to new content" bind:checked={settings.uiSettings.autoScroll}
 							onchange={() => { void saveInterface(() => settings.saveUISettings()); }} />
+						<Switch class="setting-switch" label="Portraits in the story" description="Shows who is in the scene and a small portrait beside the first line each character speaks. Turn off for prose only."
+							bind:checked={() => settings.uiSettings.storyPortraits !== false, (on) => { settings.uiSettings.storyPortraits = on; }} onchange={() => { void saveInterface(() => settings.saveUISettings()); }} />
 						<Switch class="setting-switch" label="Hide suggestions on this device" description="Player suggestions must also be on in Models → Advanced → Tasks."
 							bind:checked={settings.uiSettings.disableSuggestions} onchange={() => { void saveInterface(() => settings.saveUISettings()); }} />
 						{#if interfaceError}<p role="alert" class="ui-error">{interfaceError}</p>{/if}
