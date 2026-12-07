@@ -101,6 +101,62 @@ export function portraitNudgeTarget(cast: readonly CastMember[]): CastMember | n
 	return cast.find(member => !member.portrait && !member.isPlayer) ?? cast.find(member => !member.portrait) ?? null;
 }
 
+// ── Long press on a cast member ──
+
+export interface CastLongPress {
+	/** True from the moment a press has lasted long enough until it is forgotten. */
+	readonly long: boolean;
+	/** A pointer went down. A mouse never makes a long press: it has hover for the name. */
+	start(pointerType: string): void;
+	/** The pointer came up or left. Answers whether the press was a long one. */
+	release(): boolean;
+	/** Not a press after all (scrolled, cancelled) or focus left: forget everything. */
+	cancel(): void;
+	/** A click arrived, with its `detail`. Answers whether it is the click that ends a long press and must not open anything. */
+	swallowsClick(detail: number): boolean;
+}
+
+/**
+ * The strip's long press: holding a portrait shows the name, and the click the browser sends when that press ends
+ * must not also open the character. That one click is the only one swallowed. A long press that ends with no click
+ * (some browsers send none) is forgotten after `graceMs`, on blur and on cancel, and a click with `detail` 0 (Enter,
+ * Space, assistive technology) is never swallowed, so a stale long press cannot eat the next keyboard activation.
+ */
+export function castLongPress(options: { delayMs: number; graceMs: number; onLongPress: () => void }): CastLongPress {
+	let long = false;
+	let pressTimer: ReturnType<typeof setTimeout> | undefined;
+	let graceTimer: ReturnType<typeof setTimeout> | undefined;
+	const forget = () => {
+		clearTimeout(pressTimer);
+		clearTimeout(graceTimer);
+		long = false;
+	};
+	return {
+		get long() { return long; },
+		start(pointerType) {
+			forget();
+			if (pointerType === 'mouse') return;
+			pressTimer = setTimeout(() => {
+				long = true;
+				options.onLongPress();
+			}, options.delayMs);
+		},
+		release() {
+			clearTimeout(pressTimer);
+			if (!long) return false;
+			clearTimeout(graceTimer);
+			graceTimer = setTimeout(forget, options.graceMs);
+			return true;
+		},
+		cancel: forget,
+		swallowsClick(detail) {
+			const swallow = long && detail !== 0;
+			forget();
+			return swallow;
+		},
+	};
+}
+
 /**
  * The names `formatNarrative` may attribute a quoted line to: the player's character, then every character the
  * player may know. A hidden character is left out. Attribution works on name parts, so with a hidden "Mara Voss"

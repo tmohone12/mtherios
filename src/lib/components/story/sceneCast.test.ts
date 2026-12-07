@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { Character } from '$lib/types';
 import { formatNarrative } from '$lib/utils/narrativeHtml';
 import { entityVisibilityIndex } from './world/playerVisibility';
-import { dialogueSpeakerNames, dropBrokenSpeakerPortrait, isCharacterPresent, portraitNudgeTarget, releaseSpeakerPortraitUrls, sceneCast, speakerPortraitLookup, speakerPortraitOptions, usablePortrait } from './sceneCast';
+import { castLongPress, dialogueSpeakerNames, dropBrokenSpeakerPortrait, isCharacterPresent, portraitNudgeTarget, releaseSpeakerPortraitUrls, sceneCast, speakerPortraitLookup, speakerPortraitOptions, usablePortrait } from './sceneCast';
 
 const character = (overrides: Partial<Character>): Character => ({
 	id: 'npc', storyId: 'story', branchId: null, name: 'Mira', description: null, traits: [], relationship: 'ally', status: 'active',
@@ -340,6 +340,76 @@ describe('dialogueSpeakerNames', () => {
 		const html = formatNarrative('"Run," Mara said.', dialogueSpeakerNames(null, characters, noIndex));
 		expect(html).not.toContain('Voss');
 		expect(html).toContain('data-speaker="Mara Venn" title="Mara Venn"');
+	});
+});
+
+describe('castLongPress', () => {
+	let shown = 0;
+	const press = () => castLongPress({ delayMs: 450, graceMs: 350, onLongPress: () => { shown += 1; } });
+	beforeEach(() => {
+		shown = 0;
+		vi.useFakeTimers();
+	});
+	afterEach(() => { vi.useRealTimers(); });
+
+	it('lets a short tap through', () => {
+		const tap = press();
+		tap.start('touch');
+		vi.advanceTimersByTime(200);
+		expect(tap.release()).toBe(false);
+		expect(tap.swallowsClick(1)).toBe(false);
+		vi.advanceTimersByTime(1000);
+		expect(shown).toBe(0);
+	});
+
+	it('shows the name on a long press and swallows the click that ends it, once', () => {
+		const hold = press();
+		hold.start('touch');
+		vi.advanceTimersByTime(450);
+		expect(shown).toBe(1);
+		expect(hold.long).toBe(true);
+		expect(hold.release()).toBe(true);
+		expect(hold.swallowsClick(1)).toBe(true);
+		expect(hold.swallowsClick(1)).toBe(false);
+	});
+
+	it('does not swallow the next keyboard activation after a long press that ended without a click', () => {
+		const hold = press();
+		hold.start('touch');
+		vi.advanceTimersByTime(500);
+		expect(hold.release()).toBe(true);
+		// No click followed. Enter or Space arrives as a click with detail 0 and no pointer events before it.
+		expect(hold.swallowsClick(0)).toBe(false);
+	});
+
+	it('forgets a long press shortly after it ends, so a later click made without a pointer is not swallowed', () => {
+		const hold = press();
+		hold.start('touch');
+		vi.advanceTimersByTime(500);
+		hold.release();
+		vi.advanceTimersByTime(349);
+		expect(hold.long).toBe(true);
+		vi.advanceTimersByTime(1);
+		expect(hold.long).toBe(false);
+		expect(hold.swallowsClick(1)).toBe(false);
+	});
+
+	it('forgets a long press on blur or cancel, and never treats a mouse press as long', () => {
+		const hold = press();
+		hold.start('pen');
+		vi.advanceTimersByTime(500);
+		hold.cancel();
+		expect(hold.long).toBe(false);
+		expect(hold.swallowsClick(1)).toBe(false);
+		hold.start('touch');
+		hold.cancel();
+		vi.advanceTimersByTime(1000);
+		expect(shown).toBe(1);
+		hold.start('mouse');
+		vi.advanceTimersByTime(1000);
+		expect(shown).toBe(1);
+		expect(hold.release()).toBe(false);
+		expect(hold.swallowsClick(1)).toBe(false);
 	});
 });
 
