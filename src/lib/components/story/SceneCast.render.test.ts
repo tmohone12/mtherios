@@ -1,11 +1,12 @@
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { render } from 'svelte/server';
 import { story } from '$lib/stores/story.svelte';
 import { settings } from '$lib/stores/settings.svelte';
 import { storyUi } from '$lib/stores/storyUi.svelte';
 import type { Character, Location, Story, StoryEntry } from '$lib/types';
 import type { CampaignProjection } from '$lib/contracts/engine';
-import { releaseSpeakerPortraitUrls } from './sceneCast';
+import { entityVisibilityIndex } from './world/playerVisibility';
+import { releaseSpeakerPortraitUrls, speakerPortraitLookup } from './sceneCast';
 import SceneCast from './SceneCast.svelte';
 import StoryView from './StoryView.svelte';
 import WorldSheet from './WorldSheet.svelte';
@@ -95,6 +96,12 @@ describe('portraits in the story reader', () => {
 			expect(body.split('class="cast-member').length - 1).toBe(3);
 		});
 
+		it('takes a whole character for an initial when a name starts outside the basic plane', () => {
+			story.characters = story.characters.map(row => row.id === 'brom' ? { ...row, name: '\u{1D510}ira \u{10428}enn' } : row);
+			const { body } = render(SceneCast);
+			expect(body).toContain('aria-label="\u{1D510}ira \u{10428}enn">\u{1D510}\u{10400}<');
+		});
+
 		it('leaves out a present character the player may not know: no name, no face', () => {
 			const { body } = render(SceneCast);
 			for (const marker of HIDDEN_MARKERS) expect(body).not.toContain(marker);
@@ -152,14 +159,33 @@ describe('portraits in the story reader', () => {
 			expect(body).toContain('<img src="/api/assets/portraits/odette.png" alt="Odette" width="28"');
 		});
 
-		it('gives a hidden speaker no face in the transcript', () => {
+		it('gives a hidden speaker no face and no attribution in the transcript', () => {
 			const { body } = render(StoryView);
-			// The attribution the reader already had is unchanged; the portrait is what is withheld.
-			expect(body).toContain('<p>Varro Vane said, <span class="dialogue" data-speaker="Varro Vane" title="Varro Vane">&ldquo;They are listening.&rdquo;</span></p>');
+			// The narrator's own words stand; the reader adds nothing of its own about a hidden character.
+			expect(body).toContain('<p>Varro Vane said, <span class="dialogue">&ldquo;They are listening.&rdquo;</span></p>');
+			expect(body).not.toContain('data-speaker="Varro Vane"');
+			expect(body).not.toContain('title="Varro Vane"');
 			expect(body).not.toContain('aria-label="Varro Vane"');
 			expect(body).not.toContain('alt="Varro Vane"');
 			expect(body).not.toContain('Open Varro Vane');
 			for (const marker of HIDDEN_MARKERS.filter(marker => marker !== 'Varro')) expect(body).not.toContain(marker);
+		});
+
+		it('never names a hidden character on a line that used only a first name they share', () => {
+			// The hidden record comes first, so it used to claim the shared first name and put its full name in the title.
+			story.characters = [
+				character({ id: 'npc_voss', name: 'Mara Voss', metadata: { canonicalVisibility: 'secret', isPresent: true }, portrait: '/api/assets/portraits/voss-face.png' }),
+				character({ id: 'venn', name: 'Mara Venn', metadata: { canonicalVisibility: 'player_known', isPresent: true }, portrait: '/api/assets/portraits/venn.png' }),
+				...story.characters,
+			];
+			story.entries = [entry({ id: 'e3', position: 3, content: '"Run," Mara said.' })];
+			for (const storyPortraits of [true, false]) {
+				settings.uiSettings.storyPortraits = storyPortraits;
+				const { body } = render(StoryView);
+				expect(body).toContain('&ldquo;Run,&rdquo;');
+				expect(body).not.toContain('Voss');
+				expect(body).not.toContain('voss-face.png');
+			}
 		});
 
 		it('is bare prose with the preference off', () => {
@@ -180,6 +206,46 @@ describe('portraits in the story reader', () => {
 			expect(body).toMatch(/<img src="blob:[^"]{1,160}" alt="Mira" width="28"/);
 			// The strip holds the upload itself, once.
 			expect(body.split(upload).length - 1).toBe(1);
+		});
+
+		it('frees the blob: addresses when the preference is off and when the reader goes away', () => {
+			const revoke = vi.spyOn(URL, 'revokeObjectURL');
+			try {
+				const upload = `data:image/png;base64,${'QUJD'.repeat(500)}`;
+				story.characters = story.characters.map(row => row.id === 'mira' ? { ...row, portrait: upload } : row);
+				// A server render ends by destroying the component, as leaving the story does in the browser.
+				const address = /<img src="(blob:[^"]+)" alt="Mira"/.exec(render(StoryView).body)?.[1];
+				expect(address).toBeTruthy();
+				expect(revoke).toHaveBeenCalledExactlyOnceWith(address);
+
+				revoke.mockClear();
+				const kept = speakerPortraitLookup(story.characters, entityVisibilityIndex(story.campaignProjection?.entities))('Mira');
+				expect(kept).toMatch(/^blob:/);
+				settings.uiSettings.storyPortraits = false;
+				expect(render(StoryView).body).not.toContain('blob:');
+				expect(revoke).toHaveBeenCalledWith(kept);
+			} finally {
+				revoke.mockRestore();
+			}
+		});
+	});
+
+	describe('the World panel Present list', () => {
+		it('follows the record of where a character is, not a stale flag', () => {
+			story.characters = story.characters.map(row => row.id === 'mira' ? { ...row, metadata: { ...row.metadata, currentLocation: 'Keep' } }
+				: row.id === 'away' ? { ...row, metadata: { ...row.metadata, currentLocation: 'loc' } } : row);
+			const { body } = render(WorldSheet, { props: { tab: 'scene' } });
+			expect(body).toContain('aria-label="Open Odette"');
+			expect(body).toContain('aria-label="Open Brom Tarn"');
+			expect(body).not.toContain('aria-label="Open Mira"');
+		});
+
+		it('lists every active character the player knows while no current place is recorded, as it did before the strip', () => {
+			story.locations = [];
+			const { body } = render(WorldSheet, { props: { tab: 'scene' } });
+			expect(body).toContain('aria-label="Open Odette"');
+			expect(body).toContain('aria-label="Open Mira"');
+			for (const marker of HIDDEN_MARKERS) expect(body).not.toContain(marker);
 		});
 	});
 

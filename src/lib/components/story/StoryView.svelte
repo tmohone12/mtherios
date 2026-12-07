@@ -20,7 +20,7 @@
 	import WorldPanel from './WorldPanel.svelte';
 	import WorldClockChip from './WorldClockChip.svelte';
 	import SceneCast from './SceneCast.svelte';
-	import { dropBrokenSpeakerPortrait, speakerPortraitLookup } from './sceneCast';
+	import { dialogueSpeakerNames, dropBrokenSpeakerPortrait, releaseSpeakerPortraitUrls, speakerPortraitOptions } from './sceneCast';
 	import { entityVisibilityIndex } from './world/playerVisibility';
 	import StoryMemoryPanel from '$lib/components/memory/StoryMemoryPanel.svelte';
 	import WorldExplorer from '$lib/components/database/WorldExplorer.svelte';
@@ -34,7 +34,7 @@
 	import { Button, ConfirmDialog, Field, IconButton, Menu, MenuItem, MenuLabel, MenuSeparator, Meter, Notice, Sheet, media, sentinel } from '$lib/components/ui';
 	import { ArrowLeft, ArrowDown, Compass, Dices, Loader2, Image, Download, FileArchive, Focus, Minimize2, PenLine, Trash2, EllipsisVertical, ScrollText, Settings, Sparkles } from 'lucide-svelte';
 	import { MediaQuery } from 'svelte/reactivity';
-	import { tick, onMount, untrack } from 'svelte';
+	import { tick, onDestroy, onMount, untrack } from 'svelte';
 	import type { Suggestion } from '$lib/services/ai/sdk/schemas/suggestions';
 	import type { StoryEntry } from '$lib/types';
 
@@ -377,27 +377,15 @@
 	const deleteNotice = $derived(story.currentStory?.serverStoryId
 		? 'The story moves to the Library trash, where you can restore it.'
 		: 'This story is saved only in this browser. Deleting it cannot be undone.');
-	const dialogueSpeakers = $derived.by(() => {
-		const names = new Set<string>();
-		const addName = (name: string | null | undefined) => {
-			const trimmed = name?.trim();
-			if (trimmed) names.add(trimmed);
-		};
-
-		addName(story.protagonist?.name);
-		for (const character of story.characters) {
-			addName(character.name);
-		}
-
-		return [...names];
-	});
+	/** The reader is player-facing: a hidden character is not a speaker it may name (sceneCast.ts). */
+	const dialogueSpeakers = $derived(dialogueSpeakerNames(story.protagonist?.name, story.characters, entityVisibilityIndex(story.campaignProjection?.entities)));
 	/**
 	 * A portrait beside each speaker's first line in a passage, only for characters the player may know (sceneCast.ts).
 	 * Off with the reader preference "Portraits in the story".
 	 */
-	const narrativeOptions = $derived<FormatNarrativeOptions>(settings.uiSettings.storyPortraits !== false
-		? { speakerPortrait: speakerPortraitLookup(story.characters, entityVisibilityIndex(story.campaignProjection?.entities)) }
-		: {});
+	const narrativeOptions = $derived<FormatNarrativeOptions>(speakerPortraitOptions(settings.uiSettings.storyPortraits !== false, story.characters, entityVisibilityIndex(story.campaignProjection?.entities)));
+	// The blob: addresses made for uploaded portraits are freed with the reader.
+	onDestroy(releaseSpeakerPortraitUrls);
 
 	function getGmTurnReceipt(entry: StoryEntry): GmTurnReceipt | null {
 		const metadata = entry.metadata as unknown as Record<string, unknown> | null;

@@ -20,17 +20,19 @@
 	import { Avatar } from '$lib/components/ui';
 	import { entityVisibilityIndex } from './world/playerVisibility';
 	import PortraitMenu from './world/PortraitMenu.svelte';
-	import { portraitNudgeTarget, sceneCast, type CastMember } from './sceneCast';
+	import { castLongPress, portraitNudgeTarget, sceneCast, type CastMember } from './sceneCast';
 
 	/** How long a press must last to show the name instead of opening the character. */
 	const LONG_PRESS_MS = 450;
 	/** How long the name stays after a long press ends. */
 	const NAME_LINGER_MS = 1600;
+	/** How long after a long press ends its closing click is still expected; after that the press is forgotten. */
+	const CLICK_GRACE_MS = 350;
 
-	const currentLocationName = $derived(story.locations.find(location => location.current)?.name ?? null);
+	const currentPlace = $derived(story.locations.find(location => location.current) ?? null);
 	/** Settings > Interface > "Portraits in the story" turns the whole strip off. */
 	const enabled = $derived(settings.uiSettings.storyPortraits !== false);
-	const cast = $derived(enabled ? sceneCast(story.characters, entityVisibilityIndex(story.campaignProjection?.entities), currentLocationName) : []);
+	const cast = $derived(enabled ? sceneCast(story.characters, entityVisibilityIndex(story.campaignProjection?.entities), currentPlace) : []);
 	/** The one character "Add portrait" is offered for; the store record, because PortraitMenu saves through it. */
 	const nudgeTargetId = $derived(portraitNudgeTarget(cast)?.id ?? null);
 	const nudgeCharacter = $derived(nudgeTargetId ? story.characters.find(character => character.id === nudgeTargetId) ?? null : null);
@@ -38,10 +40,11 @@
 	/** The member whose name shows beside the strip: hovered, focused or long-pressed. */
 	let namedId = $state<string | null>(null);
 	const named = $derived(cast.find(member => member.id === namedId) ?? null);
-	let pressTimer: ReturnType<typeof setTimeout> | undefined;
 	let lingerTimer: ReturnType<typeof setTimeout> | undefined;
-	/** Set by a long press so the click that ends it does not also open the World panel. */
-	let longPressed = false;
+	/** The member under the finger, for the name a long press shows. */
+	let pressed: CastMember | null = null;
+	/** A long press shows the name; the click that ends it must not also open the World panel (castLongPress). */
+	const press = castLongPress({ delayMs: LONG_PRESS_MS, graceMs: CLICK_GRACE_MS, onLongPress: () => { if (pressed) showName(pressed); } });
 
 	function showName(member: CastMember) {
 		clearTimeout(lingerTimer);
@@ -53,40 +56,26 @@
 	}
 
 	function pressStart(event: PointerEvent, member: CastMember) {
-		longPressed = false;
-		clearTimeout(pressTimer);
-		if (event.pointerType === 'mouse') return;
-		pressTimer = setTimeout(() => {
-			longPressed = true;
-			showName(member);
-		}, LONG_PRESS_MS);
+		pressed = member;
+		press.start(event.pointerType);
 	}
 
+	/** The finger came up or slid off: after a long press the name lingers a moment. */
 	function pressEnd(member: CastMember) {
-		clearTimeout(pressTimer);
-		if (!longPressed) return;
+		if (!press.release()) return;
 		clearTimeout(lingerTimer);
 		lingerTimer = setTimeout(() => hideName(member), NAME_LINGER_MS);
 	}
 
-	/** The finger moved off or the strip scrolled: not a press at all. */
-	function pressCancel() {
-		clearTimeout(pressTimer);
-		longPressed = false;
-	}
-
-	function open(member: CastMember) {
-		if (longPressed) {
-			longPressed = false;
-			return;
-		}
+	function open(event: MouseEvent, member: CastMember) {
+		if (press.swallowsClick(event.detail)) return;
 		namedId = null;
 		if (member.isPlayer) storyUi.openWorld('player', 'character');
 		else storyUi.openWorld('player', 'scene', { characterId: member.id });
 	}
 
 	onDestroy(() => {
-		clearTimeout(pressTimer);
+		press.cancel();
 		clearTimeout(lingerTimer);
 	});
 </script>
@@ -100,15 +89,15 @@
 						type="button"
 						class="cast-member"
 						aria-label={member.isPlayer ? `Open ${member.name}, your character` : `Open ${member.name}`}
-						onclick={() => open(member)}
+						onclick={(event) => open(event, member)}
 						onpointerdown={(event) => pressStart(event, member)}
 						onpointerup={() => pressEnd(member)}
-						onpointercancel={pressCancel}
+						onpointercancel={press.cancel}
 						onpointerenter={(event) => { if (event.pointerType === 'mouse') showName(member); }}
-						onpointerleave={(event) => { if (event.pointerType === 'mouse') hideName(member); else clearTimeout(pressTimer); }}
+						onpointerleave={(event) => { if (event.pointerType === 'mouse') hideName(member); else pressEnd(member); }}
 						onfocus={(event) => { if (event.currentTarget.matches(':focus-visible')) showName(member); }}
-						onblur={() => hideName(member)}
-						oncontextmenu={(event) => { if (longPressed) event.preventDefault(); }}
+						onblur={() => { press.cancel(); hideName(member); }}
+						oncontextmenu={(event) => { if (press.long) event.preventDefault(); }}
 					>
 						<Avatar name={member.name} src={member.portrait} size={32} />
 					</button>

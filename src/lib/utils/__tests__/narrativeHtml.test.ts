@@ -188,4 +188,11 @@ describe('formatNarrative speaker portraits', () => {
 		formatNarrative(passage, speakers, { speakerPortrait: (speaker) => { asked.push(speaker); return null; } });
 		expect(asked).toEqual(['Ned Stark', 'Arya Stark']);
 	});
+
+	it('takes a whole character for an initial when the name starts outside the basic plane', () => {
+		// U+1D510 and U+10428 are each two UTF-16 units; half of one is not a character.
+		const html = formatNarrative('\u{1D510}ira \u{10428}enn said, "Hold."', ['\u{1D510}ira \u{10428}enn'], { speakerPortrait: () => null });
+		expect(html).toContain('<span class="speaker-initials" aria-hidden="true">\u{1D510}\u{10400}</span>');
+		expect(html).not.toMatch(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])/);
+	});
 });
