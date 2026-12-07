@@ -27,6 +27,11 @@ function isPlayerCharacter(character: Pick<Character, 'relationship'>): boolean 
 	return character.relationship === 'self';
 }
 
+/** A record's name, trimmed; '' for a record that has none (a damaged or half-written row). */
+function nameOf(character: Pick<Character, 'name'>): string {
+	return typeof character.name === 'string' ? character.name.trim() : '';
+}
+
 function visibleToPlayer(character: Character, visibilityIndex: ReadonlyMap<string, string>): boolean {
 	return isPlayerCharacter(character) || isPlayerVisible(character, visibilityIndex);
 }
@@ -81,11 +86,13 @@ export function sceneCast(
 	currentPlace: ScenePlace | null | undefined,
 ): CastMember[] {
 	const member = (character: Character, isPlayer: boolean): CastMember => ({ id: character.id, name: character.name, portrait: usablePortrait(character.portrait), isPlayer });
-	const others = characters
+	// A record with no name has nothing to show or to open, and its missing name would break the strip.
+	const named = characters.filter(character => nameOf(character));
+	const others = named
 		.filter(character => !isPlayerCharacter(character) && character.status === 'active' && isPlayerVisible(character, visibilityIndex) && isCharacterPresent(character, currentPlace))
 		.map(character => member(character, false));
 	if (others.length === 0) return [];
-	const player = characters.find(isPlayerCharacter);
+	const player = named.find(isPlayerCharacter);
 	return [...(player ? [member(player, true)] : []), ...others];
 }
 
@@ -169,7 +176,7 @@ export function speakerPortraitLookup(
 	// Addresses made for characters that are gone (another story, a deleted record) are freed here.
 	releaseSpeakerPortraitUrls(new Set(characters.map(character => character.id)));
 	for (const character of characters) {
-		const key = character.name.trim().toLowerCase();
+		const key = nameOf(character).toLowerCase();
 		if (!key) continue;
 		if (!visibleToPlayer(character, visibilityIndex)) byName.set(key, null);
 		else if (!byName.has(key)) byName.set(key, character);

@@ -204,6 +204,21 @@ describe('speakerPortraitLookup', () => {
 		for (const address of ['/api/assets/mira.png', 'http://example.test/mira.png', 'https://example.test/mira.png', 'blob:http://localhost/1234']) expect(src(address)).toBe(address);
 		for (const address of ['javascript:alert(1)', ' javascript:alert(1)', 'JaVaScRiPt:alert(1)', 'vbscript:x', 'file:///c:/secret.png', 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJ', 'mira.png', 'Data:text/html,<script>alert(1)</script>']) expect(src(address)).toBeNull();
 	});
+
+	it('skips a record with no name instead of throwing', () => {
+		const nameless = character({ id: 'nameless', portrait: '/api/assets/nameless.png' });
+		(nameless as { name?: unknown }).name = undefined;
+		const blank = character({ id: 'blank', name: '   ', portrait: '/api/assets/blank.png' });
+		const records = [nameless, character({ id: 'a', name: 'Mira', portrait: '/api/assets/mira.png' }), blank];
+		const lookup = speakerPortraitLookup(records, noIndex);
+		expect(lookup('Mira')).toBe('/api/assets/mira.png');
+		expect(lookup('')).toBeUndefined();
+		expect(lookup('undefined')).toBeUndefined();
+		// The strip and the speaker list skip it too.
+		const present = records.map(record => ({ ...record, metadata: { isPresent: true } }));
+		expect(sceneCast([player, ...present], noIndex, 'Dock').map(member => member.id)).toEqual(['pc', 'a']);
+		expect(sceneCast([{ ...player, name: null as unknown as string }, ...present], noIndex, 'Dock').map(member => member.id)).toEqual(['a']);
+	});
 });
 
 describe('usablePortrait', () => {
