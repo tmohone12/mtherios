@@ -1,7 +1,7 @@
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { Character } from '$lib/types';
 import { entityVisibilityIndex } from './world/playerVisibility';
-import { dropBrokenSpeakerPortrait, isCharacterPresent, portraitNudgeTarget, releaseSpeakerPortraitUrls, sceneCast, speakerPortraitLookup } from './sceneCast';
+import { dropBrokenSpeakerPortrait, isCharacterPresent, portraitNudgeTarget, releaseSpeakerPortraitUrls, sceneCast, speakerPortraitLookup, usablePortrait } from './sceneCast';
 
 const character = (overrides: Partial<Character>): Character => ({
 	id: 'npc', storyId: 'story', branchId: null, name: 'Mira', description: null, traits: [], relationship: 'ally', status: 'active',
@@ -177,6 +177,59 @@ describe('speakerPortraitLookup', () => {
 	it('falls back to initials for a data: portrait it cannot read', () => {
 		const lookup = speakerPortraitLookup([character({ id: 'a', name: 'Mira', portrait: 'data:image/png;base64,***' })], noIndex);
 		expect(lookup('Mira')).toBeNull();
+	});
+
+	it('makes a blob: address only for a PNG, JPEG, WebP or GIF upload, never for SVG or another type', () => {
+		const create = vi.spyOn(URL, 'createObjectURL');
+		const svg = `data:image/svg+xml;base64,${btoa('<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>')}`;
+		const lookup = speakerPortraitLookup([
+			character({ id: 'svg', name: 'Svg', portrait: svg }),
+			character({ id: 'html', name: 'Html', portrait: 'data:text/html;base64,QUJD' }),
+			character({ id: 'bmp', name: 'Bmp', portrait: 'data:image/bmp;base64,QUJD' }),
+		], noIndex);
+		expect(lookup('Svg')).toBeNull();
+		expect(lookup('Html')).toBeNull();
+		expect(lookup('Bmp')).toBeNull();
+		expect(create).not.toHaveBeenCalled();
+		for (const [index, type] of ['png', 'jpeg', 'webp', 'gif'].entries()) {
+			// The data: prefix is matched whatever its case.
+			const portrait = `${index % 2 ? 'DATA:IMAGE/' : 'data:image/'}${type};base64,QUJD`;
+			expect(speakerPortraitLookup([character({ id: type, name: 'Mira', portrait })], noIndex)('Mira')).toMatch(/^blob:/);
+		}
+		create.mockRestore();
+	});
+
+	it('passes on only an address an image may load; anything else gives initials', () => {
+		const src = (portrait: string) => speakerPortraitLookup([character({ id: 'a', name: 'Mira', portrait })], noIndex)('Mira');
+		for (const address of ['/api/assets/mira.png', 'http://example.test/mira.png', 'https://example.test/mira.png', 'blob:http://localhost/1234']) expect(src(address)).toBe(address);
+		for (const address of ['javascript:alert(1)', ' javascript:alert(1)', 'JaVaScRiPt:alert(1)', 'vbscript:x', 'file:///c:/secret.png', 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJ', 'mira.png', 'Data:text/html,<script>alert(1)</script>']) expect(src(address)).toBeNull();
+	});
+});
+
+describe('usablePortrait', () => {
+	it('keeps an upload of an allowed image type and an ordinary address, and refuses the rest', () => {
+		expect(usablePortrait('data:image/png;base64,QUJD')).toBe('data:image/png;base64,QUJD');
+		expect(usablePortrait('DATA:image/JPEG;base64,QUJD')).toBe('DATA:image/JPEG;base64,QUJD');
+		expect(usablePortrait('/api/assets/mira.png')).toBe('/api/assets/mira.png');
+		expect(usablePortrait('data:image/svg+xml;base64,QUJD')).toBeNull();
+		expect(usablePortrait('data:image/png,QUJD')).toBeNull();
+		expect(usablePortrait('javascript:alert(1)')).toBeNull();
+		expect(usablePortrait('iVBORw0KGgoAAAANSUhEUg')).toBeNull();
+		expect(usablePortrait('')).toBeNull();
+		expect(usablePortrait(null)).toBeNull();
+		expect(usablePortrait(42 as unknown as string)).toBeNull();
+	});
+
+	it('is the rule for the strip too: an unusable portrait shows initials and is offered a new one', () => {
+		const cast = sceneCast([
+			player,
+			character({ id: 'js', name: 'Js', metadata: { isPresent: true }, portrait: 'javascript:alert(1)' }),
+			character({ id: 'svg', name: 'Svg', metadata: { isPresent: true }, portrait: 'data:image/svg+xml;base64,QUJD' }),
+			character({ id: 'raw', name: 'Raw', metadata: { isPresent: true }, portrait: 'iVBORw0KGgoAAAANSUhEUg' }),
+			character({ id: 'ok', name: 'Ok', metadata: { isPresent: true }, portrait: 'data:image/webp;base64,QUJD' }),
+		], noIndex, 'Dock');
+		expect(cast.map(member => member.portrait)).toEqual([null, null, null, null, 'data:image/webp;base64,QUJD']);
+		expect(portraitNudgeTarget(cast)?.id).toBe('js');
 	});
 });
 

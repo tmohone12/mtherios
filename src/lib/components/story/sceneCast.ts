@@ -80,7 +80,7 @@ export function sceneCast(
 	visibilityIndex: ReadonlyMap<string, string>,
 	currentPlace: ScenePlace | null | undefined,
 ): CastMember[] {
-	const member = (character: Character, isPlayer: boolean): CastMember => ({ id: character.id, name: character.name, portrait: character.portrait || null, isPlayer });
+	const member = (character: Character, isPlayer: boolean): CastMember => ({ id: character.id, name: character.name, portrait: usablePortrait(character.portrait), isPlayer });
 	const others = characters
 		.filter(character => !isPlayerCharacter(character) && character.status === 'active' && isPlayerVisible(character, visibilityIndex) && isCharacterPresent(character, currentPlace))
 		.map(character => member(character, false));
@@ -94,9 +94,24 @@ export function portraitNudgeTarget(cast: readonly CastMember[]): CastMember | n
 	return cast.find(member => !member.portrait && !member.isPlayer) ?? cast.find(member => !member.portrait) ?? null;
 }
 
-// ── Speaker portraits ──
+// ── Portrait addresses ──
 
-const DATA_IMAGE_PREFIX = /^data:(image\/[a-z0-9.+-]+);base64,/i;
+/** An uploaded portrait: the image types the app accepts elsewhere (visibleRollPortrait). SVG is left out: it can carry script. */
+const DATA_IMAGE_PREFIX = /^data:(image\/(?:png|jpeg|webp|gif));base64,/i;
+/** An ordinary address: a path on this server, a web address, or a blob: address made here. */
+const PLAIN_ADDRESS = /^(?:\/|https?:\/\/|blob:)/i;
+
+/**
+ * The portrait as an address an image may load, or null to show initials. A portrait is whatever a record holds:
+ * only an upload of an allowed image type or an ordinary address passes. A `javascript:` address, another data:
+ * type, or the bare base64 of an old record does not reach `src`. The strip and the speaker portraits share it.
+ */
+export function usablePortrait(portrait: string | null | undefined): string | null {
+	if (typeof portrait !== 'string' || !portrait) return null;
+	return DATA_IMAGE_PREFIX.test(portrait) || PLAIN_ADDRESS.test(portrait) ? portrait : null;
+}
+
+// ── Speaker portraits ──
 
 /** One short blob: address per uploaded portrait, by character id. */
 const speakerPortraitUrls = new Map<string, { source: string; url: string | null }>();
@@ -120,9 +135,9 @@ function dataPortraitUrl(source: string): string | null {
  * cost that much memory each time. So an upload is turned once into a short blob: address and reused until the
  * portrait changes; an ordinary URL passes through. Null means "show initials".
  */
-function speakerPortraitSrc(characterId: string, portrait: string | null): string | null {
-	if (!portrait) return null;
-	if (!portrait.startsWith('data:')) return portrait;
+function speakerPortraitSrc(characterId: string, record: string | null): string | null {
+	const portrait = usablePortrait(record);
+	if (!portrait || !DATA_IMAGE_PREFIX.test(portrait)) return portrait;
 	const cached = speakerPortraitUrls.get(characterId);
 	if (cached?.source === portrait) return cached.url;
 	if (cached?.url) URL.revokeObjectURL(cached.url);
