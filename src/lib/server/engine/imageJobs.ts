@@ -16,7 +16,7 @@ type Db = ReturnType<typeof getDb>;
 type Tx = Parameters<Parameters<Db['transaction']>[0]>[0];
 
 const imageJobPayload = z.object({
-  kind: z.enum(['automatic_cover', 'explicit_cover', 'gm_chat', 'assistant_chat', 'manual_scene', 'character_portrait']),
+  kind: z.enum(['automatic_cover', 'explicit_cover', 'gm_chat', 'assistant_chat', 'manual_scene', 'character_portrait', 'location_picture']),
   execution: z.literal('api').optional(),
   prompt: z.string().trim().min(1).max(8000),
   sceneContext: sceneImageContextSchema.optional(),
@@ -27,6 +27,7 @@ const imageJobPayload = z.object({
   styleRevision: z.number().int().min(0).default(0),
   model: z.string().min(1).max(200).optional(),
   characterId: z.string().min(1).max(200).optional(),
+  locationId: z.string().min(1).max(200).optional(),
   expectedEntityVersion: z.number().int().nonnegative().optional(),
   callId: z.string().min(1).max(200).optional(),
   origin: z.object({ role: z.enum(['gm', 'assistant']), runId: z.string().min(1).max(200), callId: z.string().min(1).max(200), conversationId: z.string().min(1).max(200).optional() }).strict().optional(),
@@ -81,7 +82,21 @@ export async function processImageJob(job: { id: string; projectId: string; stor
   if (isCover && (!payload.itemId || payload.expectedCoverRevision === undefined)) throw new MutationError('INVALID_IMAGE', 'Cover jobs require a document and expected cover revision.');
   let asset = await findImageAssetForJob(scope, job.id);
   const isPortrait = payload.kind === 'character_portrait';
+  const isLocationPicture = payload.kind === 'location_picture';
   let portraitAlreadyApplied = false;
+  let locationPictureAlreadyApplied = false;
+  if (isLocationPicture) {
+    // A place may be GM-only: its picture is shown only where the place itself is shown.
+    if (!job.storyId || !payload.locationId || payload.expectedEntityVersion === undefined) throw new MutationError('INVALID_IMAGE', 'Location picture jobs require a location and expected revision.');
+    const [location] = await getDb().execute(sql`select e.server_version,e.status,e.state from entities e join stories s on s.id=e.story_id
+      where e.id=${payload.locationId} and e.story_id=${job.storyId} and e.type='location' and s.shelf_id=${job.projectId}`);
+    if (!location || location.status !== 'active') throw new MutationError('SCOPE_DENIED', 'The location is unavailable.');
+    const assetUrl = asset ? `/api/assets/${asset.id}?projectId=${encodeURIComponent(job.projectId)}&gameId=${encodeURIComponent(job.storyId)}` : null;
+    locationPictureAlreadyApplied = Boolean(assetUrl && Number(location.server_version) > payload.expectedEntityVersion &&
+      location.state && typeof location.state === 'object' && !Array.isArray(location.state) && (location.state as Record<string, unknown>).picture === assetUrl);
+    if (Number(location.server_version) !== payload.expectedEntityVersion && !locationPictureAlreadyApplied)
+      throw new MutationError('REVISION_CONFLICT', 'The location changed before its picture was generated. Request a new picture.');
+  }
   if (isPortrait) {
     if (!job.storyId || !payload.characterId || payload.expectedEntityVersion === undefined) throw new MutationError('INVALID_IMAGE', 'Portrait jobs require a character and expected revision.');
     const [character] = await getDb().execute(sql`select e.server_version,e.visibility,e.state from entities e join stories s on s.id=e.story_id
@@ -99,7 +114,7 @@ export async function processImageJob(job: { id: string; projectId: string; stor
     if (!turn) return { applied: false, reason: 'turn_unavailable' };
   }
   // GM chat images are requested by the player and must render in that game's chat.
-  let visibility: 'gm' | 'public' = payload.kind === 'gm_chat' || payload.kind === 'manual_scene' || isPortrait ? 'public' : 'gm';
+  let visibility: 'gm' | 'public' = payload.kind === 'gm_chat' || payload.kind === 'manual_scene' || isPortrait || isLocationPicture ? 'public' : 'gm';
   let coverAlreadyApplied = false;
   if (isCover) {
     const [item] = await getDb().execute(sql`select visibility,cover_revision,cover_asset_id from content_items where id=${payload.itemId!} and project_id=${job.projectId} and game_id is not distinct from ${job.storyId} and deleted_at is null`);
@@ -161,6 +176,21 @@ export async function processImageJob(job: { id: string; projectId: string; stor
       } catch (error) {
         if (!(error instanceof MutationError) || error.code !== 'REVISION_CONFLICT') throw error;
         reason = 'character_changed';
+      }
+    }
+  }
+  if (isLocationPicture && assetUrl) {
+    if (locationPictureAlreadyApplied) applied = true;
+    else {
+      try {
+        await patchWorldRecord(job.storyId!, 'locations', payload.locationId!, {
+          updates: { state: { picture: assetUrl } }, expectedVersion: payload.expectedEntityVersion!,
+          jsonMode: 'merge', reason: 'Generated location picture',
+        }, { role: 'client', id: `image-job:${job.id}` });
+        applied = true;
+      } catch (error) {
+        if (!(error instanceof MutationError) || error.code !== 'REVISION_CONFLICT') throw error;
+        reason = 'location_changed';
       }
     }
   }

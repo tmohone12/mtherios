@@ -9,6 +9,7 @@ import { contentCommand } from './content';
 import { selectContentCover } from './imageAssets';
 import { generateManualSceneImage } from './imageRequests';
 import { generatePortraitImage, readPortraitImageStatus } from './portraitImages';
+import { generateLocationPicture } from './locationImages';
 import { contentCoverSelectSchema } from '$lib/contracts/content';
 import { projectImageStyleSaveSchema } from '$lib/contracts/imageStyle';
 import { saveProjectImageStyle } from './imageStyle';
@@ -697,6 +698,17 @@ export async function executeEngineCommand(
 					? await generatePortraitImage(args as typeof args & { callId: string }) : await readPortraitImageStatus(args);
 				const response = { ...base, status: 'succeeded', result, updatedAt: nowIso() } satisfies EngineCommandResponse;
 				if (request.command === 'image.portrait.request') publishSucceededEvent(response);
+				return response;
+			}
+			case 'image.location.request': {
+				const args = z.object({ projectId: z.string().min(1).max(200), gameId: z.string().min(1).max(200),
+					locationId: z.string().min(1).max(200), callId: z.string().min(1).max(200) }).strict().parse(request.args);
+				if (request.storyId !== args.gameId) throw new MutationError('SCOPE_DENIED', 'Command game scope does not match the picture target.');
+				const result = await generateLocationPicture(args);
+				const response = { ...base, status: 'succeeded', result, projectionChanges: { location: { storyId: request.storyId, locationId: args.locationId } }, updatedAt: nowIso() } satisfies EngineCommandResponse;
+				// The picture is saved on the location record, so open stories refresh their projection.
+				publishEngineEvent({ storyId: request.storyId, type: 'state.changed', data: response.projectionChanges });
+				publishSucceededEvent(response);
 				return response;
 			}
 			case 'project.jobs.run':
