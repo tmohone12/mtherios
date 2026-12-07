@@ -23,7 +23,7 @@
 	import WorldExplorer from '$lib/components/database/WorldExplorer.svelte';
 	import MapFramework from '$lib/components/map/MapFramework.svelte';
 	import { exportChapterMemory, exportStoryJson, exportWikiVault } from './storyExports';
-	import { SCROLL_FOLLOW_THRESHOLD, arrivalScrollTop, nextTuckState, pickReadingAnchor, readingAnchorShift, type ReadingAnchor } from './readerScroll';
+	import { SCROLL_FOLLOW_THRESHOLD, arrivalScrollTop, firstNewEntryId, nextTuckState, pickReadingAnchor, readingAnchorShift, type ReadingAnchor, type TurnStartMark } from './readerScroll';
 	import { DEFAULT_CONTROL_SURFACE_ENTRY_WINDOW } from '$lib/stores/promptEntries';
 	import { deleteStoryEverywhere } from '$lib/services/serverStories';
 	import { formatNarrative } from '$lib/utils/narrativeHtml';
@@ -48,8 +48,8 @@
 	let imageRequestId = 0;
 	let enrichmentStoryId = '';
 	let activeTurnStoryId = '';
-	/** The last passage on screen when a turn was sent; the turn's own text starts right after it. */
-	let turnStartLastEntryId: string | null = null;
+	/** The last passage on screen when a turn was sent; the turn's own text starts right after it. Null until a turn is sent from this page. */
+	let turnStartMark: TurnStartMark = null;
 	let agentHistory = $state<BackendAgentHistory>({ interactions: [], rolls: [], images: [], research: [] });
 	let agentHistoryRequest = 0;
 	let initialScrollStoryId = '';
@@ -495,6 +495,9 @@
 
 	/** A turn's text arrived: bring its first line into view (readerScroll.arrivalScrollTop) when the reader was following the end. */
 	async function scrollToTurnStart() {
+		// Used once: a later turn that was not sent from this page must not start from this one.
+		const mark = turnStartMark;
+		turnStartMark = null;
 		await tick();
 		const container = scrollContainer;
 		if (!container) return;
@@ -502,9 +505,9 @@
 			showLatestButton = true;
 			return;
 		}
-		const lastIndex = turnStartLastEntryId === null ? -1 : story.entries.findIndex(entry => entry.id === turnStartLastEntryId);
-		const firstNew = turnStartLastEntryId === null ? story.entries[0] : lastIndex >= 0 ? story.entries[lastIndex + 1] : undefined;
-		const element = firstNew ? document.getElementById(`story-entry-${firstNew.id}`) : null;
+		// A turn recovered after a relaunch has no mark: its start is unknown and the reader goes to the end.
+		const firstNewId = firstNewEntryId(story.entries.map(entry => entry.id), mark);
+		const element = firstNewId ? document.getElementById(`story-entry-${firstNewId}`) : null;
 		const firstNewOffsetTop = element ? element.getBoundingClientRect().top - container.getBoundingClientRect().top + container.scrollTop : null;
 		const top = arrivalScrollTop({ clientHeight: container.clientHeight, scrollHeight: container.scrollHeight, firstNewOffsetTop });
 		suppressTuckUntil = performance.now() + 1000;
@@ -516,7 +519,7 @@
 
 	function handleTurnStart() {
 		activeTurnStoryId = story.currentStory?.id ?? '';
-		turnStartLastEntryId = story.entries.at(-1)?.id ?? null;
+		turnStartMark = { lastEntryId: story.entries.at(-1)?.id ?? null };
 		enrichmentRequestId += 1;
 		imageRequestId += 1;
 		suggestionRequestId += 1;
