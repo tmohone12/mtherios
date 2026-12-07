@@ -90,6 +90,63 @@ describe('patchWorldRecord', () => {
 		expect(insert).not.toHaveBeenCalled();
 	});
 
+	describe('character placement', () => {
+		const locations = [
+			{ id: 'loc_quay', name: 'The Guard\'s Quay', state: {}, aliases: ['The Guard\'s Quay'] },
+			{ id: 'loc_court', name: 'The Sword Court', state: { aliases: ['Sword Yard'] }, aliases: [] },
+		];
+		const dialect = new PgDialect();
+		function mockTx(responses: unknown[][]) {
+			const execute = vi.fn();
+			for (const response of responses) execute.mockResolvedValueOnce(response);
+			execute.mockResolvedValue([]);
+			const tx = { execute, insert: () => ({ values: async () => {} }) };
+			dbMocks.getDb.mockReturnValue({ transaction: (callback: (value: typeof tx) => Promise<unknown>) => callback(tx) });
+			return { execute, queries: () => execute.mock.calls.map(call => dialect.sqlToQuery(call[0])) };
+		}
+		const npc = (state: Record<string, unknown>) => ({ id: 'npc', story_id: 'story_alpha', type: 'character', name: 'Nyraea', server_version: 4, state, metadata: {} });
+
+		it('settles the location id in the same write as the location text', async () => {
+			const mock = mockTx([[npc({ currentLocation: 'The Guard\'s Quay', currentLocationId: 'loc_quay', mood: 'calm' })], locations, [{ server_version: 5 }], [{ id: 'npc' }]]);
+			await patchWorldRecord('story_alpha', 'characters', 'npc', { expectedVersion: 4, updates: { state: { currentLocation: 'sword yard' } }, reason: 'Moved' });
+			const update = mock.queries().find(query => query.sql.startsWith('\n\t\t\tupdate "entities"'));
+			expect(update?.params).toContain(JSON.stringify({ currentLocation: 'sword yard', currentLocationId: 'loc_court', mood: 'calm' }));
+		});
+
+		it('clears the id when the written text names no location record and creates no record for it', async () => {
+			const mock = mockTx([[npc({ currentLocation: 'The Guard\'s Quay', currentLocationId: 'loc_quay' })], locations, [{ server_version: 5 }], [{ id: 'npc' }]]);
+			await patchWorldRecord('story_alpha', 'characters', 'npc', { expectedVersion: 4, updates: { state: { currentLocation: 'At sea aboard the Silence' } }, reason: 'Sailed' });
+			const queries = mock.queries();
+			expect(queries.find(query => query.sql.startsWith('\n\t\t\tupdate "entities"'))?.params).toContain(JSON.stringify({ currentLocation: 'At sea aboard the Silence', currentLocationId: null }));
+			expect(queries.some(query => /insert into "?entities/i.test(query.sql))).toBe(false);
+		});
+
+		it('names the place when only the id is written', async () => {
+			const mock = mockTx([[npc({ currentLocation: 'The Guard\'s Quay', currentLocationId: 'loc_quay' })], locations, [{ server_version: 5 }], [{ id: 'npc' }]]);
+			await patchWorldRecord('story_alpha', 'characters', 'npc', { expectedVersion: 4, updates: { state: { currentLocationId: 'loc_court' } }, reason: 'Moved' });
+			expect(mock.queries().find(query => query.sql.startsWith('\n\t\t\tupdate "entities"'))?.params).toContain(JSON.stringify({ currentLocation: 'The Sword Court', currentLocationId: 'loc_court' }));
+		});
+
+		it('does not read the story\'s locations for an edit that leaves the place alone', async () => {
+			const mock = mockTx([[npc({ currentLocation: 'The Guard\'s Quay', currentLocationId: 'loc_court' })], [{ server_version: 5 }], [{ id: 'npc' }]]);
+			await patchWorldRecord('story_alpha', 'characters', 'npc', { expectedVersion: 4, updates: { state: { mood: 'tense' } }, reason: 'Mood' });
+			expect(mock.execute).toHaveBeenCalledTimes(3);
+		});
+
+		it('moves the player character when the story\'s current location is edited', async () => {
+			const player = { id: 'pc', type: 'character', state: { isProtagonist: true, currentLocation: 'The Guard\'s Quay', currentLocationId: 'loc_quay' }, metadata: {} };
+			const bystander = { id: 'npc', type: 'character', state: { currentLocation: 'The Guard\'s Quay', currentLocationId: 'loc_quay' }, metadata: {} };
+			const mock = mockTx([
+				[{ id: 'story_alpha', server_version: 8, current_location_id: 'loc_quay' }], [{ id: 'loc_court' }], [{ server_version: 9 }], [{ id: 'story_alpha' }],
+				locations, [player, bystander],
+			]);
+			await patchWorldRecord('story_alpha', 'stories', 'story_alpha', { expectedVersion: 8, updates: { currentLocationId: 'loc_court' }, reason: 'Travel' });
+			const moves = mock.queries().filter(query => query.sql.includes('update entities set state'));
+			expect(moves).toHaveLength(1);
+			expect(moves[0].params).toEqual(expect.arrayContaining([JSON.stringify({ isProtagonist: true, currentLocation: 'The Sword Court', currentLocationId: 'loc_court' }), 9, 'pc']));
+		});
+	});
+
 	it('keeps review listings focused on actionable patch proposals', async () => {
 		const execute = vi.fn().mockResolvedValue([]);
 		dbMocks.getDb.mockReturnValue({ execute });

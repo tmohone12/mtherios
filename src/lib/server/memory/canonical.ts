@@ -64,6 +64,7 @@ import { browserArcRow, browserChapterRow, browserSagaRow, browserStoryRow, getC
 import { entityResolutionSummary, isCharacterTitleOnlyName, resolveEntityIdentity, shouldReuseResolvedEntity } from './entityResolver';
 import type { EngineCampaignBootstrapArgs } from '$lib/contracts/engine';
 import { readCampaignMeters } from '$lib/contracts/gameplayEffects';
+import { settlePlacementForWrite } from '$lib/server/engine/characterPlacement';
 
 type JsonRecord = Record<string, unknown>;
 type LivingMemoryKind = 'conversationMemory' | 'worldEvent' | 'factionAction' | 'rumor' | 'scheme';
@@ -927,7 +928,7 @@ export async function upsertBackendEntityFromEntry(storyId: string, rawEntry: un
 				affectedEntityIds: [current.id], sourceEntryIds: sourceIds, sourceEventIds: [], sourcePatchIds: [],
 				metadata: { sourceType: 'character_identity_conflict', identityConflicts: bounded.conflicts, characterUpdateBaseVersion: serverVersion,
 					identitySourceHashes: sourceRows.map(row => ({ id: row.id, type: row.type, sha256: createHash('sha256').update(row.content).digest('hex') })) }, serverVersion, createdAt: now, updatedAt: now }).onConflictDoNothing();
-			const [entity] = await tx.update(entities).set({ state: { ...asRecord(current.state), ...bounded.patch },
+			const [entity] = await tx.update(entities).set({ state: await settlePlacementForWrite(tx, storyId, current.state, { ...asRecord(current.state), ...bounded.patch }),
 				status: typeof bounded.patch.status === 'string' ? bounded.patch.status : current.status,
 				metadata: { ...asRecord(current.metadata), ...(proposalId ? { identityReviewProposalId: proposalId } : {}) },
 				sourceEntryIds: stringList(current.sourceEntryIds, sourceIds), serverVersion, updatedAt: now }).where(and(eq(entities.storyId, storyId), eq(entities.id, current.id))).returning();
@@ -985,7 +986,9 @@ export async function upsertBackendEntityFromEntry(storyId: string, rawEntry: un
 		? await loadMatchingCharacterReferenceProposals(db, storyId, [name, ...entryAliases])
 		: [];
 	const serverVersion = await bumpStoryVersion(storyId);
-	const state = keepEffectOwnedState(asRecord(existing?.state), incomingState);
+	const mergedState = keepEffectOwnedState(asRecord(existing?.state), incomingState);
+	// An edited or new character's place: the id follows the text in this write (contracts/characterPlacement).
+	const state = type === 'character' ? await settlePlacementForWrite(db, storyId, existing?.state ?? {}, mergedState) : mergedState;
 	const mergedSourceEntryIds = stringList(
 		existing?.sourceEntryIds,
 		sourceEntryIds,

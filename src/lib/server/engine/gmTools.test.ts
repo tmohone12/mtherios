@@ -220,6 +220,16 @@ describe('deterministic GM tools', () => {
 		}));
 	});
 
+	it('places an actor by the shared placement rule when the recorded id is stale', () => {
+		const data = fixture();
+		// The turn wrote the new place as text and the seeded id still names the old one.
+		const mira = data.entities.find(row => row.id === 'npc_mira')!;
+		mira.state = { ...(mira.state as object), currentLocation: 'harbor court', currentLocationId: 'loc_docks' };
+		const actor = (buildSceneCheck(data, { locationName: 'Harbor Court', actorIds: ['npc_mira'], actorNames: [], availableMinutes: 30 }).data as any).actors[0];
+
+		expect(actor).toEqual(expect.objectContaining({ currentLocation: 'loc_court', reachability: 'yes', travelTime: 0 }));
+	});
+
 	it('builds a bounded relationship web with faction membership edges', () => {
 		const result = buildRelationshipWeb(fixture(), { actorNames: ['Mira'], actorIds: [], depth: 2 });
 		const data = result.data as any;
