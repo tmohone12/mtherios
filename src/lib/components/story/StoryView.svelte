@@ -21,6 +21,7 @@
 	import WorldClockChip from './WorldClockChip.svelte';
 	import StoryMemoryPanel from '$lib/components/memory/StoryMemoryPanel.svelte';
 	import WorldExplorer from '$lib/components/database/WorldExplorer.svelte';
+	import MapFramework from '$lib/components/map/MapFramework.svelte';
 	import { exportChapterMemory, exportStoryJson, exportWikiVault } from './storyExports';
 	import { SCROLL_FOLLOW_THRESHOLD, nextTuckState, pickReadingAnchor, readingAnchorShift, type ReadingAnchor } from './readerScroll';
 	import { DEFAULT_CONTROL_SURFACE_ENTRY_WINDOW } from '$lib/stores/promptEntries';
@@ -590,7 +591,7 @@
 		return false;
 	}
 
-	function selectWorkspaceTab(tab: 'play' | 'lore' | 'chapters') {
+	function selectWorkspaceTab(tab: 'play' | 'lore' | 'chapters' | 'map') {
 		if (tab !== workspaceTab && !canLeaveLore()) return;
 		app.selectStoryTab(tab);
 	}
@@ -769,6 +770,10 @@
 	{:else if workspaceTab === 'lore'}
 		<div class="min-h-0 flex-1 overflow-hidden">
 			<WorldExplorer storyId={story.currentStory?.serverStoryId ?? story.currentStory?.id ?? null} title="Lore" onDirtyChange={updateLoreDirty} />
+		</div>
+	{:else if workspaceTab === 'map'}
+		<div class="min-h-0 flex-1 overflow-hidden">
+			<MapFramework gameId={story.currentStory?.serverStoryId ?? null} onDirtyChange={updateLoreDirty} />
 		</div>
 	{:else}
 	<!-- Story entries -->

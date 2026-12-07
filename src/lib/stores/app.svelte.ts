@@ -9,7 +9,7 @@ import { refreshStoryCatalog } from '$lib/services/serverStories';
 export type WorkspacePanel = 'content' | 'library' | 'database' | 'engine';
 /** Retired panel ids that old bookmarks and the PWA still use; each resolves to a current panel. */
 export type WorkspacePanelAlias = 'terminal';
-export type StoryTab = 'play' | 'lore' | 'chapters';
+export type StoryTab = 'play' | 'lore' | 'chapters' | 'map';
 /** Where Lore should land when it opens; WorldExplorer reads it, then clears it. */
 export type LoreTarget = { storyId?: string; section?: string; recordId?: string; query?: string };
 /** The Settings tab (and Models role) to show when the modal opens. */
@@ -17,7 +17,7 @@ export type SettingsTarget = { tab?: string; role?: string };
 const historyKey = 'mythengineViewIndex';
 const workspacePanels: WorkspacePanel[] = ['content', 'library', 'database', 'engine'];
 const panelAliases: Record<WorkspacePanelAlias, WorkspacePanel> = { terminal: 'engine' };
-const storyTabs: StoryTab[] = ['play', 'lore', 'chapters'];
+const storyTabs: StoryTab[] = ['play', 'lore', 'chapters', 'map'];
 
 /** Display names for the workspace panels (rail, tab bar and document titles). */
 export const workspaceLabels: Record<WorkspacePanel, string> = { library: 'Library', database: 'Lore', content: 'Documents', engine: 'System' };

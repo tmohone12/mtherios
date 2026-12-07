@@ -1,0 +1,85 @@
+import { z } from 'zod';
+import type { Character, Location } from '$lib/types';
+
+export const ASOIAF_PRESET_ID = 'asoiaf';
+const slug = z.string().regex(/^[a-z0-9][a-z0-9-]{0,79}$/);
+const media = z.string().regex(/^[a-z0-9][a-z0-9-]{0,79}\.(?:svg|webp|png|jpe?g)$/);
+const point = z.object({ x: z.number().min(0).max(1), y: z.number().min(0).max(1) });
+const placeSchema = z.object({
+	id: slug, name: z.string().trim().min(1).max(160), type: z.string().trim().min(1).max(60),
+	aliases: z.array(z.string().min(1).max(160)).max(30).default([]), point: point.nullable(),
+	icon: media.optional(), source: z.string().max(200).optional(), reason: z.string().max(250).optional(),
+});
+const presetSchema = z.object({
+	version: z.literal(1), id: slug, title: z.string().min(1).max(160), subtitle: z.string().max(240),
+	width: z.number().int().positive().max(16384), height: z.number().int().positive().max(16384),
+	background: media, credits: z.string().min(1).max(1800), places: z.array(placeSchema).min(1).max(5000),
+});
+
+export type AtlasPlace = z.infer<typeof placeSchema> & { iconUrl?: string };
+export type AtlasPreset = z.infer<typeof presetSchema> & { backgroundUrl: string; places: AtlasPlace[] };
+export type AtlasMatch = { place: AtlasPlace; matchedLocations: Location[]; isCurrent: boolean; presentCharacters: Character[] };
+type StoryPlace = { name: string; metadata?: Record<string, unknown> | null };
+const assetPath = (id: string) => `/maps/presets/${slug.parse(id)}`;
+
+export function parseAtlasPreset(input: unknown, id: string): AtlasPreset {
+	const pack = presetSchema.parse(input);
+	if (pack.id !== id || new Set(pack.places.map(place => place.id)).size !== pack.places.length) {
+		throw new Error('Atlas preset has the wrong ID or duplicate place IDs.');
+	}
+	const root = assetPath(id);
+	return { ...pack, backgroundUrl: `${root}/${pack.background}`,
+		places: pack.places.map(place => ({ ...place, ...(place.icon && place.point ? { iconUrl: `${root}/${place.icon}` } : {}) })) };
+}
+
+export async function loadAtlasPreset(id: string, request: typeof fetch = fetch, signal?: AbortSignal): Promise<AtlasPreset> {
+	const response = await request(`${assetPath(id)}/preset.json`, { signal });
+	if (response.status === 404) throw new Error('This local atlas preset is not installed. Local Maps are still available.');
+	if (!response.ok) throw new Error(`Could not load atlas preset (HTTP ${response.status}).`);
+	try { return parseAtlasPreset(await response.json(), id); }
+	catch { throw new Error('This atlas preset has an invalid manifest.'); }
+}
+
+export const normalizeAtlasName = (value: string) => value.trim().toLowerCase().normalize('NFD').replace(/[\u0300-\u036f’']/g, '').replace(/\s+/g, ' ');
+const namesOf = (place: AtlasPlace) => [place.name, ...place.aliases].map(normalizeAtlasName);
+const storyNamesOf = (location: StoryPlace) => [location.name, ...(
+	Array.isArray(location.metadata?.aliases) ? location.metadata.aliases.filter((value): value is string => typeof value === 'string') : []
+)].map(normalizeAtlasName);
+
+/** Prefer an exact canonical name; don't assign coordinates when the match is ambiguous. */
+function findStoryPlace(preset: AtlasPreset, location: StoryPlace): AtlasPlace | undefined {
+	const exact = preset.places.filter(place => normalizeAtlasName(place.name) === normalizeAtlasName(location.name));
+	if (exact.length) return exact.length === 1 ? exact[0] : undefined;
+	const names = storyNamesOf(location);
+	const aliases = preset.places.filter(place => namesOf(place).some(name => names.includes(name)));
+	return aliases.length === 1 ? aliases[0] : undefined;
+}
+
+export function atlasPositionFor(preset: AtlasPreset, location: StoryPlace): AtlasPlace['point'] {
+	return findStoryPlace(preset, location)?.point ?? null;
+}
+
+export function matchStoryToAtlas(preset: AtlasPreset, locations: Location[], characters: Character[]): AtlasMatch[] {
+	const places = new Map<string, AtlasMatch>(preset.places.map(place => [place.id, { place, matchedLocations: [], isCurrent: false, presentCharacters: [] }]));
+	for (const location of locations) {
+		const match = places.get(findStoryPlace(preset, location)?.id ?? '');
+		if (match) { match.matchedLocations.push(location); match.isCurrent ||= location.current; }
+	}
+	for (const character of characters) {
+		const name = character.metadata?.lastSeenLocation;
+		if (character.status !== 'active' || typeof name !== 'string') continue;
+		const canonical = locations.find(location => storyNamesOf(location).includes(normalizeAtlasName(name)));
+		places.get(findStoryPlace(preset, canonical ?? { name })?.id ?? '')?.presentCharacters.push(character);
+	}
+	return [...places.values()];
+}
+
+export function searchAtlasPlaces(matches: AtlasMatch[], text: string, { type = '', storyOnly = false }: { type?: string; storyOnly?: boolean } = {}): AtlasMatch[] {
+	const query = normalizeAtlasName(text);
+	const prefix = (place: AtlasPlace) => query && normalizeAtlasName(place.name).startsWith(query) ? 1 : 0;
+	return matches.filter(({ place, matchedLocations, presentCharacters }) =>
+		(!type || type === place.type) && (!storyOnly || matchedLocations.length > 0 || presentCharacters.length > 0)
+		&& (!query || [...namesOf(place), ...matchedLocations.flatMap(storyNamesOf)].some(name => name.includes(query)))
+	).sort((a, b) => prefix(b.place) - prefix(a.place)
+		|| a.place.name.localeCompare(b.place.name, undefined, { sensitivity: 'base' }) || a.place.id.localeCompare(b.place.id));
+}
