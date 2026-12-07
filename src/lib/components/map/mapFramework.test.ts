@@ -35,6 +35,51 @@ it('searches accents, apostrophes and aliases, filters by type, and keeps unmapp
 	expect(ruins.map(row => [row.place.id, row.place.point])).toEqual([['ruin', null]]);
 });
 
+describe('common atlas place names', () => {
+	const places = [
+		{ id: 'steps', name: 'The Steps', type: 'Castle', point: { x: 0.2, y: 0.4 } },
+		{ id: 'marsh', name: 'The Marsh (Saltmere)', type: 'Landmark', point: { x: 0.5, y: 0.7 } },
+	];
+
+	it('searches generic bracket-derived names without linking them or seeding a pin', () => {
+		const atlas = parseAtlasPreset({ ...fixture, places: [
+			{ id: 'inn', name: 'The Inn (Copper Lantern)', type: 'Other', point: { x: 0.2, y: 0.4 } },
+			{ id: 'spire', name: 'Windwatch [The Tower]', type: 'Landmark', point: { x: 0.5, y: 0.7 } },
+		] }, 'fixture');
+		const story = [{ id: 'a', name: 'Inn' }, { id: 'b', name: 'The Inn' }, { id: 'c', name: 'Tower' },
+			{ id: 'd', name: 'Copper Lantern' }] as Location[];
+		const matched = matchStoryToAtlas(atlas, story, []);
+		expect(matched.map(entry => entry.matchedLocations.map(loc => loc.id))).toEqual([['d'], []]);
+		expect(searchAtlasPlaces(matched, 'The Inn').map(entry => entry.place.id)).toEqual(['inn']);
+		expect(searchAtlasPlaces(matched, 'Tower').map(entry => entry.place.id)).toEqual(['spire']);
+		expect(seedLocationPins(story, '', 'base', 0, atlas).map(pin => pin.locationId)).toEqual(['d']);
+	});
+
+	it('matches names with or without a leading article and uses parenthesized names as aliases', () => {
+		const atlas = parseAtlasPreset({ ...fixture, places }, 'fixture');
+		const locations = [{ id: 'a', name: 'Steps', current: true }, { id: 'b', name: 'Saltmere' }, { id: 'c', name: 'Marsh' }] as Location[];
+		const matched = matchStoryToAtlas(atlas, locations, []);
+		expect(matched.map(entry => entry.matchedLocations.map(loc => loc.id))).toEqual([['a'], ['b', 'c']]);
+		expect(searchAtlasPlaces(matched, 'Saltmere', { storyOnly: true }).map(entry => entry.place.id)).toEqual(['marsh']);
+		expect(seedLocationPins(locations, '', 'base', 0, atlas).map(pin => pin.point)).toEqual([
+			{ x: 0.2, y: 0.4 }, { x: 0.5, y: 0.7 }, { x: 0.5, y: 0.7 },
+		]);
+	});
+
+	it('does not link or seed a shared alias, and prefers an exact canonical name over a generated alias', () => {
+		const shared = { id: 'crossing', name: 'The Crossing [Saltmere]', type: 'Town', point: { x: 0.8, y: 0.3 } };
+		const locations = [{ id: 'a', name: 'Saltmere', current: true }] as Location[];
+		const atlas = parseAtlasPreset({ ...fixture, places: [...places, shared] }, 'fixture');
+		const matched = matchStoryToAtlas(atlas, locations, []);
+		expect(searchAtlasPlaces(matched, 'Saltmere').map(entry => entry.place.id)).toEqual(['crossing', 'marsh']);
+		expect(searchAtlasPlaces(matched, 'Saltmere', { storyOnly: true })).toEqual([]);
+		expect(seedLocationPins(locations, '', 'base', 0, atlas)).toEqual([]);
+		const canonical = { id: 'saltmere', name: 'Saltmere', type: 'Town', point: { x: 0.9, y: 0.6 } };
+		const exactAtlas = parseAtlasPreset({ ...fixture, places: [...places, shared, canonical] }, 'fixture');
+		expect(matchStoryToAtlas(exactAtlas, locations, []).filter(entry => entry.isCurrent).map(entry => entry.place.id)).toEqual(['saltmere']);
+	});
+});
+
 describe('MapFramework helpers', () => {
 	it('hides GM-only objects in explore mode while showing them in edit mode', () => {
 		const map = emptyLocationMap();

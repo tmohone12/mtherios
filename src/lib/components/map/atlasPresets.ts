@@ -41,17 +41,35 @@ export async function loadAtlasPreset(id: string, request: typeof fetch = fetch,
 }
 
 export const normalizeAtlasName = (value: string) => value.trim().toLowerCase().normalize('NFD').replace(/[\u0300-\u036f’']/g, '').replace(/\s+/g, ' ');
-const namesOf = (place: AtlasPlace) => [place.name, ...place.aliases].map(normalizeAtlasName);
-const storyNamesOf = (location: StoryPlace) => [location.name, ...(
+const withoutArticle = (name: string) => name.replace(/^the /, '');
+const bracketedName = /\(([^()]*)\)|\[([^\[\]]*)\]/g;
+const genericPlaceNames = new Set([
+	'bridge', 'camp', 'castle', 'city', 'fort', 'fortress', 'gate', 'harbor', 'inn', 'island', 'keep',
+	'landmark', 'market', 'outpost', 'palace', 'port', 'ruin', 'ruins', 'settlement', 'tavern', 'temple', 'tower', 'town', 'village',
+]);
+type NameUse = 'search' | 'link';
+
+function nameVariants(value: string, use: NameUse): string[] {
+	const alternates = [...value.matchAll(bracketedName)].map(match => match[1] ?? match[2]);
+	// Search can use generic terms, but a derived "inn" or "tower" isn't an identity.
+	const derived = [value.replace(bracketedName, ' '), ...alternates].map(normalizeAtlasName)
+		.filter(name => use === 'search' || !genericPlaceNames.has(withoutArticle(name)));
+	const names = [normalizeAtlasName(value), ...derived];
+	return [...new Set(names.flatMap(name => [name, withoutArticle(name)]).filter(Boolean))];
+}
+
+const namesOf = (place: AtlasPlace, use: NameUse) => [place.name, ...place.aliases].flatMap(name => nameVariants(name, use));
+const storyNames = (location: StoryPlace) => [location.name, ...(
 	Array.isArray(location.metadata?.aliases) ? location.metadata.aliases.filter((value): value is string => typeof value === 'string') : []
-)].map(normalizeAtlasName);
+)];
+const storyNamesOf = (location: StoryPlace, use: NameUse) => storyNames(location).flatMap(name => nameVariants(name, use));
 
 /** Prefer an exact canonical name; don't assign coordinates when the match is ambiguous. */
 function findStoryPlace(preset: AtlasPreset, location: StoryPlace): AtlasPlace | undefined {
 	const exact = preset.places.filter(place => normalizeAtlasName(place.name) === normalizeAtlasName(location.name));
 	if (exact.length) return exact.length === 1 ? exact[0] : undefined;
-	const names = storyNamesOf(location);
-	const aliases = preset.places.filter(place => namesOf(place).some(name => names.includes(name)));
+	const names = storyNamesOf(location, 'link');
+	const aliases = preset.places.filter(place => namesOf(place, 'link').some(name => names.includes(name)));
 	return aliases.length === 1 ? aliases[0] : undefined;
 }
 
@@ -68,18 +86,20 @@ export function matchStoryToAtlas(preset: AtlasPreset, locations: Location[], ch
 	for (const character of characters) {
 		const name = character.metadata?.lastSeenLocation;
 		if (character.status !== 'active' || typeof name !== 'string') continue;
-		const canonical = locations.find(location => storyNamesOf(location).includes(normalizeAtlasName(name)));
-		places.get(findStoryPlace(preset, canonical ?? { name })?.id ?? '')?.presentCharacters.push(character);
+		const direct = findStoryPlace(preset, { name });
+		const canonical = locations.filter(location => storyNames(location).some(candidate => normalizeAtlasName(candidate) === normalizeAtlasName(name)));
+		const place = direct ?? (canonical.length === 1 ? findStoryPlace(preset, canonical[0]) : undefined);
+		places.get(place?.id ?? '')?.presentCharacters.push(character);
 	}
 	return [...places.values()];
 }
 
 export function searchAtlasPlaces(matches: AtlasMatch[], text: string, { type = '', storyOnly = false }: { type?: string; storyOnly?: boolean } = {}): AtlasMatch[] {
-	const query = normalizeAtlasName(text);
-	const prefix = (place: AtlasPlace) => query && normalizeAtlasName(place.name).startsWith(query) ? 1 : 0;
+	const query = withoutArticle(normalizeAtlasName(text));
+	const prefix = (place: AtlasPlace) => query && withoutArticle(normalizeAtlasName(place.name)).startsWith(query) ? 1 : 0;
 	return matches.filter(({ place, matchedLocations, presentCharacters }) =>
 		(!type || type === place.type) && (!storyOnly || matchedLocations.length > 0 || presentCharacters.length > 0)
-		&& (!query || [...namesOf(place), ...matchedLocations.flatMap(storyNamesOf)].some(name => name.includes(query)))
+		&& (!query || [...namesOf(place, 'search'), ...matchedLocations.flatMap(location => storyNamesOf(location, 'search'))].some(name => name.includes(query)))
 	).sort((a, b) => prefix(b.place) - prefix(a.place)
 		|| a.place.name.localeCompare(b.place.name, undefined, { sensitivity: 'base' }) || a.place.id.localeCompare(b.place.id));
 }
