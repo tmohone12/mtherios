@@ -52,7 +52,7 @@
 		"test:watch": "vitest",
 		"app:config": "node server.js --print-config",
 		"backend:config": "node scripts/backend.mjs config",
-		"test:runtime": "node --test scripts/runtime-config.test.mjs"
+		"test:runtime": "node --test scripts/runtime-config.test.mjs scripts/db-migrate.test.mjs"
 	},
 	"devDependencies": {
 		"@sveltejs/adapter-node": "^5.5.4",
