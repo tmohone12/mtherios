@@ -123,6 +123,8 @@ export function speakerPortraitLookup(
 	visibilityIndex: ReadonlyMap<string, string>,
 ): (speaker: string) => string | null | undefined {
 	const byName = new Map<string, Character | null>();
+	// Addresses made for characters that are gone (another story, a deleted record) are freed here.
+	releaseSpeakerPortraitUrls(new Set(characters.map(character => character.id)));
 	for (const character of characters) {
 		const key = character.name.trim().toLowerCase();
 		if (!key) continue;
@@ -133,4 +135,17 @@ export function speakerPortraitLookup(
 		const character = byName.get(speaker.trim().toLowerCase());
 		return character ? speakerPortraitSrc(character.id, character.portrait) : undefined;
 	};
+}
+
+/**
+ * For the transcript's capturing `error` listener: a speaker portrait that fails to load is removed, leaving the
+ * initials already underneath it and moving the name onto them. Nothing else in the passage is touched.
+ */
+export function dropBrokenSpeakerPortrait(event: Event): void {
+	const image = event.target as (Element & { alt?: string }) | null;
+	const box = image?.parentElement;
+	if (!image || image.tagName !== 'IMG' || !box?.classList.contains('speaker-portrait')) return;
+	box.setAttribute('role', 'img');
+	box.setAttribute('aria-label', image.alt ?? '');
+	image.remove();
 }

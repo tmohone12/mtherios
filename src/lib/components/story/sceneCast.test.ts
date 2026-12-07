@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it } from 'vitest';
 import type { Character } from '$lib/types';
 import { entityVisibilityIndex } from './world/playerVisibility';
-import { isCharacterPresent, portraitNudgeTarget, releaseSpeakerPortraitUrls, sceneCast, speakerPortraitLookup } from './sceneCast';
+import { dropBrokenSpeakerPortrait, isCharacterPresent, portraitNudgeTarget, releaseSpeakerPortraitUrls, sceneCast, speakerPortraitLookup } from './sceneCast';
 
 const character = (overrides: Partial<Character>): Character => ({
 	id: 'npc', storyId: 'story', branchId: null, name: 'Mira', description: null, traits: [], relationship: 'ally', status: 'active',
@@ -134,5 +134,32 @@ describe('speakerPortraitLookup', () => {
 	it('falls back to initials for a data: portrait it cannot read', () => {
 		const lookup = speakerPortraitLookup([character({ id: 'a', name: 'Mira', portrait: 'data:image/png;base64,***' })], noIndex);
 		expect(lookup('Mira')).toBeNull();
+	});
+});
+
+describe('dropBrokenSpeakerPortrait', () => {
+	const fakeImage = (tagName: string, boxClass: string) => {
+		const attributes: Record<string, string> = {};
+		let removed = false;
+		const box = { classList: { contains: (name: string) => name === boxClass }, setAttribute: (name: string, value: string) => { attributes[name] = value; } };
+		const image = { tagName, alt: 'Mira', parentElement: box, remove: () => { removed = true; } };
+		return { event: { target: image } as unknown as Event, attributes, wasRemoved: () => removed };
+	};
+
+	it('removes a speaker portrait that failed to load and names the initials left behind', () => {
+		const broken = fakeImage('IMG', 'speaker-portrait');
+		dropBrokenSpeakerPortrait(broken.event);
+		expect(broken.wasRemoved()).toBe(true);
+		expect(broken.attributes).toEqual({ role: 'img', 'aria-label': 'Mira' });
+	});
+
+	it('leaves every other failed image alone', () => {
+		const sceneImage = fakeImage('IMG', 'scene-image');
+		dropBrokenSpeakerPortrait(sceneImage.event);
+		expect(sceneImage.wasRemoved()).toBe(false);
+		const notImage = fakeImage('VIDEO', 'speaker-portrait');
+		dropBrokenSpeakerPortrait(notImage.event);
+		expect(notImage.wasRemoved()).toBe(false);
+		expect(() => dropBrokenSpeakerPortrait({ target: null } as unknown as Event)).not.toThrow();
 	});
 });

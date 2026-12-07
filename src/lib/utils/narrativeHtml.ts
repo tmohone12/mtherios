@@ -239,15 +239,53 @@ function asideText(paragraph: string): string | null {
 	return inner.includes('*') || !inner.trim() ? null : inner.trim();
 }
 
-function renderDialogueSpan(quote: string, speaker: SpeakerCandidate | null): string {
+/** The size the reader reserves for a speaker portrait, in CSS pixels at the default text size (the style scales it in em). */
+const SPEAKER_PORTRAIT_SIZE = 28;
+
+export interface FormatNarrativeOptions {
+	/**
+	 * Asked once per speaker per passage, at that speaker's first attributed line. A string is the portrait's
+	 * address, null shows initials, undefined shows nothing (a speaker the reader may not put a face to).
+	 */
+	speakerPortrait?: (speaker: string) => string | null | undefined;
+}
+
+/** One passage's portrait state: the lookup and the speakers already shown. */
+interface PassagePortraits {
+	lookup: (speaker: string) => string | null | undefined;
+	shown: Set<string>;
+}
+
+function speakerInitials(name: string): string {
+	return name.trim().split(/\s+/).filter(Boolean).slice(0, 2).map(part => part[0]?.toUpperCase() ?? '').join('') || '?';
+}
+
+/**
+ * The portrait that sits before a speaker's first line in a passage. The initials are always there, under the
+ * image, and the box has a fixed size in the reader's style, so a slow or failed image moves nothing.
+ * A word joiner follows it so a line never breaks between the face and the opening quotation mark.
+ */
+function renderSpeakerPortrait(speaker: SpeakerCandidate, portraits: PassagePortraits): string {
+	if (portraits.shown.has(speaker.displayName)) return '';
+	portraits.shown.add(speaker.displayName);
+	const src = portraits.lookup(speaker.displayName);
+	if (src === undefined) return '';
+	const name = escapeHtmlAttribute(speaker.displayName);
+	const initials = `<span class="speaker-initials" aria-hidden="true">${escapeHtml(speakerInitials(speaker.displayName))}</span>`;
+	if (!src) return `<span class="speaker-portrait" role="img" aria-label="${name}">${initials}</span>&#8288;`;
+	return `<span class="speaker-portrait">${initials}<img src="${escapeHtmlAttribute(src)}" alt="${name}" width="${SPEAKER_PORTRAIT_SIZE}" height="${SPEAKER_PORTRAIT_SIZE}" loading="lazy" decoding="async"/></span>&#8288;`;
+}
+
+function renderDialogueSpan(quote: string, speaker: SpeakerCandidate | null, portraits: PassagePortraits | null): string {
 	const speakerAttrs = speaker
 		? ` data-speaker="${escapeHtmlAttribute(speaker.displayName)}" title="${escapeHtmlAttribute(speaker.displayName)}"`
 		: '';
+	const portrait = speaker && portraits ? renderSpeakerPortrait(speaker, portraits) : '';
 
-	return `<span class="dialogue"${speakerAttrs}>&ldquo;${escapeHtml(quote)}&rdquo;</span>`;
+	return `${portrait}<span class="dialogue"${speakerAttrs}>&ldquo;${escapeHtml(quote)}&rdquo;</span>`;
 }
 
-function renderParagraphWithDialogue(paragraph: string, speakers: readonly SpeakerCandidate[]): string {
+function renderParagraphWithDialogue(paragraph: string, speakers: readonly SpeakerCandidate[], portraits: PassagePortraits | null): string {
 	const quoteRegex = /\u201c([^\u201d]+)\u201d|"([^"]+)"|&quot;([\s\S]*?)&quot;/g;
 	let html = '';
 	let lastIndex = 0;
@@ -260,7 +298,7 @@ function renderParagraphWithDialogue(paragraph: string, speakers: readonly Speak
 		const speaker = inferSpeaker(paragraph, quoteStart, quoteEnd, speakers);
 
 		html += renderNarrativeText(paragraph.slice(lastIndex, quoteStart));
-		html += renderDialogueSpan(quote, speaker);
+		html += renderDialogueSpan(quote, speaker, portraits);
 
 		lastIndex = quoteEnd;
 	}
@@ -345,16 +383,19 @@ function renderOddsCard(marker: string): string {
 /**
  * Format narrative text as bare paragraphs for .prose-mtherios: dialogue spans, *emphasis*,
  * whole-paragraph asides and legacy dice cards. Every text run is escaped before markup is added.
+ * With `options.speakerPortrait`, each speaker's first attributed line in the passage is preceded by their
+ * portrait or initials; it reuses the attribution already made for data-speaker and adds one set lookup a quote.
  */
 /** Candidates per speaker list: the story view passes the same list for every passage it renders. */
 const speakerCandidateCache = new WeakMap<readonly DialogueSpeakerInput[], SpeakerCandidate[]>();
 
-export function formatNarrative(text: string, speakers: readonly DialogueSpeakerInput[] = []): string {
+export function formatNarrative(text: string, speakers: readonly DialogueSpeakerInput[] = [], options: FormatNarrativeOptions = {}): string {
 	let speakerCandidates = speakerCandidateCache.get(speakers);
 	if (!speakerCandidates) {
 		speakerCandidates = buildSpeakerCandidates(speakers);
 		speakerCandidateCache.set(speakers, speakerCandidates);
 	}
+	const portraits: PassagePortraits | null = options.speakerPortrait ? { lookup: options.speakerPortrait, shown: new Set() } : null;
 
 	return text
 		.split(/\n{2,}/)
@@ -370,9 +411,9 @@ export function formatNarrative(text: string, speakers: readonly DialogueSpeaker
 			}
 
 			const aside = asideText(trimmed);
-			if (aside !== null) return `<p class="aside">${renderParagraphWithDialogue(aside, speakerCandidates)}</p>`;
+			if (aside !== null) return `<p class="aside">${renderParagraphWithDialogue(aside, speakerCandidates, portraits)}</p>`;
 
-			return `<p>${renderParagraphWithDialogue(trimmed, speakerCandidates)}</p>`;
+			return `<p>${renderParagraphWithDialogue(trimmed, speakerCandidates, portraits)}</p>`;
 		})
 		.join('');
 }
