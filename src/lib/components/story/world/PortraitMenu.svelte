@@ -20,9 +20,11 @@
 		disabled?: boolean;
 		/** Told when a portrait save or generation starts and ends, so the caller can hold its own saves. */
 		onbusy?: (busy: boolean, characterId: string) => void;
+		/** 'add' is the story reader's quiet offer for a character with no portrait: the same menu behind an "Add portrait" trigger. */
+		mode?: 'change' | 'add';
 	};
 
-	let { character, disabled = false, onbusy }: Props = $props();
+	let { character, disabled = false, onbusy, mode = 'change' }: Props = $props();
 
 	let saving = $state(false);
 	let generating = $state(false);
@@ -169,7 +171,11 @@
 <div class="portrait-menu">
 	<Menu label="{character.name} portrait">
 		{#snippet trigger({ props })}
-			<Button variant="secondary" size="sm" icon={ImagePlus} loading={busy} aria-label="Change {character.name}'s portrait" {...props}>Portrait</Button>
+			{#if mode === 'add'}
+				<Button variant="ghost" size="sm" icon={ImagePlus} loading={busy} aria-label="Add a portrait for {character.name}" title="Add a portrait for {character.name}" {...props}>Add portrait</Button>
+			{:else}
+				<Button variant="secondary" size="sm" icon={ImagePlus} loading={busy} aria-label="Change {character.name}'s portrait" {...props}>Portrait</Button>
+			{/if}
 		{/snippet}
 		<MenuItem label="Generate portrait" icon={Sparkles} disabled={blocked || jobPending} onselect={() => generatePortrait()} />
 		<MenuItem label="Upload image" icon={Camera} hint="Up to 3 MB" disabled={blocked} onselect={() => fileInput?.click()} />

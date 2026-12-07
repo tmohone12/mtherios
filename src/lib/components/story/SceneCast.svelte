@@ -4,6 +4,10 @@
 	 * transcript. A character without a portrait shows initials in the same shape. Tapping one opens that
 	 * character in the World panel's Player view. The strip is absent when nobody but the player is present.
 	 *
+	 * When someone present has no portrait, the strip ends with one "Add portrait" offer: the existing
+	 * PortraitMenu (generate, upload, image URL) for that character. Nothing is generated without a tap on
+	 * "Generate portrait" inside that menu, because generating costs money.
+	 *
 	 * Player-facing: the cast comes from sceneCast(), which applies the World panel's player-visibility rule,
 	 * so a hidden character contributes neither a name nor a face.
 	 */
@@ -12,7 +16,8 @@
 	import { storyUi } from '$lib/stores/storyUi.svelte';
 	import { Avatar } from '$lib/components/ui';
 	import { entityVisibilityIndex } from './world/playerVisibility';
-	import { sceneCast, type CastMember } from './sceneCast';
+	import PortraitMenu from './world/PortraitMenu.svelte';
+	import { portraitNudgeTarget, sceneCast, type CastMember } from './sceneCast';
 
 	/** How long a press must last to show the name instead of opening the character. */
 	const LONG_PRESS_MS = 450;
@@ -21,6 +26,9 @@
 
 	const currentLocationName = $derived(story.locations.find(location => location.current)?.name ?? null);
 	const cast = $derived(sceneCast(story.characters, entityVisibilityIndex(story.campaignProjection?.entities), currentLocationName));
+	/** The one character "Add portrait" is offered for; the store record, because PortraitMenu saves through it. */
+	const nudgeTargetId = $derived(portraitNudgeTarget(cast)?.id ?? null);
+	const nudgeCharacter = $derived(nudgeTargetId ? story.characters.find(character => character.id === nudgeTargetId) ?? null : null);
 
 	/** The member whose name shows beside the strip: hovered, focused or long-pressed. */
 	let namedId = $state<string | null>(null);
@@ -104,12 +112,15 @@
 		</ul>
 		<!-- Sighted readers get the name here on hover, focus or a long press; assistive tech has it on each button. -->
 		<span class="cast-name" aria-hidden="true">{named?.name ?? ''}</span>
+		{#if nudgeCharacter}<div class="cast-nudge"><PortraitMenu character={nudgeCharacter} mode="add" /></div>{/if}
 	</section>
 {/if}
 
 <style>
-	/* One quiet row: the portraits, the name of the one under the pointer, and nothing else. */
-	.scene-cast { display: grid; grid-template-columns: minmax(0, auto) minmax(0, 1fr); align-items: center; column-gap: var(--space-2); min-width: 0; }
+	/* One quiet row: the portraits, the name of the one under the pointer, and the portrait offer when there is one. */
+	.scene-cast { display: grid; grid-template-columns: minmax(0, auto) minmax(0, 1fr) auto; align-items: center; column-gap: var(--space-2); min-width: 0; }
+	/* The menu's own status, error and URL field open under its button and may be wider than it. */
+	.cast-nudge { grid-column: 3; min-width: 0; max-width: min(16rem, 60vw); }
 	.cast-list { display: flex; align-items: center; gap: var(--space-1); min-width: 0; margin: 0; padding: 0; list-style: none; }
 	.cast-list li { display: flex; flex-shrink: 0; }
 	.cast-member { display: grid; flex-shrink: 0; place-items: center; min-width: 32px; min-height: 32px; padding: 0; border-radius: var(--r-full); touch-action: manipulation; -webkit-touch-callout: none; user-select: none; transition: opacity var(--dur-1) var(--ease-out); }
