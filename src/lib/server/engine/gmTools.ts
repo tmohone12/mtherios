@@ -2,6 +2,8 @@ import { and, desc, eq, inArray, or, sql } from 'drizzle-orm';
 import { z } from 'zod';
 import { readPlayerCapabilities } from '$lib/contracts/playerCapabilities';
 import { readNpcAgency } from '$lib/contracts/npcAgency';
+import { placementIndex, resolveCharacterPlacement, resolveLocationReference, type PlacementIndex } from '$lib/contracts/characterPlacement';
+import { isPlayerCharacterRecord } from '$lib/contracts/gameplayEffects';
 import { getDb } from '$lib/server/db/client';
 import { loadLocationLore } from '$lib/server/memory/locationLore';
 import { isNarrativeTimelineEvent } from '$lib/server/events/timeline';
@@ -523,20 +525,33 @@ export function buildActorBrief(data: GmToolData, rawArgs: ActorBriefArgs): Evid
 	};
 }
 
-function resolveLocation(data: GmToolData, idValue?: string, nameValue?: string): EntityRow | null {
-	const wanted = normalize(nameValue ?? idValue ?? '');
-	return data.entities.find((row) => row.type === 'location' && (
-		(idValue && row.id === idValue) || normalize(row.name) === wanted
-	)) ?? null;
+const locationIndexes = new WeakMap<GmToolData, PlacementIndex>();
+
+/** The story's places as the shared placement rule reads them (contracts/characterPlacement). */
+function locationIndex(data: GmToolData): PlacementIndex {
+	let index = locationIndexes.get(data);
+	if (!index) {
+		const aliases = aliasMap(data);
+		index = placementIndex(data.entities.filter((row) => row.type === 'location').map((row) => ({
+			id: row.id, name: row.name, aliases: [...strings(asRecord(row.state).aliases, 40), ...(aliases.get(row.id) ?? [])],
+		})));
+		locationIndexes.set(data, index);
+	}
+	return index;
 }
 
+function resolveLocation(data: GmToolData, idValue?: string, nameValue?: string): EntityRow | null {
+	const index = locationIndex(data);
+	const id = idValue && index.byId.has(idValue) ? idValue : resolveLocationReference(index, nameValue ?? idValue).locationId;
+	return id ? data.entities.find((row) => row.id === id) ?? null : null;
+}
+
+/** The location id the shared rule places this character at, or the recorded words when they name no record. */
 function currentLocationValue(data: GmToolData, row: EntityRow): string | null {
-	const state = asRecord(row.state);
 	const metadata = asRecord(row.metadata);
-	const direct = text(state.currentLocationId ?? state.currentLocation ?? metadata.currentLocationId ?? metadata.currentLocation, 240);
-	if (direct) return direct;
-	const relationship = asRecord(state.relationship ?? metadata.relationship);
-	return relationship.status === 'self' || relationship.status === 'player_character' ? data.story.currentLocationId : null;
+	const state = { currentLocation: metadata.currentLocation, currentLocationId: metadata.currentLocationId, ...asRecord(row.state) };
+	const placement = resolveCharacterPlacement(state, locationIndex(data), { isPlayer: isPlayerCharacterRecord(row), storyLocationId: data.story.currentLocationId });
+	return placement.locationId ?? text(placement.text, 240);
 }
 
 function connectionRows(location: EntityRow): Array<{ target: string; travelTime: number; blocked: boolean; blockedReason: string | null }> {
