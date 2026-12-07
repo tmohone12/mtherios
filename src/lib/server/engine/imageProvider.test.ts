@@ -15,6 +15,20 @@ test('requests one image and returns validated bytes and usage without fetching 
   expect(fetchImpl).toHaveBeenCalledTimes(1);
 });
 
+test('cancels an oversized response without waiting for upstream cleanup', async () => {
+  const cancel = vi.fn(() => new Promise<void>(() => {}));
+  const stream = new ReadableStream<Uint8Array>({
+    start(controller) { controller.enqueue(new Uint8Array(16_000_001)); },
+    cancel,
+  });
+  const fetchImpl = vi.fn(async () => new Response(stream));
+
+  await expect(generateOpenAiImage({ apiKey: 'test-key', model: 'gpt-image-1',
+    prompt: 'A castle', fetchImpl: fetchImpl as typeof fetch }))
+    .rejects.toThrow('Image provider response exceeded 16 MB.');
+  expect(cancel).toHaveBeenCalledOnce();
+});
+
 test('rejects bad responses and unsupported models before persisting', async () => {
   const fetchImpl = vi.fn(async () => Response.json({ data: [{ url: 'https://example.com/image.png' }] }));
   await expect(generateOpenAiImage({ apiKey: 'test-key', model: 'gpt-image-1', prompt: 'A castle', fetchImpl: fetchImpl as typeof fetch })).rejects.toThrow('base64');

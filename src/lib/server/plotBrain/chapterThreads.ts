@@ -311,3 +311,101 @@ export function buildChapterThreadPlan(input: {
 		openThreadIds: unique(openIds).filter((id) => !closedIds.has(id)),
 	};
 }
+
+/** What the GameMaster may do to a thread in a turn's update (gmLed.ts `threads`). Stalling is left to chapters. */
+export type TurnThreadAction = 'open' | 'advance' | 'resolve' | 'abandon';
+
+export interface TurnThreadChange {
+	/** An existing thread's id or exact title, or the title of the thread to open. */
+	thread: string;
+	action: TurnThreadAction;
+	/** Where the thread now stands, in a sentence or two. */
+	state?: string | null;
+	significance?: ChapterNewThread['significance'] | null;
+	/** A verbatim span of the passage; required to resolve or abandon. */
+	quote?: string | null;
+}
+
+export interface TurnThreadPlan {
+	updates: Array<{ threadId: string; values: Record<string, unknown> }>;
+	inserts: ChapterThreadPlan['inserts'];
+	/** Changes that were not applied, each with the reason, for the turn's warnings. */
+	refused: string[];
+}
+
+/** New threads one turn may open; a turn that opens more is listing its scene, not the story's open questions. */
+export const TURN_NEW_THREAD_LIMIT = 2;
+
+/**
+ * The thread writes for one GM-led turn. A thread is found by id or by its title (the words before the first
+ * colon); opening one that is already live advances it instead, so a thread the GameMaster was not shown is
+ * not duplicated. A thread ends only with a quote the caller found in the passage (`quoteInPassage`): the
+ * chapter job asks for an event as proof, and a turn's proof is the passage itself.
+ */
+export function buildTurnThreadPlan(input: {
+	storyId: string;
+	existingThreads: ChapterCanonicalThread[];
+	changes: TurnThreadChange[];
+	quoteInPassage: (quote: string) => boolean;
+	sourceEntryId: string;
+	sourcePatchIds: string[];
+	serverVersion: number;
+	now: string;
+}): TurnThreadPlan {
+	const byId = new Map(input.existingThreads.map((thread) => [thread.id, thread]));
+	const byTitle = new Map(input.existingThreads.map((thread) => [normalizedTitle(threadTitle(thread.description)), thread]));
+	const isClosed = (thread: ChapterCanonicalThread) => thread.status === 'closed' || thread.status === 'abandoned';
+	const updates = new Map<string, Record<string, unknown>>();
+	const inserts: TurnThreadPlan['inserts'] = [];
+	const refused: string[] = [];
+	const touched = new Set<string>();
+	for (const change of input.changes) {
+		const name = concise(change.thread, 220);
+		if (!name) continue;
+		const state = concise(change.state);
+		const existing = byId.get(name) ?? byTitle.get(normalizedTitle(threadTitle(name))) ?? byId.get(`plot_thread_${slug(input.storyId)}_${slug(name)}`);
+		if (!existing) {
+			if (change.action !== 'open') { refused.push(`Thread "${name}" was not found, so it could not be ${change.action === 'advance' ? 'advanced' : 'closed'}.`); continue; }
+			if (!state) { refused.push(`Thread "${name}" was not opened: it needs a state saying what is unresolved.`); continue; }
+			if (inserts.length >= TURN_NEW_THREAD_LIMIT) { refused.push(`Thread "${name}" was not opened: a turn opens at most ${TURN_NEW_THREAD_LIMIT}.`); continue; }
+			const id = `plot_thread_${slug(input.storyId)}_${slug(name)}`;
+			if (touched.has(id)) continue;
+			touched.add(id);
+			inserts.push({
+				id, storyId: input.storyId, description: `${concise(name, 160)}: ${state}`, status: 'open',
+				significance: change.significance && SIGNIFICANCE.has(change.significance) ? change.significance : 'moderate',
+				relatedFactionIds: [], relatedEntityIds: [], sourceEntryIds: [input.sourceEntryId], sourceEventIds: [], sourcePatchIds: unique(input.sourcePatchIds),
+				closedAt: null, closureReason: null, serverVersion: input.serverVersion, createdAt: input.now, updatedAt: input.now,
+			});
+			continue;
+		}
+		if (touched.has(existing.id)) continue;
+		if (isClosed(existing)) {
+			if (change.action === 'open' || change.action === 'advance') refused.push(`Thread "${threadTitle(existing.description)}" is closed and was left closed.`);
+			continue;
+		}
+		const closing = change.action === 'resolve' || change.action === 'abandon';
+		if (closing && !(change.quote && input.quoteInPassage(change.quote))) {
+			refused.push(`Thread "${threadTitle(existing.description)}" was not closed: its quote is not a verbatim span of the passage.`);
+			continue;
+		}
+		if (!closing && !state) continue;
+		touched.add(existing.id);
+		const values: Record<string, unknown> = {
+			sourceEntryIds: unique([...existing.sourceEntryIds, input.sourceEntryId]),
+			sourcePatchIds: unique([...existing.sourcePatchIds, ...input.sourcePatchIds]),
+			serverVersion: input.serverVersion,
+			updatedAt: input.now,
+		};
+		if (state) values.description = descriptionWithCurrentState(existing.description, state);
+		if (closing) {
+			values.status = 'closed';
+			values.closedAt = input.now;
+			values.closureReason = `${change.action === 'resolve' ? 'Resolved' : 'Abandoned'} in play${state ? `: ${state}` : '.'}`;
+		} else {
+			values.status = existing.status === 'imminent' ? 'imminent' : 'open';
+		}
+		updates.set(existing.id, values);
+	}
+	return { updates: [...updates].map(([threadId, values]) => ({ threadId, values })), inserts, refused };
+}

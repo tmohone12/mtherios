@@ -24,7 +24,9 @@ import {
 	stories,
 	storyEntries,
 	storyEvents,
+	storyThreads,
 } from '$lib/server/db/schema';
+import { buildTurnThreadPlan } from '$lib/server/plotBrain/chapterThreads';
 import { buildNpcEventLinksForEvent } from '$lib/server/events/timeline';
 import { applyWorldTimeChange, headerTimeProposal, loadWorldClock, parseTimeOfDay, turnTimeProposal, WORLD_CLOCK_MAX_POV_HEADER_ADVANCE_MINUTES, type WorldTimeChangeResult, type WorldTimeProposal, type WorldTimeProposer } from '$lib/server/events/worldClock';
 import { enqueueFactionCadenceJob, enqueueTurnProjectionJobs } from '$lib/server/jobs/outbox';
@@ -34,7 +36,7 @@ import { isParallelPovEntry } from '$lib/services/ai/context/parallelPov';
 import { durableCharacterEventMemoryList } from './characterEventMemory';
 import { knownPlaceForHeader, newLocationNameForHeader } from './locationHeader';
 import { applyGameplayEffects, hasGameplayEffects } from './gameplayEffects';
-import { isPlayerCharacterRecord, removeMisplacedMechanics, type GameplayEffectReceipt } from '$lib/contracts/gameplayEffects';
+import { isPlayerCharacterRecord, quoteInSource, removeMisplacedMechanics, type GameplayEffectReceipt } from '$lib/contracts/gameplayEffects';
 import { boundCharacterIdentity } from '$lib/server/engine/characterContinuity';
 import { appendCharacterDevelopments, readCharacterDevelopments } from '$lib/contracts/automaticCharacterUpdate';
 
@@ -179,10 +181,10 @@ export function supportedCreationQuote(quote: string | undefined, name: string, 
  * a shorter single name (Ziri, Bran) only when it stands alone with its capital at least twice, so one stray word
  * or the first half of a longer name does not make a person.
  */
-export function namedInNarration(name: string, narration: string): boolean {
+export function namedInNarration(name: string, narration: string, locallyNamed = false): boolean {
 	const normalized = normalizeName(name);
 	if (!normalized) return false;
-	if (!normalized.includes(' ') && normalized.length < 5) {
+	if (!locallyNamed && !normalized.includes(' ') && normalized.length < 5) {
 		const written = name.trim();
 		// Letters only, so the name can go into the pattern as written.
 		if (written.length < 3 || !/^\p{Lu}\p{L}+$/u.test(written)) return false;
@@ -384,6 +386,25 @@ function queueUnresolvedEntityReference(
 	});
 }
 
+/**
+ * A faction's list (members, held places, aims) after a turn: what it had, without what the turn says it
+ * lost, plus what the turn adds that it did not have. `label` reads a stored value as the name a turn would
+ * use for it (a held place is stored by record id or by name).
+ */
+export function mergeFactionList(existing: readonly string[], gained: readonly string[], lost: readonly string[], label: (value: string) => string = value => value): string[] {
+	const key = (value: string) => normalizeName(label(value));
+	const gone = new Set(lost.map(key));
+	const kept = existing.filter(value => !gone.has(key(value)));
+	const have = new Set(kept.map(key));
+	for (const value of gained) {
+		const trimmed = value.trim();
+		if (!trimmed || have.has(key(trimmed))) continue;
+		have.add(key(trimmed));
+		kept.push(trimmed);
+	}
+	return kept;
+}
+
 function unresolvedCharacterWarning(name: string): string {
 	return `Character reference "${name}" was not created as canon; add it manually if this should become a character.`;
 }
@@ -578,6 +599,7 @@ async function upsertEntity(
 	requiresReview: boolean,
 	options: {
 		allowCreate?: boolean;
+		locallyNamed?: boolean;
 		sourceField?: string;
 		entityId?: string;
 		primaryScene?: boolean;
@@ -621,9 +643,13 @@ async function upsertEntity(
 	const best = resolution.candidates.find(candidate => candidate.entityId === resolution.entityId);
 	const ambiguousCharacter = type === 'character' && !options.entityId && best && resolution.candidates.some(candidate => candidate.entityId !== best.entityId && best.score - candidate.score < 0.08);
 	const invalidExplicitId = options.entityId && (resolution.entityId !== options.entityId || !best?.signals.some(signal => signal === 'exact:name' || signal === 'exact:alias'));
-	const resolvedEntityId = !ambiguousCharacter && !invalidExplicitId && shouldReuseResolvedEntity(resolution) ? resolution.entityId : null;
+	const resolvedEntityId = !options.locallyNamed && !ambiguousCharacter && !invalidExplicitId && shouldReuseResolvedEntity(resolution) ? resolution.entityId : null;
 	const unresolvedLocation = type === 'location' && (resolution.decision !== 'create' || Boolean(options.entityId));
-	const unresolvedCharacter = type === 'character' && (resolution.decision !== 'create' || Boolean(options.entityId));
+	// Similar family names are expected for locally named introductions. An exact identity collision
+	// still blocks creation and leaves the canonical record alone.
+	const unresolvedCharacter = type === 'character' && (options.locallyNamed
+		? resolution.candidates.some(candidate => candidate.signals.some(signal => signal === 'exact:name' || signal === 'exact:alias'))
+		: resolution.decision !== 'create' || Boolean(options.entityId));
 	if (!resolvedEntityId && (options.allowCreate === false || unresolvedLocation || unresolvedCharacter)) {
 		queueUnresolvedEntityReference(continuityLedger, {
 			storyId,
@@ -890,6 +916,7 @@ function makeOperations(update: WorldStateUpdate): Array<Record<string, unknown>
 	for (const location of update.locations) operations.push({ op: 'upsert', path: '/entities/location', value: location });
 	for (const item of update.items) operations.push({ op: 'upsert', path: '/entities/item', value: item });
 	for (const entry of update.lorebook_entries) operations.push({ op: 'upsert', path: `/entities/${entry.type}`, value: entry });
+	for (const thread of update.threads ?? []) operations.push({ op: thread.action, path: '/story_threads', value: thread });
 	for (const relationship of update.relationships) operations.push({ op: 'upsert', path: '/relationships', value: relationship });
 	for (const agreement of update.agreements) operations.push({ op: agreement.action, path: '/agreements', value: agreement });
 	for (const conversation of update.conversations) operations.push({ op: 'upsert', path: '/npc_beliefs', value: conversation });
@@ -1000,6 +1027,7 @@ export interface ApplyTurnUpdateInput {
 	 * the narration is enough, since the author is saying whom it introduced. Every other check still applies.
 	 */
 	authoredByGm?: boolean;
+	locallyNamedCharacters?: readonly string[];
 	memorySettings?: {
 		chapterThreshold?: number;
 		postChapterBuffer?: number;
@@ -1304,7 +1332,8 @@ export async function applyValidatedTurnUpdate(
 			const name = extracted.name.trim() || (extracted.entityId ? knownNames.get(extracted.entityId) : undefined);
 			if (!name) continue;
 			const character = name === extracted.name ? extracted : { ...extracted, name };
-			const namedByAuthor = input.authoredByGm === true && namedInNarration(character.name, canonicalNarration);
+			const locallyNamed = input.authoredByGm === true && !character.entityId && input.locallyNamedCharacters?.includes(character.name) === true;
+			const namedByAuthor = input.authoredByGm === true && namedInNarration(character.name, canonicalNarration, locallyNamed);
 			const allowCreate = (namedByAuthor || supportedCreationQuote(character.creation_evidence, character.name, canonicalNarration))
 				&& Boolean(character.description?.trim() || character.background?.trim());
 			// Only the GameMaster's own update records how a person changed; the Classifier is not asked for it.
@@ -1327,6 +1356,7 @@ export async function applyValidatedTurnUpdate(
 			if (character.creation_evidence || character.faction_evidence) delete state.factionTags;
 			const entityId = await upsertEntity(tx, input.storyId, 'character', character.name, character.description, state, [input.assistantEntryId], [], patchIds, input.serverVersion, createdAt, continuityLedger, warnings.length > 0, {
 				allowCreate,
+				locallyNamed: namedByAuthor && locallyNamed,
 				creationEvidence: character.creation_evidence ?? (namedByAuthor ? `Named by the GameMaster in this turn's narration: ${character.name}` : undefined),
 				narration: canonicalNarration,
 				originalNarration: narrationSource?.content ?? input.narration,
@@ -1502,6 +1532,22 @@ export async function applyValidatedTurnUpdate(
 			if (entityId) affectedEntityIds.push(entityId);
 		}
 
+		// Threads move in a turn only on the GameMaster's own word; from any other source the list is ignored and
+		// the chapter job stays the one writer (chapterThreads.ts).
+		if (input.authoredByGm === true && input.update.threads?.length) {
+			const threadRows = await tx.select().from(storyThreads).where(eq(storyThreads.storyId, input.storyId));
+			const threadPlan = buildTurnThreadPlan({
+				storyId: input.storyId, existingThreads: threadRows, changes: input.update.threads,
+				quoteInPassage: quote => quoteInSource(quote, canonicalNarration),
+				sourceEntryId: input.assistantEntryId, sourcePatchIds: patchIds, serverVersion: input.serverVersion, now: createdAt,
+			});
+			for (const change of threadPlan.updates) {
+				await tx.update(storyThreads).set(change.values).where(and(eq(storyThreads.storyId, input.storyId), eq(storyThreads.id, change.threadId)));
+			}
+			if (threadPlan.inserts.length) await tx.insert(storyThreads).values(threadPlan.inserts as Array<typeof storyThreads.$inferInsert>).onConflictDoNothing();
+			warnings.push(...threadPlan.refused);
+		}
+
 		for (const rawEntry of input.update.lorebook_entries) {
 			// A "faction" with no members, goals, territory, strength or projects, and no faction of that name,
 			// is a piece of lore (a letter, a magic principle, a property of a castle): it is saved as a concept.
@@ -1509,6 +1555,11 @@ export async function applyValidatedTurnUpdate(
 				|| rawEntry.territory.length > 0 || Boolean(rawEntry.faction_strength);
 			const entry = rawEntry.type === 'faction' && !substantiveFaction && !(await findFactionByName(tx, input.storyId, rawEntry.name))
 				? { ...rawEntry, type: 'concept' as const } : rawEntry;
+			// A change to a faction nobody has a record of, with nothing to describe it, has nowhere to go.
+			if (entry.type === 'concept' && rawEntry.type === 'faction' && !entry.description.trim()) {
+				warnings.push(`Faction "${entry.name}" was not found and the update did not describe it; nothing was saved for it.`);
+				continue;
+			}
 			const entityId = await upsertEntity(tx, input.storyId, entry.type, entry.name, entry.description, {
 				hiddenInfo: entry.hidden_info,
 				aliases: entry.aliases,
@@ -1576,8 +1627,22 @@ export async function applyValidatedTurnUpdate(
 					warnings.push(unresolvedCharacterWarning(memberName));
 				}
 				const knownMemberEntityIds = sourceIds(...knownMemberRefs.map((member) => member.entityId ?? undefined));
-				const incomingGoals = entry.faction_goals.map((goal) => goal.description);
-				const incomingTerritory = entry.territory;
+				// A turn reports what changed, never the whole roster: members, places and aims it names are added to
+				// what the faction has, and only the ones it says were lost are taken away.
+				const leftMemberIds: string[] = [];
+				for (const member of entry.members_left) {
+					const leftEntity = member.trim() ? await findCharacterEntityByName(tx, input.storyId, member.trim()) : null;
+					if (leftEntity) { leftMemberIds.push(leftEntity.id); affectedEntityIds.push(leftEntity.id); }
+				}
+				const heldTerritory = existingFaction?.territoryIds ?? [];
+				// A held place is stored by record id or by name; a turn names it either way.
+				const heldPlaces = heldTerritory.length && (entry.territory.length || entry.territory_lost.length)
+					? await tx.select({ id: entities.id, name: entities.name }).from(entities).where(and(eq(entities.storyId, input.storyId), inArray(entities.id, heldTerritory)))
+					: [];
+				const placeName = (value: string) => heldPlaces.find(place => place.id === value)?.name ?? value;
+				const mergedGoals = mergeFactionList(existingFaction?.goals ?? [], entry.faction_goals.map((goal) => goal.description), []);
+				const mergedMemberIds = mergeFactionList(existingFaction?.memberEntityIds ?? [], knownMemberEntityIds, leftMemberIds);
+				const mergedTerritory = mergeFactionList(heldTerritory, entry.territory, entry.territory_lost, placeName);
 				const mergedMetadata = {
 					...recordValue(existingFaction?.metadata),
 					...(entry.faction_disposition ? { disposition: entry.faction_disposition } : {}),
@@ -1588,10 +1653,10 @@ export async function applyValidatedTurnUpdate(
 					storyId: input.storyId,
 					entityId,
 					name: factionName,
-					goals: incomingGoals,
+					goals: mergedGoals,
 					resources: {},
-					memberEntityIds: knownMemberEntityIds,
-					territoryIds: incomingTerritory,
+					memberEntityIds: mergedMemberIds,
+					territoryIds: mergedTerritory,
 					allies: [],
 					enemies: [],
 					pressure: 0,
@@ -1607,9 +1672,9 @@ export async function applyValidatedTurnUpdate(
 					set: {
 						name: factionName,
 						entityId,
-						goals: incomingGoals.length > 0 ? incomingGoals : existingFaction?.goals ?? [],
-						memberEntityIds: knownMemberEntityIds.length > 0 ? knownMemberEntityIds : existingFaction?.memberEntityIds ?? [],
-						territoryIds: incomingTerritory.length > 0 ? incomingTerritory : existingFaction?.territoryIds ?? [],
+						goals: mergedGoals,
+						memberEntityIds: mergedMemberIds,
+						territoryIds: mergedTerritory,
 						metadata: mergedMetadata,
 						sourceEntryIds: sourceIds(...(existingFaction?.sourceEntryIds ?? []), input.assistantEntryId),
 						sourcePatchIds: sourceIds(...(existingFaction?.sourcePatchIds ?? []), ...patchIds),
@@ -1640,6 +1705,11 @@ export async function applyValidatedTurnUpdate(
 						target: factionMemberships.id,
 						set: { status: 'active', sourcePatchIds: patchIds, serverVersion: input.serverVersion, updatedAt: createdAt },
 					});
+				}
+				if (leftMemberIds.length) {
+					await tx.update(factionMemberships)
+						.set({ status: 'former', sourcePatchIds: patchIds, serverVersion: input.serverVersion, updatedAt: createdAt })
+						.where(and(eq(factionMemberships.storyId, input.storyId), eq(factionMemberships.factionId, factionId), inArray(factionMemberships.entityId, leftMemberIds)));
 				}
 				// Stated totals only: each one present updates that holding row (the same row the faction editor
 				// writes), and anything left out keeps its value. Notes the author wrote are kept.

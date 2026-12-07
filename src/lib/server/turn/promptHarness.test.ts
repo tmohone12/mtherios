@@ -802,6 +802,95 @@ describe('turn prompt harness', () => {
 		expect(next.stableContextRecords.map(record => record.id)).toEqual(expect.arrayContaining(['lore@1', 'chapter_new']));
 	});
 
+	it('keeps the World state behind the canon timeline, so a faction edit leaves the instructions and history cached', () => {
+		const chapter = row({ id: 'chapter_one', storyId: 'story_balaerys', number: 1, title: 'The nameday',
+			sceneOutcome: 'The bridge opens.', openThreads: [], irreversibleChanges: [], npcKnowledgeChanges: [],
+			promisesDebtsOaths: [], discoveredClues: [], relationshipChanges: [], factionChanges: [],
+			sourceEntryIds: [], sourceEventIds: [], metadata: {} });
+		const withCrown = (description: string) => baseContext({
+			chapters: [chapter] as never,
+			entities: [...baseContext().entities, entity('entity_faction_crown', 'faction', 'The Crown', description)],
+			factions: [faction('faction_crown', 'The Crown', { entityId: 'entity_faction_crown' })],
+			factionMemberships: [],
+		});
+		const first = buildServerTurnPrompt(withCrown('King Tommen reigns.'), packet('Wait.', []), 'current');
+		const edited = buildServerTurnPrompt(withCrown('King Tommen is dead; the throne is empty.'), packet('Wait.', []), 'current');
+		expect(first.stableReferenceContext).not.toContain('World state');
+		expect(first.stableTimelineContext).toContain('The bridge opens.');
+		expect(first.stableTimelineContext).not.toContain('World state');
+		expect(first.stableHistoryContext.startsWith(first.stableTimelineContext)).toBe(true);
+		expect(first.stableHistoryContext.slice(first.stableTimelineContext.length)).toContain('- The Crown: King Tommen reigns.');
+		// Everything up to the end of the timeline is the same text after the edit; only what follows changed.
+		expect(edited.stableTimelineContext).toBe(first.stableTimelineContext);
+		expect(edited.stableHistoryContext).not.toBe(first.stableHistoryContext);
+	});
+
+	describe('input cap', () => {
+		const longWindow = (exchanges: number) => {
+			const ctx = baseContext();
+			ctx.recentEntries = Array.from({ length: exchanges }, (_, index) => [
+				row({ id: `entry_${index}`, storyId: 'story_balaerys', type: 'user_action', content: `I take step ${index} along the gallery.`,
+					position: index * 2, parentId: null, branchId: null, metadata: {} }),
+				row({ id: `narration_${index}`, storyId: 'story_balaerys', type: 'narration', content: `Step ${index}. ${'The gallery answers. '.repeat(100)}`,
+					position: index * 2 + 1, parentId: `entry_${index}`, branchId: null, metadata: {} }),
+			]).flat() as never;
+			return ctx;
+		};
+		const memory = () => packet('Look around.', [memoryNode('memory_old', 'An old oath', 'The heir once swore an oath on the river stair.')]);
+		const capFor = (ctx: TurnContext, extraChars: number) => {
+			const open = buildServerTurnPrompt(ctx, memory(), 'current', { appendOnlyDialogue: true });
+			const fixed = open.system.length + open.stableContext.length;
+			return { capTokens: Math.ceil((fixed + extraChars) / 4), charsPerToken: 4, reservedChars: 0 };
+		};
+
+		it('reports and changes nothing when the request fits', () => {
+			const ctx = longWindow(12);
+			const open = buildServerTurnPrompt(ctx, memory(), 'current', { appendOnlyDialogue: true });
+			const capped = buildServerTurnPrompt(ctx, memory(), 'current', { appendOnlyDialogue: true,
+				inputCap: { capTokens: 200_000, charsPerToken: 4, reservedChars: 0 } });
+			expect(open.inputCap).toBeUndefined();
+			expect(capped.messages).toEqual(open.messages);
+			expect(capped.dynamicPrompt).toBe(open.dynamicPrompt);
+			expect(capped.inputCap).toMatchObject({ capTokens: 200_000, dialogueExchangesDropped: 0, contextBlocksDropped: [], overCapChars: 0 });
+		});
+
+		it('drops the oldest dialogue in steps first and keeps the cached prefix and the latest exchanges', () => {
+			const ctx = longWindow(12);
+			const open = buildServerTurnPrompt(ctx, memory(), 'current', { appendOnlyDialogue: true });
+			// Room for the turn context's promised share and about half the window.
+			const capped = buildServerTurnPrompt(ctx, memory(), 'current', { appendOnlyDialogue: true, inputCap: capFor(ctx, 16_000 + 13_000) });
+			expect(capped.inputCap?.dialogueExchangesDropped).toBe(8);
+			expect(capped.messages.length).toBe(8);
+			expect(capped.messages[0].content).toBe('I take step 8 along the gallery.');
+			expect(capped.messages.at(-1)).toEqual(open.messages.at(-1));
+			expect(capped.dialogueSourceIds[0]).toBe('entry_8');
+			expect(capped.system).toBe(open.system);
+			expect(capped.stableContext).toBe(open.stableContext);
+			expect(capped.inputCap?.contextBlocksDropped).toEqual([]);
+			expect(capped.inputCap?.overCapChars).toBe(0);
+		});
+
+		it('then drops optional context blocks in order, never the player, the scene or the cached prefix, and says when it is still over', () => {
+			const ctx = longWindow(12);
+			const wikiContextMarkdown = ['# Wiki Context', '', '## [1] The Crimson Spire', 'A red tower inside the Black Walls.'].join('\n');
+			const open = buildServerTurnPrompt(ctx, memory(), 'current', { appendOnlyDialogue: true, wikiContextMarkdown });
+			expect(open.dynamicPrompt).toContain('Retrieved temporal/canonical memory:');
+			expect(open.dynamicPrompt).toContain('Terminal wiki context:');
+			const capped = buildServerTurnPrompt(ctx, memory(), 'current', { appendOnlyDialogue: true, wikiContextMarkdown, inputCap: capFor(ctx, 0) });
+			const report = capped.inputCap!;
+			expect(report.dialogueExchangesDropped).toBe(8);
+			expect(report.contextBlocksDropped).toEqual(['wiki', 'retrievedMemory']);
+			expect(capped.dynamicPrompt).not.toContain('Terminal wiki context:');
+			expect(capped.dynamicPrompt).not.toContain('Retrieved temporal/canonical memory:');
+			expect(capped.dynamicPrompt).toContain('<context_data>');
+			expect(capped.dynamicPrompt).toContain('Current scene:');
+			expect(capped.stableContext).toBe(open.stableContext);
+			expect(report.overCapChars).toBeGreaterThan(0);
+			expect(report.totalChars).toBe(report.fixedChars + report.reservedChars + report.dialogueChars + report.contextChars);
+			expect(report.contextChars).toBe(capped.dynamicPrompt.length);
+		});
+	});
+
 	it('injects terminal wiki context into the narration prompt', () => {
 		const report = buildPromptHarnessReport({
 			name: 'wiki-context-not-injected',
@@ -3191,5 +3280,62 @@ describe('turn prompt harness', () => {
 		});
 
 		expect(failedLabels(findings)).toEqual([]);
+	});
+
+	it('injects an off-scene character card when the player names them by a distinctive name part', () => {
+		const malaquo = row({
+			id: 'npc_malaquo',
+			storyId: 'story_balaerys',
+			type: 'character',
+			name: 'Malaquo Maegyr',
+			description: 'Elephant triarch of Volantis who controls the harbor customs.',
+			status: 'active',
+			visibility: 'player_known',
+			state: { bio: 'Senior Elephant triarch.', currentLocation: 'Harbor Customs House', isPresent: false, aliases: [] },
+			metadata: {},
+			sourceEntryIds: [],
+			sourceEventIds: [],
+			sourcePatchIds: [],
+		});
+		const jonSnow = row({
+			id: 'npc_jon_snow',
+			storyId: 'story_balaerys',
+			type: 'character',
+			name: 'Jon Snow',
+			description: 'Bastard of Winterfell.',
+			status: 'active',
+			visibility: 'player_known',
+			state: { bio: 'Steward of the Watch.', currentLocation: 'Castle Black', isPresent: false, aliases: [] },
+			metadata: {},
+			sourceEntryIds: [],
+			sourceEventIds: [],
+			sourcePatchIds: [],
+		});
+		const ctx = baseContext();
+		const withBoth = { ...ctx, entities: [...ctx.entities, malaquo, jonSnow] };
+
+		const named = buildPromptHarnessReport({
+			name: 'distinctive-name-injection',
+			playerText: 'I send a runner to Malaquo about the grain tariff.',
+			ctx: withBoth,
+			retrieved: packet('I send a runner to Malaquo about the grain tariff.', []),
+		});
+		expect(named.prompt).toContain('Malaquo Maegyr');
+
+		const casualLowercase = buildPromptHarnessReport({
+			name: 'distinctive-name-injection-lowercase',
+			playerText: 'i ask malaquo about the grain tariff.',
+			ctx: withBoth,
+			retrieved: packet('i ask malaquo about the grain tariff.', []),
+		});
+		expect(casualLowercase.prompt).toContain('Malaquo Maegyr');
+
+		const commonWord = buildPromptHarnessReport({
+			name: 'common-word-no-false-injection',
+			playerText: 'I walk through the snow in the courtyard.',
+			ctx: withBoth,
+			retrieved: packet('I walk through the snow in the courtyard.', []),
+		});
+		expect(commonWord.prompt).not.toContain('Jon Snow');
 	});
 });

@@ -92,6 +92,10 @@ export interface ChapterCharacterUpdateBatchResult {
 	model: string | null;
 	promptChars: number;
 	responseChars: number;
+	/** How many updates the model returned, and how many of them failed the confidence or quote check. */
+	proposedCount?: number;
+	unsupportedCount?: number;
+	refused?: Array<{ entityId: string; reason: 'confidence' | 'quote'; quote?: string }>;
 	updates: Array<{ entityId: string; state: JsonRecord; evidence: string[]; confidence: number }>;
 }
 
@@ -201,10 +205,10 @@ async function generateCharacterUpdateText(input: {
 			model: resolved.generation.model,
 			temperature: Math.min(resolved.generation.temperature ?? 0.2, 0.4),
 			maxTokens: Math.max(512, Math.min(resolved.generation.maxTokens ?? input.maxTokens, input.maxTokens)),
-			reasoningEffort: input.operation === 'chapter.character_update' ? resolved.generation.reasoningEffort ?? 'off' : 'off',
+			reasoningEffort: input.operation.startsWith('chapter.') ? resolved.generation.reasoningEffort ?? 'off' : 'off',
 			...serviceTierOption(resolved.generation),
 			// The chapter refresh reads up to 16 characters with their evidence; a reasoning GameMaster model needs longer.
-			timeoutMs: input.operation === 'chapter.character_update' ? 180000 : 90000,
+			timeoutMs: input.operation.startsWith('chapter.') ? 180000 : 90000,
 			system: input.systemPrompt?.trim() || resolved.systemPromptOverride?.trim() || CHARACTER_UPDATE_SYSTEM_PROMPT,
 			prompt: input.prompt,
 			responseFormat: 'json_object',
@@ -267,6 +271,41 @@ async function parseCharacterUpdateResult(input: {
 		});
 		throw error;
 	}
+}
+
+/**
+ * One JSON answer for a chapter's record upkeep (the faction refresh), on the same models and call log as the
+ * chapter's character refresh: the GameMaster's model first in a GM-led story, the Character continuity task's
+ * own model as its backup. Null when no model is available.
+ */
+export async function generateChapterRecordJson(input: {
+	storyId: string;
+	operation: string;
+	systemPrompt: string;
+	prompt: string;
+	maxTokens: number;
+	metadata?: JsonRecord;
+}): Promise<{ parsed: JsonRecord; model: string; promptChars: number; responseChars: number } | null> {
+	const [service, gameMaster] = await Promise.all([resolveCharacterUpdateService(), gmLedTaskGeneration(input.storyId, CHARACTER_UPDATE_SERVICE_ID)]);
+	const configured = service.serviceId && service.resolved ? { ...service, serviceId: service.serviceId, resolved: service.resolved } : null;
+	const sameModel = gameMaster && configured && gameMaster.profile.id === configured.resolved.profile.id && gameMaster.generation.model === configured.resolved.generation.model;
+	const services = [
+		...(gameMaster ? [{ serviceId: CHARACTER_UPDATE_SERVICE_ID, resolved: gameMaster, reason: null }] : []),
+		...(configured && !sameModel ? [configured] : []),
+	];
+	if (!services.length) return null;
+	let failure: unknown;
+	for (const availableService of services) {
+		try {
+			const result = await generateCharacterUpdateText({ ...input, service: availableService });
+			const parsed = asRecord(await parseCharacterUpdateResult({ storyId: input.storyId, operation: input.operation, service: availableService, result, metadata: input.metadata }));
+			return { parsed, model: result.model, promptChars: result.promptChars, responseChars: result.responseChars };
+		} catch (error) {
+			// The failed request or unreadable answer is already on the call log; the next model gets its turn.
+			failure = error;
+		}
+	}
+	throw failure;
 }
 
 function characterSearchTerms(name: string, state: JsonRecord, metadata: JsonRecord): string[] {
@@ -464,6 +503,38 @@ function chapterCharacterPromptState(state: JsonRecord): JsonRecord {
 	return next;
 }
 
+/** Every string inside a value sent to the model. */
+function suppliedStrings(value: unknown): string[] {
+	if (typeof value === 'string') return [value];
+	if (Array.isArray(value)) return value.flatMap(suppliedStrings);
+	return value && typeof value === 'object' ? Object.values(value).flatMap(suppliedStrings) : [];
+}
+
+function evidenceWords(text: string): string[] {
+	return normalizeEvidenceText(text).replace(/[^\p{L}\p{N}]+/gu, ' ').split(' ').filter(Boolean);
+}
+
+/**
+ * A quote counts when it is anchored in the supplied text: eight consecutive words of it (all of it when it is
+ * shorter) appear there. Models add a quotation mark, drop italics or trim a clause when they quote, and an
+ * exact-match rule refused half of all sound updates for that (measured 2026-11-25).
+ */
+function quoteIsSupplied(quote: string, supplied: string): boolean {
+	const words = evidenceWords(quote);
+	if (words.join(' ').length < 8) return false;
+	const run = Math.min(words.length, 8);
+	for (let start = 0; start + run <= words.length; start += 1) {
+		if (supplied.includes(` ${words.slice(start, start + run).join(' ')} `)) return true;
+	}
+	return false;
+}
+
+/** Quote comparison ignores case, spacing, and the typographic quotes, dashes and ellipses a model rewrites. */
+function normalizeEvidenceText(text: string): string {
+	return text.replace(/[‘’‚′]/g, "'").replace(/[“”„″]/g, '"')
+		.replace(/[–—]/g, '-').replace(/…/g, '...').replace(/\s+/g, ' ').trim().toLowerCase();
+}
+
 export async function refineChapterCharacterUpdates(
 	args: ChapterCharacterUpdateBatchArgs,
 ): Promise<ChapterCharacterUpdateBatchResult> {
@@ -551,6 +622,10 @@ export async function refineChapterCharacterUpdates(
 	const known = new Map(candidates.map((candidate) => [candidate.entityId, candidate]));
 	const updates: ChapterCharacterUpdateBatchResult['updates'] = [];
 	const seen = new Set<string>();
+	// "The supplied material" is everything the request carried: the passages, the chapter digests and the
+	// candidates' own records and witnessed events.
+	const supplied = ` ${evidenceWords(suppliedStrings([sourceEvidence, chapterEvidence, candidatePayload]).join('\n')).join(' ')} `;
+	const refused: NonNullable<ChapterCharacterUpdateBatchResult['refused']> = [];
 	for (const value of Array.isArray(parsed.updates) ? parsed.updates : []) {
 		const update = asRecord(value);
 		const entityId = typeof update.entityId === 'string' ? update.entityId.trim() : '';
@@ -564,15 +639,18 @@ export async function refineChapterCharacterUpdates(
 		if (goals.developments) state.developments = [...stringArray(state.developments), ...stringArray(goals.developments)];
 		if (!Object.keys(state).length) continue;
 		const evidence = stringArray(update.evidence);
-		const normalizeEvidence = (text: string) => text.replace(/\s+/g, ' ').toLowerCase();
-		const supplied = normalizeEvidence(sourceEvidence.map(entry => entry.content).join('\n'));
-		if (typeof update.confidence !== 'number' || update.confidence < 0.75 || !evidence.length || !evidence.every(quote => quote.length >= 8 && supplied.includes(normalizeEvidence(quote)))) continue;
+		if (typeof update.confidence !== 'number' || update.confidence < 0.75) { refused.push({ entityId, reason: 'confidence' }); continue; }
+		const unmatched = evidence.length ? evidence.find(quote => !quoteIsSupplied(quote, supplied)) : '';
+		if (unmatched !== undefined) { refused.push({ entityId, reason: 'quote', quote: unmatched.slice(0, 160) }); continue; }
 		seen.add(entityId);
 		updates.push({ entityId, state, evidence, confidence: update.confidence });
 	}
 
 	return {
 		status: updates.length ? 'generated' : 'skipped',
+		proposedCount: Array.isArray(parsed.updates) ? parsed.updates.length : 0,
+		unsupportedCount: refused.length,
+		refused: refused.slice(0, 8),
 		reason: updates.length ? null : parsed.updates instanceof Array && parsed.updates.length ? 'No proposed changes passed confidence and source-evidence checks.' : 'The model found no supported durable character changes.',
 		requestedServiceId: CHARACTER_UPDATE_SERVICE_ID,
 		effectiveServiceId: service.serviceId,

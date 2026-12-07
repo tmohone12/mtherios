@@ -1013,6 +1013,20 @@ export const turnContextReceiptSchema = z.object({
 		memoryTokensMax: z.number().int().nonnegative().default(0),
 		wikiCharsUsed: z.number().int().nonnegative().default(0),
 		wikiCharsMax: z.number().int().nonnegative().default(0),
+		// What the input cap measured and left out of the narrator request (server/turn/inputCap.ts).
+		inputCap: z.object({
+			capTokens: z.number().int().nonnegative(),
+			charsPerToken: z.number().positive(),
+			capChars: z.number().int().nonnegative(),
+			fixedChars: z.number().int().nonnegative(),
+			reservedChars: z.number().int().nonnegative(),
+			dialogueChars: z.number().int().nonnegative(),
+			contextChars: z.number().int().nonnegative(),
+			totalChars: z.number().int().nonnegative(),
+			dialogueExchangesDropped: z.number().int().nonnegative(),
+			contextBlocksDropped: z.array(z.string()),
+			overCapChars: z.number().int().nonnegative(),
+		}).optional(),
 	}),
 });
 

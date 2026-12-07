@@ -105,3 +105,36 @@ export async function listApiCallLogs(options: {
 		.limit(limit)
 		.then((rows) => rows.map(normalizeApiCallLog));
 }
+
+const charsPerTokenCache = new Map<string, { value: number | null; at: number }>();
+const CHARS_PER_TOKEN_CACHE_MS = 10 * 60_000;
+
+/**
+ * Characters per billed input token on this model's recent narrator requests, to one decimal, or null when
+ * fewer than three usable calls are logged. Providers count the same text very differently (Claude about 2.6
+ * characters a token, Gemini about 4), so a budget set in provider tokens is converted with this.
+ */
+export async function narratorCharsPerToken(model: string | null): Promise<number | null> {
+	if (!model) return null;
+	const cached = charsPerTokenCache.get(model);
+	if (cached && Date.now() - cached.at < CHARS_PER_TOKEN_CACHE_MS) return cached.value;
+	let value: number | null = null;
+	try {
+		const rows = await getDb()
+			.select({ promptChars: apiCallLogs.promptChars, requestTokens: apiCallLogs.requestTokens })
+			.from(apiCallLogs)
+			.where(and(eq(apiCallLogs.serviceId, 'narrative'), eq(apiCallLogs.model, model), eq(apiCallLogs.status, 'success')))
+			.orderBy(desc(apiCallLogs.createdAt))
+			.limit(20);
+		// Small requests (an out-of-character reply) are mostly framing and would skew the ratio.
+		const usable = rows.filter((row) => (row.requestTokens ?? 0) >= 5_000 && (row.promptChars ?? 0) > 0);
+		if (usable.length >= 3) {
+			const ratio = usable.reduce((sum, row) => sum + (row.promptChars ?? 0), 0) / usable.reduce((sum, row) => sum + (row.requestTokens ?? 0), 0);
+			value = Math.round(Math.min(5, Math.max(2, ratio)) * 10) / 10;
+		}
+	} catch {
+		return null;
+	}
+	charsPerTokenCache.set(model, { value, at: Date.now() });
+	return value;
+}

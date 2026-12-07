@@ -1648,3 +1648,34 @@ describe('actor psychology proposal validation',()=>{
   expect(()=>parseActorDecisionProposal(JSON.stringify({...proposal,psychology:{...proposal.psychology,affinityApplied:true}}),['fact-1'])).toThrow();
  });
 });
+
+describe('compactAffinityResult', () => {
+	it('keeps who, the score, the standing and the recent changes, and drops ids and timestamps', async () => {
+		const { compactAffinityResult } = await import('./orchestrator');
+		const text = compactAffinityResult({
+			data: {
+				affinities: [{ actorId: 'npc_mira', actorName: 'Mira', currentDisposition: 'Wary ally', status: 'Wary ally', level: 15,
+					history: [{ delta: 2, description: '[+2] He kept his word at the gate.', entryId: 'narration_1', timestamp: 1795309535494 }],
+					sourceEntryIds: ['narration_1', 'narration_2'] },
+				{ actorId: 'npc_orlo', actorName: 'Orlo', level: null, history: [], sourceEntryIds: [] }],
+				player: { id: 'pc', name: 'Aurion' },
+				scale: '-100 hostility, +100 trust.',
+			},
+			sourceIds: ['narration_1', 'narration_2'], truncated: false, unresolved: ['Nobody'], warnings: ['Aurion has no established numeric affinity.'],
+		});
+		expect(text).toBe([
+			'Affinity toward Aurion. Scale: -100 hostility, +100 trust.',
+			'- Mira: +15 (Wary ally)',
+			'    [+2] He kept his word at the gate.',
+			'- Orlo: not established',
+			'Note: Aurion has no established numeric affinity.',
+			'Not found: Nobody',
+		].join('\n'));
+		expect(text).not.toContain('narration_');
+	});
+
+	it('leaves a result of another shape to the generic serializer', async () => {
+		const { compactAffinityResult } = await import('./orchestrator');
+		expect(compactAffinityResult({ error: 'no story' })).toBeNull();
+	});
+});

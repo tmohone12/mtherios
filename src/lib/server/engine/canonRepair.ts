@@ -349,6 +349,14 @@ function characterContextUpdateState(proposal: typeof patchProposals.$inferSelec
 	return null;
 }
 
+/** Story text a chapter refresh may rest on: narration that is still canon. Player messages, system and
+ * out-of-character entries and summaries are never evidence for what a character became. */
+export function isCanonicalNarrationSource(row: { type: string; metadata: unknown }): boolean {
+	const metadata = asRecord(row.metadata);
+	return !['user_action', 'system', 'ooc', 'chapter_summary'].includes(row.type)
+		&& !metadata.nonCanon && !metadata.non_canon && !metadata.superseded;
+}
+
 async function applyCharacterContextUpdateProposal(tx: Tx, input: {
 	storyId: string;
 	proposal: typeof patchProposals.$inferSelect;
@@ -387,9 +395,13 @@ async function applyCharacterContextUpdateProposal(tx: Tx, input: {
 	let identityConflicts: unknown[] = [];
 	let identitySourceHashes: unknown[] = [];
 	if (input.automatic) {
-		const sourceRows = input.proposal.sourceEntryIds.length ? await tx.select().from(storyEntries)
+		const citedRows = input.proposal.sourceEntryIds.length ? await tx.select().from(storyEntries)
 			.where(and(eq(storyEntries.storyId, input.storyId), inArray(storyEntries.id, input.proposal.sourceEntryIds))).for('share') : [];
-		if (!sourceRows.length || sourceRows.length !== new Set(input.proposal.sourceEntryIds).size || sourceRows.some(row => ['user_action', 'system', 'ooc', 'chapter_summary'].includes(row.type) || asRecord(row.metadata).nonCanon || asRecord(row.metadata).non_canon || asRecord(row.metadata).superseded)) {
+		// A chapter cites every entry it covers, and half of those are the player's own messages. Only the
+		// canonical narration among them is evidence; the rest is set aside. Rejecting the whole refresh
+		// because a player message was cited dropped every chapter refresh of every story (Nov 2026).
+		const sourceRows = citedRows.filter(isCanonicalNarrationSource);
+		if (!sourceRows.length) {
 			// Unsourced automatic changes are dropped, not queued: the author does not review each one.
 			return { ...emptyProposalApplication(), metadata: { forceStatus: 'rejected', rejectionReason: 'Original canonical story evidence is missing or excluded.', characterUpdateBaseVersion: entity.serverVersion, identityConflicts: Object.entries(proposedState).map(([field, proposed]) => ({ field, previous: asRecord(entity.state)[field] ?? null, proposed, reason: 'Original canonical story evidence is missing or excluded.', sources: [] })) } };
 		}
@@ -1356,7 +1368,9 @@ export async function applyChapterScribeCharacterContextProposals(input: {
 			if (typeof baseVersion === 'number') {
 				const [current] = await tx.select({ serverVersion: entities.serverVersion }).from(entities)
 					.where(and(eq(entities.storyId, input.storyId), eq(entities.id, proposal.targetRecordId))).for('update');
-				if (!current || current.serverVersion !== baseVersion) {
+				// A character can have a proposal from each chapter in the window. The first one applied moves the
+				// record to this batch's own version; that is not somebody else's change.
+				if (!current || (current.serverVersion !== baseVersion && !affectedEntityIds.includes(proposal.targetRecordId))) {
 					await tx.update(patchProposals).set({
 						status: 'needs_review',
 						metadata: { ...asRecord(proposal.metadata), staleReason: 'Character changed after refresh preparation; regenerate from current state.' },

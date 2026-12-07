@@ -82,6 +82,22 @@ describe('faction provider accounting', () => {
   await reviewGardener(state.story.id);
   expect(state.calls).toBe(2);
  });
+ it('lets a finished review stand for a scheduled job until its next turn is due', async () => {
+  expect(await reviewGardener(state.story.id, {})).toMatchObject({ status: 'reviewed' });
+  // The clock moving on is new evidence, which alone used to buy another request on the very next turn.
+  state.story.currentTurn += 1; state.story.currentWorldTime = 'Day 2';
+  expect(await reviewGardener(state.story.id, {})).toMatchObject({ status: 'skipped', reason: 'not_due' });
+  state.story.currentTurn += 2;
+  expect(await reviewGardener(state.story.id, {})).toMatchObject({ status: 'skipped', reason: 'not_due' });
+  expect(state.calls).toBe(1);
+  // A material event is allowed sooner, and an explicit review is decided by the evidence alone.
+  expect(await reviewGardener(state.story.id, { material: true })).toMatchObject({ status: 'reviewed' });
+  state.story.currentWorldTime = 'Day 3';
+  expect(await reviewGardener(state.story.id)).toMatchObject({ status: 'reviewed' });
+  state.story.currentTurn += 8; state.story.currentWorldTime = 'Day 9';
+  expect(await reviewGardener(state.story.id, {})).toMatchObject({ status: 'reviewed' });
+  expect(state.calls).toBe(4);
+ });
  it('keeps unavailable usage unknown rather than inventing a zero cost', async () => {
   state.mode = 'missing';
   expect(await reviewGardener(state.story.id)).toMatchObject({ status: 'reviewed' });

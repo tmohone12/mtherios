@@ -58,6 +58,7 @@ import {
 import { createShelfRequestSchema, updateShelfRequestSchema } from '$lib/contracts/shelves';
 import { enqueueBackendJob, enqueueImportProjectionJobs, enqueueStoryVaultSyncJob, enqueueTurnProjectionJobs } from '$lib/server/jobs/outbox';
 import { discardTurnUndo } from '$lib/server/turn/turnUndo';
+import { removeEntryTraces } from './entryTraces';
 import { deleteStoryVaultArtifacts } from '$lib/server/wiki/storyVault';
 import { browserArcRow, browserChapterRow, browserSagaRow, browserStoryRow, getCampaignProjection } from '$lib/server/engine/projections';
 import { entityResolutionSummary, isCharacterTitleOnlyName, resolveEntityIdentity, shouldReuseResolvedEntity } from './entityResolver';
@@ -3468,26 +3469,16 @@ async function applySyncOperationTx(op: SyncOperation, db: Tx) {
 		].filter((value): value is string => Boolean(value));
 		const fromPosition = op.payload.fromPosition;
 		if (fromPosition == null && entryIds.length === 0) throw new Error('Transcript deletion requires entry IDs or fromPosition.');
-		const removed = await db.delete(storyEntries).where(and(
+		const target = and(
 			eq(storyEntries.storyId, op.storyId),
 			typeof fromPosition === 'number' ? gte(storyEntries.position, fromPosition) : inArray(storyEntries.id, entryIds),
-		)).returning({ id: storyEntries.id });
-		const eventId = id('event');
-		await db.insert(storyEvents).values({
-			id: eventId,
-			storyId: op.storyId,
-			type: 'correction',
-			title: 'Transcript context removed',
-			body: asString(op.payload.reason, 'Player removed transcript context.'),
-			visibility: 'player_known',
-			sourceEntryIds: removed.map((entry) => entry.id),
-			sourcePatchIds: [],
-			metadata: { syncOpId: op.id, fromPosition: fromPosition ?? null, transcriptOnly: true },
-			serverVersion,
-			createdAt,
-			updatedAt: createdAt,
-		});
-		eventIds.push(eventId);
+		);
+		const targets = await db.select({ id: storyEntries.id }).from(storyEntries).where(target);
+		// A deleted message leaves nothing behind: its memory, events and record changes go with it (entryTraces.ts).
+		// No marker event is written; the sync op row is the record that the deletion happened.
+		const traces = await removeEntryTraces(db, { storyId: op.storyId, entryIds: targets.map(entry => entry.id), serverVersion });
+		await db.delete(storyEntries).where(target);
+		console.info(`[entry-traces] ${op.storyId}: deleted ${targets.length} entr${targets.length === 1 ? 'y' : 'ies'}; ${JSON.stringify(traces)}`);
 	}
 
 	if (op.type === 'create_entry' || op.type === 'delete_entry') {

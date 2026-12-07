@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { worldStateUpdateSchema } from '$lib/services/ai/tools/schemas';
 import {
-	GM_LED_TURN_REMINDER, GM_WORLD_UPDATE_FIELDS, gmLedInstruction, gmLedReply, gmWorldUpdateQuoteProblems, guessAddressee, readGmWorldUpdateArgs,
+	GM_LED_PASSAGE_INSTRUCTION, GM_LED_TURN_REMINDER, GM_WORLD_UPDATE_FIELDS, gmLedTurnContext, NARRATION_ONLY_INSTRUCTION, gmLedInstruction, gmLedReply, gmWorldUpdateQuoteProblems, guessAddressee, readGmWorldUpdateArgs,
 	renderGmLedDueEvents, splitGmWorldUpdate,
 } from './gmLed';
 import { parseStateExtractionResult } from './orchestrator';
@@ -101,7 +101,7 @@ describe('GM-led update block', () => {
 	});
 
 	it('describes only fields the world-state contract has', () => {
-		const described = GM_WORLD_UPDATE_FIELDS.map(([name]) => name).filter(name => name !== 'dueEventFeedback');
+		const described = GM_WORLD_UPDATE_FIELDS.map(([name]) => name).filter(name => name !== 'dueEventFeedback' && name !== 'factions'); // factions are read into lorebook_entries
 		expect(described.filter(name => !(name in worldStateUpdateSchema.shape))).toEqual([]);
 		expect(new Set(described).size).toBe(described.length);
 	});
@@ -187,10 +187,33 @@ describe('GM-led prompt parts', () => {
 		expect(full).toContain('- effects:');
 		// The same text every turn, so it can sit in the cached part of the request.
 		expect(gmLedInstruction({ tools: ['search', 'recall', 'bash', 'gmRollDice', 'askPlayerToRoll'] })).toBe(full);
+		// Where the Decisions model settles the player's attempt, the GameMaster is told so and keeps only its own dice.
+		const decided = gmLedInstruction({ tools: ['gmRollDice'], playerCheckDecided: true });
+		expect(decided).toContain('<action_check>');
+		expect(decided).not.toContain('askPlayerToRoll');
+		expect(full).not.toContain('<action_check>');
 		const bare = gmLedInstruction({ tools: [] });
 		expect(bare).not.toContain('Look something up');
 		expect(bare).not.toContain('gmRollDice');
 		expect(bare).toContain('<update_world>');
 		expect(GM_LED_TURN_REMINDER).toContain('<update_world>');
+	});
+});
+
+describe('GM-led turn context', () => {
+	it('does not tell the GameMaster to return prose only and no JSON while also asking for the update block', () => {
+		const context = ['<context_data>', 'Story: Lantern Ford', '</context_data>', NARRATION_ONLY_INSTRUCTION].join('\n\n');
+		const gmLed = gmLedTurnContext(context);
+		expect(gmLed).not.toMatch(/Return only|Do not include JSON/);
+		expect(gmLed.endsWith(GM_LED_PASSAGE_INSTRUCTION)).toBe(true);
+		expect(gmLed).toContain('Story: Lantern Ford');
+		// The passage keeps its own rules.
+		expect(GM_LED_PASSAGE_INSTRUCTION).toMatch(/no ending choices, numbered options, menus, or OOC notes/);
+	});
+
+	it('says in the turn reminder and the instruction that the reply is not finished at the passage', () => {
+		expect(GM_LED_TURN_REMINDER).toMatch(/incomplete without both/);
+		expect(GM_LED_TURN_REMINDER).toContain('<update_world>{}</update_world>');
+		expect(gmLedInstruction({ tools: [] })).not.toContain('Write only the passage');
 	});
 });

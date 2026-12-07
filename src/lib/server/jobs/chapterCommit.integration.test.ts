@@ -104,7 +104,7 @@ integration('chapter commit in disposable PostgreSQL', () => {
 			expect(run).toMatchObject({ completed: true, result: { created: true, completion: 'committed' } });
 			const [chapter] = await db.select().from(chapters).where(eq(chapters.storyId, storyId));
 			const followUps = (chapter.metadata.completion as { followUpJobIds: Record<string, string> }).followUpJobIds;
-			expect(Object.keys(followUps).sort()).toEqual(['arcRollup', 'characters', 'embedding', 'threads', 'vault']);
+			expect(Object.keys(followUps).sort()).toEqual(['arcRollup', 'characters', 'embedding', 'factions', 'threads', 'vault']);
 			const jobRows = async () => new Map((await db.select().from(backendJobs).where(eq(backendJobs.storyId, storyId))).map(row => [row.id, row]));
 			const queued = await jobRows();
 			for (const jobId of Object.values(followUps)) expect(queued.get(jobId)?.status).toBe('queued');

@@ -1,3 +1,4 @@
+import { getPlanningStatus } from '$lib/server/factions/planningStatus';
 import {migrateGame} from './gameMigration';
 import { getLocationMap, listLocationMapHistory, restoreLocationMap, saveLocationMap } from './locationMaps';
 import { addFactionDetail, readFactionProfile, saveFactionHoldings, saveFactionLeader, saveFactionMembers, saveFactionStanding } from '$lib/server/factions/authoring';
@@ -1579,6 +1580,19 @@ export async function executeEngineCommand(
 					status: 'succeeded',
 					result,
 					projectionChanges: { gmTool: { command: request.command, target: args.query ?? args.actorIds[0] ?? args.factionIds[0] ?? null } },
+					updatedAt: nowIso(),
+				} satisfies EngineCommandResponse;
+				publishSucceededEvent(response);
+				return response;
+			}
+			case 'world.planning.status': {
+				// Read-only: the saved planning state and the request log, never a model call.
+				const result = await getPlanningStatus(request.storyId);
+				const response = {
+					...base,
+					status: 'succeeded',
+					result,
+					projectionChanges: { gmTool: { command: request.command, target: null } },
 					updatedAt: nowIso(),
 				} satisfies EngineCommandResponse;
 				publishSucceededEvent(response);

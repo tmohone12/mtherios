@@ -909,6 +909,9 @@ async function dispatchServerText(options: ServerGenerationOptions): Promise<Ser
 		// OpenRouter translates its own reasoning object; native thinking flags can be ignored.
 		: requestedReasoningEffort && providerType === 'openrouter'
 			? { reasoning: { effort: requestedReasoningEffort === 'off' ? 'none' : requestedReasoningEffort } }
+		// Google AI Studio / Gemini OpenAI-compatible endpoint honors reasoning_effort ("none" | "low" | "medium" | "high").
+		: requestedReasoningEffort && ['google', 'google-ai-studio', 'google-vertex'].includes(providerType)
+			? { reasoning_effort: ['off', 'none'].includes(requestedReasoningEffort) ? 'none' : ['minimal', 'low'].includes(requestedReasoningEffort) ? 'low' : requestedReasoningEffort === 'medium' ? 'medium' : 'high' }
 		: requiresGlmThinking && requestedReasoningEffort
 			? { thinking: { type: 'enabled' }, reasoning_effort: ['max', 'xhigh'].includes(requestedReasoningEffort) ? 'max' : requestedReasoningEffort === 'low' ? 'low' : 'high' }
 		: isDeepSeekRuntimeModel(providerType, model) && requestedReasoningEffort

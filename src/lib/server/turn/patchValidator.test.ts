@@ -343,6 +343,31 @@ describe('applyValidatedTurnUpdate', () => {
 		expect(namedInNarration('Kinvara', 'Kinvara lights the brazier.')).toBe(true);
 		expect(namedInNarration('Tala Venn', '*Tala Venn* — a courier.')).toBe(true);
 	});
+	it('creates locally named members of the same family and refuses an exact collision', async () => {
+		const surname = 'zo Kharedhun-Ghezal';
+		const existing = { id: 'entity_kesh', storyId: 'story_1', type: 'character', name: `Kesh ${surname}` };
+		const entrants = [`Qoth ${surname}`, `Ruz ${surname}`];
+		const content = `${entrants[0]} introduces her brother ${entrants[1]} to ${existing.name}.`;
+		const mock = createDbMock({ persistEntities: true, entityRows: [...entityRows, existing],
+			sceneSourceEntries: [{ ...source, content }], membershipRows: [] });
+		dbMocks.getDb.mockReturnValue(mock.db);
+		await applyValidatedTurnUpdate({ storyId: 'story_1', playerEntryId: 'action', assistantEntryId: 'resolution', narration: content,
+			update: worldStateUpdateSchema.parse({ characters: [...entrants, existing.name].map(name => ({ name, description: 'An envoy.' })) }),
+			parseWarnings: [], retrievedMemoryIds: [], serverVersion: 20, authoredByGm: true, locallyNamedCharacters: [...entrants, existing.name] });
+		const saved = mock.insertCalls.filter(call => call.table === entities).map(call => call.value);
+		expect(saved).toEqual(entrants.map(name => expect.objectContaining({ name, metadata: expect.objectContaining({ sourceType: 'gm_auto_character' }) })));
+	});
+	it('creates a locally named NPC whose short mononym appears once', async () => {
+		const content = 'Gruk sets a freshly carved oar on the bench.';
+		const mock = createDbMock({ persistEntities: true, sceneSourceEntries: [{ ...source, content }] });
+		dbMocks.getDb.mockReturnValue(mock.db);
+		await applyValidatedTurnUpdate({ storyId: 'story_1', playerEntryId: 'action', assistantEntryId: 'resolution', narration: content,
+			update: worldStateUpdateSchema.parse({ characters: [{ name: 'Gruk', description: 'An Ibbenese oarmaker.' }] }),
+			parseWarnings: [], retrievedMemoryIds: [], serverVersion: 20, authoredByGm: true, locallyNamedCharacters: ['Gruk'] });
+		expect(mock.insertCalls.filter(call => call.table === entities).map(call => call.value)).toEqual([
+			expect.objectContaining({ name: 'Gruk', metadata: expect.objectContaining({ sourceType: 'gm_auto_character' }) }),
+		]);
+	});
 	it('leaves ambiguous names for review without creating or overwriting either person', async () => {
 		const mock = createDbMock({ entityRows: [
 			{ id: 'tala_one', storyId: 'story_1', type: 'character', name: 'Tala Venn' },
