@@ -254,6 +254,14 @@ export const engineSecretRevealArgsSchema = z.object({
 	expectedVersion: z.number().int().min(0),
 }).strict();
 
+/**
+ * `world.character.placement.reconcile`: a dry run unless `apply` is true (contracts/characterPlacement,
+ * engine/characterPlacementReconcile).
+ */
+export const engineCharacterPlacementReconcileArgsSchema = z.object({
+	apply: z.boolean().default(false),
+}).strict();
+
 /** `world.faction.standing.save`: the author sets how a faction treats the player (contracts/factionStanding). */
 export const engineFactionStandingSaveArgsSchema = z.object({
 	factionId: z.string().min(1).max(200),

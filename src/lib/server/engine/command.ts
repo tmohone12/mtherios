@@ -215,6 +215,7 @@ import {
 	patchWorldRecord,
 } from './worldRecords';
 import { getLocationWorkspace, saveLocationWorkspace } from './locationRecords';
+import { reconcileCharacterPlacement } from './characterPlacementReconcile';
 import {
 	characterDraftCreateArgsSchema,
 	characterSourceDraftArgsSchema,
@@ -1595,6 +1596,19 @@ export async function executeEngineCommand(
 					projectionChanges: { gmTool: { command: request.command, target: null } },
 					updatedAt: nowIso(),
 				} satisfies EngineCommandResponse;
+				publishSucceededEvent(response);
+				return response;
+			}
+			case 'world.character.placement.reconcile': {
+				// A dry run is a read: no projection change and no stream event. An apply that changed records refreshes the story.
+				const result = await reconcileCharacterPlacement(request.storyId, request.args ?? {});
+				if (!result.changed.length) return { ...base, status: 'succeeded', result, updatedAt: nowIso() } satisfies EngineCommandResponse;
+				const response = {
+					...base, status: 'succeeded', result,
+					projectionChanges: { characterPlacement: { storyId: request.storyId, characterIds: result.changed.map(row => row.characterId) } },
+					updatedAt: nowIso(),
+				} satisfies EngineCommandResponse;
+				publishEngineEvent({ storyId: request.storyId, type: 'state.changed', data: response.projectionChanges });
 				publishSucceededEvent(response);
 				return response;
 			}
