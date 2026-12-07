@@ -96,6 +96,12 @@ describe('portraits in the story reader', () => {
 			expect(body.split('class="cast-member').length - 1).toBe(3);
 		});
 
+		it('takes a whole character for an initial when a name starts outside the basic plane', () => {
+			story.characters = story.characters.map(row => row.id === 'brom' ? { ...row, name: '\u{1D510}ira \u{10428}enn' } : row);
+			const { body } = render(SceneCast);
+			expect(body).toContain('aria-label="\u{1D510}ira \u{10428}enn">\u{1D510}\u{10400}<');
+		});
+
 		it('leaves out a present character the player may not know: no name, no face', () => {
 			const { body } = render(SceneCast);
 			for (const marker of HIDDEN_MARKERS) expect(body).not.toContain(marker);
