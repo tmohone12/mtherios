@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { readFileSync } from 'node:fs';
 import { createContext, runInContext } from 'node:vm';
 import ts from 'typescript';
+import { pictureFileError, readPictureFile } from './story/world/pictureMenu';
 
 // Run the actual event handlers with deferred I/O; browser checks cover rendering.
 function handlers(file: string, names: string[], state: Record<string, unknown>) {
@@ -175,7 +176,7 @@ describe('provider model request ownership', () => {
 	it.each([3_000_000, 3_000_001])('handles a %i-byte portrait at the 3 MB boundary', async size => {
 		const savePortrait = vi.fn(async () => true);
 		class FileReader { result = 'data:image/png;base64,portrait'; onload = () => {}; readAsDataURL() { this.onload(); } }
-		const page = handlers('story/world/PortraitMenu', ['loadPortraitFile'], { FileReader, portraitError: '', savePortrait });
+		const page = handlers('story/world/PortraitMenu', ['loadPortraitFile'], { FileReader, portraitError: '', savePortrait, pictureFileError, readPictureFile });
 		const input = { files: [{ type: 'image/png', size }], value: 'portrait.png' };
 		await page.loadPortraitFile({ currentTarget: input });
 		// The input is cleared either way, so choosing the same file again fires a new change event.
@@ -191,7 +192,7 @@ describe('provider model request ownership', () => {
 	});
 	it('rejects a file that is not an image without saving', async () => {
 		const savePortrait = vi.fn(async () => true);
-		const page = handlers('story/world/PortraitMenu', ['loadPortraitFile'], { portraitError: '', savePortrait });
+		const page = handlers('story/world/PortraitMenu', ['loadPortraitFile'], { portraitError: '', savePortrait, pictureFileError, readPictureFile });
 		await page.loadPortraitFile({ currentTarget: { files: [{ type: 'application/pdf', size: 10 }], value: 'notes.pdf' } });
 		expect(savePortrait).not.toHaveBeenCalled();
 		expect(page.portraitError).toBe('Choose an image file.');
