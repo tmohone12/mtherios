@@ -130,22 +130,75 @@ export interface UnconfirmedTurn {
 	clientTurnId: string;
 	text: string;
 	actionType: ActionType;
+	/**
+	 * The turn request exactly as it was sent. The server accepts a client turn ID a second time only with the
+	 * same input, so "Send again" repeats this request and can never start a second, different turn.
+	 */
+	request?: Record<string, unknown>;
+}
+
+function sentRequestFor(clientTurnId: string, value: unknown): Record<string, unknown> | undefined {
+	if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined;
+	const request = value as Record<string, unknown>;
+	return request.clientTurnId === clientTurnId ? request : undefined;
 }
 
 export function encodeUnconfirmedTurn(turn: UnconfirmedTurn): string {
-	return JSON.stringify({ clientTurnId: turn.clientTurnId, text: turn.text, actionType: turn.actionType });
+	const request = sentRequestFor(turn.clientTurnId, turn.request);
+	return JSON.stringify({ clientTurnId: turn.clientTurnId, text: turn.text, actionType: turn.actionType, ...(request ? { request } : {}) });
 }
 
 export function decodeUnconfirmedTurn(value: string | null | undefined): UnconfirmedTurn | null {
 	if (!value) return null;
 	try {
 		const parsed = JSON.parse(value) as Partial<UnconfirmedTurn>;
-		return parsed && typeof parsed.clientTurnId === 'string' && parsed.clientTurnId && typeof parsed.text === 'string' && ACTION_TYPES.has(parsed.actionType as ActionType)
-			? { clientTurnId: parsed.clientTurnId, text: parsed.text, actionType: parsed.actionType as ActionType }
-			: null;
+		if (!parsed || typeof parsed.clientTurnId !== 'string' || !parsed.clientTurnId || typeof parsed.text !== 'string' || !ACTION_TYPES.has(parsed.actionType as ActionType)) return null;
+		const request = sentRequestFor(parsed.clientTurnId, parsed.request);
+		return { clientTurnId: parsed.clientTurnId, text: parsed.text, actionType: parsed.actionType as ActionType, ...(request ? { request } : {}) };
 	} catch {
 		return null;
 	}
+}
+
+/** The time limit of each request that checks on a turn (status, current run, transcript). */
+export const TURN_CHECK_TIMEOUT_MS = 15_000;
+
+/**
+ * Wraps a check so only one runs at a time: a call made while one is out is dropped and resolves false.
+ * `onSettled` runs after every check that ran, whether it passed, failed or ran into its time limit, so the
+ * caller can arm its next retry from there instead of depending on what the check happened to change.
+ */
+export function oneAtATime(run: () => Promise<void>, onSettled: () => void): () => Promise<boolean> {
+	let running = false;
+	return async () => {
+		if (running) return false;
+		running = true;
+		try {
+			await run();
+		} catch {
+			// The check reports its own failures; the gate only has to open again.
+		} finally {
+			running = false;
+			onSettled();
+		}
+		return true;
+	};
+}
+
+/** After this many checks in a row that the server answered with an error, the composer offers "Send again" and "Discard". */
+export const UNCONFIRMED_ERROR_LIMIT = 5;
+
+/**
+ * The count of checks in a row that reached the server and came back as an error. A check that did not reach it
+ * (no connection, a restarting server, a time limit) is the ordinary wait and starts the count again.
+ */
+export function nextUnconfirmedErrorCount(count: number, failure: { reachable: boolean }): number {
+	return failure.reachable ? Math.max(0, Math.trunc(count)) + 1 : 0;
+}
+
+/** The composer text after a held move is discarded: the move comes back unless the player has typed something else since. */
+export function draftAfterDiscardedMove(currentDraft: string, heldText: string): string {
+	return currentDraft.trim() ? currentDraft : heldText;
 }
 
 export type UnconfirmedTurnResolution<Run extends ServerRunSnapshot> =

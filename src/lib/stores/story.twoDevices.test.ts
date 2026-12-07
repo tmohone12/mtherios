@@ -1,10 +1,14 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { Story, StoryEntry } from '$lib/types';
+import type { TurnResponse } from '$lib/contracts/memory';
+import type { CampaignProjection } from '$lib/contracts/engine';
 
 const mocks = vi.hoisted(() => ({
 	projection: vi.fn(),
 	deleteStoryEntry: vi.fn(),
 	getSyncOpsForStory: vi.fn(),
+	putStoryEntry: vi.fn(),
+	bulkPutStoryEntries: vi.fn(),
 }));
 
 vi.mock('$lib/services/serverStories', async original => ({
@@ -14,7 +18,8 @@ vi.mock('$lib/services/serverStories', async original => ({
 
 vi.mock('$lib/services/database', async original => ({
 	...await original<typeof import('$lib/services/database')>(),
-	bulkPutStoryEntries: vi.fn().mockResolvedValue(undefined),
+	bulkPutStoryEntries: mocks.bulkPutStoryEntries,
+	putStoryEntry: mocks.putStoryEntry,
 	bulkPutChapters: vi.fn().mockResolvedValue(undefined),
 	bulkPutArcs: vi.fn().mockResolvedValue(undefined),
 	bulkPutSagas: vi.fn().mockResolvedValue(undefined),
@@ -55,6 +60,7 @@ type Internal = {
 	_loadGeneration: number;
 	queueEngineProjectionRefresh(localStoryId: string, generation: number): void;
 	disconnectEngineStream(): void;
+	applyCampaignProjection(projection: CampaignProjection): Promise<void>;
 };
 
 describe('the same story open on two devices', () => {
@@ -63,6 +69,8 @@ describe('the same story open on two devices', () => {
 		vi.clearAllMocks();
 		mocks.deleteStoryEntry.mockResolvedValue(undefined);
 		mocks.getSyncOpsForStory.mockResolvedValue([]);
+		mocks.putStoryEntry.mockResolvedValue(undefined);
+		mocks.bulkPutStoryEntries.mockResolvedValue(undefined);
 		story.currentStory = { ...currentStory };
 		story.entries = [localEntry('e1', 1), localEntry('e2', 2), localEntry('e3', 3), localEntry('e4', 4)];
 	});
@@ -74,9 +82,10 @@ describe('the same story open on two devices', () => {
 	});
 
 	it('shows a passage the other device created, once', async () => {
+		// Four passages asked for and four returned: a full window, with older passages behind it.
 		mocks.projection.mockResolvedValue(projection([serverEntry('e3', 3), serverEntry('e4', 4), serverEntry('e5', 5), serverEntry('e6', 6)], 8));
-		await story.refreshCampaignProjection();
-		await story.refreshCampaignProjection();
+		await story.refreshCampaignProjection(4);
+		await story.refreshCampaignProjection(4);
 		expect(story.entries.map(entry => entry.id)).toEqual(['e1', 'e2', 'e3', 'e4', 'e5', 'e6']);
 	});
 
@@ -88,7 +97,7 @@ describe('the same story open on two devices', () => {
 
 	it('removes a passage the other device deleted', async () => {
 		mocks.projection.mockResolvedValue(projection([serverEntry('e2', 2), serverEntry('e3', 3)], 8));
-		await story.refreshCampaignProjection();
+		await story.refreshCampaignProjection(2);
 		expect(story.entries.map(entry => entry.id)).toEqual(['e1', 'e2', 'e3']);
 		expect(mocks.deleteStoryEntry).toHaveBeenCalledExactlyOnceWith('e4');
 	});
@@ -101,6 +110,87 @@ describe('the same story open on two devices', () => {
 		await story.refreshCampaignProjection();
 		expect(story.entries.map(entry => entry.id)).toEqual(['e1', 'e2', 'e3', 'e4', 'e5', 'e6']);
 		expect(mocks.deleteStoryEntry).not.toHaveBeenCalled();
+	});
+
+	it('keeps the reply of a turn whose result is still being saved when an older refresh lands in between', async () => {
+		// The turn result is in memory and on its way into the browser database; the story version is raised last.
+		let release = () => {};
+		const saving = new Promise<void>(resolve => { release = resolve; });
+		mocks.putStoryEntry.mockImplementation(() => saving);
+		const response = { entries: [serverEntry('e5', 5), serverEntry('e6', 6)], syncChanges: [], serverVersion: 8, performance: null, contextReceipt: null, warnings: [] } as unknown as TurnResponse;
+		const applying = story.applyBackendTurnResponse(response, 'story_local');
+		expect(story.entries.map(entry => entry.id)).toEqual(['e1', 'e2', 'e3', 'e4', 'e5', 'e6']);
+		// A refresh that read the story at version 7, before the turn was saved, is applied inside that gap.
+		mocks.projection.mockResolvedValue(projection([serverEntry('e3', 3), serverEntry('e4', 4)], 7));
+		await story.refreshCampaignProjection();
+		release();
+		await applying;
+		expect(story.entries.map(entry => entry.id)).toEqual(['e1', 'e2', 'e3', 'e4', 'e5', 'e6']);
+		expect(mocks.deleteStoryEntry).not.toHaveBeenCalled();
+		expect(story.currentStory?.serverVersion).toBe(8);
+	});
+
+	it('does not let an older refresh lower the story version, so a second one cannot take the reply either', async () => {
+		story.currentStory = { ...currentStory, serverVersion: 8 };
+		story.entries = [...story.entries, localEntry('e5', 5), localEntry('e6', 6)];
+		mocks.projection.mockResolvedValue(projection([serverEntry('e3', 3), serverEntry('e4', 4)], 7));
+		await story.refreshCampaignProjection();
+		expect(story.currentStory?.serverVersion).toBe(8);
+		await story.refreshCampaignProjection();
+		expect(story.entries.map(entry => entry.id)).toEqual(['e1', 'e2', 'e3', 'e4', 'e5', 'e6']);
+		expect(mocks.deleteStoryEntry).not.toHaveBeenCalled();
+	});
+
+	it('removes nothing inside the window either when the refresh is older than what this device holds', async () => {
+		story.currentStory = { ...currentStory, serverVersion: 8 };
+		mocks.projection.mockResolvedValue(projection([serverEntry('e2', 2), serverEntry('e4', 4)], 7));
+		await story.refreshCampaignProjection();
+		expect(story.entries.map(entry => entry.id)).toEqual(['e1', 'e2', 'e3', 'e4']);
+		expect(mocks.deleteStoryEntry).not.toHaveBeenCalled();
+	});
+
+	it('gives a projection carried by a stream event the same staleness guard', async () => {
+		story.currentStory = { ...currentStory, serverVersion: 8 };
+		await (story as unknown as Internal).applyCampaignProjection(projection([serverEntry('e2', 2), serverEntry('e4', 4)], 7) as unknown as CampaignProjection);
+		expect(story.entries.map(entry => entry.id)).toEqual(['e1', 'e2', 'e3', 'e4']);
+		expect(mocks.deleteStoryEntry).not.toHaveBeenCalled();
+	});
+
+	it('does not take a full window for the whole story because a separately read count says so', async () => {
+		// Two passages asked for, two returned: the rows cannot show that nothing older exists, whatever the count is.
+		mocks.projection.mockResolvedValue(projection([serverEntry('e3', 3), serverEntry('e4', 4)], 8, 2));
+		await story.refreshCampaignProjection(2);
+		expect(story.entries.map(entry => entry.id)).toEqual(['e1', 'e2', 'e3', 'e4']);
+		expect(mocks.deleteStoryEntry).not.toHaveBeenCalled();
+	});
+
+	it('removes passages older than the window when the rows themselves show the story is shorter than asked for', async () => {
+		mocks.projection.mockResolvedValue(projection([serverEntry('e3', 3), serverEntry('e4', 4)], 8, 2));
+		await story.refreshCampaignProjection(80);
+		expect(story.entries.map(entry => entry.id)).toEqual(['e3', 'e4']);
+	});
+
+	it('drops a refresh that finishes after the player opened another story', async () => {
+		let release = () => {};
+		mocks.bulkPutStoryEntries.mockImplementation(() => new Promise<void>(resolve => { release = resolve; }));
+		mocks.projection.mockResolvedValue(projection([serverEntry('e3', 3), serverEntry('e4', 4), serverEntry('e5', 5)], 8));
+		const refreshing = story.refreshCampaignProjection();
+		await vi.waitFor(() => expect(mocks.bulkPutStoryEntries).toHaveBeenCalled());
+		story.currentStory = { ...currentStory, id: 'story_other', serverStoryId: 'story_other_server', title: 'Another story', serverVersion: 3 };
+		story.entries = [localEntry('x1', 1)];
+		release();
+		await refreshing;
+		expect(story.entries.map(entry => entry.id)).toEqual(['x1']);
+		expect(story.currentStory).toMatchObject({ id: 'story_other', title: 'Another story', serverVersion: 3 });
+		expect(mocks.deleteStoryEntry).not.toHaveBeenCalled();
+	});
+
+	it('passes a caller\'s time limit to the projection request', async () => {
+		mocks.projection.mockResolvedValue(projection([serverEntry('e3', 3), serverEntry('e4', 4)], 8));
+		await story.refreshCampaignProjection(80, { timeoutMs: 15_000 });
+		expect(mocks.projection).toHaveBeenLastCalledWith('story_server', 80, { timeoutMs: 15_000 });
+		await story.refreshCampaignProjection();
+		expect(mocks.projection).toHaveBeenLastCalledWith('story_server', 80, {});
 	});
 
 	it('keeps local passages while an edit of this device is still unsent', async () => {

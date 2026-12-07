@@ -62,3 +62,22 @@ export function arrivalScrollTop(input: { clientHeight: number; scrollHeight: nu
 	if (input.firstNewOffsetTop === null) return end;
 	return Math.min(end, Math.max(0, input.firstNewOffsetTop - ARRIVAL_TOP_MARGIN));
 }
+
+/**
+ * What the reader noted when a turn was sent from this page: the last entry that was there (`lastEntryId` null
+ * when the story had none). The whole mark is null when this page did not see the turn being sent, as with a turn
+ * recovered after a relaunch.
+ */
+export type TurnStartMark = { lastEntryId: string | null } | null;
+
+/**
+ * The first entry a finished turn added, or null when it cannot be told. With no mark the answer is unknown, not
+ * "the first loaded entry": the reader then goes to the end (`arrivalScrollTop` with a null offset) instead of to
+ * the oldest loaded passage. Only a story that was empty at send time starts its turn at the first entry.
+ */
+export function firstNewEntryId(entryIds: readonly string[], mark: TurnStartMark): string | null {
+	if (!mark) return null;
+	if (mark.lastEntryId === null) return entryIds[0] ?? null;
+	const index = entryIds.indexOf(mark.lastEntryId);
+	return index >= 0 ? entryIds[index + 1] ?? null : null;
+}

@@ -21,10 +21,12 @@ function projectionStatus(projection: Awaited<ReturnType<typeof getCampaignProje
 }
 
 /**
- * Per-connection liveness and hello events. Every connection publishes them (four heartbeats a minute each), so
- * replaying them would push the events that say something changed out of a reconnecting client's replay window.
+ * Events that say nothing changed. Per-connection liveness and hello events: every connection publishes them
+ * (four heartbeats a minute each). And the start of a command (`command.received`, `command.running`): every
+ * command publishes both before its result, and a turn's tool calls publish dozens. Replaying either kind would
+ * push the events that say something changed out of a reconnecting client's replay window.
  */
-const NOT_REPLAYED = new Set(['engine.connected', 'engine.ready', 'engine.heartbeat', 'campaign.status', 'cache.status']);
+const NOT_REPLAYED = new Set(['engine.connected', 'engine.ready', 'engine.heartbeat', 'campaign.status', 'cache.status', 'command.received', 'command.running']);
 
 export const GET: RequestHandler = async ({ request, url }) => {
 	const storyId = url.searchParams.get('storyId');

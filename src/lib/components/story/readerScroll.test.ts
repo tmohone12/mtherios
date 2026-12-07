@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { ARRIVAL_TOP_MARGIN, SCROLL_FOLLOW_THRESHOLD, TAB_BAR_ALLOWANCE, arrivalScrollTop, nextTuckState, pickReadingAnchor, readingAnchorShift, type TuckState } from './readerScroll';
+import { ARRIVAL_TOP_MARGIN, SCROLL_FOLLOW_THRESHOLD, TAB_BAR_ALLOWANCE, arrivalScrollTop, firstNewEntryId, nextTuckState, pickReadingAnchor, readingAnchorShift, type TuckState } from './readerScroll';
 
 describe('nextTuckState', () => {
 	const shown: TuckState = { tucked: false, distance: 0 };
@@ -76,5 +76,29 @@ describe('arrivalScrollTop', () => {
 	it('never scrolls outside the transcript', () => {
 		expect(arrivalScrollTop({ clientHeight: 600, scrollHeight: 400, firstNewOffsetTop: 4 })).toBe(0);
 		expect(arrivalScrollTop({ clientHeight: 600, scrollHeight: 4400, firstNewOffsetTop: -40 })).toBe(0);
+	});
+});
+
+describe('firstNewEntryId', () => {
+	const loaded = ['e1', 'e2', 'e3', 'move', 'reply'];
+
+	it('is the entry after the last one that was there when the turn was sent', () => {
+		expect(firstNewEntryId(loaded, { lastEntryId: 'e3' })).toBe('move');
+	});
+
+	it('is the first entry when the story had none at send time', () => {
+		expect(firstNewEntryId(['move', 'reply'], { lastEntryId: null })).toBe('move');
+	});
+
+	it('is unknown for a turn this page did not see being sent, so the reader goes to the end and not to the oldest loaded passage', () => {
+		// After a relaunch a recovered turn finishes without a send on this page.
+		expect(firstNewEntryId(loaded, null)).toBeNull();
+		expect(arrivalScrollTop({ clientHeight: 600, scrollHeight: 4400, firstNewOffsetTop: null })).toBe(3800);
+	});
+
+	it('is unknown when the mark is no longer loaded or nothing came after it', () => {
+		expect(firstNewEntryId(loaded, { lastEntryId: 'gone' })).toBeNull();
+		expect(firstNewEntryId(loaded, { lastEntryId: 'reply' })).toBeNull();
+		expect(firstNewEntryId([], { lastEntryId: null })).toBeNull();
 	});
 });

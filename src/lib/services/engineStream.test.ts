@@ -107,6 +107,26 @@ describe('engine stream client helpers', () => {
 		}))).toBe(false);
 	});
 
+	it('asks for no refresh when a command only read the story, as every GM tool call during a turn does', () => {
+		// world.actor.brief, world.scene.check and the other GM reads publish a receipt of what was looked up.
+		// A turn makes many of them; refetching the whole projection for each would run for the length of the turn.
+		expect(shouldRefreshCampaignProjection(event('command.succeeded', {
+			command: 'world.actor.brief',
+			projectionChanges: { gmTool: { command: 'world.actor.brief', target: 'Mira' } },
+		}))).toBe(false);
+		expect(shouldRefreshCampaignProjection(event('command.succeeded', {
+			command: 'world.search',
+			projectionChanges: { worldSearch: { query: 'silver gate', resultCount: 3 } },
+		}))).toBe(false);
+		// A command that reports a read receipt next to a real change still refreshes.
+		expect(shouldRefreshCampaignProjection(event('command.succeeded', {
+			command: 'world.actor.brief',
+			projectionChanges: { gmTool: { command: 'world.actor.brief', target: 'Mira' }, counts: { entities: 4 } },
+		}))).toBe(true);
+		// The end of the turn is what brings the other devices up to date.
+		expect(shouldRefreshCampaignProjection(event('state.changed', { agentRun: { runId: 'run_1', status: 'completed' }, serverVersion: 9 }))).toBe(true);
+	});
+
 	it('extracts compact turn performance diagnostics from command projection changes', () => {
 		const performance = {
 			preparedCacheHit: true,

@@ -207,6 +207,13 @@ export function extractTurnContextReceipt(event: EngineStreamEvent | null | unde
 	return null;
 }
 
+/**
+ * Receipts a read-only command leaves in `projectionChanges`: which GM lookup ran (`world.actor.brief`,
+ * `world.affinity.read`, `world.scene.check`, `world.relationship.web`, `plot.thread.board`,
+ * `world.planning.status`) and what a world search asked for. They change nothing a projection holds.
+ */
+const READ_RECEIPT_KEYS = new Set(['gmTool', 'worldSearch']);
+
 export function shouldRefreshCampaignProjection(event: EngineStreamEvent | null | undefined): boolean {
 	if (!event) return false;
 	if (extractCampaignProjection(event)) return false;
@@ -233,7 +240,9 @@ export function shouldRefreshCampaignProjection(event: EngineStreamEvent | null 
 	if (event.type === 'command.succeeded') {
 		// Another client reading changes nothing; refreshing for it would make every device refetch in turn.
 		if (event.data.command === 'sync.pull') return false;
-		return Object.keys(asRecord(event.data.projectionChanges)).length > 0;
+		// A turn makes many GM lookups; a refresh for each would have every open device refetch the whole
+		// projection for the length of the turn. The turn's end publishes `state.changed`, which refreshes.
+		return Object.keys(asRecord(event.data.projectionChanges)).some((key) => !READ_RECEIPT_KEYS.has(key));
 	}
 	return false;
 }

@@ -4,8 +4,8 @@
 	import { Button, Notice } from '$lib/components/ui';
 	import { onMount } from 'svelte';
 	import {
-		RELOAD_FALLBACK_MS,
 		UPDATE_CHECK_INTERVAL_MS,
+		UPDATE_LOOKUP_LIMIT_MS,
 		controllerChangeAction,
 		decodeUpdateReload,
 		encodeUpdateReload,
@@ -14,6 +14,8 @@
 		parseServerVersion,
 		recentlyReloadedForUpdate,
 		reloadBlocked,
+		reloadForUpdate,
+		settleWithin,
 		shouldCheckForUpdate,
 		updateNotice,
 		type UpdateCheckReason,
@@ -30,10 +32,11 @@
 	/** The server build this page already reloaded for (read once from sessionStorage). */
 	let reloadedFor = $state<string | null>(null);
 	let reloading = $state(false);
+	/** Reload was tapped; the button shows as loading from that moment until the page is replaced. */
+	let reloadRequested = $state(false);
 	let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
 	let registration: ServiceWorkerRegistration | null = null;
 	let lastCheckAt: number | null = null;
-	let reloadRequested = false;
 
 	const notice = $derived(updateNotice({ waitingWorker: waitingWorker !== null, clientVersion, serverVersion, reloadedFor }));
 
@@ -63,8 +66,9 @@
 		const now = Date.now();
 		if (!shouldCheckForUpdate({ reason, now, lastCheckAt, online: navigator.onLine, visible: document.visibilityState === 'visible' })) return;
 		lastCheckAt = now;
-		// An installed iOS app is resumed, never navigated, so nothing else triggers this check.
-		await registration?.update().then(noteWaitingWorker).catch(() => { /* offline or the server is restarting */ });
+		// An installed iOS app is resumed, never navigated, so nothing else triggers this check. The look for a new
+		// worker can stay pending on a resumed app; the version request below does not wait on it for long.
+		await settleWithin(registration?.update().then(noteWaitingWorker).catch(() => { /* offline or the server is restarting */ }), UPDATE_LOOKUP_LIMIT_MS);
 		try {
 			const response = await fetch('/api/app/version', { cache: 'no-store' });
 			if (!response.ok) return;
@@ -76,19 +80,17 @@
 		}
 	}
 
-	/** The player asked for the update: activate the waiting worker if there is one, then reload once. */
+	/** The player asked for the update: activate the waiting worker if there is one, then reload once (reloadForUpdate). */
 	async function reloadUpdate() {
 		if (reloadRequested) return;
 		reloadRequested = true;
-		await registration?.update().then(noteWaitingWorker).catch(() => {});
-		const waiting = registration?.waiting ?? waitingWorker;
-		if (waiting && navigator.serviceWorker.controller) {
-			// controllerchange reloads the page; the timer covers a browser that never reports it.
-			waiting.postMessage({ type: 'SKIP_WAITING' });
-			setTimeout(reloadOnce, RELOAD_FALLBACK_MS);
-		} else {
-			reloadOnce();
-		}
+		await reloadForUpdate<ServiceWorker>({
+			lookForUpdate: () => registration?.update().then(noteWaitingWorker),
+			waitingWorker: () => navigator.serviceWorker?.controller ? registration?.waiting ?? waitingWorker : null,
+			// controllerchange reloads the page.
+			activate: waiting => waiting.postMessage({ type: 'SKIP_WAITING' }),
+			reload: reloadOnce,
+		});
 	}
 
 	onMount(() => {
@@ -185,7 +187,7 @@
 	<div class="pwa-toast pwa-bottom pwa-update">
 		<Notice title={notice === 'stuck' ? 'The update did not load' : 'A new version is ready'} tone={notice === 'stuck' ? 'warning' : 'info'}>
 			{notice === 'stuck' ? 'Close the app completely and open it again. Your story and drafts are saved.' : 'Reload to update. Your story and drafts are saved.'}
-			{#snippet actions()}<Button variant="primary" size="sm" loading={reloading} onclick={() => void reloadUpdate()}>{notice === 'stuck' ? 'Try again' : 'Reload'}</Button>{/snippet}
+			{#snippet actions()}<Button variant="primary" size="sm" loading={reloading || reloadRequested} onclick={() => void reloadUpdate()}>{notice === 'stuck' ? 'Try again' : 'Reload'}</Button>{/snippet}
 		</Notice>
 	</div>
 {/if}
