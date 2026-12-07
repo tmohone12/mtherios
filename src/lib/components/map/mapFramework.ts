@@ -24,14 +24,37 @@ export function visibleLayerIds(map: LocationMapBody): Set<string> {
 	return new Set(map.layers.filter((layer) => layer.visible).map((layer) => layer.id));
 }
 
+/**
+ * Whether a map object is drawn. Explore is the player's view: only public objects, and not one linked to a
+ * place the player may not know about (`hiddenLocationIds`, from mapPlacesFor), whose label would name it.
+ */
 export function isObjectVisible(
-	object: Pick<MapObject, 'layerId' | 'visibility'>,
+	object: Pick<MapObject, 'layerId' | 'visibility'> & { locationId?: string | null },
 	layers: Set<string>,
 	mode: MapMode,
+	hiddenLocationIds?: ReadonlySet<string>,
 ): boolean {
 	if (!layers.has(object.layerId)) return false;
 	if (mode === 'explore' && object.visibility !== 'public') return false;
+	if (mode === 'explore' && object.locationId && hiddenLocationIds?.has(object.locationId)) return false;
 	return true;
+}
+
+/**
+ * The places a map mode may list, search and match to the atlas. Explore is the player's view: the story's
+ * current place and the places the player may know about (playerVisibility), the same test the World panel
+ * uses. GM Edit lists every place. `hiddenIds` are the places Explore leaves out.
+ */
+export function mapPlacesFor(
+	locations: readonly Location[],
+	entities: readonly Record<string, unknown>[] | null | undefined,
+	mode: MapMode,
+): { places: Location[]; hiddenIds: Set<string> } {
+	if (mode !== 'explore') return { places: [...locations], hiddenIds: new Set() };
+	const visibility = entityVisibilityIndex(entities);
+	const places = locations.filter(location => location.current || isPlayerVisible(location, visibility));
+	const shown = new Set(places.map(location => location.id));
+	return { places, hiddenIds: new Set(locations.filter(location => !shown.has(location.id)).map(location => location.id)) };
 }
 
 export function regionCentroid(points: Array<{ x: number; y: number }>): { x: number; y: number } {
