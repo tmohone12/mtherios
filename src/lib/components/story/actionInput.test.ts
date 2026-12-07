@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { agentActivityLabel, buildActionContent, decodeActionDraft, decodeUnconfirmedTurn, encodeActionDraft, encodeUnconfirmedTurn, failedDraftRestoreTarget, resolveUnconfirmedTurn, runPollDelayMs, stackComposerNotices, startServerTurn, turnActionTypeForInput, turnStatusKind } from './actionInput';
+import { TURN_CHECK_TIMEOUT_MS, UNCONFIRMED_ERROR_LIMIT, agentActivityLabel, buildActionContent, decodeActionDraft, decodeUnconfirmedTurn, draftAfterDiscardedMove, encodeActionDraft, encodeUnconfirmedTurn, failedDraftRestoreTarget, nextUnconfirmedErrorCount, oneAtATime, resolveUnconfirmedTurn, runPollDelayMs, stackComposerNotices, startServerTurn, turnActionTypeForInput, turnStatusKind } from './actionInput';
 
 describe('action input helpers', () => {
 	it('round-trips private draft mode and reads legacy text drafts', () => {
@@ -216,5 +216,57 @@ describe('composer notice stack', () => {
 		expect(expanded.visible).toHaveLength(4);
 		expect(expanded.hidden).toBe(0);
 		expect(stackComposerNotices([])).toEqual({ visible: [], hidden: 0 });
+	});
+});
+
+describe('checking on a turn after the connection dropped', () => {
+	it('lets one check run at a time and reports every end, so the next retry is always armed', async () => {
+		let finish: (error?: Error) => void = () => {};
+		let runs = 0;
+		let settled = 0;
+		const check = oneAtATime(() => { runs += 1; return new Promise<void>((resolve, reject) => { finish = error => error ? reject(error) : resolve(); }); }, () => { settled += 1; });
+		const first = check();
+		// A timer or a return to the foreground asks again while the first check is still out: dropped, not queued.
+		await expect(check()).resolves.toBe(false);
+		expect(runs).toBe(1);
+		expect(settled).toBe(0);
+		// The request ran into its time limit. The gate opens and the caller hears about it.
+		finish(new Error('The story server did not answer within 15 seconds.'));
+		await expect(first).resolves.toBe(true);
+		expect(settled).toBe(1);
+		const second = check();
+		expect(runs).toBe(2);
+		finish();
+		await expect(second).resolves.toBe(true);
+		expect(settled).toBe(2);
+	});
+
+	it('limits each status request to 15 seconds', () => {
+		expect(TURN_CHECK_TIMEOUT_MS).toBe(15_000);
+	});
+
+	it('counts the checks the server answered with an error in a row', () => {
+		let count = 0;
+		for (let attempt = 0; attempt < UNCONFIRMED_ERROR_LIMIT; attempt += 1) count = nextUnconfirmedErrorCount(count, { reachable: true });
+		expect(count).toBe(5);
+		expect(UNCONFIRMED_ERROR_LIMIT).toBe(5);
+		// An unreachable server is a different wait ("reconnecting"); it starts the count again.
+		expect(nextUnconfirmedErrorCount(4, { reachable: false })).toBe(0);
+	});
+
+	it('keeps the exact request with a held move, so sending it again cannot be a different turn', () => {
+		const request = { storyId: 'game_a', clientTurnId: 'turn_1', playerText: '> I wait.', actionType: 'do', localVersion: 12, clientContext: { presentNpcIds: ['npc_mira'] } };
+		const stored = encodeUnconfirmedTurn({ clientTurnId: 'turn_1', text: 'wait', actionType: 'do', request });
+		expect(decodeUnconfirmedTurn(stored)).toEqual({ clientTurnId: 'turn_1', text: 'wait', actionType: 'do', request });
+		// A move held by an earlier build has no request; one saved for another turn is not trusted.
+		expect(decodeUnconfirmedTurn(JSON.stringify({ clientTurnId: 'turn_1', text: 'wait', actionType: 'do' }))).toEqual({ clientTurnId: 'turn_1', text: 'wait', actionType: 'do' });
+		expect(decodeUnconfirmedTurn(JSON.stringify({ clientTurnId: 'turn_1', text: 'wait', actionType: 'do', request: { ...request, clientTurnId: 'turn_2' } }))).toEqual({ clientTurnId: 'turn_1', text: 'wait', actionType: 'do' });
+	});
+
+	it('puts a discarded move back in the box without overwriting what the player has typed since', () => {
+		expect(draftAfterDiscardedMove('', 'open the gate')).toBe('open the gate');
+		expect(draftAfterDiscardedMove('   ', 'open the gate')).toBe('open the gate');
+		expect(draftAfterDiscardedMove('open the gate', 'open the gate')).toBe('open the gate');
+		expect(draftAfterDiscardedMove('run instead', 'open the gate')).toBe('run instead');
 	});
 });

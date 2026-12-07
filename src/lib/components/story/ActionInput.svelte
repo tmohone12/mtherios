@@ -6,7 +6,8 @@
 	import { storyUi } from '$lib/stores/storyUi.svelte';
 	import { fetchBackendEntriesAround, isTerminalReachabilityError, previewBackendTurn } from '$lib/services/backendMemory';
 	import { cancelBackendAgentRun, completedBackendAgentTurn, currentBackendAgentRun, getBackendAgentRun, openBackendAgentRunStream, readBackendDiceRoll, respondBackendAgentRun, startBackendAgentRun, visibleRollPortrait, type BackendAgentRun, type BackendAgentInteraction } from '$lib/services/backendAgentRuns';
-	import type { TurnPreviewResponse } from '$lib/contracts/memory';
+	import type { TurnPreviewResponse, TurnRequest } from '$lib/contracts/memory';
+	import { isRetryableEngineCommandFailure } from '$lib/services/serverStories';
 	import { buildBackendClientContext as buildBackendClientContextHint } from '$lib/services/backendClientContext';
 	import { parseRollCommand, rollDice, formatRollText } from '$lib/utils/dice';
 	import { imageUsageCostLabel } from '$lib/utils/imageUsage';
@@ -18,7 +19,7 @@
 	import ResearchEvidenceCard from './ResearchEvidenceCard.svelte';
 	import RunActivity from './RunActivity.svelte';
 	import SceneImage, { imageJobState } from './SceneImage.svelte';
-	import { agentActivityLabel, buildActionContent, decodeActionDraft, decodeUnconfirmedTurn, encodeActionDraft, encodeUnconfirmedTurn, failedDraftRestoreTarget, resolveUnconfirmedTurn, runPollDelayMs, stackComposerNotices, startServerTurn, turnActionTypeForInput, turnStatusKind, type ActionType, type ComposerNoticeTone, type UnconfirmedTurn } from './actionInput';
+	import { TURN_CHECK_TIMEOUT_MS, UNCONFIRMED_ERROR_LIMIT, agentActivityLabel, buildActionContent, decodeActionDraft, decodeUnconfirmedTurn, draftAfterDiscardedMove, encodeActionDraft, encodeUnconfirmedTurn, failedDraftRestoreTarget, nextUnconfirmedErrorCount, oneAtATime, resolveUnconfirmedTurn, runPollDelayMs, stackComposerNotices, startServerTurn, turnActionTypeForInput, turnStatusKind, type ActionType, type ComposerNoticeTone, type UnconfirmedTurn } from './actionInput';
 
 	type InjectedInput = string | { text: string; actionType?: string; rewrite?: { entryId: string } };
 	const COMPOSER_ACTION_TYPES: readonly ActionType[] = ['do', 'say', 'think', 'story', 'pov', 'free'];
@@ -58,10 +59,15 @@
 	/** A move sent while the connection dropped. Sending is held until the server says whether it arrived. */
 	let unconfirmedTurn = $state.raw<(UnconfirmedTurn & { serverStoryId: string; storyId: string }) | null>(null);
 	let unconfirmedChecks = $state(0);
+	/** Raised after every check, so the retry timer is armed again whatever the check did or did not change. */
+	let unconfirmedRetryTick = $state(0);
+	/** Checks in a row that the server answered with an error, and what it last said; at the limit the composer offers a way out. */
+	let unconfirmedErrors = $state(0);
+	let unconfirmedErrorText = $state('');
+	let resendingTurn = $state(false);
 	/** The pending-turn lookup failed on load; the next return to the foreground or the network repeats it. */
 	let restoreFailed = false;
 	let restoreErrorText = '';
-	let syncingTurn = false;
 	let modeSheetOpen = $state(false);
 	/** The phone composer rests as one row while empty and unfocused; the blur is deferred so a tap lands before the row collapses. */
 	let fieldFocused = $state(false);
@@ -198,6 +204,8 @@
 		agentRun = null;
 		pollFailures = 0;
 		unconfirmedChecks = 0;
+		unconfirmedErrors = 0;
+		unconfirmedErrorText = '';
 		restoreFailed = false;
 		unconfirmedTurn = null;
 		if (!serverStoryId || !localStoryId) return;
@@ -232,6 +240,8 @@
 		localStorage.removeItem(unconfirmedKey(serverStoryId));
 		if (unconfirmedTurn?.serverStoryId === serverStoryId) unconfirmedTurn = null;
 		unconfirmedChecks = 0;
+		unconfirmedErrors = 0;
+		unconfirmedErrorText = '';
 	}
 
 	/** Empties the composer when it still holds exactly the move the server turned out to have. */
@@ -257,7 +267,7 @@
 			let outcome = resolveUnconfirmedTurn({ clientTurnId: pending.clientTurnId, current, savedEntryIds: [] });
 			if (outcome.kind !== 'run') {
 				// Not the current run: the transcript tells whether it was played before a later turn.
-				await story.refreshCampaignProjection();
+				await story.refreshCampaignProjection(undefined, { timeoutMs: TURN_CHECK_TIMEOUT_MS });
 				if (unconfirmedTurn !== pending || draftStoryId !== pending.storyId) return;
 				outcome = resolveUnconfirmedTurn({ clientTurnId: pending.clientTurnId, current, savedEntryIds: story.entries.map(entry => entry.id) });
 			}
@@ -267,36 +277,101 @@
 			if (outcome.kind === 'not_received') return;
 			await dropDraftIfUnchanged(pending.storyId, pending.text);
 			if (outcome.kind !== 'run') return;
-			if (['running', 'awaiting_input', 'committing'].includes(outcome.run.status)) {
-				followedAgentRunId = outcome.run.id;
-				pendingSubmission = { runId: outcome.run.id, storyId: pending.storyId, revision: draftRevision, text: pending.text, actionType: pending.actionType };
-			}
-			await acceptAgentRun(outcome.run, pending.storyId);
-		} catch {
-			// Still unreachable: the effect below asks again, and so does the next return to the foreground.
+			await followConfirmedRun(pending, outcome.run);
+		} catch (error) {
+			// The effect below asks again, and so does the next return to the foreground.
+			if (unconfirmedTurn !== pending) return;
 			unconfirmedChecks += 1;
+			// Unreachable (no connection, a restarting server, no answer in time) is the ordinary wait. A server
+			// that answers with an error every time is not: after UNCONFIRMED_ERROR_LIMIT of those the notice
+			// offers "Send again" and "Discard".
+			const reachable = !isTerminalReachabilityError(error) && !isRetryableEngineCommandFailure(error);
+			unconfirmedErrors = nextUnconfirmedErrorCount(unconfirmedErrors, { reachable });
+			if (reachable) unconfirmedErrorText = error instanceof Error ? error.message : String(error);
 		}
 	}
+
+	/** The server has the held move as this run: show it, and follow it when it is still being played. */
+	async function followConfirmedRun(pending: UnconfirmedTurn & { storyId: string }, run: BackendAgentRun): Promise<void> {
+		if (['running', 'awaiting_input', 'committing'].includes(run.status)) {
+			followedAgentRunId = run.id;
+			pendingSubmission = { runId: run.id, storyId: pending.storyId, revision: draftRevision, text: pending.text, actionType: pending.actionType };
+		}
+		await acceptAgentRun(run, pending.storyId);
+	}
+
+	/**
+	 * "Send again" on a held move the server keeps failing to confirm. It goes out under the client turn ID it was
+	 * first sent with, and the server starts an ID once, so the move is played once whether or not it had arrived.
+	 */
+	async function resendUnconfirmedTurn(): Promise<void> {
+		const pending = unconfirmedTurn;
+		if (!pending || resendingTurn || draftStoryId !== pending.storyId || backendStoryId !== pending.serverStoryId) return;
+		resendingTurn = true;
+		try {
+			let request = pending.request as TurnRequest | undefined;
+			if (!request) {
+				// Held without its request (saved by an earlier build, or storage was full): built again under the
+				// same ID. If the server already has that ID with other input it refuses, and nothing is played twice.
+				const prepared = await story.prepareBackendAgentTurn();
+				const rawInput = pending.text.trim();
+				const content = buildSubmittedContent(rawInput, pending.actionType);
+				request = {
+					storyId: prepared.serverStoryId ?? pending.serverStoryId,
+					clientTurnId: pending.clientTurnId,
+					localVersion: prepared.serverVersion ?? 0,
+					playerText: content,
+					actionType: turnActionTypeForInput(pending.text, pending.actionType),
+					clientContext: buildBackendClientContext(content),
+				};
+			}
+			const run = await startBackendAgentRun(request, { timeoutMs: TURN_CHECK_TIMEOUT_MS });
+			if (unconfirmedTurn !== pending || draftStoryId !== pending.storyId) return;
+			clearUnconfirmedTurn(pending.serverStoryId);
+			await dropDraftIfUnchanged(pending.storyId, pending.text);
+			await followConfirmedRun(pending, run);
+		} catch (error) {
+			if (unconfirmedTurn === pending) unconfirmedErrorText = error instanceof Error ? error.message : String(error);
+		} finally {
+			resendingTurn = false;
+		}
+	}
+
+	/** "Discard": stop holding the move. Its text goes back in the box unless the player has typed something else since. */
+	function discardUnconfirmedTurn(): void {
+		const pending = unconfirmedTurn;
+		if (!pending || resendingTurn) return;
+		clearUnconfirmedTurn(pending.serverStoryId);
+		if (draftStoryId !== pending.storyId) return;
+		const draft = draftAfterDiscardedMove(inputValue, pending.text);
+		if (draft !== inputValue) {
+			actionType = pending.actionType;
+			setInputDraft(draft);
+		}
+		requestAnimationFrame(() => inputElement?.focus());
+	}
+
+	/**
+	 * Back in the foreground or back online, or a retry timer: ask the server now. One check at a time; every
+	 * request in it has a time limit, so a request that hangs after an iOS suspend cannot hold the next check back.
+	 */
+	const syncTurnNow = oneAtATime(async () => {
+		const serverStoryId = backendStoryId, localStoryId = draftStoryId;
+		if (!serverStoryId || !localStoryId) return;
+		if (unconfirmedTurn) await settleUnconfirmedTurn();
+		else if (agentRun && ['running', 'awaiting_input', 'committing'].includes(agentRun.status)) await refreshAgentRun(agentRun.gameId, agentRun.id, localStoryId);
+		else if (restoreFailed && !agentRestoring) await restoreAgentRun(serverStoryId, localStoryId, agentLoadVersion);
+	}, () => {
+		if (unconfirmedTurn) unconfirmedRetryTick += 1;
+	});
 
 	$effect(() => {
 		if (!unconfirmedTurn) return;
+		// Read so the timer is set again after every check, including one that changed nothing else.
+		void unconfirmedRetryTick;
 		const timer = setTimeout(() => void syncTurnNow(), runPollDelayMs(unconfirmedChecks + 1));
 		return () => clearTimeout(timer);
 	});
-
-	/** Back in the foreground or back online: ask the server now instead of waiting out a timer. */
-	async function syncTurnNow(): Promise<void> {
-		const serverStoryId = backendStoryId, localStoryId = draftStoryId;
-		if (!serverStoryId || !localStoryId || syncingTurn) return;
-		syncingTurn = true;
-		try {
-			if (unconfirmedTurn) await settleUnconfirmedTurn();
-			else if (agentRun && ['running', 'awaiting_input', 'committing'].includes(agentRun.status)) await refreshAgentRun(agentRun.gameId, agentRun.id, localStoryId);
-			else if (restoreFailed && !agentRestoring) await restoreAgentRun(serverStoryId, localStoryId, agentLoadVersion);
-		} finally {
-			syncingTurn = false;
-		}
-	}
 
 	// Listen for injected text from suggestion/choice chips
 	$effect(() => {
@@ -351,7 +426,9 @@
 	const resting = $derived(media.phone && !fieldFocused && !inputValue);
 	const keyboardHint = $derived(fieldFocused && !inputValue && !media.coarse && !media.phone);
 
-	type ComposerNotice = { key: string; tone: ComposerNoticeTone; title?: string; text: string; importAction?: boolean; run?: BackendAgentRun; dismiss?: () => void };
+	type ComposerNotice = { key: string; tone: ComposerNoticeTone; title?: string; text: string; importAction?: boolean; heldMoveActions?: boolean; run?: BackendAgentRun; dismiss?: () => void };
+	/** The server answers but every check on the held move fails: waiting will not open the composer again. */
+	const unconfirmedStuck = $derived(unconfirmedTurn !== null && unconfirmedErrors >= UNCONFIRMED_ERROR_LIMIT);
 	/** Every composer message in one stack: danger, then warning, then info, two at a time. */
 	const composerNotices = $derived.by(() => {
 		const notices: ComposerNotice[] = [];
@@ -379,7 +456,8 @@
 		}
 		if (previewError) notices.push({ key: 'preview-error', tone: 'warning', text: `Context preview failed: ${previewError}`, dismiss: () => { previewError = null; } });
 		if (!online) notices.push({ key: 'offline', tone: 'warning', text: 'Offline — your draft is saved; reconnect to send.' });
-		if (unconfirmedTurn) notices.push({ key: 'unconfirmed', tone: 'warning', title: 'Checking whether your move arrived', text: 'The connection dropped while it was being sent. It will not be played twice; sending opens again as soon as the story server answers.' });
+		if (unconfirmedTurn && unconfirmedStuck) notices.push({ key: 'unconfirmed-stuck', tone: 'danger', title: 'Your move could not be confirmed', text: `The story server keeps answering with an error (${unconfirmedErrorText || 'no details'}). Send again repeats the same move, so it cannot be played twice. Discard puts the text back in the box and stops checking.`, heldMoveActions: true });
+		else if (unconfirmedTurn) notices.push({ key: 'unconfirmed', tone: 'warning', title: 'Checking whether your move arrived', text: 'The connection dropped while it was being sent. It will not be played twice; sending opens again as soon as the story server answers.' });
 		else if (activeAgentRun && pollFailures >= 2) notices.push({ key: 'run-reconnecting', tone: 'info', text: 'Reconnecting. Your turn keeps running on the story server and its passage will appear here.' });
 		if (showEndedRun && endedRun.status === 'cancelled') {
 			notices.push({ key: `run-${endedRun.id}`, tone: 'info', title: 'Turn stopped', text: endedRun.error ?? 'You can prepare another move below.', run: endedRun, dismiss: dismissEndedRun });
@@ -747,6 +825,7 @@
 		if (!serverStoryId) return false;
 		const clientContext = buildBackendClientContext(content);
 		const clientTurnId = crypto.randomUUID();
+		const sent: { request?: TurnRequest } = {};
 
 		startingTurn = true;
 		onTurnStart?.();
@@ -759,13 +838,16 @@
 					const current = await story.prepareBackendAgentTurn();
 					return { serverStoryId: current.serverStoryId ?? serverStoryId, serverVersion: current.serverVersion ?? 0 };
 				},
-				start: request => startBackendAgentRun({
-					...request,
-					playerText: content,
-					actionType: turnActionTypeForInput(submittedInput, submittedActionType),
-					clientContext,
-					...(rewriteFeedback ? { rewriteFeedback } : {}),
-				}),
+				start: request => {
+					sent.request = {
+						...request,
+						playerText: content,
+						actionType: turnActionTypeForInput(submittedInput, submittedActionType),
+						clientContext,
+						...(rewriteFeedback ? { rewriteFeedback } : {}),
+					};
+					return startBackendAgentRun(sent.request);
+				},
 				current: currentBackendAgentRun,
 			});
 			if ((outcome.kind === 'run' && outcome.restoreDraft) || outcome.kind === 'failed') {
@@ -789,10 +871,19 @@
 			} else if (outcome.unconfirmed) {
 				// Sent, and the server could not be asked whether it arrived: hold sending until it answers.
 				console.warn('[ServerTurn] The connection dropped while the move was being sent; checking before it can be sent again:', outcome.error);
-				localStorage.setItem(unconfirmedKey(serverStoryId), encodeUnconfirmedTurn({ clientTurnId, text: submittedInput, actionType: submittedActionType }));
+				const held: UnconfirmedTurn = { clientTurnId, text: submittedInput, actionType: submittedActionType };
+				// The request as sent is kept with it, for "Send again" (resendUnconfirmedTurn).
+				const heldWithRequest: UnconfirmedTurn = sent.request ? { ...held, request: sent.request as unknown as Record<string, unknown> } : held;
+				try {
+					localStorage.setItem(unconfirmedKey(serverStoryId), encodeUnconfirmedTurn(heldWithRequest));
+				} catch {
+					localStorage.setItem(unconfirmedKey(serverStoryId), encodeUnconfirmedTurn(held));
+				}
 				if (!outcome.storyChanged) {
 					unconfirmedChecks = 0;
-					unconfirmedTurn = { clientTurnId, text: submittedInput, actionType: submittedActionType, serverStoryId, storyId: submittedStoryId };
+					unconfirmedErrors = 0;
+					unconfirmedErrorText = '';
+					unconfirmedTurn = { ...heldWithRequest, serverStoryId, storyId: submittedStoryId };
 				}
 			} else {
 				const message = outcome.error instanceof Error ? outcome.error.message : String(outcome.error);
@@ -1005,11 +1096,14 @@
 					{#snippet noticeActions()}
 						{#if notice.importAction}
 							<Button variant="primary" size="sm" loading={importingStory} disabled={!online} onclick={importLocalStory}>Import and continue</Button>
+						{:else if notice.heldMoveActions}
+							<Button variant="primary" size="sm" loading={resendingTurn} disabled={!online} onclick={() => void resendUnconfirmedTurn()}>Send again</Button>
+							<Button variant="secondary" size="sm" disabled={resendingTurn} onclick={discardUnconfirmedTurn}>Discard</Button>
 						{:else if notice.run}
 							<Disclosure quiet summary="Run details" class="notice-run-details"><RunActivity run={notice.run} /></Disclosure>
 						{/if}
 					{/snippet}
-					<Notice tone={notice.tone} title={notice.title} onDismiss={notice.dismiss} actions={notice.importAction || notice.run ? noticeActions : undefined}>{notice.text}</Notice>
+					<Notice tone={notice.tone} title={notice.title} onDismiss={notice.dismiss} actions={notice.importAction || notice.heldMoveActions || notice.run ? noticeActions : undefined}>{notice.text}</Notice>
 				{/each}
 				{#if noticeStack.hidden > 0}
 					<Button variant="ghost" size="sm" class="notices-toggle" onclick={() => { noticesExpanded = true; }}>Show {noticeStack.hidden} more</Button>
