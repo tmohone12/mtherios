@@ -101,6 +101,26 @@ export function portraitNudgeTarget(cast: readonly CastMember[]): CastMember | n
 	return cast.find(member => !member.portrait && !member.isPlayer) ?? cast.find(member => !member.portrait) ?? null;
 }
 
+/**
+ * The names `formatNarrative` may attribute a quoted line to: the player's character, then every character the
+ * player may know. A hidden character is left out. Attribution works on name parts, so with a hidden "Mara Voss"
+ * in the list a line the prose gave only to "Mara" would carry that full name in its `title`.
+ */
+export function dialogueSpeakerNames(
+	protagonistName: string | null | undefined,
+	characters: readonly Character[],
+	visibilityIndex: ReadonlyMap<string, string>,
+): string[] {
+	const names = new Set<string>();
+	const protagonist = typeof protagonistName === 'string' ? protagonistName.trim() : '';
+	if (protagonist) names.add(protagonist);
+	for (const character of characters) {
+		const name = nameOf(character);
+		if (name && visibleToPlayer(character, visibilityIndex)) names.add(name);
+	}
+	return [...names];
+}
+
 // ── Portrait addresses ──
 
 /** An uploaded portrait: the image types the app accepts elsewhere (visibleRollPortrait). SVG is left out: it can carry script. */

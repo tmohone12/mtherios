@@ -1,7 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { Character } from '$lib/types';
+import { formatNarrative } from '$lib/utils/narrativeHtml';
 import { entityVisibilityIndex } from './world/playerVisibility';
-import { dropBrokenSpeakerPortrait, isCharacterPresent, portraitNudgeTarget, releaseSpeakerPortraitUrls, sceneCast, speakerPortraitLookup, speakerPortraitOptions, usablePortrait } from './sceneCast';
+import { dialogueSpeakerNames, dropBrokenSpeakerPortrait, isCharacterPresent, portraitNudgeTarget, releaseSpeakerPortraitUrls, sceneCast, speakerPortraitLookup, speakerPortraitOptions, usablePortrait } from './sceneCast';
 
 const character = (overrides: Partial<Character>): Character => ({
 	id: 'npc', storyId: 'story', branchId: null, name: 'Mira', description: null, traits: [], relationship: 'ally', status: 'active',
@@ -309,6 +310,36 @@ describe('the blob: address of an uploaded portrait', () => {
 		// 500 full comparisons before the fix; none after the rebuild adopted the new string.
 		expect(elapsed).toBeLessThan(Math.max(5, oneCompare * 100));
 		expect(revoke).not.toHaveBeenCalled();
+	});
+});
+
+describe('dialogueSpeakerNames', () => {
+	it('lists the player and the characters the player may know, and no hidden character', () => {
+		const index = entityVisibilityIndex([{ id: 'indexed', visibility: 'gm' }]);
+		const nameless = character({ id: 'nameless' });
+		(nameless as { name?: unknown }).name = undefined;
+		expect(dialogueSpeakerNames(' Torren Sand ', [
+			character({ id: 'voss', name: 'Mara Voss', metadata: { canonicalVisibility: 'secret' } }),
+			character({ id: 'pc', name: 'Torren Sand', relationship: 'self', metadata: { canonicalVisibility: 'secret' } }),
+			character({ id: 'venn', name: 'Mara Venn' }),
+			character({ id: 'indexed', name: 'Indexed', metadata: {} }),
+			character({ id: 'gm', name: 'GM_ONLY_NPC', metadata: { canonicalVisibility: 'gm' } }),
+			nameless,
+			character({ id: 'dup', name: 'Mara Venn' }),
+		], index)).toEqual(['Torren Sand', 'Mara Venn']);
+		expect(dialogueSpeakerNames(null, [], noIndex)).toEqual([]);
+	});
+
+	it('keeps a hidden full name out of the title of a line that used only a shared first name', () => {
+		const characters = [
+			character({ id: 'voss', name: 'Mara Voss', metadata: { canonicalVisibility: 'secret' } }),
+			character({ id: 'venn', name: 'Mara Venn' }),
+		];
+		// With every record as a speaker, the hidden one listed first claims "Mara": this is the leak.
+		expect(formatNarrative('"Run," Mara said.', characters.map(row => row.name))).toContain('title="Mara Voss"');
+		const html = formatNarrative('"Run," Mara said.', dialogueSpeakerNames(null, characters, noIndex));
+		expect(html).not.toContain('Voss');
+		expect(html).toContain('data-speaker="Mara Venn" title="Mara Venn"');
 	});
 });
 

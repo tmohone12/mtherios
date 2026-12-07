@@ -153,14 +153,33 @@ describe('portraits in the story reader', () => {
 			expect(body).toContain('<img src="/api/assets/portraits/odette.png" alt="Odette" width="28"');
 		});
 
-		it('gives a hidden speaker no face in the transcript', () => {
+		it('gives a hidden speaker no face and no attribution in the transcript', () => {
 			const { body } = render(StoryView);
-			// The attribution the reader already had is unchanged; the portrait is what is withheld.
-			expect(body).toContain('<p>Varro Vane said, <span class="dialogue" data-speaker="Varro Vane" title="Varro Vane">&ldquo;They are listening.&rdquo;</span></p>');
+			// The narrator's own words stand; the reader adds nothing of its own about a hidden character.
+			expect(body).toContain('<p>Varro Vane said, <span class="dialogue">&ldquo;They are listening.&rdquo;</span></p>');
+			expect(body).not.toContain('data-speaker="Varro Vane"');
+			expect(body).not.toContain('title="Varro Vane"');
 			expect(body).not.toContain('aria-label="Varro Vane"');
 			expect(body).not.toContain('alt="Varro Vane"');
 			expect(body).not.toContain('Open Varro Vane');
 			for (const marker of HIDDEN_MARKERS.filter(marker => marker !== 'Varro')) expect(body).not.toContain(marker);
+		});
+
+		it('never names a hidden character on a line that used only a first name they share', () => {
+			// The hidden record comes first, so it used to claim the shared first name and put its full name in the title.
+			story.characters = [
+				character({ id: 'npc_voss', name: 'Mara Voss', metadata: { canonicalVisibility: 'secret', isPresent: true }, portrait: '/api/assets/portraits/voss-face.png' }),
+				character({ id: 'venn', name: 'Mara Venn', metadata: { canonicalVisibility: 'player_known', isPresent: true }, portrait: '/api/assets/portraits/venn.png' }),
+				...story.characters,
+			];
+			story.entries = [entry({ id: 'e3', position: 3, content: '"Run," Mara said.' })];
+			for (const storyPortraits of [true, false]) {
+				settings.uiSettings.storyPortraits = storyPortraits;
+				const { body } = render(StoryView);
+				expect(body).toContain('&ldquo;Run,&rdquo;');
+				expect(body).not.toContain('Voss');
+				expect(body).not.toContain('voss-face.png');
+			}
 		});
 
 		it('is bare prose with the preference off', () => {
