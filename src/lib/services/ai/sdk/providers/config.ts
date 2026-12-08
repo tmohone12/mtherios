@@ -5,6 +5,7 @@
  */
 
 import type { ProviderType, ReasoningEffort } from '$lib/types'
+import { SOGNI_BASE_URL, SOGNI_DEFAULT_IMAGE_MODEL } from '$lib/contracts/sogniImage'
 
 // Image sizes supported by OpenRouter
 const OPENROUTER_SUPPORTED_SIZES = ['256x256', '512x512', '1024x1024', '1024x1792', '1792x1024']
@@ -660,6 +661,26 @@ export const PROVIDERS: Record<ProviderType, ProviderConfig> = {
       'kimi-latest',
     ],
     // No service defaults - user must configure models in Generation Settings
+  },
+
+  sogni: {
+    name: 'Sogni',
+    description: 'Image generation only',
+    baseUrl: SOGNI_BASE_URL,
+    requiresApiKey: true,
+    capabilities: {
+      textGeneration: false,
+      imageGeneration: true,
+      structuredOutput: false,
+      reasoning: false,
+    },
+    imageDefaults: {
+      defaultModel: SOGNI_DEFAULT_IMAGE_MODEL,
+      referenceModel: 'z-turbo',
+      supportedSizes: ['1024x1024'],
+    },
+    // Image only: there is no text model to fall back to.
+    fallbackModels: [],
   },
 }
 

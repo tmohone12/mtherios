@@ -1283,6 +1283,7 @@ export type ProviderType =
   | 'google-agent-platform' // OpenAI-compatible Gemini Enterprise Agent Platform via ADC proxy
   | 'anthropic-proxy' // Local proxy for Claude subscription users
   | 'kimi' // Moonshot AI — Kimi K2 family, OpenAI-compatible
+  | 'sogni' // api.sogni.ai: image generation only, never a text model
 
 // API Profile for saving OpenAI-compatible endpoint configurations
 export interface APIProfile {

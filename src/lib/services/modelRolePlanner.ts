@@ -1,5 +1,6 @@
 import {
 	MODEL_ROLES,
+	isImageOnlyProviderType,
 	isImageProviderType,
 	isModelServiceTier,
 	mergeModelParameters,
@@ -769,11 +770,22 @@ export function taskModelOptions(view: ModelSettingsView, taskId: string): TaskM
 		const note = definition.role === 'decisions'
 			? supportsDecisionModel(profile.providerType, profile.model) ? null : 'not a decision model'
 			: definition.role === 'image' ? null
+			: isImageOnlyProviderType(profile.providerType) ? 'image only'
 			: isDecisionModel(profile.model) ? 'decision model'
 			: users.length > 0 && users.every(user => jobRole(user) === 'image') ? 'image model' : null;
 		const label = labels.get(profile.id) ?? profile.id;
 		return [{ id: profile.id, label: note ? `${label} (${note})` : label, disabled: Boolean(note) && profile.id !== current, note }];
 	});
+}
+
+/** May a connection to this provider appear in a model picker of this kind? An image-only provider serves the image picker alone. */
+export function providerServesPicker(providerType: string, flavor: 'decisions' | 'image' | 'text'): boolean {
+	return flavor === 'image' ? isImageProviderType(providerType) : !isImageOnlyProviderType(providerType);
+}
+
+/** True when the image picker's list for this provider is complete: an id typed by hand is never accepted. */
+export function providerHasFixedImageModels(providerType: string): boolean {
+	return providerType === 'sogni';
 }
 
 export type ServiceTierChoiceId = 'standard' | ModelServiceTier;

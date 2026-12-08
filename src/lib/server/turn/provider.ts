@@ -5,7 +5,7 @@ import { isJevModel } from './jev';
 import { PROVIDERS } from '$lib/services/ai/sdk/providers/config';
 import { anthropicModelRules } from '$lib/services/ai/sdk/claudeModelRules';
 import type { TurnRequest } from '$lib/contracts/memory';
-import { isModelServiceTier, type ModelServiceTier } from '$lib/contracts/modelTasks';
+import { isImageOnlyProviderType, isModelServiceTier, type ModelServiceTier } from '$lib/contracts/modelTasks';
 import type { ProviderType } from '$lib/types';
 import { getModelContextWindowInfo } from '$lib/services/ai/context/modelWindows';
 import {
@@ -1237,6 +1237,10 @@ export function isResponseSchemaRefusal(error: unknown): boolean {
 export function resetResponseSchemaRefusals(): void { responseSchemaRefusals.clear(); }
 
 export async function generateServerTextWithMetrics(options: ServerGenerationOptions): Promise<ServerGenerationResult> {
+	// Last line of defence behind the settings checks: an image-only provider is never sent text.
+	if (isImageOnlyProviderType(options.profile.providerType)) {
+		throw new Error(`${PROVIDERS[options.profile.providerType as ProviderType]?.name ?? options.profile.providerType} makes images only; no text request was sent.`);
+	}
 	if (!options.responseSchema) return dispatchServerText(options);
 	const key = `${options.profile.providerType}|${options.profile.baseUrl ?? ''}|${options.model}`;
 	const asJsonObject = (): ServerGenerationOptions => ({ ...options, responseSchema: undefined, responseFormat: 'json_object' });
