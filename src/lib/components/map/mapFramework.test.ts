@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { emptyLocationMap } from '$lib/contracts/locationMap';
 import type { Character, Location } from '$lib/types';
 import { loadAtlasPreset, matchStoryToAtlas, parseAtlasPreset, searchAtlasPlaces } from './atlasPresets';
-import { buildMapRoster, clampUnit, isObjectVisible, mapPlacesFor, peopleAt, regionCentroid, seedLocationPins, visibleLayerIds } from './mapFramework';
+import { buildMapRoster, characterPlaces, clampUnit, isObjectVisible, mapPlacesFor, peopleAt, regionCentroid, seedLocationPins, visibleLayerIds } from './mapFramework';
 
 const fixture = {
 	version: 1, id: 'fixture', title: 'Copper Isles', subtitle: 'Fictional atlas',
@@ -307,5 +307,28 @@ describe('buildMapRoster', () => {
 		});
 		expect(names(peopleAt(roster, 'loc_steel'))).toEqual(['Ana', 'Bo']);
 		expect(names(peopleAt(buildMapRoster({ characters: [person('a', 'Ana', { metadata: { currentLocation: 'steel street' } })], locations, mode: 'edit' }), 'loc_steel'))).toEqual(['Ana']);
+	});
+});
+
+describe('characterPlaces', () => {
+	it('gives every rostered character one place name from the shared placement rule, never from lastSeenLocation', () => {
+		const locations = [
+			{ id: 'loc_keep', name: 'Alders Keep', current: true } as Location,
+			{ id: 'loc_dock', name: 'The Dock' } as Location,
+		];
+		const roster = buildMapRoster({
+			locations, mode: 'edit',
+			characters: [
+				{ id: 'pc', name: 'Tamsin', status: 'active', relationship: 'self', metadata: {} } as unknown as Character,
+				{ id: 'bren', name: 'Bren', status: 'active', metadata: { currentLocation: 'the dock', lastSeenLocation: 'Alders Keep' } } as unknown as Character,
+				{ id: 'ash', name: 'Ash', status: 'active', metadata: { currentLocation: 'Somewhere at sea', lastSeenLocation: 'The Dock' } } as unknown as Character,
+				{ id: 'old', name: 'Old', status: 'active', metadata: { lastSeenLocation: 'The Dock' } } as unknown as Character,
+			],
+		});
+		const places = characterPlaces(roster, locations);
+		expect(places.get('pc')).toEqual({ locationId: 'loc_keep', name: 'Alders Keep', note: null });
+		expect(places.get('bren')).toEqual({ locationId: 'loc_dock', name: 'The Dock', note: null });
+		expect(places.get('ash')).toEqual({ locationId: null, name: null, note: 'Somewhere at sea' });
+		expect(places.get('old')).toEqual({ locationId: null, name: null, note: null });
 	});
 });

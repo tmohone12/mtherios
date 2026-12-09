@@ -180,6 +180,13 @@ function characterToEntry(character: Character, existing?: Entry | null): Entry 
 		role: stringFrom(metadata.role) ?? stringFrom(previousStateRecord?.role),
 		visibilityNote,
 	} as CharacterEntryState;
+	// Removing a presence sends currentLocation: null. Drop the whole placement (words and id), which the
+	// server applies as removed state keys; leaving the id would keep the character on the map.
+	if (Object.hasOwn(metadata, 'currentLocation') && metadata.currentLocation === null) {
+		const placementFree = state as unknown as Record<string, unknown>;
+		delete placementFree.currentLocation;
+		delete placementFree.currentLocationId;
+	}
 	return {
 		id: character.id,
 		storyId: character.storyId,

@@ -12,6 +12,7 @@
 	import { ArrowLeft, Clock, Database, Lock, MapPin, Minus, Package, Pencil, Plus, Save, UserMinus, UserPlus, Users } from 'lucide-svelte';
 	import { displayText } from '$lib/utils/displayText';
 	import { dispositionNote, relationshipBadge } from '$lib/utils/relationshipBadge';
+	import { buildMapRoster, characterPlaces } from '$lib/components/map/mapFramework';
 	import { publicCharacterDescription } from '$lib/utils/characterText';
 	import { app } from '$lib/stores/app.svelte';
 	import { story } from '$lib/stores/story.svelte';
@@ -74,6 +75,8 @@
 	const selectedNpc = $derived(playerCharacters.find(character => character.id === selectedNpcId && character.relationship !== 'self') ?? null);
 	const selectedNpcEntry = $derived(selectedNpc ? story.lorebookEntries.find(entry => entry.type === 'character' && (entry.id === selectedNpc.id || entry.name.toLowerCase() === selectedNpc.name.toLowerCase())) ?? null : null);
 	const selectedNpcState = $derived(selectedNpcEntry?.state?.type === 'character' ? selectedNpcEntry.state as CharacterEntryState : null);
+	// Where people are, from the same player-view roster the Map tab's Explore mode draws.
+	const playerPlaces = $derived(characterPlaces(buildMapRoster({ characters: story.characters, locations: story.locations, entities: story.campaignProjection?.entities, mode: 'explore' }), story.locations));
 	const selectedNpcRelationships = $derived(selectedNpcEntry ? story.entryRelationships.filter(connection => {
 		if (connection.sourceEntryId !== selectedNpcEntry.id && connection.targetEntryId !== selectedNpcEntry.id) return false;
 		const peerId = connection.sourceEntryId === selectedNpcEntry.id ? connection.targetEntryId : connection.sourceEntryId;
@@ -401,7 +404,7 @@
 				{#if npcSection === 'overview'}
 					<StatRow items={[
 						{ label: 'Status', value: selectedNpc.status.charAt(0).toUpperCase() + selectedNpc.status.slice(1) },
-						{ label: 'Last known', value: metadataString(selectedNpc, 'lastSeenLocation') || selectedNpcState?.lastSeenLocation || 'Unknown' },
+						{ label: 'Last known', value: playerPlaces.get(selectedNpc.id)?.name || 'Unknown' },
 					]} />
 					{#if dispositionNote(selectedNpc)}
 						<div class="block"><h4 class="block-title">Disposition</h4><p class="prose">{dispositionNote(selectedNpc)}</p></div>

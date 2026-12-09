@@ -15,6 +15,8 @@
 	import { getConversationMemory, getSyncOpsForStory } from '$lib/services/database';
 	import { fetchEngineCacheStatus } from '$lib/services/serverStories';
 	import { displayText } from '$lib/utils/displayText';
+	import { relationshipBadge } from '$lib/utils/relationshipBadge';
+	import { buildMapRoster, characterPlaces } from '$lib/components/map/mapFramework';
 	import { terminalSyncDisplay, terminalSyncDotState } from './terminalSyncDisplay';
 	import CampaignFacts from './CampaignFacts.svelte';
 	import SecretsPanel from './SecretsPanel.svelte';
@@ -112,22 +114,26 @@
 			.some(value => (value ?? '').toLowerCase().includes(query)));
 	});
 
-	// Derive presence map: location name → character names at that location
+	// Where everyone is, read through the same roster the Map tab draws (GM view: everyone), so the cast list,
+	// the presence block and the map always agree.
+	const castRoster = $derived(buildMapRoster({ characters: story.characters, locations: story.locations, entities: story.campaignProjection?.entities, mode: 'edit' }));
+	const castPlaces = $derived(characterPlaces(castRoster, story.locations));
+
+	// Presence: place name → names of the active characters there.
 	const presenceMap = $derived.by(() => {
 		const map = new Map<string, string[]>();
-		for (const char of activeChars) {
-			const loc = char.metadata?.lastSeenLocation as string | undefined;
-			if (loc) {
-				if (!map.has(loc)) map.set(loc, []);
-				map.get(loc)!.push(char.name);
-			}
+		for (const [locationId, people] of castRoster.byLocation) {
+			const name = story.locations.find(location => location.id === locationId)?.name;
+			if (name && people.length > 0) map.set(name, people.map(person => person.name));
 		}
 		return map;
 	});
 
 	function characterMeta(character: Character): string {
-		const location = typeof character.metadata?.lastSeenLocation === 'string' ? character.metadata.lastSeenLocation : '';
-		return [character.relationship === 'self' ? 'Protagonist' : character.relationship ?? 'neutral', character.status, location].filter(Boolean).join(' · ');
+		const place = castPlaces.get(character.id);
+		const location = place?.name ?? place?.note ?? '';
+		const relation = character.relationship === 'self' ? 'Protagonist' : relationshipBadge(character) ?? '';
+		return [relation, character.status, location].filter(Boolean).join(' · ');
 	}
 
 	async function editCharacter(character: Character) {

@@ -192,6 +192,23 @@ export function buildMapRoster(input: {
 	return { byLocation, unknown, playerLocationId };
 }
 
+export type CharacterPlace = { locationId: string | null; name: string | null; note: string | null };
+
+/**
+ * One place per rostered character, for every panel that names where someone is (cast list, presence, dossier).
+ * It reads the same roster the map draws, so no panel can disagree with the map. `note` is the recorded words
+ * when they name no place. Characters the roster leaves out (inactive, or hidden from this view) are absent.
+ */
+export function characterPlaces(roster: MapRoster, locations: readonly Pick<Location, 'id' | 'name'>[]): Map<string, CharacterPlace> {
+	const names = new Map(locations.map(location => [location.id, location.name]));
+	const places = new Map<string, CharacterPlace>();
+	for (const [locationId, people] of roster.byLocation) {
+		for (const person of people) places.set(person.id, { locationId, name: names.get(locationId) ?? null, note: null });
+	}
+	for (const person of roster.unknown) places.set(person.id, { locationId: null, name: null, note: person.note });
+	return places;
+}
+
 const NOBODY: MapPerson[] = [];
 
 export function peopleAt(roster: MapRoster, locationId: string | null | undefined): MapPerson[] {

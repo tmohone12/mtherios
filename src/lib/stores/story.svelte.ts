@@ -2454,7 +2454,7 @@ class StoryStore {
 	async clearPresence(characterId: string) {
 		const char = this.characters.find(c => c.id === characterId);
 		if (!char) return;
-		const meta = { ...(char.metadata ?? {}) };
+		const meta: Record<string, unknown> = { ...(char.metadata ?? {}), currentLocation: null, currentLocationId: null };
 		delete meta.lastSeenLocation;
 		const updated = { ...char, metadata: meta };
 		const result = await saveCanonicalCharacter(updated);

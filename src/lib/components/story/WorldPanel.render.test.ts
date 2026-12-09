@@ -226,6 +226,18 @@ describe('World panel visibility', () => {
 		expect(withPortrait).not.toContain('Portrait of Torren Sand');
 	});
 
+	it('shows the GM cast list and presence block the same place the map uses, not a stale lastSeenLocation', () => {
+		story.locations = [...story.locations, { id: 'loc_market', storyId: 'story_local', name: 'Night Market', description: null, visited: true, current: false, connections: [], metadata: null, branchId: null } as Location];
+		story.campaignProjection = { ...story.campaignProjection!, entities: [...(story.campaignProjection!.entities ?? []),
+			{ id: 'npc', type: 'character', name: 'Mira', visibility: 'player_known', state: { currentLocation: 'Night Market', currentLocationId: 'loc_market', lastSeenLocation: 'Dock' } }] } as CampaignProjection;
+		const cast = render(WorldDrawer, { props: { open: true, tab: 'cast' } }).body;
+		const miraRow = cast.slice(cast.indexOf('Edit Mira'), cast.indexOf('Edit Mira') + 600);
+		expect(miraRow).toContain('Night Market');
+		expect(miraRow).not.toContain('Dock');
+		const presence = cast.slice(cast.indexOf('Presence by location'));
+		expect(presence).toMatch(/Night Market[\s\S]*Mira/);
+	});
+
 	it('keeps prose dispositions out of the People badge so names are not squished at phone width', () => {
 		const prose = 'Wary but quietly grateful after the ambush at the ford; she still suspects Torren of carrying the stolen seal and watches every exchange with House Belaerys envoys for proof of it.';
 		story.characters = [...story.characters, character({ id: 'khai', name: 'Khai-Mora', relationship: prose, metadata: { canonicalVisibility: 'player_known', currentDisposition: prose } })];
