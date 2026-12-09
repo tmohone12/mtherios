@@ -9,7 +9,8 @@
 	import type { TurnPreviewResponse, TurnRequest } from '$lib/contracts/memory';
 	import { isRetryableEngineCommandFailure } from '$lib/services/serverStories';
 	import { buildBackendClientContext as buildBackendClientContextHint } from '$lib/services/backendClientContext';
-	import { parseRollCommand, rollDice, formatRollText } from '$lib/utils/dice';
+	import { parseDice, rollDice, formatRollText } from '$lib/utils/dice';
+	import { parseSlashCommand, slashSuggestions, slashTurnText, type SlashCommand } from './slashCommands';
 	import { imageUsageCostLabel } from '$lib/utils/imageUsage';
 	import { setReloadBlocker } from '$lib/utils/pwa';
 	import { deleteSetting, getSetting, setSetting } from '$lib/services/database';
@@ -654,6 +655,8 @@
 	}
 
 	function buildSubmittedContent(rawInput: string, selectedActionType: ActionType): string {
+		const commandText = slashTurnText(rawInput);
+		if (commandText !== null) return commandText;
 		if (turnActionTypeForInput(rawInput, selectedActionType) === 'ooc' || isCreativeMode) return rawInput;
 		return buildActionContent(rawInput, selectedActionType, {
 			thirdPerson: pov === 'third',
@@ -758,12 +761,17 @@
 	const protagonistName = $derived(story.protagonist?.name ?? 'The protagonist');
 	const pov = $derived(story.pov);
 
-	/** Player /roll command — a standalone dice roll saved as a system entry, no narration. */
-	async function handlePlayerRoll(rawInput: string): Promise<boolean> {
-		const notation = parseRollCommand(rawInput);
-		if (!notation) return false;
-		await story.addEntry('system', `Roll: ${formatRollText(rollDice(notation))}`);
-		return true;
+	/** Player /roll command — a standalone dice roll saved as a system entry, no narration and no model call. */
+	async function handlePlayerRoll(notation: string): Promise<void> {
+		await story.addEntry('system', `Roll: ${formatRollText(rollDice(parseDice(notation)))}`);
+	}
+
+	// Autocomplete while the first word after a slash is being typed.
+	const commandSuggestions = $derived(slashSuggestions(inputValue));
+
+	function chooseCommand(command: SlashCommand): void {
+		setInputDraft(`/${command.name} `);
+		inputElement?.focus();
 	}
 
 	async function handleSubmit() {
@@ -778,18 +786,24 @@
 		const submittedDraftRevision = draftRevision;
 		const restoreDraft = () => restoreSubmittedDraft(submittedStoryId, submittedDraftRevision, submittedInput, submittedActionType);
 
-		if (/^\/roll\s/i.test(rawInput)) {
+		const command = parseSlashCommand(rawInput);
+		if (command && !command.ok) {
+			await restoreDraft();
+			turnError = command.error;
+			return;
+		}
+		if (command?.name === 'roll') {
 			try {
-				if (!await handlePlayerRoll(rawInput)) {
-					await restoreDraft();
-					turnError = 'Use /roll with dice notation, such as /roll 2d6+1.';
-				}
+				await handlePlayerRoll(command.notation);
 			} catch (error) {
 				await restoreDraft();
 				turnError = error instanceof Error ? error.message : String(error);
 			}
 			return;
 		}
+		// /continue and /improvise go on as ordinary turns: buildSubmittedContent and turnActionTypeForInput send
+		// them as Story direction with fixed wording (slashCommands.ts), here and when an unconfirmed turn is resent.
+		const turnCommand = command && command.name !== 'roll' ? command : null;
 
 		const rewriting = rewriteTarget?.storyId === submittedStoryId ? rewriteTarget : null;
 		if (rewriting) {
@@ -808,7 +822,7 @@
 		}
 		const feedback = rewriteNote.trim();
 		// A rewritten move goes out exactly as it was first sent; a new one gets its mode's wording.
-		const content = rewriting ? rawInput : buildSubmittedContent(rawInput, submittedActionType);
+		const content = rewriting && !turnCommand ? rawInput : buildSubmittedContent(rawInput, submittedActionType);
 		const started = await submitServerTurn(content, submittedInput, submittedActionType, submittedStoryId, submittedDraftRevision, feedback || undefined);
 		if (started) rewriteNote = '';
 	}
@@ -926,6 +940,12 @@
 
 	function handleKeydown(e: KeyboardEvent) {
 		if (e.isComposing || e.keyCode === 229 || e.repeat) return;
+		// Tab completes the first matching slash command.
+		if (e.key === 'Tab' && !e.shiftKey && commandSuggestions.length > 0) {
+			e.preventDefault();
+			chooseCommand(commandSuggestions[0]);
+			return;
+		}
 		// Coarse-pointer devices use Shift+Enter to avoid accidental mobile submits.
 		const isMobile = window.matchMedia('(hover: none) and (pointer: coarse)').matches;
 		const shouldSubmit = isMobile
@@ -1126,6 +1146,19 @@
 		</div>
 	{/if}
 
+	{#if commandSuggestions.length > 0}
+		<ul class="slash-menu" aria-label="Commands">
+			{#each commandSuggestions as command (command.name)}
+				<li>
+					<button type="button" class="slash-option" onmousedown={(event) => event.preventDefault()} onclick={() => chooseCommand(command)}>
+						<span class="slash-usage">{command.usage}</span>
+						<span class="slash-summary">{command.summary}</span>
+					</button>
+				</li>
+			{/each}
+		</ul>
+	{/if}
+
 	<div class="action-composer" class:is-resting={resting}>
 		<textarea
 			bind:this={inputElement}
@@ -1280,4 +1313,10 @@
 	.preview-entry-text { color: var(--text-secondary); font-size: var(--fs-12); white-space: pre-wrap; overflow-wrap: anywhere; }
 
 	@media (prefers-reduced-motion: reduce) { .turn-composer :global(.animate-spin) { animation: none; } }
+	/* Slash-command autocomplete: thumb-sized rows above the field. */
+	.slash-menu { display: grid; gap: 2px; margin: 0 0 var(--space-2); padding: var(--space-1); list-style: none; border: var(--border-w) solid var(--border-secondary); border-radius: var(--r-lg); background: var(--bg-elevated); box-shadow: var(--elevation-overlay); }
+	.slash-option { display: grid; gap: 2px; width: 100%; min-height: var(--tap, 44px); padding: var(--space-2) var(--space-3); border-radius: var(--r-md); text-align: left; }
+	.slash-option:hover, .slash-option:focus-visible { background: var(--tint-1); }
+	.slash-usage { color: var(--text-primary); font: var(--weight-medium) var(--fs-13) / var(--lh-tight) var(--font-mono); }
+	.slash-summary { color: var(--text-muted); font-size: var(--fs-12); }
 </style>

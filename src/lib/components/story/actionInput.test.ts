@@ -2,6 +2,14 @@ import { describe, expect, it } from 'vitest';
 import { TURN_CHECK_TIMEOUT_MS, UNCONFIRMED_ERROR_LIMIT, agentActivityLabel, buildActionContent, decodeActionDraft, decodeUnconfirmedTurn, draftAfterDiscardedMove, encodeActionDraft, encodeUnconfirmedTurn, failedDraftRestoreTarget, nextUnconfirmedErrorCount, oneAtATime, resolveUnconfirmedTurn, runPollDelayMs, stackComposerNotices, startServerTurn, turnActionTypeForInput, turnStatusKind } from './actionInput';
 
 describe('action input helpers', () => {
+	it('sends /continue and /improvise as Story-direction turns with their fixed wording, whatever mode is selected', () => {
+		expect(turnActionTypeForInput('/continue', 'do')).toBe('story');
+		expect(turnActionTypeForInput('/improvise a storm', 'say')).toBe('story');
+		expect(turnActionTypeForInput('/pov Mira', 'do')).toBe('do');
+		expect(turnActionTypeForInput('I continue walking', 'do')).toBe('do');
+		expect(buildActionContent('/continue', 'say', { thirdPerson: true, protagonistName: 'Mira' })).toMatch(/^\/continue — Carry the scene on/);
+	});
+
 	it('round-trips private draft mode and reads legacy text drafts', () => {
 		expect(decodeActionDraft(encodeActionDraft({ text: 'keep this private', actionType: 'think' })))
 			.toEqual({ text: 'keep this private', actionType: 'think' });

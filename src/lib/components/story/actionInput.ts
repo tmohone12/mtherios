@@ -1,4 +1,5 @@
 import { isNarrativeControlInput } from '$lib/services/ai/context/controlInput';
+import { slashTurnText } from './slashCommands';
 
 export type ActionType = 'do' | 'say' | 'think' | 'story' | 'pov' | 'free';
 
@@ -10,7 +11,9 @@ export interface ActionDraft {
 const ACTION_TYPES = new Set<ActionType>(['do', 'say', 'think', 'story', 'pov', 'free']);
 
 export function turnActionTypeForInput(rawInput: string, selectedActionType: ActionType): ActionType | 'ooc' {
-	return isNarrativeControlInput(rawInput) ? 'ooc' : selectedActionType;
+	if (isNarrativeControlInput(rawInput)) return 'ooc';
+	// /continue and /improvise always go out as Story direction (no check, floor or actor decision).
+	return slashTurnText(rawInput) !== null ? 'story' : selectedActionType;
 }
 
 /** The composer status line: shown only while a turn is in progress. Completed runs have no line; failed and stopped runs show as notices. */
@@ -298,6 +301,8 @@ export function buildActionContent(
 ): string {
 	const { thirdPerson, protagonistName: name } = options;
 	if (/^\/pov(?:\s|:|$)/i.test(rawInput)) return rawInput;
+	const commandText = slashTurnText(rawInput);
+	if (commandText !== null) return commandText;
 	if (rawInput.startsWith('!')) return `> ${rawInput.slice(1).trim()}`;
 	if (type === 'do' && /^["“]/.test(rawInput)) return buildSayContent(rawInput, thirdPerson, name);
 
