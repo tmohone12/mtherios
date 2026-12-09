@@ -114,6 +114,15 @@ describe('Map tab people', () => {
 		expect(edit).toMatch(/sidebar-count[^>]*>5</);
 	});
 
+	it('offers a Centre on me control beside zoom whenever the player has a place, and none otherwise', () => {
+		const { body } = render(MapFramework, { props: { gameId: 'story_server', view: 'local', mode: 'explore' } });
+		const controls = body.slice(body.indexOf('zoom-controls'));
+		expect(controls).toContain('aria-label="Centre on me"');
+		story.locations = story.locations.map(loc => ({ ...loc, current: false }));
+		const none = render(MapFramework, { props: { gameId: 'story_server', view: 'local', mode: 'explore' } }).body;
+		expect(none).not.toContain('aria-label="Centre on me"');
+	});
+
 	it('opens on the atlas by default without listing anyone before the atlas loads', () => {
 		const { body } = render(MapFramework, { props: { gameId: 'story_server' } });
 		expect(body).toContain('Loading atlas preset');

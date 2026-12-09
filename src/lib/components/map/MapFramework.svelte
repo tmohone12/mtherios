@@ -9,7 +9,7 @@
 	import { onDestroy, untrack } from 'svelte';
 	import {
 		Compass, Eye, EyeOff, Globe, History, Layers, Lock, Map as MapIcon, MapPin,
-		Maximize2, Navigation, Pentagon, Plus, RotateCcw, Save, Sparkles,
+		LocateFixed, Maximize2, Navigation, Pentagon, Plus, RotateCcw, Save, Sparkles,
 		Trash2, Users, ZoomIn, ZoomOut,
 	} from 'lucide-svelte';
 	import { emptyLocationMap, type LocationMapBody } from '$lib/contracts/locationMap';
@@ -32,6 +32,10 @@
 		type MapTool,
 	} from './mapFramework';
 	import MapPeople from './MapPeople.svelte';
+	import {
+		centreOnUnitPoint, isDoubleTap, offsetFromRectCentre, pinchView, playerMapPoint, stepZoom, wheelZoomFactor, zoomAtPoint,
+		MAX_ZOOM, type Point, type Tap, type ViewState,
+	} from './mapViewport';
 
 	type Row = Record<string, unknown>;
 	type MapResult = {
@@ -93,6 +97,12 @@
 	let dragOrigin = $state<{ x: number; y: number; panX: number; panY: number } | null>(null);
 	let dragged = false;
 	let svgEl = $state<SVGSVGElement | null>(null);
+	// Touch and pen gestures: every pointer currently down on the viewport, the pinch in progress, the last tap.
+	const activePointers = new Map<number, Point>();
+	let pinchStart: { view: ViewState; points: [Point, Point]; ids: [number, number] } | null = null;
+	let lastTap: Tap | null = null;
+	// Set by Centre on me when it has to open the player's place first; applied once that map has loaded.
+	let centreOnMeAfterLoad = false;
 
 	// Derived canonical lists from the story store. Explore is the player's view and lists only the current
 	// place and places the player may know about; GM Edit lists every place.
@@ -115,6 +125,7 @@
 	const activePeople = $derived(peopleAt(roster, activeLocationId));
 	const playerLocation = $derived(roster.playerLocationId ? locationById.get(roster.playerLocationId) ?? null : null);
 	const playerIsHere = $derived(Boolean(activeLocationId) && activeLocationId === roster.playerLocationId);
+	const playerCharacterId = $derived(story.characters.find((ch) => ch.relationship === 'self' && !ch.deleted)?.id ?? null);
 	const nobodyHere = $derived(mode === 'explore' ? 'Nobody you know of is here.' : 'Nobody is recorded here.');
 
 	// The manifest and artwork aren't fetched until this Map tab is mounted.
@@ -234,6 +245,10 @@
 			history = [];
 			historyOpen = false;
 			resetViewport();
+			if (centreOnMeAfterLoad) {
+				centreOnMeAfterLoad = false;
+				requestAnimationFrame(() => centreOnMe());
+			}
 		} catch (caught) {
 			if (nonce !== loadNonce) return;
 			error = caught instanceof Error ? caught.message : String(caught);
@@ -262,8 +277,57 @@
 		panY = 0;
 	}
 
-	function adjustZoom(delta: number) {
-		zoom = Math.max(0.6, Math.min(4.5, Number((zoom + delta).toFixed(2))));
+	function currentView(): ViewState {
+		return { zoom, panX, panY };
+	}
+
+	function applyView(view: ViewState) {
+		zoom = view.zoom;
+		panX = view.panX;
+		panY = view.panY;
+	}
+
+	/**
+	 * A client point as an offset from the canvas's layout centre. The viewport centres the canvas, so that is the
+	 * viewport's own centre, which (unlike the canvas rect) does not move mid-transition while zooming.
+	 */
+	function anchorFor(viewport: Element | null, client: Point): Point {
+		if (!viewport) return { x: 0, y: 0 };
+		return offsetFromRectCentre(client, viewport.getBoundingClientRect());
+	}
+
+	/** Zoom buttons and keys: one step about the middle of the view. */
+	function adjustZoom(direction: 1 | -1) {
+		applyView(zoomAtPoint(currentView(), stepZoom(zoom, direction), { x: 0, y: 0 }));
+	}
+
+	/** Bring the player's position to the middle of the map, opening their place's local map first if needed. */
+	function centreOnMe() {
+		const targetZoom = Math.max(zoom, 3);
+		if (viewKind === 'atlas') {
+			const point = atlasCurrentPin?.place.point;
+			if (!point || !atlasSvg) return;
+			selectedAtlasPinId = atlasCurrentPin?.place.id ?? selectedAtlasPinId;
+			applyView(centreOnUnitPoint(point, { width: atlasSvg.clientWidth, height: atlasSvg.clientHeight }, targetZoom));
+			return;
+		}
+		if (!playerLocation) return;
+		if (!playerIsHere) {
+			if (dirty || draftPoints.length > 0) {
+				error = 'Save or discard your map edits before jumping to where you are.';
+				return;
+			}
+			centreOnMeAfterLoad = true;
+			selectLocation(playerLocation.id);
+			return;
+		}
+		const point = playerMapPoint(map, { locationId: roster.playerLocationId, characterId: playerCharacterId });
+		if (!point || !svgEl) {
+			// The player is here but has no pin or token on this map: show the whole place.
+			resetViewport();
+			return;
+		}
+		applyView(centreOnUnitPoint(point, { width: svgEl.clientWidth, height: svgEl.clientHeight }, targetZoom));
 	}
 
 	function clientToUnit(clientX: number, clientY: number): { x: number; y: number } {
@@ -276,18 +340,52 @@
 		};
 	}
 
+	/** Panning (and pinching) is free in the atlas and Explore; in GM Edit a drag places things unless Shift is held. */
+	function gesturesAllowed(event: PointerEvent): boolean {
+		return viewKind === 'atlas' || mode === 'explore' || event.shiftKey || event.pointerType === 'touch';
+	}
+
+	function startPan(point: Point) {
+		panning = true;
+		dragOrigin = { x: point.x, y: point.y, panX, panY };
+	}
+
+	function startPinch(viewport: Element) {
+		const [first, second] = [...activePointers.entries()];
+		if (!first || !second) return;
+		const points: [Point, Point] = [anchorFor(viewport, first[1]), anchorFor(viewport, second[1])];
+		pinchStart = { view: currentView(), points, ids: [first[0], second[0]] };
+		// Still "panning" for the cursor and to switch off the transform transition while fingers move.
+		panning = true;
+		dragOrigin = null;
+		dragged = true;
+	}
+
 	function onPointerDown(event: PointerEvent) {
-		if (event.button !== 0) return;
-		dragged = false;
-		if (event.target instanceof Element && event.target.closest('button, [role=button]')) return;
-		if (viewKind === 'atlas' || mode === 'explore' || event.shiftKey) {
-			panning = true;
-			dragOrigin = { x: event.clientX, y: event.clientY, panX, panY };
-			(event.currentTarget as Element).setPointerCapture(event.pointerId);
-		}
+		if (event.pointerType === 'mouse' && event.button !== 0) return;
+		const viewport = event.currentTarget as Element;
+		if (activePointers.size === 0) dragged = false;
+		const onControl = event.target instanceof Element && event.target.closest('button, [role=button]');
+		// A second finger anywhere on the map (even on a pin) turns the gesture into a pinch.
+		if (onControl && activePointers.size === 0) return;
+		if (!gesturesAllowed(event) && activePointers.size === 0) return;
+		activePointers.set(event.pointerId, { x: event.clientX, y: event.clientY });
+		try { viewport.setPointerCapture(event.pointerId); } catch {}
+		if (activePointers.size === 2) startPinch(viewport);
+		else if (activePointers.size === 1) startPan({ x: event.clientX, y: event.clientY });
 	}
 
 	function onPointerMove(event: PointerEvent) {
+		if (!activePointers.has(event.pointerId)) return;
+		activePointers.set(event.pointerId, { x: event.clientX, y: event.clientY });
+		if (pinchStart) {
+			const viewport = event.currentTarget as Element;
+			const a = activePointers.get(pinchStart.ids[0]);
+			const b = activePointers.get(pinchStart.ids[1]);
+			if (!a || !b) return;
+			applyView(pinchView(pinchStart.view, pinchStart.points, [anchorFor(viewport, a), anchorFor(viewport, b)]));
+			return;
+		}
 		if (!panning || !dragOrigin) return;
 		const dx = event.clientX - dragOrigin.x;
 		const dy = event.clientY - dragOrigin.y;
@@ -297,23 +395,66 @@
 	}
 
 	function onPointerUp(event: PointerEvent) {
-		if (panning) {
-			panning = false;
-			dragOrigin = null;
-			try { (event.currentTarget as Element).releasePointerCapture(event.pointerId); } catch {}
+		if (!activePointers.has(event.pointerId)) return;
+		const viewport = event.currentTarget as Element;
+		const point = activePointers.get(event.pointerId)!;
+		activePointers.delete(event.pointerId);
+		try { viewport.releasePointerCapture(event.pointerId); } catch {}
+		if (pinchStart) {
+			pinchStart = null;
+			// One finger still down: keep panning from where it is, without a jump.
+			const [remaining] = [...activePointers.values()];
+			if (remaining) startPan(remaining);
+			else { panning = false; dragOrigin = null; }
+			lastTap = null;
+			return;
 		}
+		panning = false;
+		dragOrigin = null;
+		if (event.type === 'pointercancel' || dragged || event.pointerType !== 'touch') return;
+		// In GM Edit a tap places a pin, token or region point, so two taps must not also zoom.
+		if (viewKind === 'local' && mode === 'edit') return;
+		// Double tap zooms in about the finger; a double tap at full zoom resets the view.
+		const tap = { x: point.x, y: point.y, time: event.timeStamp };
+		if (isDoubleTap(lastTap, tap)) {
+			lastTap = null;
+			if (zoom >= MAX_ZOOM) resetViewport();
+			else applyView(zoomAtPoint(currentView(), zoom * 2, anchorFor(viewport, point)));
+			return;
+		}
+		lastTap = tap;
+	}
+
+	function onDoubleClick(event: MouseEvent) {
+		if (viewKind === 'local' && mode === 'edit') return;
+		if (event.target instanceof Element && event.target.closest('button, [role=button]')) return;
+		const viewport = event.currentTarget as Element;
+		applyView(zoomAtPoint(currentView(), zoom * 2, anchorFor(viewport, { x: event.clientX, y: event.clientY })));
 	}
 
 	function onWheel(event: WheelEvent) {
 		event.preventDefault();
-		adjustZoom(event.deltaY < 0 ? 0.2 : -0.2);
+		// Line-mode wheels (Firefox) report lines, not pixels.
+		const deltaY = event.deltaMode === 1 ? event.deltaY * 32 : event.deltaY;
+		// Trackpad pinch arrives as a ctrl+wheel with small deltas; make it as responsive as a real pinch.
+		const factor = wheelZoomFactor(event.ctrlKey ? deltaY * 4 : deltaY);
+		const viewport = event.currentTarget as Element;
+		applyView(zoomAtPoint(currentView(), zoom * factor, anchorFor(viewport, { x: event.clientX, y: event.clientY })));
+	}
+
+	/** iOS Safari sends its own gesture events for a pinch; stop them zooming the whole page instead of the map. */
+	function blockPageGesture(node: HTMLElement) {
+		const stop = (event: Event) => event.preventDefault();
+		node.addEventListener('gesturestart', stop);
+		node.addEventListener('gesturechange', stop);
+		return { destroy() { node.removeEventListener('gesturestart', stop); node.removeEventListener('gesturechange', stop); } };
 	}
 
 	function onViewportKeydown(event: KeyboardEvent) {
 		if (event.target !== event.currentTarget) return;
 		switch (event.key) {
-			case '+': case '=': adjustZoom(0.25); break;
-			case '-': adjustZoom(-0.25); break;
+			case '+': case '=': adjustZoom(1); break;
+			case '-': adjustZoom(-1); break;
 			case 'ArrowLeft': panX += 40; break;
 			case 'ArrowRight': panX -= 40; break;
 			case 'ArrowUp': panY += 40; break;
@@ -598,8 +739,8 @@
 
 			<section class="map-stage" aria-label="World Atlas canvas">
 				<!-- svelte-ignore a11y_no_noninteractive_tabindex, a11y_no_noninteractive_element_interactions (The focused viewport supports keyboard pan, zoom, and reset.) -->
-				<div class="viewport" role="application" tabindex="0" aria-label="Interactive atlas viewport" class:is-panning={panning}
-					onpointerdown={onPointerDown} onpointermove={onPointerMove} onpointerup={onPointerUp} onpointercancel={onPointerUp} onwheel={onWheel} onkeydown={onViewportKeydown}>
+				<div class="viewport" role="application" tabindex="0" aria-label="Interactive atlas viewport" class:is-panning={panning} use:blockPageGesture
+					onpointerdown={onPointerDown} onpointermove={onPointerMove} onpointerup={onPointerUp} onpointercancel={onPointerUp} onwheel={onWheel} ondblclick={onDoubleClick} onkeydown={onViewportKeydown}>
 					<div class="canvas-transform atlas-canvas" style={`transform: translate(${panX}px, ${panY}px) scale(${zoom}); --atlas-ratio: ${atlasPreset.width / atlasPreset.height};`}>
 						<svg class="map-svg" bind:this={atlasSvg} viewBox={`0 0 ${atlasPreset.width} ${atlasPreset.height}`} aria-label={atlasPreset.title}>
 							<image href={atlasPreset.backgroundUrl} width={atlasPreset.width} height={atlasPreset.height} />
@@ -627,9 +768,10 @@
 						</svg>
 					</div>
 					<div class="zoom-controls">
-						<IconButton label="Zoom in" icon={ZoomIn} size="sm" variant="solid" onclick={() => adjustZoom(0.25)} />
+						{#if atlasCurrentPin}<IconButton label="Centre on me" icon={LocateFixed} size="sm" variant="solid" onclick={centreOnMe} />{/if}
+						<IconButton label="Zoom in" icon={ZoomIn} size="sm" variant="solid" onclick={() => adjustZoom(1)} />
 						<span class="zoom-readout">{Math.round(zoom * 100)}%</span>
-						<IconButton label="Zoom out" icon={ZoomOut} size="sm" variant="solid" onclick={() => adjustZoom(-0.25)} />
+						<IconButton label="Zoom out" icon={ZoomOut} size="sm" variant="solid" onclick={() => adjustZoom(-1)} />
 						<IconButton label="Reset view" icon={Maximize2} size="sm" variant="solid" onclick={resetViewport} />
 					</div>
 				</div>
@@ -817,6 +959,8 @@
 					aria-label="Interactive local map viewport"
 					class:is-panning={panning}
 					class:is-editing={mode === 'edit' && tool !== 'select'}
+					use:blockPageGesture
+					ondblclick={onDoubleClick}
 					onpointerdown={onPointerDown}
 					onpointermove={onPointerMove}
 					onpointerup={onPointerUp}
@@ -957,9 +1101,10 @@
 					{/if}
 
 					<div class="zoom-controls">
-						<IconButton label="Zoom in" icon={ZoomIn} size="sm" variant="solid" onclick={() => adjustZoom(0.25)} />
+						{#if playerLocation}<IconButton label="Centre on me" icon={LocateFixed} size="sm" variant="solid" onclick={centreOnMe} />{/if}
+						<IconButton label="Zoom in" icon={ZoomIn} size="sm" variant="solid" onclick={() => adjustZoom(1)} />
 						<span class="zoom-readout">{Math.round(zoom * 100)}%</span>
-						<IconButton label="Zoom out" icon={ZoomOut} size="sm" variant="solid" onclick={() => adjustZoom(-0.25)} />
+						<IconButton label="Zoom out" icon={ZoomOut} size="sm" variant="solid" onclick={() => adjustZoom(-1)} />
 						<IconButton label="Reset view" icon={Maximize2} size="sm" variant="solid" onclick={resetViewport} />
 					</div>
 
@@ -1162,6 +1307,12 @@
 	.edit-toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); padding: var(--space-2) var(--space-3); border-bottom: var(--border-w) solid var(--border-secondary); background: var(--bg-secondary); }
 	.viewport { position: relative; display: flex; flex: 1 1 auto; align-items: center; justify-content: center; overflow: hidden; cursor: grab; user-select: none; touch-action: none; }
 	.viewport.is-panning { cursor: grabbing; }
+	.viewport.is-panning .canvas-transform { transition: none; }
+	/* Phones: thumb-sized zoom controls clear of the home indicator. */
+	@media (pointer: coarse) {
+		.zoom-controls { bottom: max(var(--space-4), env(safe-area-inset-bottom)); gap: var(--space-2); }
+		.zoom-controls :global(button) { min-width: var(--tap, 44px); min-height: var(--tap, 44px); }
+	}
 	.viewport.is-editing { cursor: crosshair; }
 	.canvas-transform { width: min(94%, 64rem); max-height: 94%; transform-origin: center center; transition: transform 40ms linear; border-radius: var(--r-lg); overflow: hidden; box-shadow: var(--elevation-overlay); }
 	.atlas-canvas { aspect-ratio: var(--atlas-ratio); width: min(94cqw, calc(94cqh * var(--atlas-ratio)), 64rem); }
