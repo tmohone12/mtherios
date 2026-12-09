@@ -113,3 +113,15 @@ export function playerMapPoint(
 	}
 	return null;
 }
+
+/** The caption after Centre on me lands on a containing place: "You: {room} — shown at {place}". */
+export function centreCaption(room: string | null | undefined, shownAt: string | null | undefined): string | null {
+	if (!room || !shownAt || room === shownAt) return null;
+	return `You: ${room} — shown at ${shownAt}`;
+}
+
+/** Whether two views are the same, within rounding. */
+export function sameView(a: ViewState | null, b: ViewState): boolean {
+	if (!a) return false;
+	return Math.abs(a.zoom - b.zoom) < 1e-6 && Math.abs(a.panX - b.panX) < 0.5 && Math.abs(a.panY - b.panY) < 0.5;
+}

@@ -2,11 +2,13 @@ import { describe, expect, it } from 'vitest';
 import {
 	MAX_ZOOM,
 	MIN_ZOOM,
+	centreCaption,
 	centreOnUnitPoint,
 	clampZoom,
 	isDoubleTap,
 	offsetFromRectCentre,
 	pinchView,
+	sameView,
 	placeChain,
 	playerMapPoint,
 	stepZoom,
@@ -157,5 +159,22 @@ describe('place chain', () => {
 describe('client points', () => {
 	it('measures from the centre of the viewport rect', () => {
 		expect(offsetFromRectCentre({ x: 150, y: 40 }, { left: 100, top: 20, width: 200, height: 100 })).toEqual({ x: -50, y: -30 });
+	});
+});
+
+describe('centre caption', () => {
+	it('names the room and the place it is shown at, only when they differ', () => {
+		expect(centreCaption('The Drowned Bell', 'Oldport')).toBe('You: The Drowned Bell — shown at Oldport');
+		expect(centreCaption('Oldport', 'Oldport')).toBeNull();
+		expect(centreCaption('The Drowned Bell', null)).toBeNull();
+		expect(centreCaption(null, 'Oldport')).toBeNull();
+	});
+
+	it('stays up exactly while the view is the one Centre on me set', () => {
+		const view = { zoom: 3, panX: 12.5, panY: -40 };
+		expect(sameView(view, { ...view })).toBe(true);
+		expect(sameView(view, { ...view, panX: 13 })).toBe(false);
+		expect(sameView(view, { ...view, zoom: 3.0000001 })).toBe(true);
+		expect(sameView(null, view)).toBe(false);
 	});
 });

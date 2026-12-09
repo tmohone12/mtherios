@@ -33,7 +33,7 @@
 	} from './mapFramework';
 	import MapPeople from './MapPeople.svelte';
 	import {
-		centreOnUnitPoint, isDoubleTap, offsetFromRectCentre, pinchView, placeChain, playerMapPoint, stepZoom, wheelZoomFactor, zoomAtPoint,
+		centreCaption, centreOnUnitPoint, isDoubleTap, sameView, offsetFromRectCentre, pinchView, placeChain, playerMapPoint, stepZoom, wheelZoomFactor, zoomAtPoint,
 		MAX_ZOOM, type Point, type Tap, type ViewState,
 	} from './mapViewport';
 
@@ -165,12 +165,15 @@
 	const playerOnMap = $derived(playerMapPoint({ pins: visiblePins, tokens: visibleTokens }, { locationIds: playerChain, characterId: playerCharacterId }));
 	const playerPinLocationId = $derived(playerOnMap?.locationId ?? null);
 	/** "Centre on me", naming the parent when the player's own room has no pin. */
-	const centreLabel = $derived.by(() => {
-		const shownAt = viewKind === 'atlas'
-			? (atlasCurrentPin && !atlasCurrentPin.matchedLocations.some(location => location.id === roster.playerLocationId) ? atlasCurrentPin.place.name : null)
-			: (playerPinLocationId && playerPinLocationId !== roster.playerLocationId ? locationById.get(playerPinLocationId)?.name ?? null : null);
-		return shownAt ? `Centre on me (shown at ${shownAt})` : 'Centre on me';
-	});
+	/** The containing place the player is shown at when their own room has no pin; null when it has one. */
+	const centreShownAt = $derived(viewKind === 'atlas'
+		? (atlasCurrentPin && !atlasCurrentPin.matchedLocations.some(location => location.id === roster.playerLocationId) ? atlasCurrentPin.place.name : null)
+		: (playerPinLocationId && playerPinLocationId !== roster.playerLocationId ? locationById.get(playerPinLocationId)?.name ?? null : null));
+	const centreLabel = $derived(centreShownAt ? `Centre on me (shown at ${centreShownAt})` : 'Centre on me');
+	// The view Centre on me last set. Its caption stays while the map stays there (a thumb over the button
+	// cannot hide a toast), and goes as soon as the player pans or zooms away.
+	let centredView = $state<ViewState | null>(null);
+	const centredCaption = $derived(sameView(centredView, { zoom, panX, panY }) ? centreCaption(playerLocation?.name, centreShownAt) : null);
 	const centreUnavailable = $derived(viewKind === 'atlas' && !atlasCurrentPin);
 	const selected = $derived<MapObject | null>((mode === 'explore' ? visibleObjects : allObjects).find((obj) => obj.id === selectedId) ?? null);
 	const isEmptyMap = $derived(map.regions.length === 0 && map.pins.length === 0 && map.tokens.length === 0);
@@ -324,12 +327,14 @@
 			const point = atlasCurrentPin?.place.point;
 			if (!point || !atlasSvg) return;
 			selectedAtlasPinId = atlasCurrentPin?.place.id ?? selectedAtlasPinId;
-			applyView(centreOnUnitPoint(point, unscaledSize(atlasSvg), targetZoom));
+			centredView = centreOnUnitPoint(point, unscaledSize(atlasSvg), targetZoom);
+			applyView(centredView);
 			return;
 		}
 		// Shown on the open map already (their token, their room's pin, or a containing place's pin).
 		if (playerOnMap && svgEl) {
-			applyView(centreOnUnitPoint(playerOnMap.point, unscaledSize(svgEl), targetZoom));
+			centredView = centreOnUnitPoint(playerOnMap.point, unscaledSize(svgEl), targetZoom);
+			applyView(centredView);
 			return;
 		}
 		if (!playerLocation) return;
@@ -806,6 +811,7 @@
 							{/each}
 						</svg>
 					</div>
+					{#if centredCaption}<p class="centre-caption" role="status">{centredCaption}</p>{/if}
 					<div class="zoom-controls">
 						{#if playerLocation}<IconButton label={centreUnavailable ? 'Current scene isn\'t pinned on this map' : centreLabel} icon={LocateFixed} size="sm" variant="solid" disabled={centreUnavailable} onclick={centreOnMe} />{/if}
 						<IconButton label="Zoom in" icon={ZoomIn} size="sm" variant="solid" onclick={() => adjustZoom(1)} />
@@ -1139,6 +1145,7 @@
 						</div>
 					{/if}
 
+					{#if centredCaption}<p class="centre-caption" role="status">{centredCaption}</p>{/if}
 					<div class="zoom-controls">
 						{#if playerLocation}<IconButton label={centreLabel} icon={LocateFixed} size="sm" variant="solid" onclick={centreOnMe} />{/if}
 						<IconButton label="Zoom in" icon={ZoomIn} size="sm" variant="solid" onclick={() => adjustZoom(1)} />
@@ -1350,6 +1357,7 @@
 	/* Phones: thumb-sized zoom controls clear of the home indicator. */
 	@media (pointer: coarse) {
 		.zoom-controls { bottom: max(var(--space-4), env(safe-area-inset-bottom)); gap: var(--space-2); }
+		.centre-caption { bottom: calc(max(var(--space-4), env(safe-area-inset-bottom)) + 4rem); }
 		.zoom-controls :global(button) { min-width: var(--tap, 44px); min-height: var(--tap, 44px); }
 	}
 	.viewport.is-editing { cursor: crosshair; }
@@ -1388,6 +1396,8 @@
 
 	.svg-label { fill: var(--text-primary); font-family: var(--font-ui); font-weight: var(--weight-medium); paint-order: stroke; stroke: var(--bg-primary); stroke-width: 4px; stroke-linejoin: round; pointer-events: none; }
 
+	/* Sits above the zoom controls, clear of a thumb on them, and wraps rather than running off a 390px screen. */
+	.centre-caption { position: absolute; right: var(--space-4); bottom: calc(var(--space-4) + 3.5rem); max-width: min(22rem, calc(100% - 2 * var(--space-4))); margin: 0; padding: var(--space-1) var(--space-3); border-radius: var(--r-md); background: var(--bg-elevated); box-shadow: var(--elevation-overlay); color: var(--text-primary); font-size: var(--fs-13); line-height: var(--lh-ui); overflow-wrap: anywhere; pointer-events: none; }
 	.zoom-controls { position: absolute; right: var(--space-4); bottom: var(--space-4); display: flex; align-items: center; gap: var(--space-1); padding: 4px; border-radius: var(--r-lg); background: var(--bg-elevated); box-shadow: var(--elevation-overlay); }
 	.zoom-readout { min-width: 3rem; text-align: center; color: var(--text-secondary); font-size: var(--fs-12); font-variant-numeric: tabular-nums; }
 	.stage-overlay { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; }
