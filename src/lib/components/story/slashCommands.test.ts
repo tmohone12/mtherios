@@ -38,6 +38,12 @@ describe('parsing', () => {
 		expect(parseSlashCommand('/roll lots')).toMatchObject({ ok: false, name: 'roll' });
 	});
 
+	it('keeps an optional label after the dice, so the log says what the roll was for', () => {
+		expect(parseSlashCommand('/roll 2d6+1 persuade')).toEqual({ ok: true, name: 'roll', notation: '2d6+1', label: 'persuade' });
+		expect(parseSlashCommand('/roll 1d20 advantage')).toEqual({ ok: true, name: 'roll', notation: '1d20 advantage' });
+		expect(parseSlashCommand('/roll 1d20 advantage climb the wall')).toEqual({ ok: true, name: 'roll', notation: '1d20 advantage', label: 'climb the wall' });
+	});
+
 	it('turns /continue and /improvise into a Story-direction turn whose text still starts with the command', () => {
 		const plain = parseSlashCommand('/continue');
 		expect(plain).toMatchObject({ ok: true, name: 'continue', actionType: 'story' });

@@ -23,7 +23,7 @@ export type SlashCommand = {
 };
 
 export const SLASH_COMMANDS: readonly SlashCommand[] = [
-	{ name: 'roll', usage: '/roll 2d6+1', summary: 'Roll dice here. No reply from the GM.', runs: 'local' },
+	{ name: 'roll', usage: '/roll 2d6+1 [what for]', summary: 'Roll dice here. No reply from the GM.', runs: 'local' },
 	{ name: 'continue', usage: '/continue [where to take it]', summary: 'The GM carries the scene on without a move from you.', runs: 'turn' },
 	{ name: 'improvise', usage: '/improvise [a theme]', summary: 'The GM brings in something unexpected that fits.', runs: 'turn' },
 ];
@@ -41,7 +41,7 @@ const TURN_TEXT: Record<'continue' | 'improvise', { base: string; extra: string 
 };
 
 export type ParsedSlashCommand =
-	| { ok: true; name: 'roll'; notation: string }
+	| { ok: true; name: 'roll'; notation: string; label?: string }
 	| { ok: true; name: 'continue' | 'improvise'; actionType: 'story'; turnText: string }
 	| { ok: false; name: SlashCommandName | null; error: string };
 
@@ -85,8 +85,13 @@ export function parseSlashCommand(input: string): ParsedSlashCommand | null {
 	}
 	if (command.name === 'roll') {
 		if (!args) return { ok: false, name: 'roll', error: 'Add the dice to roll, such as /roll 2d6+1.' };
-		if (!rollNotation(args)) return { ok: false, name: 'roll', error: `“${args}” is not dice notation. Try /roll 2d6+1 or /roll d20.` };
-		return { ok: true, name: 'roll', notation: args };
+		// Dice first, then an optional advantage word, then an optional label ("/roll 2d6+1 persuade").
+		const words = args.split(' ');
+		const diceWords = /^(?:advantage|adv|disadvantage|dis)$/i.test(words[1] ?? '') ? 2 : 1;
+		const notation = words.slice(0, diceWords).join(' ');
+		const label = words.slice(diceWords).join(' ');
+		if (!rollNotation(notation)) return { ok: false, name: 'roll', error: `“${words[0]}” is not dice notation. Try /roll 2d6+1 or /roll d20.` };
+		return label ? { ok: true, name: 'roll', notation, label } : { ok: true, name: 'roll', notation };
 	}
 	const text = TURN_TEXT[command.name];
 	return { ok: true, name: command.name, actionType: 'story', turnText: args ? `${text.base} ${text.extra} ${args}` : text.base };

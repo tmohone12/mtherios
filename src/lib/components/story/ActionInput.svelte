@@ -762,8 +762,8 @@
 	const pov = $derived(story.pov);
 
 	/** Player /roll command — a standalone dice roll saved as a system entry, no narration and no model call. */
-	async function handlePlayerRoll(notation: string): Promise<void> {
-		await story.addEntry('system', `Roll: ${formatRollText(rollDice(parseDice(notation)))}`);
+	async function handlePlayerRoll(notation: string, label?: string): Promise<void> {
+		await story.addEntry('system', `${label ? `Roll for ${label}` : 'Roll'}: ${formatRollText(rollDice(parseDice(notation)))}`);
 	}
 
 	// Autocomplete while the first word after a slash is being typed.
@@ -794,7 +794,7 @@
 		}
 		if (command?.name === 'roll') {
 			try {
-				await handlePlayerRoll(command.notation);
+				await handlePlayerRoll(command.notation, command.label);
 			} catch (error) {
 				await restoreDraft();
 				turnError = error instanceof Error ? error.message : String(error);
