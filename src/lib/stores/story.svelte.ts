@@ -6,7 +6,6 @@
 
 import { AGREEMENT_STATUSES as AGREEMENT_STATUS_VALUES } from '$lib/contracts/agreements';
 import { readCampaignState } from '$lib/contracts/campaignState';
-import { automaticCharacterUpdate } from '$lib/contracts/automaticCharacterUpdate';
 import { locationPictureUrl } from '$lib/contracts/locationLore';
 import {
 	getStory, countStoryEntries, getRecentStoryEntries, getStoryEntriesBeforePosition, getLastStoryEntryPosition, getCharacters, getLocations, getItems,
