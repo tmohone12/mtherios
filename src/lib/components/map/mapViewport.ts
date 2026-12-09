@@ -80,15 +80,36 @@ export function isDoubleTap(previous: Tap | null, current: Tap): boolean {
 }
 
 /**
- * The player's point on a local map, if the map shows them: their own token first, else the pin linked to the
- * place they are in. Unit coordinates (0..1).
+ * The player's place and the places that contain it, nearest first, by `parentId`. Stops at a loop, a parent
+ * that is not a known place, or eight levels, since `parentId` is editable canon.
+ */
+export function placeChain(places: ReadonlyArray<{ id: string; parentId?: string | null }>, startId: string | null | undefined, maxDepth = 8): string[] {
+	if (!startId) return [];
+	const byId = new Map(places.map(place => [place.id, place]));
+	const chain: string[] = [];
+	let id: string | null | undefined = startId;
+	while (id && !chain.includes(id) && chain.length < maxDepth) {
+		chain.push(id);
+		id = byId.get(id)?.parentId;
+		if (id && !byId.has(id)) break;
+	}
+	return chain;
+}
+
+/**
+ * Where to show the player on a local map: their own token first, else the pin of the nearest place in their
+ * chain (their place, then the places containing it). Pass only the pins and tokens the viewer may see.
+ * `locationId` is the place whose pin was used, or null for the token.
  */
 export function playerMapPoint(
 	map: { pins: ReadonlyArray<{ locationId?: string | null; point: Point }>; tokens: ReadonlyArray<{ entityId?: string | null; point: Point }> },
-	player: { locationId: string | null; characterId: string | null },
-): Point | null {
+	player: { locationIds: readonly string[]; characterId: string | null },
+): { point: Point; locationId: string | null } | null {
 	const token = player.characterId ? map.tokens.find(item => item.entityId === player.characterId) : undefined;
-	if (token) return { x: token.point.x, y: token.point.y };
-	const pin = player.locationId ? map.pins.find(item => item.locationId === player.locationId) : undefined;
-	return pin ? { x: pin.point.x, y: pin.point.y } : null;
+	if (token) return { point: { x: token.point.x, y: token.point.y }, locationId: null };
+	for (const locationId of player.locationIds) {
+		const pin = map.pins.find(item => item.locationId === locationId);
+		if (pin) return { point: { x: pin.point.x, y: pin.point.y }, locationId };
+	}
+	return null;
 }

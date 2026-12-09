@@ -7,6 +7,7 @@ import {
 	isDoubleTap,
 	offsetFromRectCentre,
 	pinchView,
+	placeChain,
 	playerMapPoint,
 	stepZoom,
 	wheelZoomFactor,
@@ -128,11 +129,28 @@ describe('where the player is on a local map', () => {
 	const pin = (id: string, locationId: string | null, x: number) => ({ id, locationId, point: { x, y: 0.5 } });
 	const token = (id: string, entityId: string | null, x: number) => ({ id, entityId, point: { x, y: 0.25 } });
 
-	it('prefers the player token, then the pin of the place the player is in', () => {
-		const map = { pins: [pin('p1', 'loc_a', 0.1), pin('p2', 'loc_b', 0.2)], tokens: [token('t1', 'npc', 0.3), token('t2', 'pc', 0.4)] };
-		expect(playerMapPoint(map, { locationId: 'loc_b', characterId: 'pc' })).toEqual({ x: 0.4, y: 0.25 });
-		expect(playerMapPoint(map, { locationId: 'loc_b', characterId: 'nobody' })).toEqual({ x: 0.2, y: 0.5 });
-		expect(playerMapPoint(map, { locationId: 'loc_z', characterId: null })).toBeNull();
+	it('prefers the player token, then the pin of the nearest place in the chain', () => {
+		const map = { pins: [pin('p1', 'loc_city', 0.1), pin('p2', 'loc_inn', 0.2)], tokens: [token('t1', 'npc', 0.3), token('t2', 'pc', 0.4)] };
+		expect(playerMapPoint(map, { locationIds: ['loc_inn'], characterId: 'pc' })).toEqual({ point: { x: 0.4, y: 0.25 }, locationId: null });
+		expect(playerMapPoint(map, { locationIds: ['loc_inn', 'loc_city'], characterId: null })).toEqual({ point: { x: 0.2, y: 0.5 }, locationId: 'loc_inn' });
+		// A cellar with no pin of its own is shown at the inn, then the city.
+		expect(playerMapPoint(map, { locationIds: ['loc_cellar', 'loc_inn', 'loc_city'], characterId: null })).toEqual({ point: { x: 0.2, y: 0.5 }, locationId: 'loc_inn' });
+		expect(playerMapPoint(map, { locationIds: ['loc_z'], characterId: null })).toBeNull();
+	});
+});
+
+describe('place chain', () => {
+	it('walks up parentId from a place, stopping at loops, missing parents and eight levels', () => {
+		const places = [
+			{ id: 'cellar', parentId: 'inn' }, { id: 'inn', parentId: 'city' }, { id: 'city', parentId: null },
+			{ id: 'a', parentId: 'b' }, { id: 'b', parentId: 'a' }, { id: 'lost', parentId: 'gone' },
+			...Array.from({ length: 12 }, (_, index) => ({ id: `d${index}`, parentId: index < 11 ? `d${index + 1}` : null })),
+		];
+		expect(placeChain(places, 'cellar')).toEqual(['cellar', 'inn', 'city']);
+		expect(placeChain(places, 'a')).toEqual(['a', 'b']);
+		expect(placeChain(places, 'lost')).toEqual(['lost']);
+		expect(placeChain(places, 'd0')).toHaveLength(8);
+		expect(placeChain(places, null)).toEqual([]);
 	});
 });
 
