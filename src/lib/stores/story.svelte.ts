@@ -2412,45 +2412,6 @@ class StoryStore {
 		}
 	}
 
-	/**
-	 * Sync presence onto the matching character lorebook Entry's state.
-	 * Without this the lorebook's CharacterEntryState.isPresent / lastSeenLocation
-	 * drift from the live Character.metadata.lastSeenLocation forever.
-	 */
-	private async syncLorebookPresence(charName: string, isPresent: boolean, locationName: string | null) {
-		// Match by canonical name OR alias — the classifier emits names as they
-		// appeared in prose ("Lord Stark") but the canonical entry might be
-		// "Eddard Stark" with "Lord Stark" listed in aliases. Without alias
-		// matching, the lookup silently misses and isPresent never updates.
-		const needle = charName.toLowerCase();
-		const matches = this.lorebookEntries.filter(e => {
-			if (e.type !== 'character') return false;
-			if (e.name?.toLowerCase() === needle) return true;
-			return (e.aliases ?? []).some(a => a?.toLowerCase() === needle);
-		});
-		const target = matches.length === 1 ? matches[0] : undefined;
-		if (!target) return;
-		const oldState = target.state as import('$lib/types').CharacterEntryState;
-		const newState: import('$lib/types').CharacterEntryState = {
-			...oldState,
-			type: 'character',
-			isPresent,
-			lastSeenLocation: locationName,
-		};
-		const now = Date.now();
-		try {
-			const result = await patchCanonicalLorebookEntry(target.id, { state: newState, metadata: { ...target.metadata, automaticCharacterUpdate: automaticCharacterUpdate(oldState as unknown as Record<string, unknown>, newState as unknown as Record<string, unknown>, this.entries.at(-1)?.id ? [this.entries.at(-1)!.id] : []) }, updatedAt: now });
-			if (result.serverVersion && this.currentStory) {
-				this.currentStory = { ...this.currentStory, serverVersion: result.serverVersion, syncStatus: 'synced' };
-			}
-			this.lorebookEntries = this.lorebookEntries.map(e =>
-				e.id === target.id ? { ...e, state: newState, updatedAt: now } : e,
-			);
-		} catch (e) {
-			console.warn(`[Story] syncLorebookPresence failed for ${charName}:`, e);
-		}
-	}
-
 	async clearPresence(characterId: string) {
 		const char = this.characters.find(c => c.id === characterId);
 		if (!char) return;
@@ -2461,7 +2422,21 @@ class StoryStore {
 		this.applyCanonicalVersion(result.serverVersion);
 		this.upsertProjectedLoreEntry(result.entry);
 		this.upsertProjectedCharacter(characterId, result.character);
-		await this.syncLorebookPresence(char.name, false, null);
+		this.clearProjectedPlacement(characterId);
+	}
+
+	/** The projection's copy of a character after Remove presence, so every placement reader agrees at once. */
+	private clearProjectedPlacement(characterId: string): void {
+		const projection = this.campaignProjection;
+		if (!projection?.entities) return;
+		this.campaignProjection = {
+			...projection,
+			entities: projection.entities.map((row) => {
+				if (row.id !== characterId || !row.state || typeof row.state !== 'object') return row;
+				const { currentLocation: _l, currentLocationId: _i, lastSeenLocation: _s, present: _p, ...state } = row.state as Record<string, unknown>;
+				return { ...row, state: { ...state, isPresent: false } };
+			}),
+		};
 	}
 
 	async updateStoryDetails(details: { title: string; headerPrompt: string; description: string }) {
