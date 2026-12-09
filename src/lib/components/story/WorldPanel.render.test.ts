@@ -226,6 +226,18 @@ describe('World panel visibility', () => {
 		expect(withPortrait).not.toContain('Portrait of Torren Sand');
 	});
 
+	it('keeps prose dispositions out of the People badge so names are not squished at phone width', () => {
+		const prose = 'Wary but quietly grateful after the ambush at the ford; she still suspects Torren of carrying the stolen seal and watches every exchange with House Belaerys envoys for proof of it.';
+		story.characters = [...story.characters, character({ id: 'khai', name: 'Khai-Mora', relationship: prose, metadata: { canonicalVisibility: 'player_known', currentDisposition: prose } })];
+		const body = render(WorldSheet, { props: { tab: 'people' } }).body;
+		const row = body.slice(body.indexOf('Open Khai-Mora'));
+		const nextRow = row.indexOf('class="list-row ', 1);
+		const rowMarkup = nextRow > 0 ? row.slice(0, nextRow) : row;
+		// No badge pill holds the prose; the prose sits in the clamped body under the name instead.
+		expect(rowMarkup).not.toMatch(/ui-pill[^>]*>[^<]*Wary but quietly/);
+		expect(rowMarkup).toMatch(/line-clamp-2[^>]*>Wary but quietly grateful/);
+	});
+
 	it('keeps list portraits non-interactive in People and Party', () => {
 		story.characters = story.characters.map(row => row.id === 'npc' ? { ...row, portrait: 'data:image/png;base64,MIRA' } : row);
 		for (const tab of ['people', 'party']) {

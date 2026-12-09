@@ -11,6 +11,7 @@
 	import { holdingStrengthScore } from '$lib/contracts/factionHoldings';
 	import { ArrowLeft, Clock, Database, Lock, MapPin, Minus, Package, Pencil, Plus, Save, UserMinus, UserPlus, Users } from 'lucide-svelte';
 	import { displayText } from '$lib/utils/displayText';
+	import { dispositionNote, relationshipBadge } from '$lib/utils/relationshipBadge';
 	import { publicCharacterDescription } from '$lib/utils/characterText';
 	import { app } from '$lib/stores/app.svelte';
 	import { story } from '$lib/stores/story.svelte';
@@ -216,11 +217,9 @@
 		return relationship && !['unknown', 'neutral'].includes(relationship.toLowerCase()) ? relationship : 'Companion';
 	}
 
+	/** A short badge only; prose dispositions go in the row body via dispositionNote. */
 	function relationshipLabel(character: Character): string {
-		if (character.relationship === 'self') return 'You';
-		if (characterMetadata(character).partyMember === true) return 'Party';
-		const value = metadataString(character, 'currentDisposition') || character.relationship || 'Known';
-		return value.charAt(0).toUpperCase() + value.slice(1);
+		return relationshipBadge(character) ?? 'Known';
 	}
 
 	function setPortraitBusy(busy: boolean, characterId: string) {
@@ -404,6 +403,9 @@
 						{ label: 'Status', value: selectedNpc.status.charAt(0).toUpperCase() + selectedNpc.status.slice(1) },
 						{ label: 'Last known', value: metadataString(selectedNpc, 'lastSeenLocation') || selectedNpcState?.lastSeenLocation || 'Unknown' },
 					]} />
+					{#if dispositionNote(selectedNpc)}
+						<div class="block"><h4 class="block-title">Disposition</h4><p class="prose">{dispositionNote(selectedNpc)}</p></div>
+					{/if}
 					{#if publicCharacterDescription(selectedNpc)}
 						<div class="block"><h4 class="block-title">About</h4><p class="prose">{displayText(publicCharacterDescription(selectedNpc))}</p></div>
 					{/if}
@@ -619,6 +621,7 @@
 						<ListRow title={character.name} label="Open {character.name}" onclick={() => openCharacterSheet(character, 'people')}>
 							{#snippet leading()}<Avatar name={character.name} src={character.portrait} size={56} shape="portrait" />{/snippet}
 							{#snippet trailing()}<Pill tone={character.relationship === 'self' || characterMetadata(character).partyMember === true ? 'accent' : 'neutral'}>{relationshipLabel(character)}</Pill>{/snippet}
+							{#if dispositionNote(character)}<p class="line-clamp-2">{dispositionNote(character)}</p>{/if}
 							{#if publicCharacterDescription(character)}<p class="line-clamp-2">{displayText(publicCharacterDescription(character))}</p>{/if}
 						</ListRow>
 					{:else}
