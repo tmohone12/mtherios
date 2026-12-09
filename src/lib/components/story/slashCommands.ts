@@ -24,19 +24,19 @@ export type SlashCommand = {
 
 export const SLASH_COMMANDS: readonly SlashCommand[] = [
 	{ name: 'roll', usage: '/roll 2d6+1 [what for]', summary: 'Roll dice here. No reply from the GM.', runs: 'local' },
-	{ name: 'continue', usage: '/continue [where to take it]', summary: 'The GM carries the scene on without a move from you.', runs: 'turn' },
-	{ name: 'improvise', usage: '/improvise [a theme]', summary: 'The GM brings in something unexpected that fits.', runs: 'turn' },
+	{ name: 'continue', usage: '/continue [focus]', summary: 'The GM carries the scene on without a move from you.', runs: 'turn' },
+	{ name: 'improvise', usage: '/improvise [idea]', summary: 'The GM introduces a fresh beat or complication.', runs: 'turn' },
 ];
 
 /** Fixed wording, so the same command always sends the same bytes. */
 const TURN_TEXT: Record<'continue' | 'improvise', { base: string; extra: string }> = {
 	continue: {
-		base: '/continue — Carry the scene on from where it stopped. My character takes no new action; stop where I would next act.',
+		base: '/continue — Carry the scene on from where it stopped without forcing a twist. My character takes no new action; stop where I would next act.',
 		extra: 'Direction:',
 	},
 	improvise: {
-		base: '/improvise — Bring in one unexpected but plausible development that fits this scene and its people, then stop where I would next act.',
-		extra: 'Theme:',
+		base: '/improvise — Introduce one fresh, grounded beat — an arrival, detail, or complication — that fits this scene and its people, then stop where I would next act.',
+		extra: 'Idea:',
 	},
 };
 

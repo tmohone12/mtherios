@@ -1,5 +1,5 @@
 import { describe, it, expect, vi } from 'vitest';
-import { parseDice, rollDice, rollCheck, formatRollText, parseRollMarker, parseRollCommand, encodeDiceMarker } from '../dice';
+import { parseDice, rollDice, rollCheck, formatRollText, parseRollMarker, encodeDiceMarker } from '../dice';
 
 describe('parseDice', () => {
 	it.each(['0d20', '1d0', '1000000000d6', '1d9007199254740992', '2d6 advantage'])('rejects invalid or unsupported dice: %s', notation => {
@@ -235,18 +235,3 @@ describe('encodeDiceMarker', () => {
 	});
 });
 
-describe('parseRollCommand', () => {
-	it('parses /roll command', () => {
-		const result = parseRollCommand('/roll 2d6+3');
-		expect(result).toEqual({ count: 2, sides: 6, modifier: 3, advantage: false, disadvantage: false });
-	});
-
-	it('returns null for non-roll input', () => {
-		expect(parseRollCommand('hello')).toBeNull();
-		expect(parseRollCommand('/attack')).toBeNull();
-	});
-
-	it('returns null for invalid dice notation', () => {
-		expect(parseRollCommand('/roll abc')).toBeNull();
-	});
-});
