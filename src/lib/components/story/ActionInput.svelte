@@ -803,7 +803,7 @@
 		}
 		// /continue and /improvise go on as ordinary turns: buildSubmittedContent and turnActionTypeForInput send
 		// them as Story direction with fixed wording (slashCommands.ts), here and when an unconfirmed turn is resent.
-		const turnCommand = command && command.name !== 'roll' ? command : null;
+		const turnCommand = command ?? null;
 
 		const rewriting = rewriteTarget?.storyId === submittedStoryId ? rewriteTarget : null;
 		if (rewriting) {
