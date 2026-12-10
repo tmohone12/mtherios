@@ -36,6 +36,8 @@ import {
 } from '$lib/server/events/timeline';
 import { loadCanonicalCharacters, loadClassifierAgreements, loadClassifierLocations, loadClassifierFactions, loadGameplayItems, loadTurnContext } from './context';
 import { ACTOR_KNOWLEDGE_EXTRACTION_INSTRUCTION, GAMEPLAY_EFFECT_EXTRACTION_INSTRUCTION, buildCharacterCreationInstructions, buildClassifierLocationContext, buildGameplayStatePacket, stateExtractionNarration, type GameplayItemRecord, type LocationIdentityRecord } from './promptPacket';
+import { contextCarryEnabled } from './contextCarry';
+import { readContextCarry, saveContextCarry } from './contextCarryStore';
 import { buildServerTurnPrompt, buildPromptSectionTrace, buildStateExtractionPrompt, buildClassifierCharacterContext, buildClassifierAgreementContext, chaptersForPromptContinuity, selectProtagonistEntity, type AgreementContextRecord, type PromptSectionTrace } from './promptPacket';
 import { sceneEvidenceExcerpt } from '$lib/utils/sceneEvidence';
 import type { CharacterContextRecord } from '$lib/utils/characterState';
@@ -320,24 +322,39 @@ export async function decideTurnSceneFloor(input: {
 	const protagonistId = selectProtagonistEntity(input.ctx.entities)?.id;
 	const inPlay = player ? actionCheckSceneRecords({ entities: input.ctx.entities, playerText: input.request.playerText, latestNarration: latest.slice(-2_500),
 		excludeIds: [...candidates.map(candidate => candidate.id), ...(protagonistId ? [protagonistId] : [])] }) : [];
+	const askReactions = Boolean(input.reactions && mode === 'on' && candidates.length);
+	// The call took 3 to 4.5 s on a full cast with every question in one request and timed out on a real turn at
+	// 5 s (2026-12-08), which loses the floor and the player's check together. The manner questions therefore go in
+	// a request of their own beside the main one, and losing that one loses only the manners.
+	const budgetMs = model === 'kev-latest' ? 30_000 : SCENE_FLOOR_BUDGET_MS;
+	const latestForFloor = latest.length > 2_500 ? latest.slice(-2_500) : latest;
+	const mannerRequest: Promise<Record<string, unknown>> = askReactions
+		? withBudget(() => requestSceneFloorDecision({ profile: service.profile!, model, signal: input.signal,
+			storyId: input.request.storyId, operation: 'turn.scene_floor',
+			state: { playerAction: input.request.playerText, location: input.location, latestNarration: latestForFloor,
+				characters: candidates.map(candidate => candidate.evidence) },
+			questions: reactionQuestions(candidates, 'manner') }), budgetMs, null)
+			.then(result => { const parsed = result ? floorResponseSchema.safeParse(result.json) : null; return parsed?.success ? parsed.data.answers as Record<string, unknown> : {}; })
+			.catch(() => ({}))
+		: Promise.resolve({});
 	try {
 		const response = await withBudget(() => requestSceneFloorDecision({ profile: service.profile!, model, signal: input.signal,
 			storyId: input.request.storyId, operation: 'turn.scene_floor',
 			state: { playerAction: input.request.playerText, location: input.location,
-				latestNarration: latest.length > 2_500 ? latest.slice(-2_500) : latest,
+				latestNarration: latestForFloor,
 				characters: candidates.map(candidate => candidate.evidence),
 				...(player ? { playerCharacter: { name: player.actor.name, record: player.actor.record } } : {}),
 				...(inPlay.length ? { inPlay } : {}) },
-			questions: { ...(candidates.length ? floorQuestions(candidates) : {}), ...(input.reactions && mode === 'on' ? reactionQuestions(candidates) : {}),
+			questions: { ...(candidates.length ? floorQuestions(candidates) : {}), ...(askReactions ? reactionQuestions(candidates, 'stance') : {}),
 				...(player ? actionCheckQuestions(player.skills, player.actor.name) : {}),
-				...situationalRuleQuestions(rules) } }), model === 'kev-latest' ? 30_000 : 5_000, null);
+				...situationalRuleQuestions(rules) } }), budgetMs, null);
 		if (!response) return { floor: unanswered('timed_out', 'The scene floor exceeded its time budget.'), check: null, requestsUsed: 1, ...(player ? { checkUnavailable: true } : {}) };
 		const parsed = floorResponseSchema.safeParse(response.json);
 		if (!parsed.success) return { floor: unanswered('invalid', 'The scene floor response failed validation.'), check: null, requestsUsed: 1, ...(player ? { checkUnavailable: true } : {}) };
-		const reactions = input.reactions && mode === 'on' ? interpretReactions(candidates, parsed.data.answers) : [];
+		const reactions = askReactions ? interpretReactions(candidates, { ...parsed.data.answers, ...await mannerRequest } as typeof parsed.data.answers) : [];
 		return { floor: candidates.length ? { ...interpretFloorAnswers(candidates, parsed.data, mode), ...(reactions.length ? { reactions } : {}) } : null,
 			check: player ? interpretActionCheck({ answers: parsed.data.answers, skills: player.skills, playerText: input.request.playerText, model: parsed.data.model }) : null,
-			requestsUsed: 1, ...(rules.length ? { ruleIds: interpretSituationalRules(rules, parsed.data.answers) } : {}) };
+			requestsUsed: askReactions ? 2 : 1, ...(rules.length ? { ruleIds: interpretSituationalRules(rules, parsed.data.answers) } : {}) };
 	} catch (error) {
 		const message = error instanceof Error ? error.message : String(error);
 		input.warnings.push(`Scene floor unavailable: ${message}`);
@@ -2241,10 +2258,39 @@ export async function runGmExplorationLoop(input: {
 	return observations;
 }
 
+/** How long the Decisions model has for a turn's scene questions before the turn goes on without them. */
+const SCENE_FLOOR_BUDGET_MS = 8_000;
+
+/**
+ * The automatic scene check as the narrator reads it: who can be reached, what stands in the way, and warnings.
+ * The raw result repeats the place, its source entries and a dozen "Turn resolved" events the context already
+ * holds: 12,000 characters sent uncached on every turn that mentions movement (2026-12-08).
+ */
+export function compactSceneCheck(result: string): string {
+	try {
+		const data = asRecord(asRecord(JSON.parse(result)).data);
+		const actors = Array.isArray(data.actors) ? data.actors.map(asRecord) : [];
+		if (!actors.length && !data.targetLocation) return result;
+		const list = (value: unknown) => (Array.isArray(value) ? value : []).map(item => typeof item === 'string' ? item : JSON.stringify(item)).filter(Boolean);
+		const blocked = actors.filter(actor => actor.reachability !== 'yes' || list(actor.constraints).length || actor.reason);
+		const lore = asRecord(data.locationLore);
+		return [
+			`Place: ${asRecord(data.targetLocation).name ?? 'unknown'}.`,
+			actors.length ? `Can take part here now: ${actors.filter(actor => !blocked.includes(actor)).map(actor => actor.name).join(', ') || 'nobody'}.` : '',
+			...blocked.map(actor => `${actor.name}: reachable ${actor.reachability ?? 'unknown'}${typeof actor.travelTime === 'number' && actor.travelTime > 0 ? `, travel ${actor.travelTime}` : ''}${actor.reason ? `, ${actor.reason}` : ''}${list(actor.constraints).length ? `; constraints: ${list(actor.constraints).join('; ')}` : ''}`),
+			list(data.constraints).length ? `Constraints: ${list(data.constraints).join('; ')}` : '',
+			list(lore.warnings).length ? `Warnings: ${list(lore.warnings).join('; ')}` : '',
+			lore.incomplete === true ? 'The place lore is incomplete.' : '',
+		].filter(Boolean).join('\n').slice(0, 2_400);
+	} catch {
+		return result;
+	}
+}
+
 function formatGmToolObservations(observations: GmToolObservation[]): string {
 	return observations.map((observation, index) => [
 		`Observation ${index + 1} (${observation.command}, ${observation.ok ? 'succeeded' : 'failed'}):`,
-		observation.result || '(no result)',
+		(observation.command === 'world.scene.check' && observation.ok ? compactSceneCheck(observation.result ?? '') : observation.result) || '(no result)',
 	].join('\n')).join('\n\n');
 }
 
@@ -3850,7 +3896,7 @@ export async function prepareServerTurnContext(
 	const contextCounts = turnContextCounts(ctxWithTimeline);
 	// The cap is in the provider's own tokens, so it is converted with what this model's recent narrator calls
 	// measured. A lookup that fails falls back to the model family's usual ratio.
-	const inputCapTokens = oocMode ? 0 : turnInputTokenCap();
+	const inputCapTokens = oocMode ? 0 : turnInputTokenCap(process.env, narrativeGeneration.model);
 	const inputCapCharsPerToken = inputCapTokens > 0
 		? await narratorCharsPerToken(narrativeGeneration.model ?? null).catch(() => null) ?? defaultCharsPerToken(narrativeGeneration.model) : 0;
 	const prompt = recorder.timeSync('turn.prompt_assembly', {
@@ -3869,6 +3915,8 @@ export async function prepareServerTurnContext(
 		playerAction: request.playerText,
 		suppressStrategicPressure: oocMode || playerRequestsPlotRetirement(request.playerText),
 		narrativePreset,
+		// Reference pages already in the dialogue window are not sent again (contextCarry.ts).
+		...(!oocMode && contextCarryEnabled() ? { contextCarry: (entryId: string) => readContextCarry(request.storyId, entryId) } : {}),
 		...(inputCapTokens > 0 ? { inputCap: { capTokens: inputCapTokens, charsPerToken: inputCapCharsPerToken, reservedChars: TURN_INPUT_CAP_RESERVED_CHARS } } : {}),
 	}));
 	if (prompt.inputCap?.dialogueExchangesDropped || prompt.inputCap?.contextBlocksDropped.length || prompt.inputCap?.overCapChars) {
@@ -5431,6 +5479,8 @@ export async function processServerTurn(input: unknown, options: ProcessServerTu
 	});
 	const { position, turnVersion, playerEntryValue, assistantEntryValue } = persistedTurn;
 	entriesCommitted = true;
+	// What this turn's request sent of the reference pages, kept so later requests replay it with this message.
+	saveContextCarry(request.storyId, playerEntryId, prepared.prompt.contextCarry);
 
 	let parsedUpdate = {
 		update: worldStateUpdateSchema.parse({}),

@@ -260,10 +260,41 @@ describe('how the leading cast responds', () => {
 	const candidates = ['a0', 'a1', 'a2', 'a3'].map((key, index) => ({ key, id: `c${index}`, name: ['Grey Worm', 'Jon Snow', 'Mance Rayder', 'Val'][index], turnsSinceSpoke: 0, stakes: [], evidence: {} })) as FloorCandidate[];
 	const stance = (probabilities: Record<string, number>) => ({ type: 'choice' as const, choice: Object.entries(probabilities).sort((a, b) => b[1] - a[1])[0][0], confidence: 0.5, probabilities });
 
-	it('asks the stance of the first three only', () => {
+	it('asks the stance and the manner of everyone on the floor', () => {
 		const questions = reactionQuestions(candidates) as Record<string, { criteria: Record<string, string> }>;
-		expect(Object.keys(questions)).toEqual(['stance_a0', 'stance_a1', 'stance_a2']);
+		expect(Object.keys(questions)).toEqual(['stance_a0', 'stance_a1', 'stance_a2', 'stance_a3', 'manner_a0', 'manner_a1', 'manner_a2', 'manner_a3']);
 		expect(Object.keys(questions.stance_a0.criteria)).toEqual(['agree', 'condition', 'deflect', 'refuse', 'oppose', 'none']);
+		expect(Object.keys(questions.manner_a0.criteria)).toEqual(['warm', 'guarded', 'curt', 'formal', 'mocking', 'amused', 'angry', 'afraid']);
+		const crowd = Array.from({ length: 8 }, (_, index) => ({ ...candidates[0], key: `a${index}`, id: `x${index}` }));
+		expect(Object.keys(reactionQuestions(crowd)).filter(key => key.startsWith('stance_'))).toHaveLength(8);
+	});
+
+	it('tells the model to judge every response by the rules of the story world, not modern views', () => {
+		const questions = reactionQuestions(candidates) as Record<string, { instructions: string }>;
+		for (const key of ['stance_a0', 'manner_a0']) expect(questions[key].instructions).toContain('do not hold modern views');
+	});
+
+	it('gives each line a manner and the voice from the record, and leaves both out when there is none', () => {
+		const voiced = [{ ...candidates[0], voice: 'Clipped soldier Valyrian, no wasted words.' }, candidates[1], candidates[2]];
+		const reactions = interpretReactions(voiced, {
+			stance_a0: stance({ agree: 0.9 }), manner_a0: stance({ formal: 0.7, curt: 0.2 }),
+			stance_a1: stance({ refuse: 0.8 }), manner_a1: stance({ guarded: 0.3, curt: 0.3, angry: 0.3 }),
+			stance_a2: stance({ oppose: 0.8 }),
+		});
+		expect(reactions.map(row => [row.name, row.manner, row.voice])).toEqual([
+			['Grey Worm', 'formal', 'Clipped soldier Valyrian, no wasted words.'], ['Jon Snow', null, undefined], ['Mance Rayder', null, undefined]]);
+		const lines = renderReactionNote(reactions).split('\n');
+		expect(lines[1]).toBe('- Grey Worm: goes along: gives what is asked, answers openly or helps. Manner: formal. Voice: Clipped soldier Valyrian, no wasted words.');
+		expect(lines[2]).toBe('- Jon Snow: says no or resists, without acting against the player.');
+		const people = [{ id: 'p1', name: 'Hob', type: 'character', state: { speechStyle: 'Slow country drawl.', personality: 'Stubborn.' } },
+			{ id: 'p2', name: 'Wren', type: 'character', state: { personality: 'Quick, sly and never still.' } }, { id: 'p3', name: 'Ost', type: 'character', state: {} }];
+		const built = buildFloorCandidates({ cast: people.map(({ id, name }) => ({ id, name })), entities: people, beliefs: [], recentEntries: [] });
+		expect(built.map(candidate => candidate.voice)).toEqual(['Slow country drawl.', 'Quick, sly and never still.', undefined]);
+		expect(built[0].evidence).not.toHaveProperty('voice');
+		// A personality is not a way of speaking, and the note says which of the two it gives.
+		expect(built.map(candidate => candidate.voiceKind)).toEqual([undefined, 'temperament', undefined]);
+		const wren = interpretReactions([built[1]], { [`stance_${built[1].key}`]: { answer: 'agree', probabilities: { agree: 0.9, refuse: 0.1 } } } as never);
+		expect(renderReactionNote(wren).split('\n')[1]).toContain('Temperament (no speech on record; give them a voice that fits): Quick, sly and never still.');
 	});
 
 	it('reports a settled, a leaning and a torn response, and leaves out whoever has no part', () => {
@@ -271,7 +302,7 @@ describe('how the leading cast responds', () => {
 			stance_a0: stance({ agree: 0.89, none: 0.09, deflect: 0.02 }),
 			stance_a1: stance({ deflect: 0.49, none: 0.37, agree: 0.07 }),
 			stance_a2: stance({ none: 0.25, condition: 0.22, oppose: 0.21, agree: 0.12, refuse: 0.1, deflect: 0.1 }),
-			stance_a3: stance({ refuse: 0.9 }),
+			stance_a3: stance({ none: 0.9 }),
 		});
 		expect(reactions.map(row => [row.name, row.stance, row.strength, row.alternative])).toEqual([
 			['Grey Worm', 'agree', 'settled', 'deflect'], ['Jon Snow', 'deflect', 'leaning', 'agree'], ['Mance Rayder', 'condition', 'torn', 'oppose']]);
@@ -284,7 +315,7 @@ describe('how the leading cast responds', () => {
 		expect(renderReactionNote([])).toBe('');
 	});
 
-	it('keeps the unconfirmed best match behind the present cast and out of their reaction slots', () => {
+	it('keeps the unconfirmed best match behind the present cast', () => {
 		const people = [{ id: 'hob', name: 'Hob Willet', type: 'character', status: 'active', state: {} },
 			{ id: 'hale', name: 'Hale Brannick', type: 'character', status: 'active', state: { currentLocation: 'The east clearing' } },
 			{ id: 'vance', name: 'Corwin Vance', type: 'character', status: 'active', state: { currentLocationId: 'mill' } },
@@ -300,7 +331,7 @@ describe('how the leading cast responds', () => {
 			semantic: [{ id: 'hale', score: 0.356 }] }).cast).toEqual([{ id: 'hob', name: 'Hob Willet' }]);
 		const candidates = buildFloorCandidates({ cast: picked.cast, entities: people, beliefs: [], recentEntries: [] });
 		const [hob, , , hale] = candidates;
-		expect(Object.keys(reactionQuestions(candidates))).not.toContain(`stance_${hale.key}`);
+		expect(Object.keys(reactionQuestions(candidates))).toContain(`stance_${hale.key}`);
 		expect(hale.evidence.presence).toBe('Unconfirmed: nothing places them in this scene, and their record places them at The east clearing.');
 		expect(hob.evidence).not.toHaveProperty('presence');
 	});

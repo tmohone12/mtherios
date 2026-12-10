@@ -281,7 +281,7 @@ export function gmLedInstruction(options: { tools: readonly string[]; playerChec
 			? `The player character's own attempt is settled before you write. When the turn carries an <action_check> block, narrate that outcome as given and never roll for it or soften it. When it carries none, the attempt is routine: it goes as plain sense says, without a roll.`
 			: '',
 		options.npcReactionsDecided
-			? 'How the people in the scene first respond is weighed before you write, each from their own record. When the turn carries a <scene_floor> block, follow it for who answers, who only reacts and who stays silent. When it carries an <npc_reactions> block, each line is that character\'s own first response: play it in their voice, as their choice. Anyone neither block settles is yours to judge.'
+			? 'How the people in the scene first respond is weighed before you write, each from their own record. When the turn carries a <scene_floor> block, follow it for who answers, who only reacts and who stays silent. When it carries an <npc_reactions> block, every character named there responds as that block decides: the response and the manner on their line are their own choice, and you play it, not a different one. Each character speaks in their own voice. Build it from their record and the voice note on their line: their own diction, rhythm, length of speech and concerns, shaped by their rank, upbringing and trade. Two characters never sound alike, and nobody speaks in the narrator\'s voice or in the player\'s. Anyone neither block settles is yours to judge, and they too get a voice of their own.'
 			: '',
 		'Then write the passage for the player, following the narrative instructions. The passage holds only story: no planning notes and no mention of tools, records or the update that follows it. Keep secrets secret until the scene reveals them.',
 		`After the passage, close your reply with one update block, which the player never sees:\n<${GM_UPDATE_TAG}>\n{"characters": [...], "effects": [...]}\n</${GM_UPDATE_TAG}>`,
@@ -300,6 +300,7 @@ export const GM_LED_PASSAGE_INSTRUCTION = 'The passage is GM narration prose for
  * the update block, and Claude obeyed it: in a week of GM-led turns Sonnet left the block out of 39 of 63 replies
  * and Opus out of 22 of 172, against 1 of 188 for Gemini (2026-11-24), each miss costing a Classifier extraction.
  */
+/** Applied to both places the line can sit: the single-string prompt and the turn's dynamic context (split requests). */
 export function gmLedTurnContext(prompt: string): string {
 	return prompt.replace(NARRATION_ONLY_INSTRUCTION, GM_LED_PASSAGE_INSTRUCTION);
 }

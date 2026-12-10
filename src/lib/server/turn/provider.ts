@@ -75,6 +75,11 @@ export function withServerProviderHooks<T>(hooks: ServerProviderRequestHooks, wo
 	return providerRequestScope.run(hooks, work);
 }
 export function currentServerProviderHooks(): ServerProviderRequestHooks | undefined { return providerRequestScope.getStore(); }
+/**
+ * Runs work that belongs to no turn outside any turn's hooks. A timer armed during a run inherits that run's
+ * hooks, and its budget and checkpoint callbacks then refuse the request because the run has ended.
+ */
+export function withoutServerProviderHooks<T>(work: () => T): T { return providerRequestScope.exit(work); }
 
 export interface ServerGenerationOptions {
 	profile: ProviderProfile;
