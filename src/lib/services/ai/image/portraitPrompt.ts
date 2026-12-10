@@ -23,8 +23,9 @@ export function buildCharacterPortraitPrompt(character: PortraitCharacter, lore?
     ...appearance, ...biography,
     text(state.species), text(state.race), text(state.currentForm),
     ...attire,
-    attire.length ? '' : 'Human or humanoid subjects wear a fully covering tunic, trousers and boots. Non-humanoid creatures retain their natural appearance',
-    'One figure, natural proportions, simple neutral background. Preserve the saved species, anatomy and current form. No text',
+    // Name only the subject: a general remark about other kinds of beings makes image models paint one beside it.
+    attire.length ? '' : `If ${character.name} is human or humanoid, they wear a fully covering tunic, trousers and boots`,
+    `Only ${character.name} is shown, with no other people or animals. Natural proportions, simple neutral background. Preserve the saved species, anatomy and current form. No text`,
     /\bdragon\b/i.test([...appearance, ...biography, text(state.species), text(state.currentForm)].join(' '))
       ? 'A dragon in dragon form has a complete dragon body, wings and tail; never attach a dragon head to a human torso. Use human anatomy only when the saved current form explicitly calls for it' : '',
   ].filter(Boolean);
