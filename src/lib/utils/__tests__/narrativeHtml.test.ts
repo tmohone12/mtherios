@@ -138,24 +138,24 @@ describe('formatNarrative speaker portraits', () => {
 	const portraits = (speaker: string) => speaker === 'Ned Stark' ? '/api/assets/ned.png' : speaker === 'Arya Stark' ? null : undefined;
 	const count = (html: string, needle: string) => html.split(needle).length - 1;
 
-	it('puts a portrait before a speaker\'s first line in a passage and not before the later ones', () => {
+	it('places the speaker beside every attributed quote, including a return to the conversation', () => {
 		const html = formatNarrative(passage, speakers, { speakerPortrait: portraits });
 
 		expect(count(html, 'data-speaker="Ned Stark"')).toBe(2);
-		expect(count(html, 'src="/api/assets/ned.png"')).toBe(1);
+		expect(count(html, 'src="/api/assets/ned.png"')).toBe(2);
 		expect(html).toContain('<img src="/api/assets/ned.png" alt="Ned Stark" width="28" height="28" loading="lazy" decoding="async"/></span>&#8288;<span class="dialogue" data-speaker="Ned Stark" title="Ned Stark">&ldquo;Hold.&rdquo;');
-		expect(html).toContain('<p>Ned said, <span class="dialogue" data-speaker="Ned Stark" title="Ned Stark">&ldquo;Not today.&rdquo;</span></p>');
-		expect(html).toContain('<p><span class="dialogue" data-speaker="Arya Stark" title="Arya Stark">&ldquo;Stick them,&rdquo;</span> Arya answered.</p>');
+		expect(html).toContain('</span>&#8288;<span class="dialogue" data-speaker="Ned Stark" title="Ned Stark">&ldquo;Not today.&rdquo;</span></p>');
+		expect(html).toContain('</span>&#8288;<span class="dialogue" data-speaker="Arya Stark" title="Arya Stark">&ldquo;Stick them,&rdquo;</span> Arya answered.</p>');
 	});
 
 	it('shows initials in the same shape for a speaker without a portrait', () => {
 		const html = formatNarrative(passage, speakers, { speakerPortrait: portraits });
 
-		expect(count(html, 'aria-label="Arya Stark"')).toBe(1);
+		expect(count(html, 'aria-label="Arya Stark"')).toBe(2);
 		expect(html).toContain('<span class="speaker-portrait" role="img" aria-label="Arya Stark"><span class="speaker-initials" aria-hidden="true">AS</span></span>&#8288;<span class="dialogue" data-speaker="Arya Stark" title="Arya Stark">&ldquo;Needle first,&rdquo;');
 		// The portrait keeps the initials underneath, so a slow or broken image leaves the same shape.
 		expect(html).toContain('<span class="speaker-portrait"><span class="speaker-initials" aria-hidden="true">NS</span><img ');
-		expect(count(html, 'class="speaker-portrait"')).toBe(2);
+		expect(count(html, 'class="speaker-portrait"')).toBe(4);
 	});
 
 	it('shows nothing for a speaker the lookup does not answer for, and keeps the attribution', () => {
@@ -163,6 +163,30 @@ describe('formatNarrative speaker portraits', () => {
 
 		expect(html).toContain('data-speaker="Varys"');
 		expect(html).not.toContain('speaker-portrait');
+	});
+
+	it('uses a single named focus for a pronoun tag and its continuation, then resets', () => {
+		const text = 'Sanilo’s hand rests on the rail. She smiles.\n\n“Wait,” she murmurs. “Listen.”\n\n“Who?”';
+		const html = formatNarrative(text, ['Sanilo'], { speakerPortrait: () => '/sanilo.png' });
+		expect(count(html, 'src="/sanilo.png"')).toBe(2);
+		expect(html).toContain('<p><span class="dialogue">&ldquo;Who?');
+	});
+
+	it('respects a change of speaker and does not infer a face from competing names', () => {
+		const html = formatNarrative('Arya faces Ned.\n\n“Wait,” she says.\n\n“Wait,” Ned repeats softly. “No,” Arya replies.', speakers, { speakerPortrait: portraits });
+		expect(html).toContain('<p><span class="dialogue">&ldquo;Wait,&rdquo;</span> she says.');
+		expect(count(html, 'src="/api/assets/ned.png"')).toBe(1);
+		expect(count(html, 'aria-label="Arya Stark"')).toBe(1);
+	});
+
+	it('recognizes a leading action beat and a shortened name between quotes', () => {
+		const text = 'Ned went very still. “Why?”\n\n“Wait,” Ned said softly. “Look.” “There.”';
+		expect(count(formatNarrative(text, speakers, { speakerPortrait: portraits }), 'src="/api/assets/ned.png"')).toBe(4);
+	});
+
+	it('does not attach an onlooker to an unknown reply or a new line', () => {
+		const text = 'Someone watched Ned. “Wait.”\n\n“Wait,” Ned said.\n“No.”';
+		expect(count(formatNarrative(text, speakers, { speakerPortrait: portraits }), 'src="/api/assets/ned.png"')).toBe(1);
 	});
 
 	it('starts again in the next passage', () => {

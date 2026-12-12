@@ -46,6 +46,7 @@ const SPEECH_VERB_PATTERN = [
 	'hiss(?:es|ed)?',
 	'murmur(?:s|ed)?',
 	'mutter(?:s|ed)?',
+	'repeat(?:s|ed)?',
 	'repl(?:y|ies|ied)',
 	'respond(?:s|ed)?',
 	'retort(?:s|ed)?',
@@ -250,10 +251,10 @@ export interface FormatNarrativeOptions {
 	speakerPortrait?: (speaker: string) => string | null | undefined;
 }
 
-/** One passage's portrait state: the lookup and the speakers already shown. */
+/** One passage's portrait state: the lookup and reusable markup per speaker. */
 interface PassagePortraits {
 	lookup: (speaker: string) => string | null | undefined;
-	shown: Set<string>;
+	markup: Map<string, string>;
 }
 
 function speakerInitials(name: string): string {
@@ -261,17 +262,23 @@ function speakerInitials(name: string): string {
 }
 
 /**
- * The portrait that sits before a speaker's first line in a passage. The initials are always there, under the
+ * The portrait that sits before each attributed quote. The initials are always there, under the
  * image, and the box has a fixed size in the reader's style, so a slow or failed image moves nothing.
  * A word joiner follows it so a line never breaks between the face and the opening quotation mark.
  */
 function renderSpeakerPortrait(speaker: SpeakerCandidate, portraits: PassagePortraits): string {
-	if (portraits.shown.has(speaker.displayName)) return '';
-	portraits.shown.add(speaker.displayName);
-	const src = portraits.lookup(speaker.displayName);
+	const key = speaker.displayName;
+	const cached = portraits.markup.get(key);
+	if (cached !== undefined) return cached;
+	const html = portraitMarkup(key, portraits.lookup(key));
+	portraits.markup.set(key, html);
+	return html;
+}
+
+function portraitMarkup(displayName: string, src: string | null | undefined): string {
 	if (src === undefined) return '';
-	const name = escapeHtmlAttribute(speaker.displayName);
-	const initials = `<span class="speaker-initials" aria-hidden="true">${escapeHtml(speakerInitials(speaker.displayName))}</span>`;
+	const name = escapeHtmlAttribute(displayName);
+	const initials = `<span class="speaker-initials" aria-hidden="true">${escapeHtml(speakerInitials(displayName))}</span>`;
 	if (!src) return `<span class="speaker-portrait" role="img" aria-label="${name}">${initials}</span>&#8288;`;
 	return `<span class="speaker-portrait">${initials}<img src="${escapeHtmlAttribute(src)}" alt="${name}" width="${SPEAKER_PORTRAIT_SIZE}" height="${SPEAKER_PORTRAIT_SIZE}" loading="lazy" decoding="async"/></span>&#8288;`;
 }
@@ -285,7 +292,35 @@ function renderDialogueSpan(quote: string, speaker: SpeakerCandidate | null, por
 	return `${portrait}<span class="dialogue"${speakerAttrs}>&ldquo;${escapeHtml(quote)}&rdquo;</span>`;
 }
 
-function renderParagraphWithDialogue(paragraph: string, speakers: readonly SpeakerCandidate[], portraits: PassagePortraits | null): string {
+const pronounTag = new RegExp(String.raw`^\s*[,;:—–-]*\s*(?:she|he|they)\s+(?:${SPEECH_VERB_PATTERN})\b`, 'iu');
+const namedFocusPatterns = new Map<string, RegExp>();
+
+/** Only look back one unquoted beat. Never infer a speaker from a list of people. */
+function singleFocus(text: string, speakers: readonly SpeakerCandidate[], leading = false): SpeakerCandidate | null {
+	if (!text || /[“”"\n]|&quot;/.test(text) || text.startsWith('{{') || asideText(text)) return null;
+	const lower = text.toLowerCase();
+	let focus: SpeakerCandidate | null = null;
+	for (const speaker of speakers) {
+		for (const [i, pattern] of speaker.cuePatterns.entries()) {
+			if (!lower.includes(speaker.cueKeys[i])) continue;
+			let match = namedFocusPatterns.get(pattern);
+			if (!match) {
+				match = new RegExp(pattern, 'iu');
+				namedFocusPatterns.set(pattern, match);
+			}
+			const hit = match.exec(text);
+			if (!hit) continue;
+			if (leading && hit.index !== 0) return null;
+			if (focus) return null;
+			focus = speaker;
+			break;
+		}
+	}
+	return focus;
+}
+
+function renderParagraphWithDialogue(paragraph: string, speakers: readonly SpeakerCandidate[], portraits: PassagePortraits | null, previous = ''): string {
+	let continuation: SpeakerCandidate | null = null;
 	const quoteRegex = /\u201c([^\u201d]+)\u201d|"([^"]+)"|&quot;([\s\S]*?)&quot;/g;
 	let html = '';
 	let lastIndex = 0;
@@ -295,7 +330,25 @@ function renderParagraphWithDialogue(paragraph: string, speakers: readonly Speak
 		const quote = match[1] ?? match[2] ?? match[3] ?? '';
 		const quoteStart = match.index;
 		const quoteEnd = quoteStart + match[0].length;
-		const speaker = inferSpeaker(paragraph, quoteStart, quoteEnd, speakers);
+		const between = paragraph.slice(lastIndex, quoteStart);
+		const after = paragraph.slice(quoteEnd);
+		const tagged = pronounTag.test(after);
+		let speaker = inferSpeaker(paragraph, quoteStart, quoteEnd, speakers);
+		if (!speaker && tagged && lastIndex === 0) {
+			speaker = singleFocus(between.trim() || previous, speakers);
+		}
+		// A named action beat or a continuation of the same attributed speech.
+		// Never carry across a newline, or over another speaker's tag.
+		if (!speaker && !tagged && !between.includes('\n') && !/^\s*\p{Lu}/u.test(after)) {
+			if (lastIndex === 0 && /[.!?]\s*$/.test(between)) {
+				speaker = singleFocus(between.trim(), speakers, true);
+			} else if (continuation && !between.trim()) {
+				speaker = continuation;
+			} else if (continuation && (pronounTag.test(between) || continuation.cuePatterns.some(pattern => cueRegExps(pattern).afterSpeechVerb.test(between)))) {
+				speaker = continuation;
+			}
+		}
+		continuation = speaker;
 
 		html += renderNarrativeText(paragraph.slice(lastIndex, quoteStart));
 		html += renderDialogueSpan(quote, speaker, portraits);
@@ -383,8 +436,8 @@ function renderOddsCard(marker: string): string {
 /**
  * Format narrative text as bare paragraphs for .prose-mtherios: dialogue spans, *emphasis*,
  * whole-paragraph asides and legacy dice cards. Every text run is escaped before markup is added.
- * With `options.speakerPortrait`, each speaker's first attributed line in the passage is preceded by their
- * portrait or initials; it reuses the attribution already made for data-speaker and adds one set lookup a quote.
+ * With `options.speakerPortrait`, each attributed line is preceded by their
+ * portrait or initials; it reuses the attribution already made for data-speaker and adds one cache lookup a quote.
  */
 /** Candidates per speaker list: the story view passes the same list for every passage it renders. */
 const speakerCandidateCache = new WeakMap<readonly DialogueSpeakerInput[], SpeakerCandidate[]>();
@@ -395,11 +448,11 @@ export function formatNarrative(text: string, speakers: readonly DialogueSpeaker
 		speakerCandidates = buildSpeakerCandidates(speakers);
 		speakerCandidateCache.set(speakers, speakerCandidates);
 	}
-	const portraits: PassagePortraits | null = options.speakerPortrait ? { lookup: options.speakerPortrait, shown: new Set() } : null;
+	const portraits: PassagePortraits | null = options.speakerPortrait ? { lookup: options.speakerPortrait, markup: new Map() } : null;
 
 	return text
 		.split(/\n{2,}/)
-		.map((paragraph) => {
+		.map((paragraph, index, paragraphs) => {
 			const trimmed = paragraph.trim();
 			if (!trimmed) return '';
 
@@ -413,7 +466,7 @@ export function formatNarrative(text: string, speakers: readonly DialogueSpeaker
 			const aside = asideText(trimmed);
 			if (aside !== null) return `<p class="aside">${renderParagraphWithDialogue(aside, speakerCandidates, portraits)}</p>`;
 
-			return `<p>${renderParagraphWithDialogue(trimmed, speakerCandidates, portraits)}</p>`;
+			return `<p>${renderParagraphWithDialogue(trimmed, speakerCandidates, portraits, paragraphs[index - 1]?.trim())}</p>`;
 		})
 		.join('');
 }

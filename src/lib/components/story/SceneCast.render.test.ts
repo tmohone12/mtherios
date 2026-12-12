@@ -147,13 +147,13 @@ describe('portraits in the story reader', () => {
 	});
 
 	describe('story transcript', () => {
-		it('puts the strip after the newest passage and a portrait before each speaker\'s first line', () => {
+		it('puts the strip after the newest passage and a portrait before every attributed line', () => {
 			const { body } = render(StoryView);
 			expect(body).toContain('aria-label="In this scene"');
 			expect(body.indexOf('aria-label="In this scene"')).toBeGreaterThan(body.indexOf('Not long.'));
-			// Mira speaks twice: one portrait, at her first line, with its size reserved.
+			// Mira speaks twice: two portraits, one per line, with its size reserved.
 			expect(body).toContain('<img src="/api/assets/portraits/mira.png" alt="Mira" width="28" height="28" loading="lazy" decoding="async"/></span>&#8288;<span class="dialogue" data-speaker="Mira" title="Mira">&ldquo;The tide turns at dusk.&rdquo;');
-			expect(body.split('alt="Mira" width="28"').length - 1).toBe(1);
+			expect(body.split('alt="Mira" width="28"').length - 1).toBe(2);
 			// Brom has no portrait: initials. Odette is not in the scene but is known, so her line still has her face.
 			expect(body).toContain('<span class="speaker-portrait" role="img" aria-label="Brom Tarn"><span class="speaker-initials" aria-hidden="true">BT</span></span>');
 			expect(body).toContain('<img src="/api/assets/portraits/odette.png" alt="Odette" width="28"');
