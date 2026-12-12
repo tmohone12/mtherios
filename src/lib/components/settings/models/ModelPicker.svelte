@@ -2,10 +2,10 @@
 	// Catalog, key-ref and planner identity helpers come from the module script below.
 	import { onDestroy, onMount, untrack } from 'svelte';
 	import { Check, KeyRound, Loader2, Plus, RefreshCw, Search, TriangleAlert } from 'lucide-svelte';
-	import { MODEL_ROLES, isImageProviderType, modelTaskDefinition, type ModelRoleId } from '$lib/contracts/modelTasks';
+	import { MODEL_ROLES, modelTaskDefinition, type ModelRoleId } from '$lib/contracts/modelTasks';
 	import { decisionModel, decisionModels, isDecisionModel, modelForDecisionProvider, supportsDecisionModel, type DecisionProvider } from '$lib/contracts/decisionModels';
 	import { connectionProblem } from '$lib/services/ai/sdk/providers/connections';
-	import { keyRefForProvider, profilesOnConnection, type FallbackTarget } from '$lib/services/modelRolePlanner';
+	import { keyRefForProvider, profilesOnConnection, providerHasFixedImageModels, providerServesPicker, type FallbackTarget } from '$lib/services/modelRolePlanner';
 	import { probeConnection } from '$lib/services/modelSettingsClient';
 
 	interface Props {
@@ -77,13 +77,13 @@
 		if (fixedConnection) return [connectionSummary(view, fixedConnection)];
 		const keep = new Set([currentProfile, roleProfile].filter(profile => profile).map(profile => connectionKey(profile!)));
 		return connections.filter(item => (item.keyState !== 'missing' || (item.host !== null && item.profileIds.length > 0) || keep.has(item.key))
-			&& (flavor !== 'image' || isImageProviderType(item.providerType)));
+			&& providerServesPicker(item.providerType, flavor));
 	});
 
 	function initialConnection(): ModelConnection | null {
 		if (fixedConnection) return connectionOf(fixedConnection);
 		const base = currentProfile ?? roleProfile;
-		if (base && (flavor !== 'image' || isImageProviderType(base.providerType))) return connectionOf(base);
+		if (base && providerServesPicker(base.providerType, flavor)) return connectionOf(base);
 		if (environmentDefault) return connectionOf(environmentDefault);
 		return chipConnections[0] ? connectionOf(chipConnections[0]) : null;
 	}
@@ -268,7 +268,9 @@
 
 	const canUseTyped = $derived(Boolean(typedModel) && !/\s/.test(typedModel) && (flavor === 'decisions'
 		? supportsDecisionModel(decisionProvider, typedModel) && !decisionModels(decisionProvider).some(item => item.id === typedModel)
-		: Boolean(connection) && !sections.some(section => section.ids.includes(typedModel))));
+		: Boolean(connection) && !sections.some(section => section.ids.includes(typedModel))
+			// Sogni's image list is complete: an id it does not document would silently run its default model.
+			&& !(flavor === 'image' && providerHasFixedImageModels(connection!.providerType))));
 	const searchCount = $derived(flavor === 'decisions' ? decisionModels(decisionProvider).length : visible.total);
 
 	function ago(at: number | null): string {
@@ -351,7 +353,7 @@
 				</div>
 			{:else}
 				<span class="model-row-note is-warn">
-					{flavor === 'image' ? 'No connection can make images yet: image generation runs on OpenAI, NanoGPT or OpenRouter.' : 'No connection has a key on the server yet.'}
+					{flavor === 'image' ? 'No connection can make images yet: image generation runs on OpenAI, NanoGPT, OpenRouter, Google or Sogni.' : 'No connection has a key on the server yet.'}
 				</span>
 				{#if onAddKey}<button type="button" class="ui-btn self-start" onclick={() => onAddKey?.()}><KeyRound class="h-3.5 w-3.5" /> Add key…</button>{/if}
 			{/if}

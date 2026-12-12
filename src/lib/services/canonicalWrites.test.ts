@@ -176,6 +176,32 @@ describe('canonical character writes', () => {
 			metadata: expect.objectContaining({ manualEdit: expect.objectContaining({ fields: ['name', 'description'] }) }) }));
 	});
 
+	it('clears the whole placement when presence is removed, so the map and cast list stop showing the character there', async () => {
+		const character = { id: 'char_mira', storyId: 'local-story-1', branchId: null, name: 'Mira', description: 'A scout.', traits: [], relationship: 'ally', status: 'active', visualDescriptors: {}, portrait: null,
+			metadata: {} } satisfies Character;
+		mocks.database.getLorebookEntry.mockResolvedValue({ id: 'char_mira', type: 'character', name: 'Mira', state: { type: 'character', currentLocation: 'Black Quay', currentLocationId: 'loc_quay', lastSeenLocation: 'Black Quay' } });
+		const result = await saveCanonicalCharacter({ ...character, metadata: { currentLocation: null, currentLocationId: null } });
+		expect(result.entry.state).not.toHaveProperty('currentLocation');
+		expect(result.entry.state).not.toHaveProperty('currentLocationId');
+		const sent = mocks.serverStories.upsertBackendLorebookEntry.mock.lastCall?.[1] as { metadata: { manualEdit: { stateKeys: string[] } } };
+		expect(sent.metadata.manualEdit.stateKeys).toEqual(expect.arrayContaining(['currentLocation', 'currentLocationId']));
+		// An unrelated edit keeps the placement.
+		await saveCanonicalCharacter({ ...character, traits: ['quiet'] });
+		const kept = mocks.serverStories.upsertBackendLorebookEntry.mock.lastCall?.[1] as { state: Record<string, unknown> };
+		expect(kept.state).toMatchObject({ currentLocation: 'Black Quay', currentLocationId: 'loc_quay' });
+	});
+
+	it('clears placement on the server even when the local copy never had it (a turn moved the character since)', async () => {
+		const character = { id: 'char_mira', storyId: 'local-story-1', branchId: null, name: 'Mira', description: 'A scout.', traits: [], relationship: 'ally', status: 'active', visualDescriptors: {}, portrait: null,
+			metadata: { currentLocation: null, currentLocationId: null } } satisfies Character;
+		mocks.database.getLorebookEntry.mockResolvedValue({ id: 'char_mira', type: 'character', name: 'Mira', state: { type: 'character', isPresent: true } });
+		const result = await saveCanonicalCharacter(character);
+		expect(result.entry.state).toMatchObject({ isPresent: false });
+		for (const key of ['currentLocation', 'currentLocationId', 'lastSeenLocation', 'present']) expect(result.entry.state).not.toHaveProperty(key);
+		const sent = mocks.serverStories.upsertBackendLorebookEntry.mock.lastCall?.[1] as { metadata: { manualEdit: { stateKeys: string[] } } };
+		expect(sent.metadata.manualEdit.stateKeys).toEqual(expect.arrayContaining(['currentLocation', 'currentLocationId', 'lastSeenLocation', 'present', 'isPresent']));
+	});
+
 	it('adopts the backend-resolved character id before updating local canon projections', async () => {
 		mocks.serverStories.createBackendLorebookEntry.mockResolvedValueOnce({
 			serverVersion: 45,

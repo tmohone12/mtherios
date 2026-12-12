@@ -9,7 +9,9 @@ import { importWorldDatabaseBundle } from '$lib/server/db/worldDatabaseImport';
 import { exportBackendStory } from '$lib/server/memory/canonical';
 import { readImageAsset, storeImageAsset } from './imageAssets';
 import { migrateGame } from './gameMigration';
-import { collectPortraitAssetIds, portraitAssetUrl, remapPortraitAssetUrls } from './portraitAssetPortability';
+import { collectPortraitAssetIds, pictureAssetSources, portraitAssetUrl, remapPortraitAssetUrls } from './portraitAssetPortability';
+import { locationPictureUrl } from '$lib/contracts/locationLore';
+import { saveLocationWorkspace } from './locationRecords';
 import { patchWorldRecord } from './worldRecords';
 
 const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVQIHWP4z8DwHwAFgAI/ScL/nwAAAABJRU5ErkJggg==', 'base64');
@@ -28,6 +30,69 @@ test('only exact generated portrait URLs are collected and remapped inside JSON'
     operations: [{ value: portraitAssetUrl(newId, target) }],
   });
   expect(() => remapPortraitAssetUrls(data, source, target, new Map())).toThrow('missing');
+});
+
+test('a location picture is collected for export beside portraits and follows the game on import', () => {
+  const source = { projectId: 'shelf source', gameId: 'story source' };
+  const target = { projectId: 'shelf target', gameId: 'story target' };
+  const [portraitId, pictureId, oldPictureId, itemId] = [randomUUID(), randomUUID(), randomUUID(), randomUUID()];
+  const tables = {
+    entities: [
+      { id: 'mira', type: 'character', state: { portrait: portraitAssetUrl(portraitId, source) } },
+      { id: 'harbor', type: 'location', state: { locationKind: 'district', picture: portraitAssetUrl(pictureId, source) } },
+      { id: 'linked', type: 'location', state: { picture: 'https://example.test/linked.jpg' } },
+      { id: 'rope', type: 'item', state: { note: portraitAssetUrl(itemId, source) } },
+    ],
+    statePatches: [{ id: 'patch', operations: [{ op: 'replace', path: '/entities/harbor/state/picture', before: portraitAssetUrl(oldPictureId, source), value: portraitAssetUrl(pictureId, source) }] }],
+    patchProposals: [{ id: 'proposal', operations: [], metadata: {} }],
+  };
+  const sources = pictureAssetSources({ entities: tables.entities, patches: tables.statePatches, proposals: tables.patchProposals });
+  // The current picture, the replaced one still named in history, and the portrait all travel; an item's stray link does not.
+  expect(collectPortraitAssetIds(sources, source)).toEqual(new Set([portraitId, pictureId, oldPictureId]));
+  const imported = new Map([[portraitId, randomUUID()], [pictureId, randomUUID()], [oldPictureId, randomUUID()], [itemId, randomUUID()]]);
+  const copy = remapPortraitAssetUrls(tables, source, target, imported);
+  expect(locationPictureUrl(copy.entities[1])).toBe(portraitAssetUrl(imported.get(pictureId)!, target));
+  expect(locationPictureUrl(copy.entities[2])).toBe('https://example.test/linked.jpg');
+  expect(copy.entities[1].state.locationKind).toBe('district');
+  expect(JSON.stringify(copy)).not.toContain(encodeURIComponent(source.gameId));
+  // A bundle that lost the picture bytes is refused instead of importing a broken link.
+  expect(() => remapPortraitAssetUrls(tables, source, target, new Map([[portraitId, randomUUID()]]))).toThrow('missing from the bundle');
+});
+
+integration('a location picture upload round-trips through export and import with its bytes', async () => {
+  const db = getDb();
+  const projectId = `shelf_place_export_${randomUUID()}`;
+  const gameId = `story_place_export_${randomUUID()}`;
+  const locationId = randomUUID();
+  let copiedProjectId: string | null = null;
+  const keys: string[] = [];
+  try {
+    await db.execute(sql`insert into shelves(id,name,slug) values(${projectId},'Place export',${projectId})`);
+    await db.execute(sql`insert into stories(id,shelf_id,title) values(${gameId},${projectId},'Place export game')`);
+    await db.execute(sql`insert into entities(id,story_id,type,name,visibility) values(${locationId},${gameId},'location','Storm Harbor','public')`);
+    const [story] = await db.execute(sql`select server_version from stories where id=${gameId}`);
+    await saveLocationWorkspace(gameId, { locationId, expectedVersion: Number(story.server_version), picture: `data:image/png;base64,${png.toString('base64')}` });
+    const [saved] = await db.execute(sql`select state from entities where id=${locationId}`);
+    const url = locationPictureUrl(saved)!;
+    expect(url).toMatch(/^\/api\/assets\//);
+    const sourceAssets = await db.execute(sql`select id,storage_key from assets where project_id=${projectId} and game_id=${gameId}`);
+    expect(sourceAssets).toHaveLength(1);
+    keys.push(String(sourceAssets[0].storage_key));
+    const bundle = await exportBackendStory(gameId);
+    expect(bundle.portraitAssets?.map(image => image.id)).toEqual([String(sourceAssets[0].id)]);
+    const copied = await importWorldDatabaseBundle({ bundle, options: { preserveIds: false, replaceExisting: false, syncWiki: false } });
+    const [copyProject] = await db.execute(sql`select shelf_id from stories where id=${copied.storyId}`);
+    copiedProjectId = String(copyProject.shelf_id);
+    const [copy] = await db.execute(sql`select state from entities where story_id=${copied.storyId} and type='location' and name='Storm Harbor'`);
+    const copyAssets = await db.execute(sql`select id,storage_key from assets where project_id=${copiedProjectId} and game_id=${copied.storyId}`);
+    expect(copyAssets).toHaveLength(1);
+    keys.push(String(copyAssets[0].storage_key));
+    expect(locationPictureUrl(copy)).toBe(portraitAssetUrl(String(copyAssets[0].id), { projectId: copiedProjectId, gameId: copied.storyId }));
+    expect(Buffer.from((await readImageAsset({ projectId: copiedProjectId, gameId: copied.storyId, assetId: String(copyAssets[0].id) })).bytes)).toEqual(png);
+  } finally {
+    await db.execute(sql`delete from shelves where id in (${projectId},${copiedProjectId ?? projectId})`);
+    for (const key of keys) await unlink(path.join(getMtheriosAppConfig().dataRoot, 'uploads', 'assets', key)).catch(() => undefined);
+  }
 });
 
 integration('exports a generated portrait and remaps current and historical URLs on campaign import', async () => {
@@ -105,6 +170,8 @@ integration('moving a game rewrites its portrait URL and keeps the asset readabl
     const asset = await storeImageAsset({ projectId: sourceProject, gameId, bytes: png, visibility: 'public' });
     storageKey = asset.storage_key;
     const oldUrl = portraitAssetUrl(asset.id, { projectId: sourceProject, gameId });
+    const locationId = randomUUID();
+    await db.execute(sql`insert into entities(id,story_id,type,name,visibility,state) values(${locationId},${gameId},'location','Storm Harbor','public',${JSON.stringify({ picture: oldUrl })}::jsonb)`);
     await patchWorldRecord(gameId, 'characters', characterId,
       { updates: { state: { portrait: oldUrl } }, expectedVersion: 1, jsonMode: 'merge', reason: 'Fixture portrait' },
       { role: 'client', id: 'portability-test' });
@@ -116,6 +183,8 @@ integration('moving a game rewrites its portrait URL and keeps the asset readabl
     const [entity] = await db.execute(sql`select state from entities where id=${characterId}`);
     const newUrl = portraitAssetUrl(asset.id, { projectId: targetProject, gameId });
     expect((entity.state as Record<string, unknown>).portrait).toBe(newUrl);
+    const [place] = await db.execute(sql`select state from entities where id=${locationId}`);
+    expect(locationPictureUrl(place)).toBe(newUrl);
     expect(Buffer.from((await readImageAsset({ projectId: targetProject, gameId, assetId: asset.id })).bytes)).toEqual(png);
     const [patch] = await db.execute(sql`select operations from state_patches where story_id=${gameId} and reason='Fixture portrait'`);
     expect(JSON.stringify(patch.operations)).toContain(newUrl);

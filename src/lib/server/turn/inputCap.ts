@@ -18,7 +18,20 @@
  *   2. Whole optional blocks of the turn's own context, lowest `CONTEXT_DROP_ORDER` first.
  */
 
-export const DEFAULT_TURN_INPUT_TOKEN_CAP = 65_000;
+/**
+ * 80,000 since 2026-12-08 (65,000 before). With reference pages sent once (contextCarry.ts) the dialogue also holds
+ * the pages each turn carried, about 3,000 characters a turn, so a 20-turn chapter window ends near 70,000 tokens.
+ * At 65,000 the cap cut old dialogue every few turns, and every cut is a full cache miss that costs more than the
+ * tokens it saves: nine tenths of a request is now read from cache at about 6% of the input price.
+ */
+export const DEFAULT_TURN_INPUT_TOKEN_CAP = 80_000;
+/**
+ * For a narrator whose cache is automatic and cheap to read (Gemini: a cached token costs about 6% of a new one).
+ * A 20-turn chapter window on The Dragon Behind the Black Walls grew from 47,000 to 77,000 tokens in eleven turns,
+ * about 2,700 a turn, and the 80,000 cap then trimmed it twice in an hour, each trim a request paid in full
+ * (2026-12-08). 110,000 lets a whole chapter window through; the chapter reset is then the only cut.
+ */
+export const CHEAP_CACHE_TURN_INPUT_TOKEN_CAP = 110_000;
 export const CAP_DIALOGUE_STEP_EXCHANGES = 4;
 export const CAP_DIALOGUE_FLOOR_EXCHANGES = 4;
 /** The share of the room left after the fixed text that the turn's own context is promised before dialogue is cut. */
@@ -69,11 +82,12 @@ export interface TurnInputCapReport {
 }
 
 /** `MTHERIOS_TURN_INPUT_TOKEN_CAP` sets the cap; `0` turns it off. Unset or unreadable means the default. */
-export function turnInputTokenCap(env: Record<string, string | undefined> = process.env): number {
+export function turnInputTokenCap(env: Record<string, string | undefined> = process.env, model?: string | null): number {
+	const fallback = /gemini/i.test(model ?? '') ? CHEAP_CACHE_TURN_INPUT_TOKEN_CAP : DEFAULT_TURN_INPUT_TOKEN_CAP;
 	const raw = env.MTHERIOS_TURN_INPUT_TOKEN_CAP?.trim();
-	if (!raw) return DEFAULT_TURN_INPUT_TOKEN_CAP;
+	if (!raw) return fallback;
 	const value = Number(raw);
-	if (!Number.isFinite(value) || value < 0) return DEFAULT_TURN_INPUT_TOKEN_CAP;
+	if (!Number.isFinite(value) || value < 0) return fallback;
 	return Math.trunc(value);
 }
 

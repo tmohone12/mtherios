@@ -150,6 +150,27 @@ describe('World panel visibility', () => {
 		expect(cast).toContain('SECRET_NPC');
 	});
 
+	it('shows a thumbnail for a visited place that has a picture, and none for a place the player may not see', () => {
+		const dockPicture = '/api/assets/11111111-2222-4333-8444-555555555555?projectId=shelf&gameId=story_server';
+		story.locations = [
+			{ ...story.locations[0], picture: dockPicture },
+			{ ...story.locations[1], picture: 'https://example.test/GM_PLACE_PICTURE.jpg' },
+			{ id: 'loc_plain', storyId: 'story_local', name: 'Market', description: null, visited: true, current: false, connections: [], metadata: null, branchId: null } as Location,
+		];
+		const places = render(WorldSheet, { props: { tab: 'places' } }).body;
+		expect(places).toContain(`src="${dockPicture.replaceAll('&', '&amp;')}"`);
+		expect(places.match(/<img[^>]*class="place-thumb/g)).toHaveLength(1);
+		expect(places).toContain('Market');
+		expect(places).not.toContain('GM_PLACE_PICTURE');
+		// The scene the player stands in is listed even when canon hides it, but its picture stays in the GM view.
+		story.locations = [{ ...story.locations[0], current: false }, { ...story.locations[1], current: true }];
+		const hiddenCurrent = render(WorldSheet, { props: { tab: 'places' } }).body;
+		expect(hiddenCurrent).toContain('Current location');
+		expect(hiddenCurrent).not.toContain('GM_PLACE_PICTURE');
+		expect(hiddenCurrent).toContain(`src="${dockPicture.replaceAll('&', '&amp;')}"`);
+		for (const tab of PLAYER_TABS) expect(render(WorldSheet, { props: { tab } }).body).not.toContain('GM_PLACE_PICTURE');
+	});
+
 	it('shows each faction move with its motivation and first two consequences in the GM feed', () => {
 		const world = render(WorldDrawer, { props: { open: true, tab: 'world' } }).body;
 		expect(world).toContain('Doubles the night patrols.');
@@ -203,6 +224,30 @@ describe('World panel visibility', () => {
 		expect(withPortrait).toMatch(/--avatar-size:\s*128px/);
 		// The viewer dialog is closed on first paint.
 		expect(withPortrait).not.toContain('Portrait of Torren Sand');
+	});
+
+	it('shows the GM cast list and presence block the same place the map uses, not a stale lastSeenLocation', () => {
+		story.locations = [...story.locations, { id: 'loc_market', storyId: 'story_local', name: 'Night Market', description: null, visited: true, current: false, connections: [], metadata: null, branchId: null } as Location];
+		story.campaignProjection = { ...story.campaignProjection!, entities: [...(story.campaignProjection!.entities ?? []),
+			{ id: 'npc', type: 'character', name: 'Mira', visibility: 'player_known', state: { currentLocation: 'Night Market', currentLocationId: 'loc_market', lastSeenLocation: 'Dock' } }] } as CampaignProjection;
+		const cast = render(WorldDrawer, { props: { open: true, tab: 'cast' } }).body;
+		const miraRow = cast.slice(cast.indexOf('Edit Mira'), cast.indexOf('Edit Mira') + 600);
+		expect(miraRow).toContain('Night Market');
+		expect(miraRow).not.toContain('Dock');
+		const presence = cast.slice(cast.indexOf('Presence by location'));
+		expect(presence).toMatch(/Night Market[\s\S]*Mira/);
+	});
+
+	it('keeps prose dispositions out of the People badge so names are not squished at phone width', () => {
+		const prose = 'Wary but quietly grateful after the ambush at the ford; she still suspects Torren of carrying the stolen seal and watches every exchange with House Belaerys envoys for proof of it.';
+		story.characters = [...story.characters, character({ id: 'khai', name: 'Khai-Mora', relationship: prose, metadata: { canonicalVisibility: 'player_known', currentDisposition: prose } })];
+		const body = render(WorldSheet, { props: { tab: 'people' } }).body;
+		const row = body.slice(body.indexOf('Open Khai-Mora'));
+		const nextRow = row.indexOf('class="list-row ', 1);
+		const rowMarkup = nextRow > 0 ? row.slice(0, nextRow) : row;
+		// No badge pill holds the prose; the prose sits in the clamped body under the name instead.
+		expect(rowMarkup).not.toMatch(/ui-pill[^>]*>[^<]*Wary but quietly/);
+		expect(rowMarkup).toMatch(/line-clamp-2[^>]*>Wary but quietly grateful/);
 	});
 
 	it('keeps list portraits non-interactive in People and Party', () => {

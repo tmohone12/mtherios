@@ -5,6 +5,7 @@ import { modelProfiles, modelRoles, modelTaskOverrides } from '$lib/server/db/sc
 import {
 	MODEL_ROLES,
 	activeModelTasks,
+	isImageOnlyProviderType,
 	isRolePrimaryTask,
 	mergeModelParameters,
 	modelProfileSchema,
@@ -205,11 +206,20 @@ function generationFor(profile: ModelProfile, parameters: ModelGenerationParamet
 	};
 }
 
+/** An image-only provider (Sogni) must never be sent a text job: why this profile cannot serve this role, or null. */
+function imageOnlyProblem(profile: ModelProfile, role: ModelRoleId): string | null {
+	if (role === 'image' || !isImageOnlyProviderType(profile.providerType)) return null;
+	const name = PROVIDERS[profile.providerType as ProviderType]?.name ?? profile.providerType;
+	return `${name} makes images only and cannot run ${MODEL_ROLES[role].label}.`;
+}
+
 /** Why a profile cannot run a task, or null when it can. */
 export function profileUnavailableReason(profile: ModelProfile, task: ModelTaskDefinition): string | null {
 	const provider = PROVIDERS[profile.providerType as ProviderType];
 	if (!provider) return `Model configuration needed: ${profile.model} uses unsupported provider "${profile.providerType}".`;
 	const role = MODEL_ROLES[task.role];
+	const imageOnly = imageOnlyProblem(profile, task.role);
+	if (imageOnly) return `Model configuration needed: ${imageOnly} Choose a text model in Settings → Models.`;
 	// Inheriting an arbitrary text model must never imply Decisions compatibility.
 	if (role.capability === 'decisions' && !supportsDecisionModel(profile.providerType, profile.model)) {
 		return `Model configuration needed: ${role.label} needs a supported decision model; "${profile.model}" on ${profile.providerType} is not one.`;
@@ -393,13 +403,20 @@ function revisionConflict(): Error {
 	return Object.assign(new Error('Model settings changed since they were loaded. Reload and apply the change again.'), { retryable: false });
 }
 
-function validateSave(input: ModelSettingsSave, profiles: Map<string, ModelProfile>): void {
+export function validateModelSettingsSave(input: ModelSettingsSave, profiles: Map<string, ModelProfile>): void {
+	const refuseImageOnly = (ids: Array<string | null | undefined>, role: ModelRoleId) => {
+		for (const id of ids) {
+			const problem = id && profiles.has(id) ? imageOnlyProblem(profiles.get(id)!, role) : null;
+			if (problem) throw new Error(problem);
+		}
+	};
 	for (const role of input.roles) {
 		for (const id of [role.profileId, ...role.fallbackProfileIds]) if (id && !profiles.has(id)) throw new Error(`Unknown profile "${id}" for ${MODEL_ROLES[role.role].label}.`);
 		const profile = role.profileId ? profiles.get(role.profileId) : null;
 		if (profile && MODEL_ROLES[role.role].capability === 'decisions' && !supportsDecisionModel(profile.providerType, profile.model)) {
 			throw new Error(`Decisions needs a supported decision model; "${profile.model}" on ${profile.providerType} is not one.`);
 		}
+		refuseImageOnly([role.profileId, ...role.fallbackProfileIds], role.role);
 	}
 	for (const task of input.tasks) {
 		const definition = modelTaskDefinition(task.taskId);
@@ -409,6 +426,7 @@ function validateSave(input: ModelSettingsSave, profiles: Map<string, ModelProfi
 		if (profile && MODEL_ROLES[definition.role].capability === 'decisions' && !supportsDecisionModel(profile.providerType, profile.model)) {
 			throw new Error(`Decisions needs a supported decision model; "${profile.model}" on ${profile.providerType} is not one.`);
 		}
+		refuseImageOnly([task.profileId, ...task.fallbackProfileIds], definition.role);
 	}
 	for (const id of input.clearTaskIds) if (!modelTaskDefinition(id)) throw new Error(`Unknown model task "${id}".`);
 }
@@ -469,7 +487,7 @@ export async function saveModelSettings(raw: unknown) {
 		const profiles = new Map(current.profiles);
 		for (const profile of input.profiles) profiles.set(profile.id, modelProfileSchema.parse(profile));
 		for (const id of input.deleteProfileIds) profiles.delete(id);
-		validateSave(input, profiles);
+		validateModelSettingsSave(input, profiles);
 		await writeModelSettings(tx, input);
 	});
 	// Keys reach the config file only after the settings commit: a conflicting or invalid save stores none.
@@ -619,7 +637,7 @@ export async function saveLegacyServicePatches(patches: LlmServiceSettingPatch[]
 		const plan = planLegacyServicePatches(patches, snapshot);
 		const profiles = new Map(snapshot.profiles);
 		for (const profile of plan.profiles) profiles.set(profile.id, modelProfileSchema.parse(profile));
-		validateSave(plan, profiles);
+		validateModelSettingsSave(plan, profiles);
 		await writeModelSettings(tx, plan);
 	});
 	// As in saveModelSettings: a rejected patch never stores its key.

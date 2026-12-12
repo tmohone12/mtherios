@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import type { Character, Location } from '$lib/types';
+import type { Location } from '$lib/types';
 
 export const ASOIAF_PRESET_ID = 'asoiaf';
 const slug = z.string().regex(/^[a-z0-9][a-z0-9-]{0,79}$/);
@@ -18,7 +18,9 @@ const presetSchema = z.object({
 
 export type AtlasPlace = z.infer<typeof placeSchema> & { iconUrl?: string };
 export type AtlasPreset = z.infer<typeof presetSchema> & { backgroundUrl: string; places: AtlasPlace[] };
-export type AtlasMatch = { place: AtlasPlace; matchedLocations: Location[]; isCurrent: boolean; presentCharacters: Character[] };
+/** A person as the map lists them; the roster in mapFramework.ts supplies the full shape. */
+export type AtlasPerson = { id: string; name: string; portrait?: string | null; isPlayer?: boolean };
+export type AtlasMatch<Person extends AtlasPerson = AtlasPerson> = { place: AtlasPlace; matchedLocations: Location[]; isCurrent: boolean; presentCharacters: Person[] };
 type StoryPlace = { name: string; metadata?: Record<string, unknown> | null };
 const assetPath = (id: string) => `/maps/presets/${slug.parse(id)}`;
 
@@ -77,24 +79,27 @@ export function atlasPositionFor(preset: AtlasPreset, location: StoryPlace): Atl
 	return findStoryPlace(preset, location)?.point ?? null;
 }
 
-export function matchStoryToAtlas(preset: AtlasPreset, locations: Location[], characters: Character[]): AtlasMatch[] {
-	const places = new Map<string, AtlasMatch>(preset.places.map(place => [place.id, { place, matchedLocations: [], isCurrent: false, presentCharacters: [] }]));
+/**
+ * Story locations and the people at them, by atlas place. `peopleByLocation` is the Map roster's placement
+ * (the shared rule in contracts/characterPlacement); the atlas does no placing of its own.
+ */
+export function matchStoryToAtlas<Person extends AtlasPerson = AtlasPerson>(
+	preset: AtlasPreset, locations: Location[], peopleByLocation: ReadonlyMap<string, readonly Person[]> = new Map(),
+): AtlasMatch<Person>[] {
+	const places = new Map<string, AtlasMatch<Person>>(preset.places.map(place => [place.id, { place, matchedLocations: [], isCurrent: false, presentCharacters: [] }]));
 	for (const location of locations) {
 		const match = places.get(findStoryPlace(preset, location)?.id ?? '');
-		if (match) { match.matchedLocations.push(location); match.isCurrent ||= location.current; }
-	}
-	for (const character of characters) {
-		const name = character.metadata?.lastSeenLocation;
-		if (character.status !== 'active' || typeof name !== 'string') continue;
-		const direct = findStoryPlace(preset, { name });
-		const canonical = locations.filter(location => storyNames(location).some(candidate => normalizeAtlasName(candidate) === normalizeAtlasName(name)));
-		const place = direct ?? (canonical.length === 1 ? findStoryPlace(preset, canonical[0]) : undefined);
-		places.get(place?.id ?? '')?.presentCharacters.push(character);
+		if (!match) continue;
+		match.matchedLocations.push(location);
+		match.isCurrent ||= location.current;
+		for (const person of peopleByLocation.get(location.id) ?? []) {
+			if (!match.presentCharacters.some(known => known.id === person.id)) match.presentCharacters.push(person);
+		}
 	}
 	return [...places.values()];
 }
 
-export function searchAtlasPlaces(matches: AtlasMatch[], text: string, { type = '', storyOnly = false }: { type?: string; storyOnly?: boolean } = {}): AtlasMatch[] {
+export function searchAtlasPlaces<Person extends AtlasPerson = AtlasPerson>(matches: AtlasMatch<Person>[], text: string, { type = '', storyOnly = false }: { type?: string; storyOnly?: boolean } = {}): AtlasMatch<Person>[] {
 	const query = withoutArticle(normalizeAtlasName(text));
 	const prefix = (place: AtlasPlace) => query && withoutArticle(normalizeAtlasName(place.name)).startsWith(query) ? 1 : 0;
 	return matches.filter(({ place, matchedLocations, presentCharacters }) =>

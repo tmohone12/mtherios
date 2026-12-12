@@ -1,6 +1,7 @@
 import type { TurnRequest } from '$lib/contracts/memory';
 import { modelConnectionProbeArgsSchema, type ModelConnectionProbeResult } from '$lib/contracts/modelTasks';
 import { normalizeApiKeyRef } from '$lib/contracts/providerKeyRefs';
+import { SOGNI_IMAGE_MODELS } from '$lib/contracts/sogniImage';
 import { fetchAnthropicModels, fetchOpenAICompatibleModels } from '$lib/services/ai/sdk/modelLists';
 import { PROVIDERS, type ProviderConfig } from '$lib/services/ai/sdk/providers/config';
 import { generateServerTextWithMetrics, type ServerGenerationOptions, type ServerGenerationResult } from '$lib/server/turn/provider';
@@ -177,6 +178,23 @@ export async function probeModelConnection(raw: unknown, deps: ModelProbeDeps = 
 	}
 
 	const base = normalizeBaseUrl(providerType, args.baseUrl);
+	if (providerType === 'sogni') {
+		// Image only: no text request is ever sent. Sogni's model list is text models, so the
+		// models offered are the documented image ones, and one free read of the caller's own
+		// workflow list proves the key.
+		if (base !== normalizeBaseUrl(providerType, null)) return refused('Sogni is only called at its own address.');
+		try {
+			const response = await deps.fetchImpl(`${base}/creative-agent/workflows?limit=1`, {
+				headers: { Authorization: `Bearer ${key}` }, signal: AbortSignal.timeout(PROBE_TIMEOUT_MS) });
+			void response.body?.cancel().catch(() => {});
+			if (response.status === 401 || response.status === 403) return finish({ ok: false, reachable: true, authVerified: false, models: [], message: 'Sogni rejected the key.' });
+			if (!response.ok) return finish({ ok: false, reachable: true, authVerified: null, models: [], message: `Sogni returned HTTP ${response.status}.` });
+			const models = SOGNI_IMAGE_MODELS.map(model => model.id);
+			return finish({ ok: true, reachable: true, authVerified: true, models, message: `Connected to Sogni; key accepted. ${models.length} image models.` });
+		} catch (error) {
+			return finish({ ok: false, reachable: false, authVerified: null, models: [], message: isTimeout(error) ? failureText(provider.name, error) : 'Sogni could not be reached.' });
+		}
+	}
 	const keyProvenByListing = KEY_CHECKED_MODEL_LISTS.has(providerType) && Boolean(key.trim()) && base === normalizeBaseUrl(providerType, null);
 	const state = { requests: 0, responded: false };
 	const fetcher = boundedFetch(deps.fetchImpl, state);

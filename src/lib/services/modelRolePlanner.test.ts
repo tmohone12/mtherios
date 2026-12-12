@@ -35,6 +35,8 @@ import {
 	resolveProfileForContents,
 	serviceTierChoices,
 	taskModelOptions,
+	providerHasFixedImageModels,
+	providerServesPicker,
 	unusedProfiles,
 	usdPerMillion,
 	usersOf,
@@ -826,5 +828,35 @@ describe('model role planner: service tiers', () => {
 		const view = buildView({ overrides: { ...liveOverrides(), smallBrain: override('smallBrain', { parameters: { serviceTier: 'flex' } }) } });
 		expect(effectiveTaskParameters(view, 'smallBrain').serviceTier).toBe('flex');
 		expect(effectiveTaskParameters(view, 'narrative').serviceTier).toBeUndefined();
+	});
+});
+
+describe('Sogni, an image-only provider', () => {
+	const SOGNI = 'profile_50671a0000000001';
+	const withSogni = () => buildView({
+		profiles: [...liveProfiles(), profile(SOGNI, { name: 'Sogni', providerType: 'sogni', baseUrl: null, apiKeyRef: 'env:SOGNI_API_KEY', model: 'krea-2-turbo' })],
+		roles: { ...liveRoles(), image: { profileId: SOGNI } },
+	});
+
+	it('appears in the image picker and in no text or decisions picker', () => {
+		expect(providerServesPicker('sogni', 'image')).toBe(true);
+		expect(providerServesPicker('sogni', 'text')).toBe(false);
+		expect(providerServesPicker('sogni', 'decisions')).toBe(false);
+		expect(providerServesPicker('openrouter', 'text')).toBe(true);
+		expect(providerServesPicker('openrouter', 'image')).toBe(true);
+		expect(providerServesPicker('anthropic', 'image')).toBe(false);
+	});
+
+	it('offers a fixed list of image models: a typed id is never accepted', () => {
+		expect(providerHasFixedImageModels('sogni')).toBe(true);
+		expect(providerHasFixedImageModels('openrouter')).toBe(false);
+	});
+
+	it('is selectable for the image task and disabled for every text task', () => {
+		const view = withSogni();
+		expect(taskModelOptions(view, 'imageGeneration').find(option => option.id === SOGNI)).toMatchObject({ disabled: false, note: null });
+		for (const taskId of ['narrative', 'classifier', 'memory']) {
+			expect(taskModelOptions(view, taskId).find(option => option.id === SOGNI)).toMatchObject({ disabled: true, note: 'image only' });
+		}
 	});
 });

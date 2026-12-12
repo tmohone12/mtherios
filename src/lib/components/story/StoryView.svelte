@@ -19,19 +19,22 @@
 	import SceneImage, { imageJobState } from './SceneImage.svelte';
 	import WorldPanel from './WorldPanel.svelte';
 	import WorldClockChip from './WorldClockChip.svelte';
+	import SceneCast from './SceneCast.svelte';
+	import { dialogueSpeakerNames, dropBrokenSpeakerPortrait, releaseSpeakerPortraitUrls, speakerPortraitOptions } from './sceneCast';
+	import { entityVisibilityIndex } from './world/playerVisibility';
 	import StoryMemoryPanel from '$lib/components/memory/StoryMemoryPanel.svelte';
 	import WorldExplorer from '$lib/components/database/WorldExplorer.svelte';
 	import MapFramework from '$lib/components/map/MapFramework.svelte';
 	import { exportChapterMemory, exportStoryJson, exportWikiVault } from './storyExports';
-	import { SCROLL_FOLLOW_THRESHOLD, nextTuckState, pickReadingAnchor, readingAnchorShift, type ReadingAnchor } from './readerScroll';
+	import { SCROLL_FOLLOW_THRESHOLD, arrivalScrollTop, firstNewEntryId, nextTuckState, pickReadingAnchor, readingAnchorShift, type ReadingAnchor, type TurnStartMark } from './readerScroll';
 	import { DEFAULT_CONTROL_SURFACE_ENTRY_WINDOW } from '$lib/stores/promptEntries';
 	import { deleteStoryEverywhere } from '$lib/services/serverStories';
-	import { formatNarrative } from '$lib/utils/narrativeHtml';
+	import { formatNarrative, type FormatNarrativeOptions } from '$lib/utils/narrativeHtml';
 	import { gmTurnReceiptSchema, turnContextReceiptSchema, type GmTurnReceipt } from '$lib/contracts/memory';
 	import { Button, ConfirmDialog, Field, IconButton, Menu, MenuItem, MenuLabel, MenuSeparator, Meter, Notice, Sheet, media, sentinel } from '$lib/components/ui';
 	import { ArrowLeft, ArrowDown, Compass, Dices, Loader2, Image, Download, FileArchive, Focus, Minimize2, PenLine, Trash2, EllipsisVertical, ScrollText, Settings, Sparkles } from 'lucide-svelte';
 	import { MediaQuery } from 'svelte/reactivity';
-	import { tick, onMount, untrack } from 'svelte';
+	import { tick, onDestroy, onMount, untrack } from 'svelte';
 	import type { Suggestion } from '$lib/services/ai/sdk/schemas/suggestions';
 	import type { StoryEntry } from '$lib/types';
 
@@ -48,6 +51,8 @@
 	let imageRequestId = 0;
 	let enrichmentStoryId = '';
 	let activeTurnStoryId = '';
+	/** The last passage on screen when a turn was sent; the turn's own text starts right after it. Null until a turn is sent from this page. */
+	let turnStartMark: TurnStartMark = null;
 	let agentHistory = $state<BackendAgentHistory>({ interactions: [], rolls: [], images: [], research: [] });
 	let agentHistoryRequest = 0;
 	let initialScrollStoryId = '';
@@ -372,20 +377,15 @@
 	const deleteNotice = $derived(story.currentStory?.serverStoryId
 		? 'The story moves to the Library trash, where you can restore it.'
 		: 'This story is saved only in this browser. Deleting it cannot be undone.');
-	const dialogueSpeakers = $derived.by(() => {
-		const names = new Set<string>();
-		const addName = (name: string | null | undefined) => {
-			const trimmed = name?.trim();
-			if (trimmed) names.add(trimmed);
-		};
-
-		addName(story.protagonist?.name);
-		for (const character of story.characters) {
-			addName(character.name);
-		}
-
-		return [...names];
-	});
+	/** The reader is player-facing: a hidden character is not a speaker it may name (sceneCast.ts). */
+	const dialogueSpeakers = $derived(dialogueSpeakerNames(story.protagonist?.name, story.characters, entityVisibilityIndex(story.campaignProjection?.entities)));
+	/**
+	 * A portrait beside each speaker's first line in a passage, only for characters the player may know (sceneCast.ts).
+	 * Off with the reader preference "Portraits in the story".
+	 */
+	const narrativeOptions = $derived<FormatNarrativeOptions>(speakerPortraitOptions(settings.uiSettings.storyPortraits !== false, story.characters, entityVisibilityIndex(story.campaignProjection?.entities)));
+	// The blob: addresses made for uploaded portraits are freed with the reader.
+	onDestroy(releaseSpeakerPortraitUrls);
 
 	function getGmTurnReceipt(entry: StoryEntry): GmTurnReceipt | null {
 		const metadata = entry.metadata as unknown as Record<string, unknown> | null;
@@ -491,8 +491,33 @@
 		showLatestButton = false;
 	}
 
+	/** A turn's text arrived: bring its first line into view (readerScroll.arrivalScrollTop) when the reader was following the end. */
+	async function scrollToTurnStart() {
+		// Used once: a later turn that was not sent from this page must not start from this one.
+		const mark = turnStartMark;
+		turnStartMark = null;
+		await tick();
+		const container = scrollContainer;
+		if (!container) return;
+		if (!settings.uiSettings.autoScroll || !readerNearBottom) {
+			showLatestButton = true;
+			return;
+		}
+		// A turn recovered after a relaunch has no mark: its start is unknown and the reader goes to the end.
+		const firstNewId = firstNewEntryId(story.entries.map(entry => entry.id), mark);
+		const element = firstNewId ? document.getElementById(`story-entry-${firstNewId}`) : null;
+		const firstNewOffsetTop = element ? element.getBoundingClientRect().top - container.getBoundingClientRect().top + container.scrollTop : null;
+		const top = arrivalScrollTop({ clientHeight: container.clientHeight, scrollHeight: container.scrollHeight, firstNewOffsetTop });
+		suppressTuckUntil = performance.now() + 1000;
+		// Set before the scroll events arrive, so the follow-up scroll after images and suggestions does not jump to the end.
+		readerNearBottom = container.scrollHeight - container.clientHeight - top <= SCROLL_FOLLOW_THRESHOLD;
+		showLatestButton = !readerNearBottom;
+		container.scrollTo({ top, behavior: media.reducedMotion ? 'auto' : 'smooth' });
+	}
+
 	function handleTurnStart() {
 		activeTurnStoryId = story.currentStory?.id ?? '';
+		turnStartMark = { lastEntryId: story.entries.at(-1)?.id ?? null };
 		enrichmentRequestId += 1;
 		imageRequestId += 1;
 		suggestionRequestId += 1;
@@ -512,7 +537,8 @@
 		const requestId = enrichmentRequestId;
 		turnStarting = false;
 		story.clearGmActivity();
-		scrollToBottom('auto');
+		if (fullText.trim()) void scrollToTurnStart();
+		else scrollToBottom('auto');
 		if (!fullText.trim() || !originStoryId || story.currentStory?.id !== originStoryId) return;
 		const isCurrentRequest = () => requestId === enrichmentRequestId && story.currentStory?.id === originStoryId;
 
@@ -839,7 +865,7 @@
 									</div>
 								{/if}
 							{/each}
-							<div class="prose-mtherios">{@html formatNarrative(entry.content, dialogueSpeakers)}</div>
+							<div class="prose-mtherios" onerrorcapture={dropBrokenSpeakerPortrait}>{@html formatNarrative(entry.content, dialogueSpeakers, narrativeOptions)}</div>
 							{#if legacyImage}
 								<SceneImage
 									state={legacyImage.imageData ? 'complete' : legacyImage.status === 'failed' ? 'failed' : legacyImage.status === 'generating' ? 'generating' : 'queued'}
@@ -893,6 +919,8 @@
 						ondismiss={() => { imageError = null; enrichmentErrors = []; }}
 					/>
 				{/if}
+				<!-- "In this scene": who is present, at the foot of the transcript. Focus mode keeps to the prose. -->
+				{#if !focusActive}<SceneCast />{/if}
 			</div>
 		{/if}
 	</div>

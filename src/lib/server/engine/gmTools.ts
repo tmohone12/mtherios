@@ -2,6 +2,7 @@ import { and, desc, eq, inArray, or, sql } from 'drizzle-orm';
 import { z } from 'zod';
 import { readPlayerCapabilities } from '$lib/contracts/playerCapabilities';
 import { readNpcAgency } from '$lib/contracts/npcAgency';
+import { isLivePlace, placementIndex, playerCharacterId, resolveCharacterPlacement, resolveLocationReference, type PlacementIndex } from '$lib/contracts/characterPlacement';
 import { getDb } from '$lib/server/db/client';
 import { loadLocationLore } from '$lib/server/memory/locationLore';
 import { isNarrativeTimelineEvent } from '$lib/server/events/timeline';
@@ -523,20 +524,40 @@ export function buildActorBrief(data: GmToolData, rawArgs: ActorBriefArgs): Evid
 	};
 }
 
-function resolveLocation(data: GmToolData, idValue?: string, nameValue?: string): EntityRow | null {
-	const wanted = normalize(nameValue ?? idValue ?? '');
-	return data.entities.find((row) => row.type === 'location' && (
-		(idValue && row.id === idValue) || normalize(row.name) === wanted
-	)) ?? null;
+const locationIndexes = new WeakMap<GmToolData, PlacementIndex>();
+
+/** The story's live places as the shared placement rule reads them (contracts/characterPlacement). */
+function locationIndex(data: GmToolData): PlacementIndex {
+	let index = locationIndexes.get(data);
+	if (!index) {
+		const aliases = aliasMap(data);
+		index = placementIndex(data.entities.filter((row) => row.type === 'location' && isLivePlace(row)).map((row) => ({
+			id: row.id, name: row.name, aliases: [...strings(asRecord(row.state).aliases, 40), ...(aliases.get(row.id) ?? [])],
+		})));
+		locationIndexes.set(data, index);
+	}
+	return index;
 }
 
+function resolveLocation(data: GmToolData, idValue?: string, nameValue?: string): EntityRow | null {
+	const index = locationIndex(data);
+	const id = idValue && index.byId.has(idValue) ? idValue : resolveLocationReference(index, nameValue ?? idValue).locationId;
+	const resolved = id ? data.entities.find((row) => row.id === id) : undefined;
+	if (resolved) return resolved;
+	// The scene check is no stricter than before it shared the placement rule: the id of any location row, or a
+	// name compared without case and punctuation ("Harbor-Court."), still resolves. A live place is preferred.
+	const wanted = normalize(nameValue ?? idValue ?? '');
+	const loose = data.entities.filter((row) => row.type === 'location' && ((idValue && row.id === idValue) || (wanted && normalize(row.name) === wanted)));
+	return loose.find(isLivePlace) ?? loose[0] ?? null;
+}
+
+/** The location id the shared rule places this character at, or the recorded words when they name no record. */
 function currentLocationValue(data: GmToolData, row: EntityRow): string | null {
-	const state = asRecord(row.state);
 	const metadata = asRecord(row.metadata);
-	const direct = text(state.currentLocationId ?? state.currentLocation ?? metadata.currentLocationId ?? metadata.currentLocation, 240);
-	if (direct) return direct;
-	const relationship = asRecord(state.relationship ?? metadata.relationship);
-	return relationship.status === 'self' || relationship.status === 'player_character' ? data.story.currentLocationId : null;
+	const state = { currentLocation: metadata.currentLocation, currentLocationId: metadata.currentLocationId, ...asRecord(row.state) };
+	const playerId = playerCharacterId(data.entities.filter((entity) => entity.type === 'character'), asRecord(data.story.settings).playerEntityId);
+	const placement = resolveCharacterPlacement(state, locationIndex(data), { isPlayer: row.id === playerId, storyLocationId: data.story.currentLocationId });
+	return placement.locationId ?? text(placement.text, 240);
 }
 
 function connectionRows(location: EntityRow): Array<{ target: string; travelTime: number; blocked: boolean; blockedReason: string | null }> {

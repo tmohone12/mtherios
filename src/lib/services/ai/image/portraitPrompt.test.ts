@@ -36,6 +36,22 @@ test('uses saved biography once when no appearance is available', () => {
   expect(prompt).toContain('complete dragon body');
 });
 
+test('default outfit names only the subject and invites no extra creatures', () => {
+  const character = { name: 'Mira', visualDescriptors: {}, metadata: { appearance: 'A tall woman with pale blonde hair' } } as unknown as Character;
+  const prompt = buildCharacterPortraitPrompt(character);
+  expect(prompt).toContain('If Mira is human or humanoid, they wear a fully covering tunic, trousers and boots');
+  expect(prompt).toContain('Only Mira is shown, with no other people or animals');
+  expect(prompt).not.toMatch(/creatures?|non-humanoid/i);
+});
+
+test('a non-human subject keeps its own form under the default outfit rule', () => {
+  const character = { name: 'Ember', traits: [], visualDescriptors: {}, metadata: {} } as unknown as Character;
+  const prompt = buildCharacterPortraitPrompt(character, { type: 'character', state: { currentForm: 'dragon', appearance: 'burnished copper scales' } });
+  expect(prompt).toContain('If Ember is human or humanoid');
+  expect(prompt).toContain('Preserve the saved species, anatomy and current form');
+  expect(prompt).toContain('complete dragon body');
+});
+
 test('saved attire takes precedence over the default outfit', () => {
   const character = { name: 'Mira', visualDescriptors: {}, metadata: { appearance: 'Copper braid', clothing: 'Blue naval jacket and grey trousers' } } as unknown as Character;
   const prompt = buildCharacterPortraitPrompt(character);

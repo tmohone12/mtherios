@@ -66,3 +66,31 @@ describe('protagonist saves', () => {
 		expect(story.protagonist?.metadata?.playerSheet).toBeDefined();
 	});
 });
+
+describe('Remove presence', () => {
+	beforeEach(() => {
+		story.clear();
+		story.currentStory = { id: 'story', serverStoryId: 'server_story', serverVersion: 1 } as Story;
+		mocks.saveCanonicalCharacter.mockImplementation(async (character: Character) => ({
+			character, serverVersion: 2, entry: { id: character.id, type: 'character', name: character.name, state: {} },
+		}));
+	});
+	afterEach(() => { story.clear(); vi.clearAllMocks(); });
+
+	it('takes the character off the map, cast list and dossier at once, without waiting for a projection refresh', async () => {
+		const mira: Character = { ...player, id: 'npc_mira', name: 'Mira', relationship: 'ally', metadata: { currentLocation: 'Black Quay', currentLocationId: 'loc_quay' } };
+		story.characters = [mira];
+		story.campaignProjection = { entities: [
+			{ id: 'npc_mira', type: 'character', name: 'Mira', state: { currentLocation: 'Black Quay', currentLocationId: 'loc_quay', lastSeenLocation: 'Black Quay', isPresent: true, present: true, mood: 'tired' } },
+			{ id: 'npc_other', type: 'character', name: 'Other', state: { currentLocation: 'Black Quay' } },
+		] } as unknown as NonNullable<typeof story.campaignProjection>;
+		await story.clearPresence('npc_mira');
+		const entities = story.campaignProjection!.entities as Array<{ id: string; state: Record<string, unknown> }>;
+		expect(entities[0].state).toEqual({ mood: 'tired', isPresent: false });
+		expect(entities[1].state).toEqual({ currentLocation: 'Black Quay' });
+		// One write: the save carries the whole clear; no second presence write that can fail on its own.
+		expect(mocks.saveCanonicalCharacter).toHaveBeenCalledTimes(1);
+		expect(mocks.saveCanonicalCharacter.mock.calls[0][0].metadata).toMatchObject({ currentLocation: null, currentLocationId: null });
+	});
+});
+

@@ -5,7 +5,7 @@ import { isJevModel } from './jev';
 import { PROVIDERS } from '$lib/services/ai/sdk/providers/config';
 import { anthropicModelRules } from '$lib/services/ai/sdk/claudeModelRules';
 import type { TurnRequest } from '$lib/contracts/memory';
-import { isModelServiceTier, type ModelServiceTier } from '$lib/contracts/modelTasks';
+import { isImageOnlyProviderType, isModelServiceTier, type ModelServiceTier } from '$lib/contracts/modelTasks';
 import type { ProviderType } from '$lib/types';
 import { getModelContextWindowInfo } from '$lib/services/ai/context/modelWindows';
 import {
@@ -75,6 +75,11 @@ export function withServerProviderHooks<T>(hooks: ServerProviderRequestHooks, wo
 	return providerRequestScope.run(hooks, work);
 }
 export function currentServerProviderHooks(): ServerProviderRequestHooks | undefined { return providerRequestScope.getStore(); }
+/**
+ * Runs work that belongs to no turn outside any turn's hooks. A timer armed during a run inherits that run's
+ * hooks, and its budget and checkpoint callbacks then refuse the request because the run has ended.
+ */
+export function withoutServerProviderHooks<T>(work: () => T): T { return providerRequestScope.exit(work); }
 
 export interface ServerGenerationOptions {
 	profile: ProviderProfile;
@@ -1237,6 +1242,10 @@ export function isResponseSchemaRefusal(error: unknown): boolean {
 export function resetResponseSchemaRefusals(): void { responseSchemaRefusals.clear(); }
 
 export async function generateServerTextWithMetrics(options: ServerGenerationOptions): Promise<ServerGenerationResult> {
+	// Last line of defence behind the settings checks: an image-only provider is never sent text.
+	if (isImageOnlyProviderType(options.profile.providerType)) {
+		throw new Error(`${PROVIDERS[options.profile.providerType as ProviderType]?.name ?? options.profile.providerType} makes images only; no text request was sent.`);
+	}
 	if (!options.responseSchema) return dispatchServerText(options);
 	const key = `${options.profile.providerType}|${options.profile.baseUrl ?? ''}|${options.model}`;
 	const asJsonObject = (): ServerGenerationOptions => ({ ...options, responseSchema: undefined, responseFormat: 'json_object' });

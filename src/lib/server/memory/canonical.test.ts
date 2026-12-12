@@ -365,6 +365,17 @@ describe('backend canonical entity writes', () => {
 		expect(JSON.stringify(saved.metadata)).not.toContain('manualEdit');
 	});
 
+	it('settles a character\'s location id when an edit changes where they are', async () => {
+		const existing = { id: 'mara', storyId: 'story_1', type: 'character', name: 'Mara', description: 'A handmaiden.', status: 'active', visibility: 'player_known',
+			state: { currentLocation: 'Red Keep dungeon', currentLocationId: 'loc_dungeon' }, metadata: {}, sourceEntryIds: [], sourceEventIds: [], sourcePatchIds: [], createdAt: 'earlier' };
+		const place = (id: string, name: string) => ({ id, storyId: 'story_1', type: 'location', name, state: {}, metadata: {}, sourceEntryIds: [], sourceEventIds: [], sourcePatchIds: [] });
+		const { db, insertCalls } = createDbMock({ entityRows: [existing, place('loc_dungeon', 'Red Keep dungeon'), place('loc_highgarden', 'Highgarden')] });
+		dbMocks.getDb.mockReturnValue(db);
+		await upsertBackendEntityFromEntry('story_1', { id: 'mara', type: 'character', name: 'Mara', state: { currentLocation: 'Highgarden' }, metadata: { manualEdit: { fields: [], stateKeys: ['currentLocation'] } } });
+		const saved = insertCalls.find(call => call.table === entities)?.value as Record<string, unknown>;
+		expect(saved.state).toMatchObject({ currentLocation: 'Highgarden', currentLocationId: 'loc_highgarden' });
+	});
+
 	it('rejects title-only character names from local canon writes', async () => {
 		const { db } = createDbMock();
 		dbMocks.getDb.mockReturnValue(db);

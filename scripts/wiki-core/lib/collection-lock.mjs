@@ -132,17 +132,80 @@ async function acquireQdrantCollectionLock(config) {
 	if (process.platform === 'win32') {
 		return acquireWindowsPipeLock(lockKey, config.collection, timeoutMs, pollMs);
 	}
+	return acquireDirectoryCollectionLock({ lockPath, collection: config.collection, timeoutMs, pollMs });
+}
+
+/** @param {unknown} pid */
+function processIsGone(pid) {
+	if (typeof pid !== 'number' || !Number.isInteger(pid) || pid <= 0) return false;
+	try {
+		process.kill(pid, 0);
+		return false;
+	} catch (error) {
+		// EPERM means the process exists but belongs to someone else: still a live owner.
+		return errorCode(error) === 'ESRCH';
+	}
+}
+
+/**
+ * A lock is abandoned only when its owner record names a process on this host that no longer
+ * exists. An unreadable record, another host, or a pid that is in use all count as a live owner.
+ * @param {Record<string, unknown> | null} owner
+ */
+function ownerIsGone(owner) {
+	return owner !== null
+		&& typeof owner.ownerToken === 'string'
+		&& owner.hostname === os.hostname()
+		&& processIsGone(owner.pid);
+}
+
+/**
+ * Remove a lock left behind by a process that died while holding it (for example a service
+ * restart in the middle of an index sync). Without this the lock outlives its owner and every
+ * later sync of that collection times out until someone deletes the directory by hand.
+ *
+ * Only one waiter may reclaim at a time: the check and the removal happen under a short-lived
+ * `.reclaim` directory, so a waiter acting on an old read can never remove the lock that another
+ * waiter has just acquired.
+ * @param {string} lockPath
+ */
+async function reclaimAbandonedLock(lockPath) {
+	if (!ownerIsGone(await readOwner(lockPath))) return;
+	const reclaimToken = `${process.pid}-${randomUUID()}`;
+	const reclaimPath = `${lockPath}.reclaim`;
+	if (!await createOwnedDirectory(reclaimPath, reclaimToken)) {
+		// Another waiter is reclaiming. If that waiter itself died, clear its marker for the next poll.
+		const reclaimer = await readOwner(reclaimPath);
+		if (ownerIsGone(reclaimer)) await removeOwnedDirectory(reclaimPath, reclaimer.ownerToken, 'abandoned');
+		return;
+	}
+	try {
+		const owner = await readOwner(lockPath);
+		if (ownerIsGone(owner)) await removeOwnedDirectory(lockPath, owner.ownerToken, 'abandoned');
+	} finally {
+		await removeOwnedDirectory(reclaimPath, reclaimToken, 'released');
+	}
+}
+
+/**
+ * The cross-process lock used everywhere except Windows: an owner directory published by rename.
+ * Exported so its behavior is tested on every platform.
+ * @param {{ lockPath: string; collection: string; timeoutMs: number; pollMs: number }} options
+ * @returns {Promise<() => Promise<void>>}
+ */
+export async function acquireDirectoryCollectionLock({ lockPath, collection, timeoutMs, pollMs }) {
 	const deadline = Date.now() + timeoutMs;
 	const ownerToken = `${process.pid}-${randomUUID()}`;
-	await mkdir(lockRoot, { recursive: true });
+	await mkdir(path.dirname(lockPath), { recursive: true });
 
 	while (true) {
 		if (await createOwnedDirectory(lockPath, ownerToken)) {
 			return () => removeOwnedDirectory(lockPath, ownerToken, 'released');
 		}
+		await reclaimAbandonedLock(lockPath).catch(() => undefined);
 		if (Date.now() >= deadline) {
 			throw new Error(
-				`Timed out waiting for Qdrant collection lock for "${config.collection}". ` +
+				`Timed out waiting for Qdrant collection lock for "${collection}". ` +
 				`If its owner crashed, remove the abandoned lock directory at ${lockPath}.`,
 			);
 		}

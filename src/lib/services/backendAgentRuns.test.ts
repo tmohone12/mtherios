@@ -39,9 +39,10 @@ describe('visible durable agent execution', () => {
       continuation: { runtime: 'legacy', budget: null, receipts: [] } });
     const restored = await currentBackendAgentRun('game');
     expect(restored).toMatchObject({ id: 'run', status: 'completed', continuation: { runtime: 'legacy', budget: null, receipts: [] } });
-    expect(postEngineCommand).toHaveBeenLastCalledWith('game', 'agent.run.current', {});
+    // Status reads carry a time limit: one that hangs after an iOS suspend must not hold the composer for ever.
+    expect(postEngineCommand).toHaveBeenLastCalledWith('game', 'agent.run.current', {}, undefined, { timeoutMs: 15_000 });
     expect(await getBackendAgentRun('game', restored!.id)).toEqual(restored);
-    expect(postEngineCommand).toHaveBeenLastCalledWith('game', 'agent.run.status', { runId: 'run' });
+    expect(postEngineCommand).toHaveBeenLastCalledWith('game', 'agent.run.status', { runId: 'run' }, undefined, { timeoutMs: 15_000 });
   });
 
   it('reconnects the run event stream from a persisted cursor and ignores malformed events', () => {

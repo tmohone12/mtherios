@@ -3,6 +3,8 @@ import { currentServerProviderHooks, normalizeServerProviderUsage } from '$lib/s
 import { countTokens } from '$lib/utils/tokens';
 import type { ImageProviderType } from '$lib/contracts/modelTasks';
 import { GEMINI_NATIVE_DEFAULT_BASE, geminiModelId, geminiNativeHeaders, requestGeminiNative, usesGeminiNative } from '$lib/server/ai/geminiNative';
+import { isSogniImageModel } from '$lib/contracts/sogniImage';
+import { generateSogniImage, sogniCapacityLimit } from './sogniImageProvider';
 import { OPENROUTER_FIXED_IMAGE_MODEL, OPENROUTER_IMAGE_CHAT_MAX_TOKENS, openRouterChatImageCost, openRouterDedicatedImageCost } from './openRouterImagePricing';
 
 export type ImageProviderResult = { bytes: Uint8Array; usage: Record<string, unknown> | null };
@@ -17,6 +19,7 @@ export function imageCostLimitError(provider: string, maxCostUsd: number | undef
 
 export function isImageProfile(provider: string, model: string): boolean {
   if (provider === 'openai') return /^(?:gpt-image-[a-zA-Z0-9.-]+|dall-e-[23])$/.test(model);
+  if (provider === 'sogni') return isSogniImageModel(model);
   if (provider === 'openrouter') return /^[a-zA-Z0-9][a-zA-Z0-9._-]*\/[a-zA-Z0-9][a-zA-Z0-9/._-]{0,199}$/.test(model);
   if (provider === 'google-ai-studio' || provider === 'google-vertex') {
     const clean = geminiModelId(model);
@@ -118,11 +121,14 @@ async function boundedJson(response: Response): Promise<Record<string, unknown>>
   return parsed as Record<string, unknown>;
 }
 
-/** OpenAI-compatible, OpenRouter, NanoGPT, and Google Gemini/Imagen image transport. Provider errors exclude response bodies and credentials. */
-export async function generateOpenAiImage(input: { apiKey: string; model: string; prompt: string; baseUrl?: string; provider?: ImageProvider; maxCostUsd?: number; fetchImpl?: typeof fetch; signal?: AbortSignal }): Promise<ImageProviderResult> {
+/** OpenAI-compatible, OpenRouter, NanoGPT, Google Gemini/Imagen and Sogni image transport. Provider errors exclude response bodies and credentials. */
+export async function generateOpenAiImage(input: { apiKey: string; model: string; prompt: string; baseUrl?: string; provider?: ImageProvider; maxCostUsd?: number; sogniMaxCapacityUnits?: number; fetchImpl?: typeof fetch; signal?: AbortSignal }): Promise<ImageProviderResult> {
   if (!input.apiKey || !input.model || !input.prompt.trim() || input.prompt.length > 8000) throw new Error('Image provider settings or prompt are incomplete.');
   const provider = input.provider ?? 'openai';
   if (!isImageProfile(provider, input.model)) throw new Error('Configured model is not an image model.');
+  // Sogni bills its own tokens: its limit is in Sogni capacity units, not the dollar cap.
+  if (provider === 'sogni') return generateSogniImage({ apiKey: input.apiKey, model: input.model, prompt: input.prompt,
+    maxCapacityUnits: input.sogniMaxCapacityUnits ?? sogniCapacityLimit(), fetchImpl: input.fetchImpl, signal: input.signal });
   const limitError = imageCostLimitError(provider, input.maxCostUsd);
   if (limitError) throw new Error(limitError);
   const fetchFn = input.fetchImpl ?? fetch;

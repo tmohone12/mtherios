@@ -47,6 +47,21 @@ describe('app view navigation', () => {
 	});
 	afterEach(() => { app.disposeNavigation(); vi.unstubAllGlobals(); vi.clearAllMocks(); });
 
+	it('loads the catalog during terminal sync but waits before publishing navigation', async () => {
+		const { history } = browser('http://localhost/?story=server-b');
+		let release!: () => void;
+		const syncing = new Promise<void>(resolve => { release = resolve; });
+		const boot = app.init(syncing);
+		try {
+			await vi.waitFor(() => expect(mocks.catalog).toHaveBeenCalledOnce());
+			expect(history.replaceState).not.toHaveBeenCalled();
+		} finally {
+			release();
+			await boot;
+		}
+		expect(app.currentStoryId).toBe('story-b');
+	});
+
 	it('restores explicit Story tabs and workspace views while retaining source links', async () => {
 		const { window, history } = browser('http://localhost/?story=server-b&tab=chapters&source=content%3Anote%401&project=shelf-b');
 		await app.init();

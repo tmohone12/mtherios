@@ -42,6 +42,7 @@ import type { SituationalRule } from './situationalRules';
 import { renderNarratorChangesForExtraction } from './narratorChanges';
 import { EXTRACTION_SHAPE_INSTRUCTION } from './extractionShape';
 import { NARRATION_ONLY_INSTRUCTION } from './gmLed';
+import { carryPageDelta, carryPageOptions, renderContextCarry, replayWithContextCarry, sentCarryLines, CONTEXT_CARRY_VERSION, type ContextCarryRecord } from './contextCarry';
 import type { PromptPresetDocument, PromptPresetUse } from '$lib/contracts/promptPresets';
 
 export interface ServerTurnPromptOptions {
@@ -61,6 +62,11 @@ export interface ServerTurnPromptOptions {
 	narrativePreset?: { document: PromptPresetDocument; use: PromptPresetUse } | null;
 	/** Shorten the dialogue and the turn's optional context to keep the request under this cap (inputCap.ts). */
 	inputCap?: TurnInputCapOptions;
+	/**
+	 * Send reference pages once (contextCarry.ts): given the id of an earlier player entry, returns what that turn
+	 * sent. Only with append-only dialogue. Omitted, every page is sent in full on every turn.
+	 */
+	contextCarry?: (entryId: string) => ContextCarryRecord | undefined;
 }
 
 export type PromptLane = 'engine_static' | 'genre_static' | 'story_static' | 'turn_dynamic';
@@ -114,6 +120,8 @@ export interface ServerTurnPromptPacket {
 	/** What the input cap measured and left out; absent when no cap applies. */
 	inputCap?: TurnInputCapReport;
 	dynamicPrompt: string;
+	/** The reference lines this turn sends for the first time; saved with the turn when it commits. */
+	contextCarry?: ContextCarryRecord;
 	messages: Array<{ role: 'user' | 'assistant'; content: string }>;
 	compiledPrompt: CompiledPrompt;
 	contextRecords: Array<{ kind: string; id: string; start: number; end: number }>;
@@ -1168,7 +1176,8 @@ export function unchapteredDialogueEntries(ctx: Pick<TurnContext, 'recentEntries
 	return ctx.recentEntries.filter(entry => entry.position > boundary || bridgeIds.has(entry.id));
 }
 
-function renderEntries(ctx: TurnContext, currentEntryId: string, budget?: number, turns?: number, appendOnly = false): DialogueMessage[] {
+function renderEntries(ctx: TurnContext, currentEntryId: string, budget?: number, turns?: number, appendOnly = false,
+	carry?: (entryId: string) => ContextCarryRecord | undefined): DialogueMessage[] {
 	const messages: DialogueMessage[] = [];
 	for (const entry of unchapteredDialogueEntries({ recentEntries: narratorHistoryEntries(ctx), chapters: ctx.chapters, plannedChapterEnd: ctx.plannedChapterEnd })) {
 		if (entry.id === currentEntryId) continue;
@@ -1177,7 +1186,8 @@ function renderEntries(ctx: TurnContext, currentEntryId: string, budget?: number
 			const content = privateThought
 				? `[PRIVATE THOUGHT — narrator only; not spoken or observable to NPCs]\n${entry.content}`
 				: entry.content;
-			messages.push({ role: 'user', content, sourceId: entry.id });
+			// The reference pages that turn sent lead its message again, so later requests repeat it byte for byte.
+			messages.push({ role: 'user', content: carry && appendOnly ? replayWithContextCarry(carry(entry.id), content) : content, sourceId: entry.id });
 		}
 		if (entry.type === 'narration') {
 			messages.push({ role: 'assistant', content: entry.content, sourceId: entry.id });
@@ -1994,7 +2004,7 @@ export function buildServerTurnPrompt(
 		&& selectSceneCheckpointNotes(ctx.sceneCheckpoint, compactFirstPosition, retrieved.query).length > 0;
 	const windowMessages = checkpointCoversOlderDialogue
 		? compactMessages
-		: renderEntries(ctx, currentEntryId, configuredDialogueTokens, configuredDialogueTurns, options.appendOnlyDialogue);
+		: renderEntries(ctx, currentEntryId, configuredDialogueTokens, configuredDialogueTurns, options.appendOnlyDialogue, options.contextCarry);
 	// Authored reference and the player's identity change least, accepted history changes per chapter, and the
 	// World state and settled facts change when a record does. They are cached in that order, so a faction edit
 	// or a replaced fact re-sends only itself and the dialogue, never the instructions or the history
@@ -2047,7 +2057,11 @@ export function buildServerTurnPrompt(
 		...sceneCheckpoint.notes.map(note => capture('sceneCheckpointNotes', note.id, `- [entry:${note.sourceEntryId} position:${note.position}] ${JSON.stringify(note.text)}`)),
 	].join('\n') : '';
 
-	const allPromptParts: Array<string | { stable: string } | { drop: DroppableContextBlock; text: string }> = [
+	// Reference pages the dialogue window already carries are not sent again (contextCarry.ts). `carry` names a page.
+	const carryLookup = options.appendOnlyDialogue ? options.contextCarry : undefined;
+	const carrySent = carryLookup
+		? sentCarryLines(renderedMessages.filter(message => message.role === 'user').map(message => carryLookup(message.sourceId))) : null;
+	const allPromptParts: Array<string | { stable: string } | { drop?: DroppableContextBlock; carry?: string; text: string }> = [
 		parallelWriteCommand,
 		recentCorrections.length ? `Recent player corrections to the GM (OOC; not character actions or NPC knowledge). Apply these when older narration conflicts; do not repeat the correction exchange in prose.\n${recentCorrections.join('\n')}` : '',
 		CONTEXT_DATA_HEADER,
@@ -2055,49 +2069,68 @@ export function buildServerTurnPrompt(
 		// In a single-string prompt the settled facts lead, ahead of retrieved history; in a split request they
 		// close the cached system prefix (stableHistoryContext below).
 		{ stable: campaignStateStable },
-		campaignStateRecent,
+		{ carry: 'campaignRecent', text: campaignStateRecent },
 		{ drop: 'openCampaignThreads', text: openCampaignThreads },
 		{ stable: premise },
 		{ stable: worldState },
 		{ stable: capture('requiredPlayer', protagonist?.id ?? ctx.story.id, playerCharacter.identity) },
-		capture('requiredPlayer', protagonist?.id ?? ctx.story.id, playerCharacter.current),
+		{ carry: 'player', text: capture('requiredPlayer', protagonist?.id ?? ctx.story.id, playerCharacter.current) },
 		timeSkipNotice,
 		capture('requiredScene', latestSceneEntry?.id ?? ctx.story.id, requiredScene || (currentLocation ? `Current location:\n${currentLocation.name}: ${compact(currentLocation.description, 320)}` : '')),
 		dueTimelineBrief,
-		{ drop: 'locationLore', text: locationLore.text },
-		agencyLines.length ? capture('requiredBeliefs', ctx.story.id, `NPC belief packets — private intent and initiative:\nThese belong only to the named NPC. Missing fields are unknown; plans are not completed actions. Initiate when an established opportunity opens within the NPC's knowledge, means and constraints. Elapsed time alone proves no action; stop where the player can intervene.\n${agencyLines.join('\n')}`) : '',
-		{ drop: 'beliefLimits', text: agencyLines.length && beliefLines.length ? `Actor belief limits:\nBeliefs may be false; each belongs to the named actor.\n${beliefLines.join('\n')}` : '' },
-		characterBlocks.length ? characterBlocks.join('\n\n') : '',
+		{ drop: 'locationLore', carry: 'locationLore', text: locationLore.text },
+		{ carry: 'beliefPackets', text: agencyLines.length ? capture('requiredBeliefs', ctx.story.id, `NPC belief packets — private intent and initiative:\nThese belong only to the named NPC. Missing fields are unknown; plans are not completed actions. Initiate when an established opportunity opens within the NPC's knowledge, means and constraints. Elapsed time alone proves no action; stop where the player can intervene.\n${agencyLines.join('\n')}`) : '' },
+		{ drop: 'beliefLimits', carry: 'beliefLimits', text: agencyLines.length && beliefLines.length ? `Actor belief limits:\nBeliefs may be false; each belongs to the named actor.\n${beliefLines.join('\n')}` : '' },
+		{ carry: 'characters', text: characterBlocks.length ? characterBlocks.join('\n\n') : '' },
 		{ drop: 'presentEntities', text: entityLines.length ? `Present or active entities:\n${entityLines.join('\n')}` : '' },
-		!agencyLines.length && beliefLines.length ? `Actor belief limits:\nBeliefs may be false; each belongs to the named actor.\n${beliefLines.join('\n')}` : '',
+		{ carry: 'beliefLimits', text: !agencyLines.length && beliefLines.length ? `Actor belief limits:\nBeliefs may be false; each belongs to the named actor.\n${beliefLines.join('\n')}` : '' },
 		{ drop: 'agreements', text: agreementLines.length ? `Agreements and obligations:\n${agreementLines.join('\n')}` : '' },
 		pendingChapterNotice,
-		{ drop: 'sceneContinuity', text: sceneContinuity },
+		{ drop: 'sceneContinuity', carry: 'sceneContinuity', text: sceneContinuity },
 		strategicPlotPressure,
 		{ drop: 'threads', text: threadLines.length ? `Unresolved threads touching this scene (background reference; let them shape what people here know and want, and introduce no new hook unless the action or an immediate established effect calls for it):\n${threadLines.join('\n')}` : '' },
-		{ drop: 'timelineBrief', text: gmTimelineBrief || (eventLines.length ? `Recent source-linked events:\n${eventLines.join('\n')}` : '') },
+		{ drop: 'timelineBrief', carry: 'timelineBrief', text: gmTimelineBrief || (eventLines.length ? `Recent source-linked events:\n${eventLines.join('\n')}` : '') },
 		// Never dropped by the input cap: recall is bounded by its own token budget.
+		// Sent whole every turn, never carried: recall answers this turn's action, so most of it is new each time,
+		// and carrying it added about 4,500 characters to the dialogue on every turn (2026-12-08).
 		retrievedMemory,
 		{ stable: canonTimeline },
 		{ stable: authoredReference },
-		{ drop: 'wiki', text: terminalWikiContext },
-		{ drop: 'factionCanon', text: factionLines.length ? `Faction canon:\n${factionLines.join('\n')}` : '' },
+		{ drop: 'wiki', carry: 'wiki', text: terminalWikiContext },
+		{ drop: 'factionCanon', carry: 'factionCanon', text: factionLines.length ? `Faction canon:\n${factionLines.join('\n')}` : '' },
 		CONTEXT_DATA_FOOTER,
 		dialogueRhythmGuidance(renderedMessages),
 		NARRATION_ONLY_INSTRUCTION,
 	];
-	const dynamicText = (parts: typeof allPromptParts) => parts
-		.map(part => typeof part === 'string' ? part : 'drop' in part ? part.text : '').filter(Boolean).join('\n\n');
+	// What each page sends this turn: all of it, or with the carry only the lines the window has not seen.
+	const carriedLines = new Map<string, string[]>();
+	const carriedRetired = new Map<string, Array<[string, string]>>();
+	if (carrySent) for (const part of allPromptParts) {
+		if (!(typeof part === 'object' && 'text' in part && part.carry && part.text)) continue;
+		const delta = carryPageDelta(part.text, carrySent.get(part.carry), carryPageOptions(part.carry));
+		carriedLines.set(part.carry, delta.lines);
+		if (delta.retired.length) carriedRetired.set(part.carry, delta.retired);
+	}
+	const sentText = (part: typeof allPromptParts[number]) => typeof part === 'string' ? part : 'stable' in part ? ''
+		: carrySent && part.carry ? (part.text ? carriedLines.get(part.carry) ?? [] : []).join('\n') : part.text;
 	const dialogueChars = renderedMessages.reduce((sum, message) => sum + message.content.length, 0);
 	// The input cap, second step: whole optional blocks of this turn's context, in the listed order.
 	const contextBlocksDropped = options.inputCap ? contextBlocksToDrop(
-		allPromptParts.flatMap(part => typeof part === 'object' && 'drop' in part && part.text ? [{ id: part.drop, chars: part.text.length }] : []),
-		dynamicText(allPromptParts).length, capRoomChars - dialogueChars) : [];
-	const promptParts = allPromptParts
-		.filter(part => !(typeof part === 'object' && 'drop' in part && contextBlocksDropped.includes(part.drop)))
-		.map(part => typeof part === 'object' && 'drop' in part ? part.text : part);
-	const prompt = promptParts.map(part => typeof part === 'string' ? part : part.stable).filter(Boolean).join('\n\n');
-	const dynamicPrompt = promptParts.filter((part): part is string => typeof part === 'string').filter(Boolean).join('\n\n');
+		// A carried page is never dropped: it is sent once and then lives in the cached dialogue. After the cap trims
+		// old dialogue the pages that dialogue held are sent again in one turn; dropping them then would leave the
+		// narrator with neither copy, so that turn may run over the cap and the next trim makes up for it.
+		allPromptParts.flatMap(part => typeof part === 'object' && 'text' in part && part.drop && !(carrySent && part.carry) && sentText(part) ? [{ id: part.drop, chars: sentText(part).length }] : []),
+		allPromptParts.map(sentText).filter(Boolean).join('\n\n').length, capRoomChars - dialogueChars) : [];
+	const keptParts = allPromptParts
+		.filter(part => !(typeof part === 'object' && 'text' in part && part.drop && !(carrySent && part.carry) && contextBlocksDropped.includes(part.drop)));
+	const prompt = keptParts.map(part => typeof part === 'string' ? part : 'stable' in part ? part.stable : part.text).filter(Boolean).join('\n\n');
+	const contextCarry: ContextCarryRecord | undefined = carrySent ? { v: CONTEXT_CARRY_VERSION,
+		parts: keptParts.flatMap(part => typeof part === 'object' && 'text' in part && part.carry && part.text && (carriedLines.get(part.carry)?.length || carriedRetired.has(part.carry))
+			? [{ key: part.carry, lines: carriedLines.get(part.carry) ?? [], ...(carriedRetired.has(part.carry) ? { retired: carriedRetired.get(part.carry)! } : {}) }] : []) } : undefined;
+	// The new reference lines lead the turn's context, ahead of everything that changes every turn: a later request
+	// replays exactly that block with the player's message, so the provider's cache covers it.
+	const dynamicPrompt = [renderContextCarry(contextCarry),
+		...keptParts.map(part => typeof part === 'string' ? part : 'stable' in part || (carrySent && part.carry) ? '' : part.text)].filter(Boolean).join('\n\n');
 	const inputCap: TurnInputCapReport | undefined = options.inputCap ? {
 		capTokens: options.inputCap.capTokens,
 		charsPerToken: options.inputCap.charsPerToken,
@@ -2172,6 +2205,7 @@ export function buildServerTurnPrompt(
 		stableTimelineContext,
 		stableHistoryContext,
 		dynamicPrompt,
+		...(contextCarry?.parts.length ? { contextCarry } : {}),
 		messages,
 		...(inputCap ? { inputCap } : {}),
 		compiledPrompt,

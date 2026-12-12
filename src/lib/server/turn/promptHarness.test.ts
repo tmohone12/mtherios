@@ -3339,3 +3339,33 @@ describe('turn prompt harness', () => {
 		expect(commonWord.prompt).not.toContain('Jon Snow');
 	});
 });
+
+describe('cache guard: slash commands and moves leave the cached prefix alone', () => {
+	it('keeps system and stable context byte-identical for an action, /continue, /improvise and an NPC moving', async () => {
+		const { slashTurnText } = await import('$lib/components/story/slashCommands');
+		const continueText = slashTurnText('/continue')!;
+		const improviseText = slashTurnText('/improvise a storm rolls in')!;
+		const ctx = baseContext();
+		const build = (context: TurnContext, playerAction: string) =>
+			buildServerTurnPrompt(context, packet(playerAction, []), 'current', { playerAction, sceneEntityIds: ['npc_vaelar'] });
+		const action = build(ctx, 'I watch who arrives first.');
+		const moved = baseContext({
+			entities: ctx.entities.map(item => item.id === 'npc_vaelar'
+				? { ...item, state: { ...(item.state as Record<string, unknown>), currentLocation: 'The Black Walls gate', present: false } }
+				: item),
+		} as unknown as Partial<TurnContext>);
+		for (const [label, packetFor] of [
+			['/continue', build(ctx, continueText)],
+			['/improvise', build(ctx, improviseText)],
+			['npc moved', build(moved, 'I watch who arrives first.')],
+		] as const) {
+			expect(packetFor.system, label).toBe(action.system);
+			expect(packetFor.stableContext, label).toBe(action.stableContext);
+		}
+		expect(typeof action.system).toBe('string');
+		expect(action.system.length).toBeGreaterThan(500);
+		expect(action.stableContext.length).toBeGreaterThan(100);
+		// The command wording rides only in the per-turn part.
+		expect(action.stableContext).not.toContain('/continue');
+	});
+});

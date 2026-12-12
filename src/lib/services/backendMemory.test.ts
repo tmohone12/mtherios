@@ -9,6 +9,7 @@ import {
 	runBackendWorldChronicle,
 	runBackendWorldSimTick,
 	isTerminalReachabilityError,
+	postEngineCommand,
 	TerminalRequestError,
 } from './backendMemory';
 import { isRetryableEngineCommandFailure } from './serverStories';
@@ -38,6 +39,30 @@ function jsonResponse(body: unknown, init: ResponseInit = {}): Response {
 describe('backend memory turn client', () => {
 	afterEach(() => {
 		vi.restoreAllMocks();
+		vi.useRealTimers();
+	});
+
+	it('gives up on a command that hangs when the caller set a time limit, as an unreachable server', async () => {
+		vi.useFakeTimers();
+		const signals: Array<AbortSignal | null | undefined> = [];
+		vi.spyOn(globalThis, 'fetch').mockImplementation((_url, init) => { signals.push(init?.signal); return new Promise<Response>(() => {}); });
+		const outcome = postEngineCommand('story_alpha', 'agent.run.current', {}, undefined, { timeoutMs: 15_000 }).then(() => 'settled', error => error);
+		await vi.advanceTimersByTimeAsync(15_000);
+		const error = await outcome;
+		expect(error).toBeInstanceOf(Error);
+		// Shown as "reconnecting", never as a failed turn, and the composer asks again.
+		expect(isTerminalReachabilityError(error)).toBe(true);
+		expect(signals[0]?.aborted).toBe(true);
+	});
+
+	it('sets no time limit on a command unless asked', async () => {
+		vi.useFakeTimers();
+		const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(() => new Promise<Response>(() => {}));
+		let settled = false;
+		void postEngineCommand('story_alpha', 'agent.run.start', {}).then(() => { settled = true; }, () => { settled = true; });
+		await vi.advanceTimersByTimeAsync(120_000);
+		expect(settled).toBe(false);
+		expect(fetchMock.mock.calls[0]?.[1]?.signal ?? null).toBeNull();
 	});
 
 	it('routes context preview through the read-only engine command', async () => {

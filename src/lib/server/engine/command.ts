@@ -9,6 +9,7 @@ import { contentCommand } from './content';
 import { selectContentCover } from './imageAssets';
 import { generateManualSceneImage } from './imageRequests';
 import { generatePortraitImage, readPortraitImageStatus } from './portraitImages';
+import { generateLocationPicture } from './locationImages';
 import { contentCoverSelectSchema } from '$lib/contracts/content';
 import { projectImageStyleSaveSchema } from '$lib/contracts/imageStyle';
 import { saveProjectImageStyle } from './imageStyle';
@@ -215,6 +216,7 @@ import {
 	patchWorldRecord,
 } from './worldRecords';
 import { getLocationWorkspace, saveLocationWorkspace } from './locationRecords';
+import { reconcileCharacterPlacement } from './characterPlacementReconcile';
 import {
 	characterDraftCreateArgsSchema,
 	characterSourceDraftArgsSchema,
@@ -697,6 +699,17 @@ export async function executeEngineCommand(
 					? await generatePortraitImage(args as typeof args & { callId: string }) : await readPortraitImageStatus(args);
 				const response = { ...base, status: 'succeeded', result, updatedAt: nowIso() } satisfies EngineCommandResponse;
 				if (request.command === 'image.portrait.request') publishSucceededEvent(response);
+				return response;
+			}
+			case 'image.location.request': {
+				const args = z.object({ projectId: z.string().min(1).max(200), gameId: z.string().min(1).max(200),
+					locationId: z.string().min(1).max(200), callId: z.string().min(1).max(200) }).strict().parse(request.args);
+				if (request.storyId !== args.gameId) throw new MutationError('SCOPE_DENIED', 'Command game scope does not match the picture target.');
+				const result = await generateLocationPicture(args);
+				const response = { ...base, status: 'succeeded', result, projectionChanges: { location: { storyId: request.storyId, locationId: args.locationId } }, updatedAt: nowIso() } satisfies EngineCommandResponse;
+				// The picture is saved on the location record, so open stories refresh their projection.
+				publishEngineEvent({ storyId: request.storyId, type: 'state.changed', data: response.projectionChanges });
+				publishSucceededEvent(response);
 				return response;
 			}
 			case 'project.jobs.run':
@@ -1595,6 +1608,19 @@ export async function executeEngineCommand(
 					projectionChanges: { gmTool: { command: request.command, target: null } },
 					updatedAt: nowIso(),
 				} satisfies EngineCommandResponse;
+				publishSucceededEvent(response);
+				return response;
+			}
+			case 'world.character.placement.reconcile': {
+				// A dry run is a read: no projection change and no stream event. An apply that changed records refreshes the story.
+				const result = await reconcileCharacterPlacement(request.storyId, request.args ?? {});
+				if (!result.changed.length) return { ...base, status: 'succeeded', result, updatedAt: nowIso() } satisfies EngineCommandResponse;
+				const response = {
+					...base, status: 'succeeded', result,
+					projectionChanges: { characterPlacement: { storyId: request.storyId, characterIds: result.changed.map(row => row.characterId) } },
+					updatedAt: nowIso(),
+				} satisfies EngineCommandResponse;
+				publishEngineEvent({ storyId: request.storyId, type: 'state.changed', data: response.projectionChanges });
 				publishSucceededEvent(response);
 				return response;
 			}

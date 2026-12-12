@@ -53,6 +53,8 @@
 	.list-row-link:focus-visible::after { outline: 2px solid var(--focus-ring); outline-offset: 0; }
 	.list-row-meta { margin: 0; }
 	.list-row-body { min-width: 0; color: var(--text-secondary); font-size: var(--fs-13); line-height: var(--lh-ui); overflow-wrap: anywhere; }
-	.list-row-trailing { position: relative; z-index: 1; display: flex; flex-shrink: 0; align-items: center; gap: var(--space-1); }
+	.list-row-trailing { position: relative; z-index: 1; display: flex; flex-shrink: 0; align-items: center; gap: var(--space-1); max-width: 45%; }
+	/* A badge longer than the trailing column is clipped rather than squeezing the title to one letter per line. */
+	.list-row-trailing :global(.ui-pill) { max-width: 100%; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 	.list-row-body :global(a), .list-row-body :global(button) { position: relative; z-index: 1; }
 </style>

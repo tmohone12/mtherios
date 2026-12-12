@@ -19,7 +19,14 @@ import {
 	worldTimeChanges,
 } from '$lib/server/db/schema';
 import { worldStateUpdateSchema } from '$lib/services/ai/tools/schemas';
+import { loadPlacementIndex } from '$lib/server/engine/characterPlacement';
 import { applyValidatedTurnUpdate, namedInNarration, parseTurnUpdate, supportedCreationQuote } from './patchValidator';
+
+// The real placement module, with loadPlacementIndex wrapped only so tests can count how often a turn reads the story's places.
+vi.mock('$lib/server/engine/characterPlacement', async importOriginal => {
+	const actual = await importOriginal<typeof import('$lib/server/engine/characterPlacement')>();
+	return { ...actual, loadPlacementIndex: vi.fn(actual.loadPlacementIndex) };
+});
 
 const dbMocks = vi.hoisted(() => ({
 	getDb: vi.fn(),
@@ -170,6 +177,7 @@ function createDbMock(options: {
 }
 
 beforeEach(() => {
+	vi.mocked(loadPlacementIndex).mockClear();
 	dbMocks.getDb.mockReset();
 	dbMocks.enqueueTurnProjectionJobs.mockReset();
 	dbMocks.enqueueTurnProjectionJobs.mockResolvedValue(undefined);
@@ -1001,6 +1009,131 @@ describe('applyValidatedTurnUpdate', () => {
 		const writes = insertCalls.filter(call => call.table === entities).map(call => call.value as Record<string, unknown>).filter(value => value.id === 'entity_aurion');
 		expect(writes.length).toBeGreaterThan(0);
 		for (const write of writes) expect(write.state).toMatchObject({ relationship: expect.objectContaining({ status: 'self' }), currentDisposition: 'self', playerPrompt: 'You are Aurion.' });
+	});
+
+	describe('character placement', () => {
+		const mill = { id: 'entity_mill', storyId: 'story_1', type: 'location', name: 'Old Mill', state: {} };
+		const bridge = { id: 'entity_bridge', storyId: 'story_1', type: 'location', name: 'Ash Bridge', state: { current: true } };
+		const miraAtMill = { id: 'entity_mira', storyId: 'story_1', type: 'character', name: 'Mira', status: 'active', state: { currentLocation: 'Old Mill', currentLocationId: 'entity_mill' } };
+		const run = (update: Record<string, unknown>, narration: string) => applyValidatedTurnUpdate({
+			storyId: 'story_1', playerEntryId: 'entry_player', assistantEntryId: 'entry_assistant', narration,
+			update: worldStateUpdateSchema.parse(update), parseWarnings: [], retrievedMemoryIds: [], serverVersion: 30,
+		});
+		const savedState = (mock: ReturnType<typeof createDbMock>, id: string) => ([
+			...mock.insertCalls.filter(call => call.table === entities).map(call => call.value as Record<string, unknown>),
+			...mock.updateCalls.filter(call => call.table === entities && call.value.state).map(call => ({ id, ...call.value })),
+		] as Array<Record<string, unknown>>).filter(row => row.id === id).at(-1)?.state as Record<string, unknown> | undefined;
+
+		it('moves the location id with the text a turn writes instead of leaving the previous place', async () => {
+			const mock = createDbMock({ entityRows: [miraAtMill, bridge, mill] });
+			dbMocks.getDb.mockReturnValue(mock.db);
+			await run({ characters: [{ name: 'Mira', entityId: 'entity_mira', currentLocation: 'ash bridge' }] }, 'Mira crosses to Ash Bridge.');
+			const state = mock.insertCalls.find(call => call.table === entities && (call.value as Record<string, unknown>).id === 'entity_mira')?.value as Record<string, unknown>;
+			expect(state.state).toMatchObject({ currentLocation: 'ash bridge', currentLocationId: 'entity_bridge' });
+		});
+
+		it('clears the id when the new text names no location record', async () => {
+			const mock = createDbMock({ entityRows: [miraAtMill, bridge, mill] });
+			dbMocks.getDb.mockReturnValue(mock.db);
+			await run({ characters: [{ name: 'Mira', entityId: 'entity_mira', currentLocation: 'On the north road' }] }, 'Mira takes the north road.');
+			const state = mock.insertCalls.find(call => call.table === entities && (call.value as Record<string, unknown>).id === 'entity_mira')?.value as Record<string, unknown>;
+			expect(state.state).toMatchObject({ currentLocation: 'On the north road', currentLocationId: null });
+			expect(mock.insertCalls.filter(call => call.table === entities && (call.value as Record<string, unknown>).type === 'location')).toHaveLength(0);
+		});
+
+		it('leaves the recorded place alone when the turn does not write one', async () => {
+			const mock = createDbMock({ entityRows: [miraAtMill, bridge, mill] });
+			dbMocks.getDb.mockReturnValue(mock.db);
+			await run({ characters: [{ name: 'Mira', entityId: 'entity_mira', currentAction: 'Grinding flour' }] }, 'Mira grinds flour.');
+			const state = mock.insertCalls.find(call => call.table === entities && (call.value as Record<string, unknown>).id === 'entity_mira')?.value as Record<string, unknown>;
+			expect(state.state).toMatchObject({ currentLocation: 'Old Mill', currentLocationId: 'entity_mill', currentAction: 'Grinding flour' });
+		});
+
+		it('keeps the id when a turn restates the same descriptive text', async () => {
+			// Words that name no record beside an id they do not name: reconcile leaves this for review, and a turn
+			// that only repeats the words must not clear the id either.
+			const miraInLoft = { ...miraAtMill, state: { currentLocation: 'The miller\'s loft above the wheel', currentLocationId: 'entity_mill' } };
+			const mock = createDbMock({ entityRows: [miraInLoft, bridge, mill] });
+			dbMocks.getDb.mockReturnValue(mock.db);
+			await run({ characters: [{ name: 'Mira', entityId: 'entity_mira', currentLocation: 'the miller\'s loft above the wheel', currentAction: 'Sleeping' }] }, 'Mira sleeps in the loft.');
+			const writes = mock.insertCalls.filter(call => call.table === entities).map(call => call.value as Record<string, unknown>).filter(row => row.id === 'entity_mira');
+			expect(writes.length).toBeGreaterThan(0);
+			for (const write of writes) expect(write.state).toMatchObject({ currentLocationId: 'entity_mill', currentAction: 'Sleeping' });
+			expect(mock.updateCalls.filter(call => call.table === entities && call.value.state)).toHaveLength(0);
+		});
+
+		it('resolves a place that the same turn creates', async () => {
+			const mock = createDbMock({ persistEntities: true, entityRows: [miraAtMill, bridge, mill] });
+			dbMocks.getDb.mockReturnValue(mock.db);
+			await run({
+				characters: [{ name: 'Mira', entityId: 'entity_mira', currentLocation: 'Yin Hall' }],
+				locations: [{ name: 'Yin Hall', description: 'A public reception hall.' }],
+			}, 'Mira waits in Yin Hall.');
+			const hall = mock.insertCalls.map(call => call.value as Record<string, unknown>).find(row => row.name === 'Yin Hall');
+			expect(hall?.id).toEqual(expect.any(String));
+			expect(savedState(mock, 'entity_mira')).toMatchObject({ currentLocation: 'Yin Hall', currentLocationId: hall?.id });
+		});
+
+		it('moves the player character when the story\'s current location changes', async () => {
+			const aurion = { id: 'entity_aurion', storyId: 'story_1', type: 'character', name: 'Aurion', status: 'active', state: { isProtagonist: true, currentLocation: 'Ash Bridge', currentLocationId: 'entity_bridge' } };
+			const mock = createDbMock({ entityRows: [aurion, miraAtMill, bridge, mill] });
+			dbMocks.getDb.mockReturnValue(mock.db);
+			await run({ locations: [{ name: 'Old Mill', entityId: 'entity_mill', current: true }] }, 'Aurion walks into the Old Mill.');
+			expect(mock.storyUpdates).toContainEqual(expect.objectContaining({ currentLocationId: 'entity_mill' }));
+			const moves = mock.updateCalls.filter(call => call.table === entities && (call.value.state as Record<string, unknown> | undefined)?.isProtagonist === true);
+			expect(moves).toHaveLength(1);
+			expect(moves[0].value.state).toMatchObject({ currentLocation: 'Old Mill', currentLocationId: 'entity_mill', isProtagonist: true });
+		});
+
+		// loadPlacementIndex is the real one behind a counting wrapper (see the vi.mock at the top of this file).
+		const placeLoads = () => vi.mocked(loadPlacementIndex).mock.calls.length;
+
+		it('reads the story\'s places once when the turn records no place of its own', async () => {
+			const mock = createDbMock({ entityRows: [miraAtMill, bridge, mill] });
+			dbMocks.getDb.mockReturnValue(mock.db);
+			await run({ characters: [{ name: 'Mira', entityId: 'entity_mira', currentLocation: 'On the north road' }] }, 'Mira takes the north road.');
+			expect(placeLoads()).toBe(1);
+			// Nothing new could resolve, so the unplaced character is not written a second time.
+			expect(mock.updateCalls.filter(call => call.table === entities && call.value.state)).toHaveLength(0);
+		});
+
+		it('reads the story\'s places again only after the turn recorded a place', async () => {
+			const mock = createDbMock({ persistEntities: true, entityRows: [miraAtMill, bridge, mill] });
+			dbMocks.getDb.mockReturnValue(mock.db);
+			await run({
+				characters: [{ name: 'Mira', entityId: 'entity_mira', currentLocation: 'Yin Hall' }],
+				locations: [{ name: 'Yin Hall', description: 'A public reception hall.' }],
+			}, 'Mira waits in Yin Hall.');
+			expect(placeLoads()).toBe(2);
+		});
+
+		it('moves only the record the story names as the player when several carry a player marker, and nobody when it names none', async () => {
+			const aurion = { id: 'entity_aurion', storyId: 'story_1', type: 'character', name: 'Aurion', status: 'active', state: { isProtagonist: true, currentLocation: 'Ash Bridge', currentLocationId: 'entity_bridge' } };
+			const envoy = { id: 'entity_envoy', storyId: 'story_1', type: 'character', name: 'Envoy', status: 'active', state: { playerPrompt: 'You are the envoy.', currentLocation: 'Ash Bridge', currentLocationId: 'entity_bridge' } };
+			const stateMoves = (mock: ReturnType<typeof createDbMock>) => mock.updateCalls.filter(call => call.table === entities && (call.value.state as Record<string, unknown> | undefined)?.currentLocationId === 'entity_mill');
+			const unnamed = createDbMock({ entityRows: [aurion, envoy, bridge, mill] });
+			dbMocks.getDb.mockReturnValue(unnamed.db);
+			await run({ locations: [{ name: 'Old Mill', entityId: 'entity_mill', current: true }] }, 'Aurion walks into the Old Mill.');
+			expect(stateMoves(unnamed)).toHaveLength(0);
+
+			const named = createDbMock({ story: { ...storyRow, settings: { playerEntityId: 'entity_aurion' } } as never, entityRows: [aurion, envoy, bridge, mill] });
+			dbMocks.getDb.mockReturnValue(named.db);
+			await run({ locations: [{ name: 'Old Mill', entityId: 'entity_mill', current: true }] }, 'Aurion walks into the Old Mill.');
+			expect(stateMoves(named).map(call => call.value.state)).toEqual([expect.objectContaining({ isProtagonist: true, currentLocation: 'Old Mill' })]);
+		});
+
+		it('repairs a player record whose id lags behind the story location and writes nothing once it agrees', async () => {
+			const stale = { id: 'entity_aurion', storyId: 'story_1', type: 'character', name: 'Aurion', status: 'active', state: { isProtagonist: true, currentLocation: 'Ash Bridge', currentLocationId: 'entity_mill' } };
+			const first = createDbMock({ entityRows: [stale, bridge, mill] });
+			dbMocks.getDb.mockReturnValue(first.db);
+			await run({}, 'Aurion waits on the bridge.');
+			expect(first.updateCalls.filter(call => call.table === entities).map(call => call.value.state)).toEqual([{ isProtagonist: true, currentLocation: 'Ash Bridge', currentLocationId: 'entity_bridge' }]);
+
+			const settled = createDbMock({ entityRows: [{ ...stale, state: { ...stale.state, currentLocationId: 'entity_bridge' } }, bridge, mill] });
+			dbMocks.getDb.mockReturnValue(settled.db);
+			await run({}, 'Aurion waits on the bridge.');
+			expect(settled.updateCalls.filter(call => call.table === entities)).toHaveLength(0);
+		});
 	});
 
 	it('clears contradictory stale presence when an extracted actor is explicitly present', async () => {

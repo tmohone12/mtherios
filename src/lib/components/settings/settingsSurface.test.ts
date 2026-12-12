@@ -25,6 +25,13 @@ const OWNED = [
 describe('settings modal', () => {
 	const modal = read('settings/SettingsModal.svelte');
 
+	it('offers Software updates independently of the temporary notice', () => {
+		expect(modal.includes("label: 'Software updates'")).toBe(true);
+		expect(modal.includes('<SoftwareUpdates')).toBe(true);
+		const panel = read('settings/SoftwareUpdates.svelte');
+		for (const text of ['Installed version', 'Hal server version', 'Last successful check', 'Check for updates', 'Force refresh']) expect(panel).toContain(text);
+	});
+
 	it('keeps the shell contracts other surfaces rely on', () => {
 		for (const name of ['requestClose', 'navigate', 'focusDialog', 'mayLeaveModels', 'selectTab']) {
 			expect(modal).toMatch(new RegExp(`\\bfunction ${name}\\(`));
@@ -79,8 +86,12 @@ describe('pwa lifecycle', () => {
 
 	it('renders its prompts with Notice and Button and keeps the update path', () => {
 		expect(pwa).toContain("import { Button, Notice } from '$lib/components/ui'");
-		expect(pwa).toContain('onclick={reloadUpdate}>Reload</Button>');
-		expect(pwa).toContain("waitingWorker.postMessage({ type: 'SKIP_WAITING' })");
+		expect(pwa).toContain('onclick={() => void reloadUpdate()}');
+		expect(pwa).toContain("waiting.postMessage({ type: 'SKIP_WAITING' })");
+		// An installed app is resumed, not reloaded: it has to ask for the update itself, by both routes.
+		expect(pwa).toContain('registration?.update()');
+		expect(pwa).toContain("fetch('/api/app/version'");
+		expect(pwa).toContain("document.addEventListener('visibilitychange'");
 		expect(pwa).toContain("localStorage.setItem('nightChronicleInstallCoachDismissed', 'true')");
 	});
 });

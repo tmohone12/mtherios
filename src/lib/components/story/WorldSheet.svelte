@@ -6,10 +6,13 @@
 	 * operational factions, items, open narrative threads, and agreements and schemes that are not secret or deleted.
 	 * GM material lives in WorldDrawer.svelte (GM view).
 	 */
+	import { untrack } from 'svelte';
 	import { isCurrentAgreement } from '$lib/contracts/agreements';
 	import { holdingStrengthScore } from '$lib/contracts/factionHoldings';
 	import { ArrowLeft, Clock, Database, Lock, MapPin, Minus, Package, Pencil, Plus, Save, UserMinus, UserPlus, Users } from 'lucide-svelte';
 	import { displayText } from '$lib/utils/displayText';
+	import { dispositionNote, relationshipBadge } from '$lib/utils/relationshipBadge';
+	import { buildMapRoster, characterPlaces } from '$lib/components/map/mapFramework';
 	import { publicCharacterDescription } from '$lib/utils/characterText';
 	import { app } from '$lib/stores/app.svelte';
 	import { story } from '$lib/stores/story.svelte';
@@ -26,6 +29,7 @@
 	import { looksLikeRecordId, progressPercent, resolvePeople } from './world/factionDisplay';
 	import { knownPlayerSchemes, playerJournalThreads } from './world/playerJournal';
 	import { entityVisibilityIndex, isPlayerVisible } from './world/playerVisibility';
+	import { isCharacterPresent } from './sceneCast';
 
 	type Tab = 'scene' | 'character' | 'party' | 'people' | 'places' | 'factions' | 'journal' | 'inventory';
 
@@ -45,8 +49,13 @@
 	let portraitBusyId = $state<string | null>(null);
 	let partyError = $state<string | null>(null);
 	let roleDrafts = $state<Record<string, string>>({});
-	let selectedNpcId = $state<string | null>(null);
-	let npcReturnTab = $state<Tab>('people');
+	/**
+	 * A character the reader asked for (the "In this scene" strip sets storyUi.worldFocus) opens on first paint.
+	 * selectedNpc below resolves it among player-visible characters only, so a hidden id opens nothing.
+	 */
+	const openingFocusId = storyUi.worldView === 'player' ? storyUi.worldFocus?.characterId ?? null : null;
+	let selectedNpcId = $state<string | null>(openingFocusId);
+	let npcReturnTab = $state<Tab>(openingFocusId ? 'scene' : 'people');
 	let npcSection = $state<string>('overview');
 	let npcError = $state<string | null>(null);
 	/** Hero portrait: 128 by 171 beside the name, 96 by 128 on a phone. */
@@ -66,6 +75,8 @@
 	const selectedNpc = $derived(playerCharacters.find(character => character.id === selectedNpcId && character.relationship !== 'self') ?? null);
 	const selectedNpcEntry = $derived(selectedNpc ? story.lorebookEntries.find(entry => entry.type === 'character' && (entry.id === selectedNpc.id || entry.name.toLowerCase() === selectedNpc.name.toLowerCase())) ?? null : null);
 	const selectedNpcState = $derived(selectedNpcEntry?.state?.type === 'character' ? selectedNpcEntry.state as CharacterEntryState : null);
+	// Where people are, from the same player-view roster the Map tab's Explore mode draws.
+	const playerPlaces = $derived(characterPlaces(buildMapRoster({ characters: story.characters, locations: story.locations, entities: story.campaignProjection?.entities, mode: 'explore' }), story.locations));
 	const selectedNpcRelationships = $derived(selectedNpcEntry ? story.entryRelationships.filter(connection => {
 		if (connection.sourceEntryId !== selectedNpcEntry.id && connection.targetEntryId !== selectedNpcEntry.id) return false;
 		const peerId = connection.sourceEntryId === selectedNpcEntry.id ? connection.targetEntryId : connection.sourceEntryId;
@@ -84,8 +95,11 @@
 		...activeCharacters.filter(character => characterMetadata(character).partyMember === true),
 	]);
 	const availablePartyCharacters = $derived(activeCharacters.filter(character => characterMetadata(character).partyMember !== true));
-	const presentCharacters = $derived(activeCharacters.filter(character => !currentLocation || character.metadata?.lastSeenLocation === currentLocation.name));
+	/** The same presence rule as the reader's "In this scene" strip (sceneCast.ts); with no current place recorded, everyone the player knows. */
+	const presentCharacters = $derived(activeCharacters.filter(character => !currentLocation || isCharacterPresent(character, currentLocation)));
 	const visibleMeters = $derived((story.currentStory?.meters ?? []).filter(meter => meter.visible));
+	/** Place pictures that failed to load, by place id, so the row falls back to its pin. */
+	const failedPlacePictures = $state<Record<string, string>>({});
 	const visiblePlaces = $derived(story.locations.filter(location => location.current || (location.visited && isPlayerVisible(location, visibilityIndex))));
 	const factionReferences = $derived(story.lorebookEntries.filter(entry => entry.type === 'faction' && !entry.deleted && isPlayerVisible(entry, visibilityIndex)));
 	/** The player's own faction first, then the strongest; the score orders the list and is never shown. */
@@ -206,11 +220,9 @@
 		return relationship && !['unknown', 'neutral'].includes(relationship.toLowerCase()) ? relationship : 'Companion';
 	}
 
+	/** A short badge only; prose dispositions go in the row body via dispositionNote. */
 	function relationshipLabel(character: Character): string {
-		if (character.relationship === 'self') return 'You';
-		if (characterMetadata(character).partyMember === true) return 'Party';
-		const value = metadataString(character, 'currentDisposition') || character.relationship || 'Known';
-		return value.charAt(0).toUpperCase() + value.slice(1);
+		return relationshipBadge(character) ?? 'Known';
 	}
 
 	function setPortraitBusy(busy: boolean, characterId: string) {
@@ -347,6 +359,17 @@
 	}
 
 	$effect(() => { if (!editingStats) statsDraft = normalizePlayerSheet(protagonistMetadata.playerSheet); });
+
+	// A focus that arrives while this view is showing opens that character; it is applied once, like the GM view's.
+	$effect(() => {
+		const target = storyUi.worldFocus;
+		if (!target?.characterId || storyUi.worldView !== 'player') return;
+		untrack(() => {
+			const focused = playerCharacters.find(character => character.id === target.characterId);
+			if (focused && selectedNpcId !== focused.id) openCharacterSheet(focused, 'scene');
+			if (storyUi.worldFocus === target) storyUi.worldFocus = null;
+		});
+	});
 </script>
 
 <div class="world-body">
@@ -381,8 +404,11 @@
 				{#if npcSection === 'overview'}
 					<StatRow items={[
 						{ label: 'Status', value: selectedNpc.status.charAt(0).toUpperCase() + selectedNpc.status.slice(1) },
-						{ label: 'Last known', value: metadataString(selectedNpc, 'lastSeenLocation') || selectedNpcState?.lastSeenLocation || 'Unknown' },
+						{ label: 'Last known', value: playerPlaces.get(selectedNpc.id)?.name || 'Unknown' },
 					]} />
+					{#if dispositionNote(selectedNpc)}
+						<div class="block"><h4 class="block-title">Disposition</h4><p class="prose">{dispositionNote(selectedNpc)}</p></div>
+					{/if}
 					{#if publicCharacterDescription(selectedNpc)}
 						<div class="block"><h4 class="block-title">About</h4><p class="prose">{displayText(publicCharacterDescription(selectedNpc))}</p></div>
 					{/if}
@@ -598,6 +624,7 @@
 						<ListRow title={character.name} label="Open {character.name}" onclick={() => openCharacterSheet(character, 'people')}>
 							{#snippet leading()}<Avatar name={character.name} src={character.portrait} size={56} shape="portrait" />{/snippet}
 							{#snippet trailing()}<Pill tone={character.relationship === 'self' || characterMetadata(character).partyMember === true ? 'accent' : 'neutral'}>{relationshipLabel(character)}</Pill>{/snippet}
+							{#if dispositionNote(character)}<p class="line-clamp-2">{dispositionNote(character)}</p>{/if}
 							{#if publicCharacterDescription(character)}<p class="line-clamp-2">{displayText(publicCharacterDescription(character))}</p>{/if}
 						</ListRow>
 					{:else}
@@ -612,7 +639,14 @@
 			<div class="row-list">
 				{#each visiblePlaces as location (location.id)}
 					<ListRow title={location.name} meta={location.current ? 'Current location' : 'Visited'} current={location.current}>
-						{#snippet leading()}<MapPin size={16} aria-hidden="true" />{/snippet}
+						{#snippet leading()}
+							<!-- A place's picture is shown only where canon lets the player see the place; a hidden current scene keeps the pin. -->
+							{#if location.picture && failedPlacePictures[location.id] !== location.picture && isPlayerVisible(location, visibilityIndex)}
+								<img class="place-thumb" src={location.picture} alt="" width="48" height="36" loading="lazy" decoding="async" onerror={() => { failedPlacePictures[location.id] = location.picture ?? ''; }} />
+							{:else}
+								<MapPin size={16} aria-hidden="true" />
+							{/if}
+						{/snippet}
 						{#snippet trailing()}<IconButton label="Open {location.name} in Lore" icon={Database} size="sm" onclick={() => openInLore('locations', location)} />{/snippet}
 						{#if location.description}<p class="line-clamp-3">{location.description}</p>{/if}
 					</ListRow>
@@ -753,6 +787,7 @@
 	.prose { color: var(--text-secondary); font-size: var(--fs-14); line-height: 1.6; white-space: pre-line; overflow-wrap: anywhere; }
 	.pill-row { display: flex; flex-wrap: wrap; gap: 6px; }
 	.row-list { display: grid; gap: var(--space-1); min-width: 0; }
+	.place-thumb { display: block; width: 48px; height: 36px; border-radius: var(--r-sm); background: var(--bg-tertiary); object-fit: cover; }
 	.faction-list { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--space-3); min-width: 0; }
 	.panel-footer { display: flex; justify-content: flex-start; }
 	.form-actions { display: flex; flex-wrap: wrap; gap: var(--space-2); }

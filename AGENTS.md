@@ -63,7 +63,7 @@ The user plays on the app served from this folder. There is no separate producti
 
 ## Story data
 
-- Do not play turns on the user's own stories. Test on the disposable game, "Phase 4 disposable game" (`story_dad7ef54-ec13-4329-baa3-c5a60fbaec74`).
+- Do not play turns on the user's own stories. Test on the disposable game, "Disposable test game" (`story_554af428-27d3-4f63-b912-e208934ce3db`).
 - Change story records through engine commands, not SQL: `npm run app:engine -- command --story <storyId> --command <name> --args '{...}'`. `npm run app:engine -- --help` lists the shortcuts.
 - Before editing or rewinding a story's records, save what is there: a JSON copy of the affected records, or a database dump for anything wide, in `data/backups/` with the story and the date in the name.
 - Real turns cost the user money. Keep test turns few and say what they cost when it is more than a few cents.

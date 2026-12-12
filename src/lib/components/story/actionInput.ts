@@ -1,4 +1,5 @@
 import { isNarrativeControlInput } from '$lib/services/ai/context/controlInput';
+import { slashTurnText } from './slashCommands';
 
 export type ActionType = 'do' | 'say' | 'think' | 'story' | 'pov' | 'free';
 
@@ -10,7 +11,9 @@ export interface ActionDraft {
 const ACTION_TYPES = new Set<ActionType>(['do', 'say', 'think', 'story', 'pov', 'free']);
 
 export function turnActionTypeForInput(rawInput: string, selectedActionType: ActionType): ActionType | 'ooc' {
-	return isNarrativeControlInput(rawInput) ? 'ooc' : selectedActionType;
+	if (isNarrativeControlInput(rawInput)) return 'ooc';
+	// /continue and /improvise always go out as Story direction (no check, floor or actor decision).
+	return slashTurnText(rawInput) !== null ? 'story' : selectedActionType;
 }
 
 /** The composer status line: shown only while a turn is in progress. Completed runs have no line; failed and stopped runs show as notices. */
@@ -90,7 +93,7 @@ type ServerRunSnapshot = { clientTurnId: string; status: string };
 
 export type ServerTurnStart<Run extends ServerRunSnapshot> =
 	| { kind: 'run'; run: Run; restoreDraft: boolean; storyChanged: boolean }
-	| { kind: 'failed'; error: unknown; storyChanged: boolean };
+	| { kind: 'failed'; error: unknown; storyChanged: boolean; /** The move was sent and the server could not be asked whether it arrived. */ unconfirmed: boolean };
 
 /**
  * Starts one server turn and decides what the composer should do with the result.
@@ -106,17 +109,131 @@ export async function startServerTurn<Run extends ServerRunSnapshot>(input: {
 	start: (request: { storyId: string; localVersion: number; clientTurnId: string }) => Promise<Run>;
 	current: (serverStoryId: string) => Promise<Run | null>;
 }): Promise<ServerTurnStart<Run>> {
+	let sent = false;
 	try {
 		const prepared = await input.prepare();
+		sent = true;
 		const run = await input.start({ storyId: prepared.serverStoryId, localVersion: prepared.serverVersion, clientTurnId: input.clientTurnId });
 		return { kind: 'run', run, restoreDraft: run.status === 'failed' || run.status === 'cancelled', storyChanged: !input.stillSelected() };
 	} catch (error) {
-		const recovered = await input.current(input.serverStoryId).catch(() => null);
+		let asked = true;
+		const recovered = await input.current(input.serverStoryId).catch(() => { asked = false; return null; });
 		if (recovered?.clientTurnId === input.clientTurnId) {
 			return { kind: 'run', run: recovered, restoreDraft: recovered.status === 'failed' || recovered.status === 'cancelled', storyChanged: !input.stillSelected() };
 		}
-		return { kind: 'failed', error, storyChanged: !input.stillSelected() };
+		return { kind: 'failed', error, storyChanged: !input.stillSelected(), unconfirmed: sent && !asked };
 	}
+}
+
+/**
+ * A move that was sent while the connection dropped: the server may be playing it. Until that is known the
+ * composer keeps the text and refuses to send, so the same move is never played twice.
+ */
+export interface UnconfirmedTurn {
+	clientTurnId: string;
+	text: string;
+	actionType: ActionType;
+	/**
+	 * The turn request exactly as it was sent. The server accepts a client turn ID a second time only with the
+	 * same input, so "Send again" repeats this request and can never start a second, different turn.
+	 */
+	request?: Record<string, unknown>;
+}
+
+function sentRequestFor(clientTurnId: string, value: unknown): Record<string, unknown> | undefined {
+	if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined;
+	const request = value as Record<string, unknown>;
+	return request.clientTurnId === clientTurnId ? request : undefined;
+}
+
+export function encodeUnconfirmedTurn(turn: UnconfirmedTurn): string {
+	const request = sentRequestFor(turn.clientTurnId, turn.request);
+	return JSON.stringify({ clientTurnId: turn.clientTurnId, text: turn.text, actionType: turn.actionType, ...(request ? { request } : {}) });
+}
+
+export function decodeUnconfirmedTurn(value: string | null | undefined): UnconfirmedTurn | null {
+	if (!value) return null;
+	try {
+		const parsed = JSON.parse(value) as Partial<UnconfirmedTurn>;
+		if (!parsed || typeof parsed.clientTurnId !== 'string' || !parsed.clientTurnId || typeof parsed.text !== 'string' || !ACTION_TYPES.has(parsed.actionType as ActionType)) return null;
+		const request = sentRequestFor(parsed.clientTurnId, parsed.request);
+		return { clientTurnId: parsed.clientTurnId, text: parsed.text, actionType: parsed.actionType as ActionType, ...(request ? { request } : {}) };
+	} catch {
+		return null;
+	}
+}
+
+/** The time limit of each request that checks on a turn (status, current run, transcript). */
+export const TURN_CHECK_TIMEOUT_MS = 15_000;
+
+/**
+ * Wraps a check so only one runs at a time: a call made while one is out is dropped and resolves false.
+ * `onSettled` runs after every check that ran, whether it passed, failed or ran into its time limit, so the
+ * caller can arm its next retry from there instead of depending on what the check happened to change.
+ */
+export function oneAtATime(run: () => Promise<void>, onSettled: () => void): () => Promise<boolean> {
+	let running = false;
+	return async () => {
+		if (running) return false;
+		running = true;
+		try {
+			await run();
+		} catch {
+			// The check reports its own failures; the gate only has to open again.
+		} finally {
+			running = false;
+			onSettled();
+		}
+		return true;
+	};
+}
+
+/** After this many checks in a row that the server answered with an error, the composer offers "Send again" and "Discard". */
+export const UNCONFIRMED_ERROR_LIMIT = 5;
+
+/**
+ * The count of checks in a row that reached the server and came back as an error. A check that did not reach it
+ * (no connection, a restarting server, a time limit) is the ordinary wait and starts the count again.
+ */
+export function nextUnconfirmedErrorCount(count: number, failure: { reachable: boolean }): number {
+	return failure.reachable ? Math.max(0, Math.trunc(count)) + 1 : 0;
+}
+
+/** The composer text after a held move is discarded: the move comes back unless the player has typed something else since. */
+export function draftAfterDiscardedMove(currentDraft: string, heldText: string): string {
+	return currentDraft.trim() ? currentDraft : heldText;
+}
+
+export type UnconfirmedTurnResolution<Run extends ServerRunSnapshot> =
+	| { kind: 'run'; run: Run }
+	| { kind: 'saved' }
+	| { kind: 'not_received' };
+
+/**
+ * What became of an unconfirmed move, once the server answers. `current` is the story's current run and
+ * `savedEntryIds` the transcript as the server now has it: a turn saves its passage as `narration_<clientTurnId>`.
+ */
+export function resolveUnconfirmedTurn<Run extends ServerRunSnapshot>(input: {
+	clientTurnId: string;
+	current: Run | null;
+	savedEntryIds: Iterable<string>;
+}): UnconfirmedTurnResolution<Run> {
+	if (input.current?.clientTurnId === input.clientTurnId) return { kind: 'run', run: input.current };
+	const passageId = `narration_${input.clientTurnId}`;
+	for (const id of input.savedEntryIds) if (id === passageId) return { kind: 'saved' };
+	return { kind: 'not_received' };
+}
+
+const RUN_POLL_MS = 2_000;
+const RUN_POLL_MAX_MS = 15_000;
+
+/**
+ * How long to wait before asking for a running turn's status again. `failures` counts the requests in a row that
+ * did not reach the server; the wait doubles from the second one and the composer never stops asking.
+ */
+export function runPollDelayMs(failures: number): number {
+	const count = Math.max(0, Math.trunc(failures));
+	return count <= 1 ? RUN_POLL_MS : Math.min(RUN_POLL_MAX_MS, RUN_POLL_MS * 2 ** (count - 1));
 }
 
 const SHORTHAND_COMMANDS: Record<string, string> = {
@@ -184,6 +301,8 @@ export function buildActionContent(
 ): string {
 	const { thirdPerson, protagonistName: name } = options;
 	if (/^\/pov(?:\s|:|$)/i.test(rawInput)) return rawInput;
+	const commandText = slashTurnText(rawInput);
+	if (commandText !== null) return commandText;
 	if (rawInput.startsWith('!')) return `> ${rawInput.slice(1).trim()}`;
 	if (type === 'do' && /^["“]/.test(rawInput)) return buildSayContent(rawInput, thirdPerson, name);
 

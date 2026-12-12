@@ -8,13 +8,25 @@ function sse(event: string, data: unknown): string {
 }
 
 function projectionStatus(projection: Awaited<ReturnType<typeof getCampaignProjection>>) {
+	const serverVersion = (projection.story as { serverVersion?: unknown } | null | undefined)?.serverVersion;
 	return {
 		mode: projection.mode,
 		counts: projection.counts,
+		// Every write raises the story version, so a reconnecting browser can tell that something changed
+		// while it was away even when no count moved (streamEventAlreadyLoaded in engineStream.ts).
+		...(typeof serverVersion === 'number' ? { serverVersion } : {}),
 		vault: projection.vault,
 		cache: projection.cache,
 	};
 }
+
+/**
+ * Events that say nothing changed. Per-connection liveness and hello events: every connection publishes them
+ * (four heartbeats a minute each). And the start of a command (`command.received`, `command.running`): every
+ * command publishes both before its result, and a turn's tool calls publish dozens. Replaying either kind would
+ * push the events that say something changed out of a reconnecting client's replay window.
+ */
+const NOT_REPLAYED = new Set(['engine.connected', 'engine.ready', 'engine.heartbeat', 'campaign.status', 'cache.status', 'command.received', 'command.running']);
 
 export const GET: RequestHandler = async ({ request, url }) => {
 	const storyId = url.searchParams.get('storyId');
@@ -57,10 +69,8 @@ export const GET: RequestHandler = async ({ request, url }) => {
 				send(event.type, event);
 			});
 			if (replayLimit > 0) {
-				for (const event of getRecentEngineEvents(storyId, replayLimit)) {
-					if (event.id === connected.id) continue;
-					send(event.type, event);
-				}
+				const replay = getRecentEngineEvents(storyId, 500).filter((event) => !NOT_REPLAYED.has(event.type)).slice(-replayLimit);
+				for (const event of replay) send(event.type, event);
 			}
 			if (storyId) {
 				try {

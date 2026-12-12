@@ -181,7 +181,7 @@
 	.skip-link { position: fixed; left: 16px; top: -60px; z-index: calc(var(--z-dialog) + 20); padding: 10px 16px; border-radius: var(--r-md); background: var(--text-accent); color: var(--text-on-accent); font: var(--weight-medium) var(--fs-13) / var(--lh-tight) var(--font-ui); }
 	.skip-link:focus { top: 12px; }
 
-	.app-rail { position: relative; z-index: var(--z-rail); display: flex; flex-shrink: 0; flex-direction: column; gap: 2px; width: var(--rail-w); padding: var(--space-3); overflow-y: auto; overscroll-behavior: contain; background: var(--bg-secondary); }
+	.app-rail { position: relative; z-index: var(--z-rail); display: flex; flex-shrink: 0; flex-direction: column; gap: 2px; width: var(--rail-w); padding: var(--space-3); overflow-y: auto; overscroll-behavior: contain; background: var(--bg-secondary); border-right: var(--border-w) solid var(--border-secondary); }
 	.app-rail.is-compact { align-items: center; width: var(--rail-w-compact); padding-inline: 10px; }
 	.rail-top { display: flex; align-items: center; justify-content: space-between; gap: var(--space-2); min-height: var(--control-h); margin-bottom: var(--space-3); padding-left: 6px; }
 	.is-compact .rail-top { flex-direction: column; justify-content: flex-start; gap: var(--space-1); padding-left: 0; }

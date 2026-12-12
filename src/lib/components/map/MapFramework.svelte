@@ -3,11 +3,13 @@
 	 * Interactive Map Framework (Beta).
 	 * Combines a local atlas preset (matched to story locations and characters) with editable Local Maps
 	 * (`world.location.map.*`) featuring pan/zoom, layers, regions, pins, tokens, and history.
+	 * Both views show who is where from one roster (buildMapRoster, the shared placement rule): Explore is the
+	 * player's view and lists only the people and places the player may know about; GM Edit lists everything.
 	 */
-	import { onDestroy } from 'svelte';
+	import { onDestroy, untrack } from 'svelte';
 	import {
 		Compass, Eye, EyeOff, Globe, History, Layers, Lock, Map as MapIcon, MapPin,
-		Maximize2, Navigation, Pentagon, Plus, RotateCcw, Save, Sparkles,
+		LocateFixed, Maximize2, Navigation, Pentagon, Plus, RotateCcw, Save, Sparkles,
 		Trash2, Users, ZoomIn, ZoomOut,
 	} from 'lucide-svelte';
 	import { emptyLocationMap, type LocationMapBody } from '$lib/contracts/locationMap';
@@ -17,8 +19,11 @@
 	import { ASOIAF_PRESET_ID, loadAtlasPreset, matchStoryToAtlas, searchAtlasPlaces, type AtlasPreset } from './atlasPresets';
 	import {
 		MAP_DEFAULTS,
+		buildMapRoster,
 		clampUnit,
 		isObjectVisible,
+		mapPlacesFor,
+		peopleAt,
 		regionCentroid,
 		seedLocationPins,
 		visibleLayerIds,
@@ -26,6 +31,11 @@
 		type MapObject,
 		type MapTool,
 	} from './mapFramework';
+	import MapPeople from './MapPeople.svelte';
+	import {
+		centreCaption, centreOnUnitPoint, isDoubleTap, sameView, offsetFromRectCentre, pinchView, placeChain, playerMapPoint, stepZoom, wheelZoomFactor, zoomAtPoint,
+		MAX_ZOOM, type Point, type Tap, type ViewState,
+	} from './mapViewport';
 
 	type Row = Record<string, unknown>;
 	type MapResult = {
@@ -41,13 +51,18 @@
 	let {
 		gameId = null,
 		onDirtyChange = (_dirty: boolean) => {},
+		view: initialView = 'atlas',
+		mode: initialMode = 'explore',
 	}: {
 		gameId?: string | null;
 		onDirtyChange?: (dirty: boolean) => void;
+		/** The view and mode the Map opens in; the user switches them from the bar. */
+		view?: ViewKind;
+		mode?: MapMode;
 	} = $props();
 
 	// Top-level view: World Atlas vs Canonical Local Map
-	let viewKind = $state<ViewKind>('atlas');
+	let viewKind = $state<ViewKind>(untrack(() => initialView));
 	let atlasPreset = $state<AtlasPreset | null>(null);
 	let atlasError = $state('');
 	let atlasLoadAttempt = $state(0);
@@ -58,9 +73,9 @@
 	let atlasType = $state('');
 
 	// Local map state
-	let activeLocationId = $state<string>('');
+	let chosenLocationId = $state<string>('');
 	let locationFilter = $state('');
-	let mode = $state<MapMode>('explore');
+	let mode = $state<MapMode>(untrack(() => initialMode));
 	let tool = $state<MapTool>('select');
 	let loaded = $state<MapResult | null>(null);
 	let map = $state<LocationMapBody>(emptyLocationMap());
@@ -82,18 +97,38 @@
 	let dragOrigin = $state<{ x: number; y: number; panX: number; panY: number } | null>(null);
 	let dragged = false;
 	let svgEl = $state<SVGSVGElement | null>(null);
+	// Touch and pen gestures: every pointer currently down on the viewport, the pinch in progress, the last tap.
+	const activePointers = new Map<number, Point>();
+	let pinchStart: { view: ViewState; points: [Point, Point]; ids: [number, number] } | null = null;
+	// The one finger (or mouse) a one-pointer pan follows; other pointers still down are ignored until a pinch.
+	let panPointerId: number | null = null;
+	let lastTap: Tap | null = null;
+	// Set by Centre on me when it has to open the player's place first; applied once that map has loaded.
+	let centreOnMeAfterLoad = false;
 
-	// Derived canonical lists from the story store
-	const locations = $derived(story.locations);
+	// Derived canonical lists from the story store. Explore is the player's view and lists only the current
+	// place and places the player may know about; GM Edit lists every place.
+	const mapPlaces = $derived(mapPlacesFor(story.locations, story.campaignProjection?.entities, mode));
+	const locations = $derived(mapPlaces.places);
 	const currentLocation = $derived(locations.find((loc) => loc.current) ?? locations[0] ?? null);
 	const filteredLocations = $derived.by(() => {
 		const q = locationFilter.trim().toLocaleLowerCase();
 		if (!q) return locations;
 		return locations.filter((loc) => loc.name.toLocaleLowerCase().includes(q) || (loc.description ?? '').toLocaleLowerCase().includes(q));
 	});
+	// The place whose local map is open: the one the user chose, or the story's current location until they do.
+	const activeLocationId = $derived(locations.some((loc) => loc.id === chosenLocationId) ? chosenLocationId : currentLocation?.id ?? '');
 	const activeLocation = $derived(locations.find((loc) => loc.id === activeLocationId) ?? null);
 	const locationById = $derived(new Map(locations.map((loc) => [loc.id, loc])));
 	const characterById = $derived(new Map(story.characters.map((ch) => [ch.id, ch])));
+
+	// Who is where. Explore is the player's view (known people and places only); GM Edit shows everyone.
+	const roster = $derived(buildMapRoster({ characters: story.characters, locations, entities: story.campaignProjection?.entities, mode }));
+	const activePeople = $derived(peopleAt(roster, activeLocationId));
+	const playerLocation = $derived(roster.playerLocationId ? locationById.get(roster.playerLocationId) ?? null : null);
+	const playerIsHere = $derived(Boolean(activeLocationId) && activeLocationId === roster.playerLocationId);
+	const playerCharacterId = $derived(story.characters.find((ch) => ch.relationship === 'self' && !ch.deleted)?.id ?? null);
+	const nobodyHere = $derived(mode === 'explore' ? 'Nobody you know of is here.' : 'Nobody is recorded here.');
 
 	// The manifest and artwork aren't fetched until this Map tab is mounted.
 	$effect(() => {
@@ -108,22 +143,39 @@
 		return () => controller.abort();
 	});
 
-	const atlasMatches = $derived(atlasPreset ? matchStoryToAtlas(atlasPreset, locations, story.characters) : []);
+	const atlasMatches = $derived(atlasPreset ? matchStoryToAtlas(atlasPreset, locations, roster.byLocation) : []);
 	const atlasTypes = $derived([...new Set(atlasMatches.map(entry => entry.place.type))].sort());
 	const atlasResults = $derived(searchAtlasPlaces(atlasMatches, atlasFilter, { type: atlasType, storyOnly: atlasStoryOnly }));
 	const atlasVisiblePins = $derived(atlasResults.flatMap(entry => entry.place.point ? [{ entry, point: entry.place.point }] : []));
 	const selectedAtlasEntry = $derived(atlasResults.find(entry => entry.place.id === selectedAtlasPinId));
-	const atlasCurrentPin = $derived(atlasMatches.find(entry => entry.isCurrent && entry.place.point));
+	// The player's place, then the places that contain it: an unpinned room is shown at its nearest pinned parent.
+	const playerChain = $derived(placeChain(locations, roster.playerLocationId));
+	const atlasCurrentPin = $derived(playerChain.map(id => atlasMatches.find(entry => entry.place.point && entry.matchedLocations.some(location => location.id === id))).find(Boolean)
+		?? atlasMatches.find(entry => entry.isCurrent && entry.place.point));
 	const atlasMatchedCount = $derived(atlasMatches.filter(entry => entry.matchedLocations.length > 0).length);
 
 	// Derived Local Map state
 	const activeLayers = $derived(visibleLayerIds(map));
 	const allObjects = $derived([...map.regions, ...map.pins, ...map.tokens].sort((a, b) => a.order - b.order));
-	const visibleObjects = $derived(allObjects.filter((obj) => isObjectVisible(obj, activeLayers, mode)));
-	const visibleRegions = $derived(map.regions.filter((obj) => isObjectVisible(obj, activeLayers, mode)));
-	const visiblePins = $derived(map.pins.filter((obj) => isObjectVisible(obj, activeLayers, mode)));
+	const visibleObjects = $derived(allObjects.filter((obj) => isObjectVisible(obj, activeLayers, mode, mapPlaces.hiddenIds)));
+	const visibleRegions = $derived(map.regions.filter((obj) => isObjectVisible(obj, activeLayers, mode, mapPlaces.hiddenIds)));
+	const visiblePins = $derived(map.pins.filter((obj) => isObjectVisible(obj, activeLayers, mode, mapPlaces.hiddenIds)));
 	const visibleTokens = $derived(map.tokens.filter((obj) => isObjectVisible(obj, activeLayers, mode)));
-	const selected = $derived<MapObject | null>(allObjects.find((obj) => obj.id === selectedId) ?? null);
+	/** The player's point on the open local map, from only the pins and tokens this view shows. */
+	const playerOnMap = $derived(playerMapPoint({ pins: visiblePins, tokens: visibleTokens }, { locationIds: playerChain, characterId: playerCharacterId }));
+	const playerPinLocationId = $derived(playerOnMap?.locationId ?? null);
+	/** "Centre on me", naming the parent when the player's own room has no pin. */
+	/** The containing place the player is shown at when their own room has no pin; null when it has one. */
+	const centreShownAt = $derived(viewKind === 'atlas'
+		? (atlasCurrentPin && !atlasCurrentPin.matchedLocations.some(location => location.id === roster.playerLocationId) ? atlasCurrentPin.place.name : null)
+		: (playerPinLocationId && playerPinLocationId !== roster.playerLocationId ? locationById.get(playerPinLocationId)?.name ?? null : null));
+	const centreLabel = $derived(centreShownAt ? `Centre on me (shown at ${centreShownAt})` : 'Centre on me');
+	// The view Centre on me last set. Its caption stays while the map stays there (a thumb over the button
+	// cannot hide a toast), and goes as soon as the player pans or zooms away.
+	let centredView = $state<ViewState | null>(null);
+	const centredCaption = $derived(sameView(centredView, { zoom, panX, panY }) ? centreCaption(playerLocation?.name, centreShownAt) : null);
+	const centreUnavailable = $derived(viewKind === 'atlas' && !atlasCurrentPin);
+	const selected = $derived<MapObject | null>((mode === 'explore' ? visibleObjects : allObjects).find((obj) => obj.id === selectedId) ?? null);
 	const isEmptyMap = $derived(map.regions.length === 0 && map.pins.length === 0 && map.tokens.length === 0);
 
 	const viewOptions = [
@@ -148,14 +200,6 @@
 	});
 	onDestroy(() => onDirtyChange(false));
 
-	// Automatically select the story's current location on open or story switch.
-	$effect(() => {
-		const fallbackId = currentLocation?.id ?? '';
-		if (!activeLocationId && fallbackId) {
-			activeLocationId = fallbackId;
-		}
-	});
-
 	let loadNonce = 0;
 	$effect(() => {
 		const locId = activeLocationId;
@@ -164,6 +208,16 @@
 			void loadLocationMap(locId, gid);
 		}
 	});
+
+	function switchMode(next: string) {
+		if (next === mode) return;
+		// Explore cannot show a place the player may not know about, so leaving GM Edit there would drop its edits.
+		if (next === 'explore' && (dirty || draftPoints.length > 0) && !mapPlacesFor(story.locations, story.campaignProjection?.entities, 'explore').places.some((loc) => loc.id === activeLocationId)) {
+			error = 'Save or discard your map edits before leaving GM Edit: Explore does not show this place.';
+			return;
+		}
+		mode = next as MapMode;
+	}
 
 	function switchView(next: string) {
 		if (next === viewKind) return;
@@ -179,7 +233,7 @@
 
 
 	function openLocalMapFor(locId: string) {
-		activeLocationId = locId;
+		chosenLocationId = locId;
 		viewKind = 'local';
 		resetViewport();
 	}
@@ -210,6 +264,10 @@
 			history = [];
 			historyOpen = false;
 			resetViewport();
+			if (centreOnMeAfterLoad) {
+				centreOnMeAfterLoad = false;
+				requestAnimationFrame(() => centreOnMe());
+			}
 		} catch (caught) {
 			if (nonce !== loadNonce) return;
 			error = caught instanceof Error ? caught.message : String(caught);
@@ -224,7 +282,7 @@
 			error = 'Save or discard your map edits before switching locations.';
 			return;
 		}
-		activeLocationId = locId;
+		chosenLocationId = locId;
 	}
 
 	function markDirty() {
@@ -238,8 +296,73 @@
 		panY = 0;
 	}
 
-	function adjustZoom(delta: number) {
-		zoom = Math.max(0.6, Math.min(4.5, Number((zoom + delta).toFixed(2))));
+	function currentView(): ViewState {
+		return { zoom, panX, panY };
+	}
+
+	function applyView(view: ViewState) {
+		zoom = view.zoom;
+		panX = view.panX;
+		panY = view.panY;
+	}
+
+	/**
+	 * A client point as an offset from the canvas's layout centre. The viewport centres the canvas, so that is the
+	 * viewport's own centre, which (unlike the canvas rect) does not move mid-transition while zooming.
+	 */
+	function anchorFor(viewport: Element | null, client: Point): Point {
+		if (!viewport) return { x: 0, y: 0 };
+		return offsetFromRectCentre(client, viewport.getBoundingClientRect());
+	}
+
+	/** Zoom buttons and keys: one step about the middle of the view. */
+	function adjustZoom(direction: 1 | -1) {
+		applyView(zoomAtPoint(currentView(), stepZoom(zoom, direction), { x: 0, y: 0 }));
+	}
+
+	/** Bring the player's position to the middle of the map, opening their place's local map first if needed. */
+	function centreOnMe() {
+		const targetZoom = Math.max(zoom, 3);
+		if (viewKind === 'atlas') {
+			const point = atlasCurrentPin?.place.point;
+			if (!point || !atlasSvg) return;
+			selectedAtlasPinId = atlasCurrentPin?.place.id ?? selectedAtlasPinId;
+			centredView = centreOnUnitPoint(point, unscaledSize(atlasSvg), targetZoom);
+			applyView(centredView);
+			return;
+		}
+		// Shown on the open map already (their token, their room's pin, or a containing place's pin).
+		if (playerOnMap && svgEl) {
+			centredView = centreOnUnitPoint(playerOnMap.point, unscaledSize(svgEl), targetZoom);
+			applyView(centredView);
+			return;
+		}
+		if (!playerLocation) return;
+		// A place containing the player is open but has no pin for them: show the whole place.
+		if (activeLocationId && playerChain.includes(activeLocationId)) {
+			resetViewport();
+			return;
+		}
+		if (!playerIsHere) {
+			if (dirty || draftPoints.length > 0) {
+				error = 'Save or discard your map edits before jumping to where you are.';
+				return;
+			}
+			centreOnMeAfterLoad = true;
+			selectLocation(playerLocation.id);
+			return;
+		}
+		// The player is here but has no pin or token on this map: show the whole place.
+		resetViewport();
+	}
+
+	/**
+	 * An element's size before pan and zoom. Measured from its rect, because an outer <svg>'s clientWidth and
+	 * clientHeight are 0 in Firefox.
+	 */
+	function unscaledSize(element: Element): { width: number; height: number } {
+		const rect = element.getBoundingClientRect();
+		return { width: rect.width / zoom, height: rect.height / zoom };
 	}
 
 	function clientToUnit(clientX: number, clientY: number): { x: number; y: number } {
@@ -252,19 +375,54 @@
 		};
 	}
 
+	/** Panning (and pinching) is free in the atlas and Explore; in GM Edit a drag places things unless Shift is held. */
+	function gesturesAllowed(event: PointerEvent): boolean {
+		return viewKind === 'atlas' || mode === 'explore' || event.shiftKey || event.pointerType === 'touch';
+	}
+
+	function startPan(point: Point, pointerId: number | null) {
+		panPointerId = pointerId;
+		panning = true;
+		dragOrigin = { x: point.x, y: point.y, panX, panY };
+	}
+
+	function startPinch(viewport: Element) {
+		const [first, second] = [...activePointers.entries()];
+		if (!first || !second) return;
+		const points: [Point, Point] = [anchorFor(viewport, first[1]), anchorFor(viewport, second[1])];
+		pinchStart = { view: currentView(), points, ids: [first[0], second[0]] };
+		// Still "panning" for the cursor and to switch off the transform transition while fingers move.
+		panning = true;
+		dragOrigin = null;
+		dragged = true;
+	}
+
 	function onPointerDown(event: PointerEvent) {
-		if (event.button !== 0) return;
-		dragged = false;
-		if (event.target instanceof Element && event.target.closest('button, [role=button]')) return;
-		if (viewKind === 'atlas' || mode === 'explore' || event.shiftKey) {
-			panning = true;
-			dragOrigin = { x: event.clientX, y: event.clientY, panX, panY };
-			(event.currentTarget as Element).setPointerCapture(event.pointerId);
-		}
+		if (event.pointerType === 'mouse' && event.button !== 0) return;
+		const viewport = event.currentTarget as Element;
+		if (activePointers.size === 0) dragged = false;
+		const onControl = event.target instanceof Element && event.target.closest('button, [role=button]');
+		// A second finger anywhere on the map (even on a pin) turns the gesture into a pinch.
+		if (onControl && activePointers.size === 0) return;
+		if (!gesturesAllowed(event) && activePointers.size === 0) return;
+		activePointers.set(event.pointerId, { x: event.clientX, y: event.clientY });
+		try { viewport.setPointerCapture(event.pointerId); } catch {}
+		if (activePointers.size === 2) startPinch(viewport);
+		else if (activePointers.size === 1) startPan({ x: event.clientX, y: event.clientY }, event.pointerId);
 	}
 
 	function onPointerMove(event: PointerEvent) {
-		if (!panning || !dragOrigin) return;
+		if (!activePointers.has(event.pointerId)) return;
+		activePointers.set(event.pointerId, { x: event.clientX, y: event.clientY });
+		if (pinchStart) {
+			const viewport = event.currentTarget as Element;
+			const a = activePointers.get(pinchStart.ids[0]);
+			const b = activePointers.get(pinchStart.ids[1]);
+			if (!a || !b) return;
+			applyView(pinchView(pinchStart.view, pinchStart.points, [anchorFor(viewport, a), anchorFor(viewport, b)]));
+			return;
+		}
+		if (!panning || !dragOrigin || event.pointerId !== panPointerId) return;
 		const dx = event.clientX - dragOrigin.x;
 		const dy = event.clientY - dragOrigin.y;
 		if (Math.abs(dx) > 4 || Math.abs(dy) > 4) dragged = true;
@@ -273,23 +431,73 @@
 	}
 
 	function onPointerUp(event: PointerEvent) {
-		if (panning) {
-			panning = false;
-			dragOrigin = null;
-			try { (event.currentTarget as Element).releasePointerCapture(event.pointerId); } catch {}
+		if (!activePointers.has(event.pointerId)) return;
+		const viewport = event.currentTarget as Element;
+		const point = activePointers.get(event.pointerId)!;
+		activePointers.delete(event.pointerId);
+		try { viewport.releasePointerCapture(event.pointerId); } catch {}
+		if (pinchStart) {
+			pinchStart = null;
+			lastTap = null;
+			// Two or more fingers still down (a three-finger touch): pinch again from them. One: pan from where
+			// it is, without a jump. None: done.
+			if (activePointers.size >= 2) startPinch(viewport);
+			else {
+				const [remaining] = [...activePointers.entries()];
+				if (remaining) startPan(remaining[1], remaining[0]);
+				else { panning = false; dragOrigin = null; panPointerId = null; }
+			}
+			return;
 		}
+		// Another finger lifted while the panning one stays down: keep panning.
+		if (activePointers.size > 0 && event.pointerId !== panPointerId) return;
+		panning = false;
+		dragOrigin = null;
+		panPointerId = null;
+		if (event.type === 'pointercancel' || dragged || event.pointerType !== 'touch') return;
+		// In GM Edit a tap places a pin, token or region point, so two taps must not also zoom.
+		if (viewKind === 'local' && mode === 'edit') return;
+		// Double tap zooms in about the finger; a double tap at full zoom resets the view.
+		const tap = { x: point.x, y: point.y, time: event.timeStamp };
+		if (isDoubleTap(lastTap, tap)) {
+			lastTap = null;
+			if (zoom >= MAX_ZOOM) resetViewport();
+			else applyView(zoomAtPoint(currentView(), zoom * 2, anchorFor(viewport, point)));
+			return;
+		}
+		lastTap = tap;
+	}
+
+	function onDoubleClick(event: MouseEvent) {
+		if (viewKind === 'local' && mode === 'edit') return;
+		if (event.target instanceof Element && event.target.closest('button, [role=button]')) return;
+		const viewport = event.currentTarget as Element;
+		applyView(zoomAtPoint(currentView(), zoom * 2, anchorFor(viewport, { x: event.clientX, y: event.clientY })));
 	}
 
 	function onWheel(event: WheelEvent) {
 		event.preventDefault();
-		adjustZoom(event.deltaY < 0 ? 0.2 : -0.2);
+		// Line-mode wheels (Firefox) report lines, not pixels.
+		const deltaY = event.deltaMode === 1 ? event.deltaY * 32 : event.deltaY;
+		// Trackpad pinch arrives as a ctrl+wheel with small deltas; make it as responsive as a real pinch.
+		const factor = wheelZoomFactor(event.ctrlKey ? deltaY * 4 : deltaY);
+		const viewport = event.currentTarget as Element;
+		applyView(zoomAtPoint(currentView(), zoom * factor, anchorFor(viewport, { x: event.clientX, y: event.clientY })));
+	}
+
+	/** iOS Safari sends its own gesture events for a pinch; stop them zooming the whole page instead of the map. */
+	function blockPageGesture(node: HTMLElement) {
+		const stop = (event: Event) => event.preventDefault();
+		node.addEventListener('gesturestart', stop);
+		node.addEventListener('gesturechange', stop);
+		return { destroy() { node.removeEventListener('gesturestart', stop); node.removeEventListener('gesturechange', stop); } };
 	}
 
 	function onViewportKeydown(event: KeyboardEvent) {
 		if (event.target !== event.currentTarget) return;
 		switch (event.key) {
-			case '+': case '=': adjustZoom(0.25); break;
-			case '-': adjustZoom(-0.25); break;
+			case '+': case '=': adjustZoom(1); break;
+			case '-': adjustZoom(-1); break;
 			case 'ArrowLeft': panX += 40; break;
 			case 'ArrowRight': panX -= 40; break;
 			case 'ArrowUp': panY += 40; break;
@@ -502,14 +710,14 @@
 			<Pill tone="accent">Beta</Pill>
 			{#if viewKind === 'atlas' && atlasCurrentPin}
 				<Pill tone="success">You are near {atlasCurrentPin.place.name}</Pill>
-			{:else if viewKind === 'local' && activeLocation?.current}
-				<Pill tone="success">Current location</Pill>
+			{:else if viewKind === 'local' && playerIsHere}
+				<Pill tone="success">You are here</Pill>
 			{/if}
 		</div>
 		<div class="map-bar-controls">
 			<Segmented label="Map view" size="sm" options={viewOptions} bind:value={() => viewKind, switchView} />
 			{#if viewKind === 'local'}
-				<Segmented label="Map mode" size="sm" options={modeOptions} bind:value={mode} />
+				<Segmented label="Map mode" size="sm" options={modeOptions} bind:value={() => mode, switchMode} />
 				{#if mode === 'edit'}
 					<Button variant="primary" size="sm" icon={Save} disabled={!dirty || busy || draftPoints.length > 0} onclick={saveMap}>
 						{busy ? 'Saving…' : 'Save map'}
@@ -562,7 +770,7 @@
 								{#if entry.place.point}<MapPin size={14} class="place-icon" aria-hidden="true" />{/if}
 								<span class="place-name">{entry.place.name}</span>
 								{#if !entry.place.point}<span class="sidebar-count" title="No verified position">No pin</span>
-								{:else if entry.isCurrent}<Pill tone="success">Here</Pill>
+								{:else if entry.place.id === atlasCurrentPin?.place.id}<Pill tone="success">You are here</Pill>
 								{:else}<span class="sidebar-count">{entry.place.type}</span>{/if}
 							</button>
 						</li>
@@ -574,8 +782,8 @@
 
 			<section class="map-stage" aria-label="World Atlas canvas">
 				<!-- svelte-ignore a11y_no_noninteractive_tabindex, a11y_no_noninteractive_element_interactions (The focused viewport supports keyboard pan, zoom, and reset.) -->
-				<div class="viewport" role="application" tabindex="0" aria-label="Interactive atlas viewport" class:is-panning={panning}
-					onpointerdown={onPointerDown} onpointermove={onPointerMove} onpointerup={onPointerUp} onpointercancel={onPointerUp} onwheel={onWheel} onkeydown={onViewportKeydown}>
+				<div class="viewport" role="application" tabindex="0" aria-label="Interactive atlas viewport" class:is-panning={panning} use:blockPageGesture
+					onpointerdown={onPointerDown} onpointermove={onPointerMove} onpointerup={onPointerUp} onpointercancel={onPointerUp} onwheel={onWheel} ondblclick={onDoubleClick} onkeydown={onViewportKeydown}>
 					<div class="canvas-transform atlas-canvas" style={`transform: translate(${panX}px, ${panY}px) scale(${zoom}); --atlas-ratio: ${atlasPreset.width / atlasPreset.height};`}>
 						<svg class="map-svg" bind:this={atlasSvg} viewBox={`0 0 ${atlasPreset.width} ${atlasPreset.height}`} aria-label={atlasPreset.title}>
 							<image href={atlasPreset.backgroundUrl} width={atlasPreset.width} height={atlasPreset.height} />
@@ -583,29 +791,32 @@
 								{@const place = entry.place}
 								{@const isMatched = entry.matchedLocations.length > 0 || entry.presentCharacters.length > 0}
 								{@const isSelected = place.id === selectedAtlasPinId}
-								{@const radius = entry.isCurrent || isSelected ? 6 : isMatched ? 5 : 3}
-								<g class="atlas-pin" class:is-current={entry.isCurrent} class:is-matched={isMatched} class:is-selected={isSelected}
+								{@const isPlayerPin = entry.place.id === atlasCurrentPin?.place.id}
+								{@const radius = isPlayerPin || isSelected ? 6 : isMatched ? 5 : 3}
+								<g class="atlas-pin" class:is-current={isPlayerPin} class:is-matched={isMatched} class:is-selected={isSelected}
 									role="button" tabindex="0" aria-pressed={isSelected} aria-label={place.name}
 									transform={`translate(${point.x * atlasPreset.width}, ${point.y * atlasPreset.height})`}
 									onclick={event => atlasPinClick(event, place.id)}
 									onkeydown={event => { if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); selectAtlasResult(place.id); } }}>
 									<title>{place.name} ({place.type})</title>
-									{#if entry.isCurrent}<circle r="14" class="atlas-beacon" />{/if}
+									{#if isPlayerPin}<circle r="14" class="atlas-beacon" />{/if}
 									<circle r="9" fill="transparent" />
 									{#if place.iconUrl}
 										<image href={place.iconUrl} x="-7" y="-7" width="14" height="14" />
-										{#if isSelected || entry.isCurrent}<circle r="8" class="atlas-ring" />{/if}
+										{#if isSelected || isPlayerPin}<circle r="8" class="atlas-ring" />{/if}
 									{:else}<circle r={radius} class="atlas-dot" stroke-width="1.4" />{/if}
 									<text x="0" y="-10" text-anchor="middle" class="svg-label atlas-label" font-size="9"
-										class:is-always-visible={entry.isCurrent || isSelected || isMatched}>{place.name}</text>
+										class:is-always-visible={isPlayerPin || isSelected || isMatched}>{place.name}</text>
 								</g>
 							{/each}
 						</svg>
 					</div>
+					{#if centredCaption}<p class="centre-caption" role="status">{centredCaption}</p>{/if}
 					<div class="zoom-controls">
-						<IconButton label="Zoom in" icon={ZoomIn} size="sm" variant="solid" onclick={() => adjustZoom(0.25)} />
+						{#if playerLocation}<IconButton label={centreUnavailable ? 'Current scene isn\'t pinned on this map' : centreLabel} icon={LocateFixed} size="sm" variant="solid" disabled={centreUnavailable} onclick={centreOnMe} />{/if}
+						<IconButton label="Zoom in" icon={ZoomIn} size="sm" variant="solid" onclick={() => adjustZoom(1)} />
 						<span class="zoom-readout">{Math.round(zoom * 100)}%</span>
-						<IconButton label="Zoom out" icon={ZoomOut} size="sm" variant="solid" onclick={() => adjustZoom(-0.25)} />
+						<IconButton label="Zoom out" icon={ZoomOut} size="sm" variant="solid" onclick={() => adjustZoom(-1)} />
 						<IconButton label="Reset view" icon={Maximize2} size="sm" variant="solid" onclick={resetViewport} />
 					</div>
 				</div>
@@ -625,7 +836,7 @@
 								<ul class="atlas-linked-list">
 									{#each selectedAtlasEntry.matchedLocations as loc (loc.id)}
 										<li class="atlas-linked-item">
-											<div class="atlas-linked-head"><span class="atlas-linked-name">{loc.name}</span>{#if loc.current}<Pill tone="success">Here</Pill>{/if}</div>
+											<div class="atlas-linked-head"><span class="atlas-linked-name">{loc.name}</span>{#if loc.current}<Pill tone="success">You are here</Pill>{/if}</div>
 											{#if loc.description}<p class="inspector-desc">{loc.description}</p>{/if}
 											{#if gameId}<Button variant="secondary" size="sm" icon={MapPin} onclick={() => openLocalMapFor(loc.id)}>Open local map</Button>{/if}
 										</li>
@@ -635,10 +846,8 @@
 						{/if}
 						{#if selectedAtlasEntry.presentCharacters.length > 0}
 							<div class="atlas-block">
-								<h4>Characters spotted here</h4>
-								<div class="atlas-pills">
-									{#each selectedAtlasEntry.presentCharacters as ch (ch.id)}<Pill>{ch.name}</Pill>{/each}
-								</div>
+								<h4>People here</h4>
+								<MapPeople people={selectedAtlasEntry.presentCharacters} label="People at {place.name}" />
 							</div>
 						{/if}
 					</div>
@@ -671,6 +880,7 @@
 					<SearchInput label="Filter places" placeholder="Filter places" bind:value={locationFilter} />
 					<ul class="place-list">
 						{#each filteredLocations as loc (loc.id)}
+							{@const count = peopleAt(roster, loc.id).length}
 							<li>
 								<button
 									type="button"
@@ -680,7 +890,12 @@
 								>
 									<MapPin size={14} class="place-icon" aria-hidden="true" />
 									<span class="place-name">{loc.name}</span>
-									{#if loc.current}<span class="status-dot is-ready" title="Current location"></span>{/if}
+									{#if count > 0}
+										<span class="place-people" title="{count} {count === 1 ? 'person' : 'people'} here">
+											<Users size={12} aria-hidden="true" /><span aria-hidden="true">{count}</span><span class="sr-only">{count} {count === 1 ? 'person' : 'people'} here</span>
+										</span>
+									{/if}
+									{#if loc.id === roster.playerLocationId}<Pill tone="success">You</Pill>{/if}
 								</button>
 							</li>
 						{:else}
@@ -737,6 +952,17 @@
 						{/each}
 					</ul>
 				</div>
+
+				{#if mode === 'edit' && roster.unknown.length > 0}
+					<div class="sidebar-section">
+						<div class="sidebar-head">
+							<h3>Whereabouts unknown</h3>
+							<span class="sidebar-count">{roster.unknown.length}</span>
+						</div>
+						<p class="ui-hint">Their record names no place on file. Set where they are in Lore to put them on the map.</p>
+						<MapPeople people={roster.unknown} label="Whereabouts unknown" unplaced />
+					</div>
+				{/if}
 			</aside>
 
 			<!-- Local Map Canvas -->
@@ -758,6 +984,18 @@
 					</div>
 				{/if}
 
+				<div class={['people-bar', playerIsHere && 'is-player-place']}>
+					<h3 class="people-bar-title">{playerIsHere ? 'You are here' : 'People here'}</h3>
+					{#if activePeople.length > 0}
+						<div class="people-bar-scroll"><MapPeople people={activePeople} label="People at {activeLocation?.name ?? 'this place'}" layout="row" /></div>
+					{:else}
+						<span class="people-bar-empty">{nobodyHere}</span>
+					{/if}
+					{#if playerLocation && !playerIsHere}
+						<Button variant="ghost" size="sm" icon={Navigation} onclick={() => selectLocation(playerLocation.id)}>You are at {playerLocation.name}</Button>
+					{/if}
+				</div>
+
 				<!-- svelte-ignore a11y_no_noninteractive_tabindex, a11y_no_noninteractive_element_interactions (The focused viewport supports keyboard pan, zoom, and reset.) -->
 				<div
 					class="viewport"
@@ -766,6 +1004,8 @@
 					aria-label="Interactive local map viewport"
 					class:is-panning={panning}
 					class:is-editing={mode === 'edit' && tool !== 'select'}
+					use:blockPageGesture
+					ondblclick={onDoubleClick}
 					onpointerdown={onPointerDown}
 					onpointermove={onPointerMove}
 					onpointerup={onPointerUp}
@@ -858,19 +1098,29 @@
 								{#each visiblePins as pin (pin.id)}
 									{@const cx = pin.point.x * 1000}
 									{@const cy = pin.point.y * 1000}
+									{@const here = peopleAt(roster, pin.locationId).length}
+									{@const playerHere = Boolean(pin.locationId) && pin.locationId === playerPinLocationId}
 									<g
 										class="map-pin"
 										role="button"
 										tabindex="0"
-										aria-label="Pin {pin.label}"
+										aria-label="Pin {pin.label}{here > 0 ? `, ${here} ${here === 1 ? 'person' : 'people'} here` : ''}{playerHere ? ', you are here' : ''}"
+										class:is-player-place={playerHere}
 										class:is-selected={pin.id === selectedId}
 										transform={`translate(${cx}, ${cy})`}
 										onclick={(event) => selectObject(event, pin.id)}
 										onkeydown={(event) => { if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); selectedId = pin.id; } }}
 									>
+										{#if playerHere}<circle r="28" class="pin-beacon" />{/if}
 										<circle r="18" class="pin-halo" />
 										<circle r="10" fill={pin.color} class="pin-core" stroke-width="3" />
-										<text x="0" y="-22" text-anchor="middle" class="svg-label" font-size="16">{pin.label}</text>
+										<text x="0" y={playerHere ? -34 : -22} text-anchor="middle" class="svg-label" font-size="16">{pin.label}</text>
+										{#if here > 0}
+											<g class="pin-count" transform="translate(16, 14)" aria-hidden="true">
+												<circle r="12" />
+												<text x="0" y="5" text-anchor="middle" font-size="14">{here > 99 ? '99+' : here}</text>
+											</g>
+										{/if}
 									</g>
 								{/each}
 
@@ -895,10 +1145,12 @@
 						</div>
 					{/if}
 
+					{#if centredCaption}<p class="centre-caption" role="status">{centredCaption}</p>{/if}
 					<div class="zoom-controls">
-						<IconButton label="Zoom in" icon={ZoomIn} size="sm" variant="solid" onclick={() => adjustZoom(0.25)} />
+						{#if playerLocation}<IconButton label={centreLabel} icon={LocateFixed} size="sm" variant="solid" onclick={centreOnMe} />{/if}
+						<IconButton label="Zoom in" icon={ZoomIn} size="sm" variant="solid" onclick={() => adjustZoom(1)} />
 						<span class="zoom-readout">{Math.round(zoom * 100)}%</span>
-						<IconButton label="Zoom out" icon={ZoomOut} size="sm" variant="solid" onclick={() => adjustZoom(-0.25)} />
+						<IconButton label="Zoom out" icon={ZoomOut} size="sm" variant="solid" onclick={() => adjustZoom(-1)} />
 						<IconButton label="Reset view" icon={Maximize2} size="sm" variant="solid" onclick={resetViewport} />
 					</div>
 
@@ -1023,6 +1275,17 @@
 									</div>
 								</div>
 							{/if}
+							{#if selected.kind !== 'token' && selected.locationId && locationById.has(selected.locationId)}
+								{@const linkedPeople = peopleAt(roster, selected.locationId)}
+								<div class="atlas-block">
+									<h4>People here</h4>
+									{#if linkedPeople.length > 0}
+										<MapPeople people={linkedPeople} label="People at {locationById.get(selected.locationId)?.name ?? selected.label}" />
+									{:else}
+										<p class="ui-hint">{nobodyHere}</p>
+									{/if}
+								</div>
+							{/if}
 						</div>
 					{:else if mode === 'edit'}
 						<div class="inspector-section">
@@ -1077,11 +1340,26 @@
 	.place-row[aria-current='location'], .place-row[aria-pressed='true'], .object-row[aria-pressed='true'] { background: var(--accent-soft); color: var(--text-accent); }
 	.place-name, .object-label { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 	.place-row :global(.place-icon) { flex-shrink: 0; opacity: 0.8; }
+	.place-people { display: inline-flex; flex-shrink: 0; align-items: center; gap: 3px; color: var(--text-muted); font-size: var(--fs-12); font-variant-numeric: tabular-nums; }
+
+	.people-bar { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2) var(--space-3); min-height: var(--tap); padding: var(--space-2) var(--space-3); border-bottom: var(--border-w) solid var(--border-secondary); background: var(--bg-secondary); }
+	.people-bar.is-player-place { box-shadow: inset 3px 0 0 var(--success); }
+	.people-bar-title { flex-shrink: 0; margin: 0; color: var(--text-secondary); font: var(--weight-strong) var(--fs-12) / var(--lh-tight) var(--font-ui); }
+	.people-bar.is-player-place .people-bar-title { color: var(--success); }
+	.people-bar-scroll { flex: 1 1 12rem; min-width: 0; overflow-x: auto; overscroll-behavior-x: contain; }
+	.people-bar-empty { flex: 1 1 auto; min-width: 0; color: var(--text-muted); font-size: var(--fs-13); }
 
 	.map-stage { position: relative; display: flex; flex-direction: column; min-width: 0; min-height: 0; background: var(--bg-primary); }
 	.edit-toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); padding: var(--space-2) var(--space-3); border-bottom: var(--border-w) solid var(--border-secondary); background: var(--bg-secondary); }
 	.viewport { position: relative; display: flex; flex: 1 1 auto; align-items: center; justify-content: center; overflow: hidden; cursor: grab; user-select: none; touch-action: none; }
 	.viewport.is-panning { cursor: grabbing; }
+	.viewport.is-panning .canvas-transform { transition: none; }
+	/* Phones: thumb-sized zoom controls clear of the home indicator. */
+	@media (pointer: coarse) {
+		.zoom-controls { bottom: max(var(--space-4), env(safe-area-inset-bottom)); gap: var(--space-2); }
+		.centre-caption { bottom: calc(max(var(--space-4), env(safe-area-inset-bottom)) + 4rem); }
+		.zoom-controls :global(button) { min-width: var(--tap, 44px); min-height: var(--tap, 44px); }
+	}
 	.viewport.is-editing { cursor: crosshair; }
 	.canvas-transform { width: min(94%, 64rem); max-height: 94%; transform-origin: center center; transition: transform 40ms linear; border-radius: var(--r-lg); overflow: hidden; box-shadow: var(--elevation-overlay); }
 	.atlas-canvas { aspect-ratio: var(--atlas-ratio); width: min(94cqw, calc(94cqh * var(--atlas-ratio)), 64rem); }
@@ -1101,6 +1379,10 @@
 	.pin-halo { fill: var(--accent-soft); transition: opacity var(--dur-1) var(--ease-out); }
 	.pin-core, .token-core { stroke: var(--bg-primary); }
 	.is-selected .pin-core, .is-selected .token-core { stroke: var(--text-primary); stroke-width: 4; }
+	.pin-beacon { fill: var(--success-soft); stroke: var(--success); stroke-width: 2.5; }
+	.pin-count circle { fill: var(--bg-elevated); stroke: var(--text-accent); stroke-width: 2; }
+	.pin-count text { fill: var(--text-primary); font-family: var(--font-ui); font-weight: var(--weight-strong); font-variant-numeric: tabular-nums; pointer-events: none; }
+	.is-player-place .pin-count circle { stroke: var(--success); }
 
 	.atlas-dot { fill: var(--bg-elevated); stroke: var(--text-accent); transition: transform var(--dur-1) var(--ease-out); }
 	.atlas-pin.is-matched .atlas-dot { fill: var(--text-accent); stroke: var(--bg-primary); }
@@ -1114,6 +1396,8 @@
 
 	.svg-label { fill: var(--text-primary); font-family: var(--font-ui); font-weight: var(--weight-medium); paint-order: stroke; stroke: var(--bg-primary); stroke-width: 4px; stroke-linejoin: round; pointer-events: none; }
 
+	/* Sits above the zoom controls, clear of a thumb on them, and wraps rather than running off a 390px screen. */
+	.centre-caption { position: absolute; right: var(--space-4); bottom: calc(var(--space-4) + 3.5rem); max-width: min(22rem, calc(100% - 2 * var(--space-4))); margin: 0; padding: var(--space-1) var(--space-3); border-radius: var(--r-md); background: var(--bg-elevated); box-shadow: var(--elevation-overlay); color: var(--text-primary); font-size: var(--fs-13); line-height: var(--lh-ui); overflow-wrap: anywhere; pointer-events: none; }
 	.zoom-controls { position: absolute; right: var(--space-4); bottom: var(--space-4); display: flex; align-items: center; gap: var(--space-1); padding: 4px; border-radius: var(--r-lg); background: var(--bg-elevated); box-shadow: var(--elevation-overlay); }
 	.zoom-readout { min-width: 3rem; text-align: center; color: var(--text-secondary); font-size: var(--fs-12); font-variant-numeric: tabular-nums; }
 	.stage-overlay { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; }
@@ -1130,7 +1414,6 @@
 	.atlas-linked-item { display: grid; gap: var(--space-2); padding: var(--space-3); border-radius: var(--r-md); background: var(--bg-tertiary); }
 	.atlas-linked-head { display: flex; align-items: center; justify-content: space-between; gap: var(--space-2); }
 	.atlas-linked-name { color: var(--text-primary); font-size: var(--fs-13); font-weight: var(--weight-medium); }
-	.atlas-pills { display: flex; flex-wrap: wrap; gap: 6px; }
 	.field { display: grid; gap: 4px; min-width: 0; }
 	.field-row { display: flex; gap: var(--space-3); }
 	.color-input { width: 3rem; height: var(--control-h); padding: 2px; border-radius: var(--r-md); background: transparent; }

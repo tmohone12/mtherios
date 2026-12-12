@@ -39,6 +39,8 @@ import { applyGameplayEffects, hasGameplayEffects } from './gameplayEffects';
 import { isPlayerCharacterRecord, quoteInSource, removeMisplacedMechanics, type GameplayEffectReceipt } from '$lib/contracts/gameplayEffects';
 import { boundCharacterIdentity } from '$lib/server/engine/characterContinuity';
 import { appendCharacterDevelopments, readCharacterDevelopments } from '$lib/contracts/automaticCharacterUpdate';
+import { placementWriteTouches, settleCharacterPlacement, type PlacementIndex } from '$lib/contracts/characterPlacement';
+import { loadPlacementIndex, movePlayerToStoryLocation, settlePlacementForWrite } from '$lib/server/engine/characterPlacement';
 
 type TurnPersistenceDb = Pick<ReturnType<typeof getDb>, 'delete' | 'insert' | 'select' | 'update'>;
 
@@ -606,6 +608,9 @@ async function upsertEntity(
 		creationEvidence?: string;
 		narration?: string;
 		originalNarration?: string;
+		/** The story's places for this turn, read once; and the characters whose written place named none of them yet. */
+		placementIndex?: () => Promise<PlacementIndex>;
+		unplacedCharacterIds?: Set<string>;
 	} = {},
 ): Promise<string | null> {
 	if (options.primaryScene === false) {
@@ -732,10 +737,18 @@ async function upsertEntity(
 		const developments = appendCharacterDevelopments(known, developmentAdditions, existing?.description ?? description);
 		if (JSON.stringify(developments) !== JSON.stringify(readCharacterDevelopments(known))) state = { ...state, developments };
 	}
-	const nextState = mergeEntityState(existing?.state as Record<string, unknown> | null ?? {}, state, {
+	let nextState = mergeEntityState(existing?.state as Record<string, unknown> | null ?? {}, state, {
 		sourceEntryId: sourceEntryIds[0],
 		timestamp: createdAt,
 	});
+	// A turn writes where someone is as text. When that text changes, the id is settled in the same write
+	// (contracts/characterPlacement): the place the new text names, or none; it never keeps pointing at the
+	// previous place. A turn that restates the same words changes nothing: the id stays as it is.
+	if (type === 'character') {
+		const placeChanged = placementWriteTouches(existing?.state ?? {}, nextState);
+		nextState = await settlePlacementForWrite(db, storyId, existing?.state ?? {}, nextState, { index: options.placementIndex });
+		if (placeChanged && !nextState.currentLocationId) options.unplacedCharacterIds?.add(entityId);
+	}
 	const metadata = {
 		...(existing?.metadata as Record<string, unknown> | null ?? {}),
 		entityResolver: entityResolutionSummary(resolution),
@@ -1324,6 +1337,10 @@ export async function applyValidatedTurnUpdate(
 		const timelineEvents: Array<{ event: WorldStateTimelineEvent; npcActionEntityId?: string }> = input.update.timeline_events.map(event => ({ event }));
 		const affiliationUpdates: Array<{ entityId: string; character: WorldStateUpdate['characters'][number] }> = [];
 		const explicitlyPresentEntityIds = new Set<string>();
+		// The story's places are read at most once for the characters and once more after this turn's own places exist.
+		let placementIndexRead: Promise<PlacementIndex> | undefined;
+		const turnPlacementIndex = () => placementIndexRead ??= loadPlacementIndex(tx, input.storyId);
+		const unplacedCharacterIds = new Set<string>();
 		// The classifier may name a known character by entityId alone; its canonical name fills the gap.
 		const unnamedIds = input.update.characters.flatMap(character => !character.name.trim() && character.entityId ? [character.entityId] : []);
 		const knownNames = new Map(unnamedIds.length ? (await tx.select({ id: entities.id, name: entities.name }).from(entities)
@@ -1363,6 +1380,8 @@ export async function applyValidatedTurnUpdate(
 				sourceField: 'characters',
 				entityId: character.entityId,
 				primaryScene,
+				placementIndex: turnPlacementIndex,
+				unplacedCharacterIds,
 			});
 			if (entityId) {
 				if (independentMove) {
@@ -1436,6 +1455,8 @@ export async function applyValidatedTurnUpdate(
 		const hasSelectedLocation = currentLocationIndex >= 0 || Boolean(narrationAnchor?.location);
 		let nextCurrentLocationId = currentLocationId;
 		let sceneLocationId: string | null = null;
+		// Whether this turn wrote a location record: only then can a name resolve differently than it did above.
+		let turnRecordedPlace = false;
 		for (const [index, location] of input.update.locations.entries()) {
 			const locationState = {
 				...(primaryScene && hasSelectedLocation && index === currentLocationIndex ? { current: true } : {}),
@@ -1454,6 +1475,7 @@ export async function applyValidatedTurnUpdate(
 				primaryScene,
 			});
 			if (entityId) {
+				turnRecordedPlace = true;
 				affectedEntityIds.push(entityId);
 				if (index === currentLocationIndex) sceneLocationId = entityId;
 			} else {
@@ -1467,6 +1489,7 @@ export async function applyValidatedTurnUpdate(
 			}, [input.assistantEntryId], [], patchIds, input.serverVersion, createdAt, continuityLedger, warnings.length > 0,
 			{ primaryScene, sourceField: 'narration_header', ...(known ? { entityId: known.id } : {}) });
 			if (entityId) {
+				turnRecordedPlace = true;
 				affectedEntityIds.push(entityId);
 				sceneLocationId = entityId;
 			} else {
@@ -1492,6 +1515,30 @@ export async function applyValidatedTurnUpdate(
 					serverVersion: input.serverVersion,
 					updatedAt: createdAt,
 				}).where(and(eq(entities.storyId, input.storyId), eq(entities.id, row.id)));
+			}
+		}
+		// Places are settled once this turn's own locations exist: a character written into a place the same turn
+		// created gets its id, and the player character stands where the story's current location now is.
+		// A turn that wrote no location record keeps the places it already read and settles nobody again.
+		const resettleUnplaced = turnRecordedPlace && unplacedCharacterIds.size > 0;
+		if (resettleUnplaced || (primaryScene && nextCurrentLocationId)) {
+			if (turnRecordedPlace) placementIndexRead = undefined;
+			const index = await turnPlacementIndex();
+			if (resettleUnplaced) {
+				const characterRows = await tx.select().from(entities)
+					.where(and(eq(entities.storyId, input.storyId), inArray(entities.id, [...unplacedCharacterIds])))
+					.limit(1000);
+				for (const row of characterRows) {
+					if (row.type !== 'character' || !unplacedCharacterIds.has(row.id)) continue;
+					const state = recordValue(row.state);
+					const settled = settleCharacterPlacement(state, state, index, { text: true });
+					if (settled === state) continue;
+					await tx.update(entities).set({ state: settled, serverVersion: input.serverVersion, updatedAt: createdAt })
+						.where(and(eq(entities.storyId, input.storyId), eq(entities.id, row.id)));
+				}
+			}
+			if (primaryScene && nextCurrentLocationId) {
+				await movePlayerToStoryLocation(tx, { storyId: input.storyId, locationId: nextCurrentLocationId, serverVersion: input.serverVersion, now: createdAt, index, playerEntityId: recordValue(story.settings).playerEntityId ?? null });
 			}
 		}
 		if (explicitlyPresentEntityIds.size > 0 && nextCurrentLocationId) {

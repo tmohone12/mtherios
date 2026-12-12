@@ -1,5 +1,5 @@
 <script lang="ts">
-	/** Full-size view of one character portrait, in a centered dialog. Renders nothing while closed. */
+	/** Full-size view of one picture (a character portrait or a location picture), in a centered dialog. Renders nothing while closed. */
 	import { Sheet } from '$lib/components/ui';
 
 	type Props = {
@@ -7,14 +7,16 @@
 		name: string;
 		src: string;
 		subtitle?: string;
+		/** Image description; a portrait is described as one unless the caller says otherwise. */
+		alt?: string;
 	};
 
-	let { open = $bindable(false), name, src, subtitle }: Props = $props();
+	let { open = $bindable(false), name, src, subtitle, alt }: Props = $props();
 </script>
 
 <Sheet {open} onClose={() => open = false} side="center" size="xl" title={name} {subtitle}>
 	<div class="viewer">
-		<img class="viewer-image" {src} alt="Portrait of {name}" decoding="async" />
+		<img class="viewer-image" {src} alt={alt ?? `Portrait of ${name}`} decoding="async" />
 	</div>
 </Sheet>
 

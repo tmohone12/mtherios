@@ -270,16 +270,3 @@ export function encodeOddsMarker(input: { ability: string; description: string; 
 
 export const ODDS_MARKER_PATTERN = /\{\{odds:([^|}]*)\|([^|}]*)\|(success|success_cost|failure|failure_complication)\|([\d,]*)\|([^|}]*)\}\}/;
 
-/**
- * Parse a player /roll command.
- * Supports: /roll 1d20, /roll 2d6+3, /roll 1d20 advantage
- */
-export function parseRollCommand(input: string): DiceNotation | null {
-	const match = input.match(/^\/roll\s+(.+)$/i);
-	if (!match) return null;
-	try {
-		return parseDice(match[1]);
-	} catch {
-		return null;
-	}
-}

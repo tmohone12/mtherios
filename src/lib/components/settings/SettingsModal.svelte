@@ -1,5 +1,6 @@
 <script lang="ts">
-	import { X, Cpu, Wrench, Palette, ScrollText, ImageIcon, Brain, FileText } from 'lucide-svelte';
+	import { X, Cpu, RefreshCw, Wrench, Palette, ScrollText, ImageIcon, Brain, FileText } from 'lucide-svelte';
+	import SoftwareUpdates from './SoftwareUpdates.svelte';
 	import AgentSettingsPanel from './AgentSettingsPanel.svelte';
 	import ModelsPanel from './models/ModelsPanel.svelte';
 	import PromptsPanel from './PromptsPanel.svelte';
@@ -45,7 +46,7 @@
 	});
 
 	// Tab navigation
-	type Tab = 'models' | 'agents' | 'prompts' | 'memory' | 'images' | 'interface' | 'inspector';
+	type Tab = 'models' | 'agents' | 'prompts' | 'memory' | 'images' | 'interface' | 'inspector' | 'updates';
 	type NumericUiSettingKey = Extract<keyof UISettings,
 		| 'maxMessages'
 		| 'maxHistoryEntries'
@@ -269,6 +270,7 @@
 		{ id: 'images', group: 'Story experience', label: 'Image generation', shortLabel: 'Images', description: 'Choose when scenes are illustrated. The image model is in Models; art direction is in Agent tools.', icon: ImageIcon },
 		{ id: 'interface', group: 'Story experience', label: 'Interface', shortLabel: 'Interface', description: 'How story text reads on this device.', icon: Palette },
 		{ id: 'inspector', group: 'Advanced', label: 'Inspector', shortLabel: 'Inspector', description: 'Suggestion and story-setup requests from this browser. They run on the server with the server\'s model; turn requests are on each turn\'s receipt.', icon: ScrollText },
+		{ id: 'updates', group: 'Advanced', label: 'Software updates', shortLabel: 'Updates', description: 'Compare this device with Hal.', icon: RefreshCw },
 	];
 	const activeTabInfo = $derived(tabs.find(tab => tab.id === activeTab));
 
@@ -323,7 +325,7 @@
 
 	<div class="settings-modal-shell" class:settings-wide={activeTab === 'prompts'} role="dialog" aria-modal="true" aria-label="Settings" tabindex="-1" use:focusDialog>
 
-		<!-- Sidebar: section list; a 4 + 3 icon grid on phones -->
+		<!-- Sidebar: section list; a 4 + 4 icon grid on phones -->
 		<aside class="settings-sidebar">
 			<h2 class="settings-title">Settings</h2>
 			<nav class="settings-navigation" aria-label="Settings sections">
@@ -553,6 +555,8 @@
 				</div>
 
 				<!-- ═══ TAB: INTERFACE ═══ -->
+				{:else if activeTab === 'updates'}
+					<SoftwareUpdates />
 				{:else if activeTab === 'interface'}
 				<div class="settings-stack">
 					<section class="models-section" aria-labelledby="interface-reading-title">
@@ -578,6 +582,8 @@
 						</div>
 						<Switch class="setting-switch" label="Auto-scroll to new content" bind:checked={settings.uiSettings.autoScroll}
 							onchange={() => { void saveInterface(() => settings.saveUISettings()); }} />
+						<Switch class="setting-switch" label="Portraits in the story" description="Shows who is in the scene and a small portrait beside the first line each character speaks. Turn off for prose only."
+							bind:checked={() => settings.uiSettings.storyPortraits !== false, (on) => { settings.uiSettings.storyPortraits = on; }} onchange={() => { void saveInterface(() => settings.saveUISettings()); }} />
 						<Switch class="setting-switch" label="Hide suggestions on this device" description="Player suggestions must also be on in Models → Advanced → Tasks."
 							bind:checked={settings.uiSettings.disableSuggestions} onchange={() => { void saveInterface(() => settings.saveUISettings()); }} />
 						{#if interfaceError}<p role="alert" class="ui-error">{interfaceError}</p>{/if}

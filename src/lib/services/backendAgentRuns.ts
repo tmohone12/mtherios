@@ -116,18 +116,26 @@ export async function readBackendPortraitImageStatus(input: { projectId: string;
 	return value === null ? null : portraitJobStatus.parse(value);
 }
 
-export async function startBackendAgentRun(turn: TurnRequest): Promise<BackendAgentRun> {
+/** The server starts a client turn ID once, so a start that ran into `timeoutMs` can be repeated with the same request. */
+export async function startBackendAgentRun(turn: TurnRequest, options: { timeoutMs?: number } = {}): Promise<BackendAgentRun> {
   const parsed = turnRequestSchema.parse(turn);
-  return run.parse(await postEngineCommand(parsed.storyId, 'agent.run.start', { turn: parsed, wait: false }, parsed.clientTurnId));
+  const limit = options.timeoutMs ? [{ timeoutMs: options.timeoutMs }] : [];
+  return run.parse(await postEngineCommand(parsed.storyId, 'agent.run.start', { turn: parsed, wait: false }, parsed.clientTurnId, ...limit));
 }
 
+/**
+ * The two status reads the composer repeats while it follows a turn. One that hangs (iOS can leave a request made
+ * before a suspend pending for ever) would stop every later check, so each gives up after this long and is asked again.
+ */
+export const AGENT_RUN_STATUS_TIMEOUT_MS = 15_000;
+
 export async function currentBackendAgentRun(storyId: string): Promise<BackendAgentRun | null> {
-  const value = await postEngineCommand(storyId, 'agent.run.current', {});
+  const value = await postEngineCommand(storyId, 'agent.run.current', {}, undefined, { timeoutMs: AGENT_RUN_STATUS_TIMEOUT_MS });
   return value === null ? null : run.parse(value);
 }
 
 export async function getBackendAgentRun(storyId: string, runId: string): Promise<BackendAgentRun> {
-  return run.parse(await postEngineCommand(storyId, 'agent.run.status', { runId }));
+  return run.parse(await postEngineCommand(storyId, 'agent.run.status', { runId }, undefined, { timeoutMs: AGENT_RUN_STATUS_TIMEOUT_MS }));
 }
 
 export async function respondBackendAgentRun(storyId: string, runId: string, interactionId: string, expectedRevision: number, response: { optionId?: string; text?: string; roll?: true }): Promise<BackendAgentRun> {

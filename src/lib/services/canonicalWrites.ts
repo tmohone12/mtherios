@@ -96,6 +96,14 @@ function characterWithResolvedEntry(character: Character, entry: Entry): Charact
 	};
 }
 
+/** State keys that say where a character is. */
+const PLACEMENT_KEYS = ['currentLocation', 'currentLocationId', 'lastSeenLocation', 'present'] as const;
+/**
+ * Entries built to clear a placement. Their placement keys are always sent as edited: the local copy the edit
+ * is compared with may never have held them (a turn moved the character after this page loaded).
+ */
+const placementClearingEntries = new WeakSet<Entry>();
+
 function characterToEntry(character: Character, existing?: Entry | null): Entry {
 	const now = Date.now();
 	const metadata = record(character.metadata);
@@ -180,7 +188,15 @@ function characterToEntry(character: Character, existing?: Entry | null): Entry 
 		role: stringFrom(metadata.role) ?? stringFrom(previousStateRecord?.role),
 		visibilityNote,
 	} as CharacterEntryState;
-	return {
+	// Removing a presence sends currentLocation: null. Drop the whole placement (words, id, legacy fields) and
+	// mark the character absent in this one write; leaving the id would keep the character on the map.
+	const clearsPlacement = Object.hasOwn(metadata, 'currentLocation') && metadata.currentLocation === null;
+	if (clearsPlacement) {
+		const placementFree = state as unknown as Record<string, unknown>;
+		for (const key of PLACEMENT_KEYS) delete placementFree[key];
+		placementFree.isPresent = false;
+	}
+	const entry: Entry = {
 		id: character.id,
 		storyId: character.storyId,
 		branchId: character.branchId ?? null,
@@ -205,6 +221,8 @@ function characterToEntry(character: Character, existing?: Entry | null): Entry 
 		updatedAt: now,
 		loreManagementBlacklisted: existing?.loreManagementBlacklisted ?? character.relationship === 'self',
 	};
+	if (clearsPlacement) placementClearingEntries.add(entry);
+	return entry;
 }
 
 const EDITABLE_ENTRY_FIELDS = ['name', 'description', 'hiddenInfo', 'aliases', 'injection', 'adventureState', 'creativeState', 'loreManagementBlacklisted'] as const;
@@ -215,11 +233,12 @@ const sameValue = (a: unknown, b: unknown) => JSON.stringify(a ?? null) === JSON
  * copy can be older than the server (a turn moved the character since this page loaded), so the server
  * applies only these onto its current row instead of reverting everything else to the stale copy.
  */
-export function manualEditScope(entry: Entry, base: Entry): { fields: string[]; stateKeys: string[] } {
+export function manualEditScope(entry: Entry, base: Entry, forcedStateKeys: readonly string[] = []): { fields: string[]; stateKeys: string[] } {
 	const before = record(base.state), after = record(entry.state);
+	const changed = [...new Set([...Object.keys(before), ...Object.keys(after)])].filter(key => !sameValue(after[key], before[key]));
 	return {
 		fields: EDITABLE_ENTRY_FIELDS.filter(field => !sameValue(entry[field], base[field])),
-		stateKeys: [...new Set([...Object.keys(before), ...Object.keys(after)])].filter(key => !sameValue(after[key], before[key])),
+		stateKeys: [...new Set([...changed, ...forcedStateKeys])],
 	};
 }
 
@@ -232,7 +251,7 @@ async function writeCanonicalLorebookEntry(entry: Entry, mode: CanonicalWriteMod
 	} | null = null;
 	if (owner?.serverStoryId) {
 		const scoped = mode === 'update' && base && !record(entry.metadata).automaticCharacterUpdate
-			? { ...entry, metadata: { ...record(entry.metadata), manualEdit: manualEditScope(entry, base) } } as Entry
+			? { ...entry, metadata: { ...record(entry.metadata), manualEdit: manualEditScope(entry, base, placementClearingEntries.has(entry) ? [...PLACEMENT_KEYS, 'isPresent'] : []) } } as Entry
 			: entry;
 		result = mode === 'create'
 			? await createBackendLorebookEntry(owner.serverStoryId, entry)

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { SCROLL_FOLLOW_THRESHOLD, TAB_BAR_ALLOWANCE, nextTuckState, pickReadingAnchor, readingAnchorShift, type TuckState } from './readerScroll';
+import { ARRIVAL_TOP_MARGIN, SCROLL_FOLLOW_THRESHOLD, TAB_BAR_ALLOWANCE, arrivalScrollTop, firstNewEntryId, nextTuckState, pickReadingAnchor, readingAnchorShift, type TuckState } from './readerScroll';
 
 describe('nextTuckState', () => {
 	const shown: TuckState = { tucked: false, distance: 0 };
@@ -53,5 +53,52 @@ describe('reading anchor', () => {
 		expect(readingAnchorShift(anchor, -10, 0)).toBe(0);
 		// The viewport is offset by the header.
 		expect(readingAnchorShift(anchor, 70.2, 80)).toBe(0);
+	});
+});
+
+describe('arrivalScrollTop', () => {
+	// A phone reader 600px tall that was following the end of a 3000px transcript when a turn's text was added.
+	const reader = { clientHeight: 600 };
+
+	it('puts the start of a passage longer than the screen at the top, so it is read from its first line', () => {
+		// The player's move starts at 3000 and the passage runs to 4400.
+		expect(arrivalScrollTop({ ...reader, scrollHeight: 4400, firstNewOffsetTop: 3000 })).toBe(3000 - ARRIVAL_TOP_MARGIN);
+	});
+
+	it('shows new text that fits on the screen whole, at the end as before', () => {
+		expect(arrivalScrollTop({ ...reader, scrollHeight: 3300, firstNewOffsetTop: 3000 })).toBe(2700);
+	});
+
+	it('falls back to the end when the new text cannot be found', () => {
+		expect(arrivalScrollTop({ ...reader, scrollHeight: 4400, firstNewOffsetTop: null })).toBe(3800);
+	});
+
+	it('never scrolls outside the transcript', () => {
+		expect(arrivalScrollTop({ clientHeight: 600, scrollHeight: 400, firstNewOffsetTop: 4 })).toBe(0);
+		expect(arrivalScrollTop({ clientHeight: 600, scrollHeight: 4400, firstNewOffsetTop: -40 })).toBe(0);
+	});
+});
+
+describe('firstNewEntryId', () => {
+	const loaded = ['e1', 'e2', 'e3', 'move', 'reply'];
+
+	it('is the entry after the last one that was there when the turn was sent', () => {
+		expect(firstNewEntryId(loaded, { lastEntryId: 'e3' })).toBe('move');
+	});
+
+	it('is the first entry when the story had none at send time', () => {
+		expect(firstNewEntryId(['move', 'reply'], { lastEntryId: null })).toBe('move');
+	});
+
+	it('is unknown for a turn this page did not see being sent, so the reader goes to the end and not to the oldest loaded passage', () => {
+		// After a relaunch a recovered turn finishes without a send on this page.
+		expect(firstNewEntryId(loaded, null)).toBeNull();
+		expect(arrivalScrollTop({ clientHeight: 600, scrollHeight: 4400, firstNewOffsetTop: null })).toBe(3800);
+	});
+
+	it('is unknown when the mark is no longer loaded or nothing came after it', () => {
+		expect(firstNewEntryId(loaded, { lastEntryId: 'gone' })).toBeNull();
+		expect(firstNewEntryId(loaded, { lastEntryId: 'reply' })).toBeNull();
+		expect(firstNewEntryId([], { lastEntryId: null })).toBeNull();
 	});
 });

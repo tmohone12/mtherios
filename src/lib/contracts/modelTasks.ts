@@ -121,11 +121,18 @@ export function isRolePrimaryTask(taskId: string): boolean {
 }
 
 /** Providers the image task can call; the server image paths and the Image picker share this list. */
-export const IMAGE_PROVIDER_TYPES = ['openai', 'nanogpt', 'openrouter', 'google-ai-studio', 'google-vertex'] as const;
+export const IMAGE_PROVIDER_TYPES = ['openai', 'nanogpt', 'openrouter', 'google-ai-studio', 'google-vertex', 'sogni'] as const;
 export type ImageProviderType = typeof IMAGE_PROVIDER_TYPES[number];
 
 export function isImageProviderType(providerType: string): providerType is ImageProviderType {
 	return (IMAGE_PROVIDER_TYPES as readonly string[]).includes(providerType);
+}
+
+/** Providers that make images and nothing else: no text job (narration, memory, decisions) may use them. */
+export const IMAGE_ONLY_PROVIDER_TYPES = ['sogni'] as const;
+
+export function isImageOnlyProviderType(providerType: string): boolean {
+	return (IMAGE_ONLY_PROVIDER_TYPES as readonly string[]).includes(providerType);
 }
 
 /**

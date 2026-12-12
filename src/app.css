@@ -341,6 +341,14 @@
 	/* Colour alone marks speech: variable fallback serifs (Sitka) render 500 close to bold, which
 	   makes long speeches heavy to read. */
 	.dialogue { color: var(--dialogue); font-weight: 400; font-style: normal; text-shadow: none; }
+	/* A speaker's portrait before their first line in a passage (narrativeHtml.ts renderSpeakerPortrait). The inline
+	   box is one em tall and a fixed width, so it never changes the line height, the measure or the position of
+	   text when the image arrives; the round face is centred on it and overhangs inside the reader's leading.
+	   The initials sit under the image, so a slow or failed image leaves the same shape. */
+	.speaker-portrait { --speaker-portrait: calc(var(--reader-size) * 1.5); position: relative; display: inline-block; width: var(--speaker-portrait); height: 1em; margin-right: 0.3em; vertical-align: -0.2em; -webkit-user-select: none; user-select: none; }
+	.speaker-portrait > * { position: absolute; top: 50%; left: 0; width: var(--speaker-portrait); height: var(--speaker-portrait); margin-top: calc(var(--speaker-portrait) / -2); border-radius: var(--r-full); }
+	.speaker-initials { display: grid; place-items: center; background: var(--bg-tertiary); color: var(--text-secondary); font: normal var(--weight-medium) max(var(--fs-12), calc(var(--speaker-portrait) * 0.4)) / 1 var(--font-display); letter-spacing: 0.02em; }
+	.speaker-portrait img { object-fit: cover; object-position: 50% 20%; }
 
 	/* One inline dice row: icon, actor, check, expression → total, outcome word. */
 	.dice-roll {

@@ -6,7 +6,7 @@
 
 import { AGREEMENT_STATUSES as AGREEMENT_STATUS_VALUES } from '$lib/contracts/agreements';
 import { readCampaignState } from '$lib/contracts/campaignState';
-import { automaticCharacterUpdate } from '$lib/contracts/automaticCharacterUpdate';
+import { locationPictureUrl } from '$lib/contracts/locationLore';
 import {
 	getStory, countStoryEntries, getRecentStoryEntries, getStoryEntriesBeforePosition, getLastStoryEntryPosition, getCharacters, getLocations, getItems,
 	getLorebookEntries, createStoryEntry, putStoryEntry, deleteStoryEntry, deleteStoryEntriesFromPosition,
@@ -34,7 +34,7 @@ import { projectItemState } from '$lib/utils/itemProjection';
 import { playerCapabilitiesSchema, readPlayerCapabilities, type PlayerCapabilities, type PlayerCapabilitiesInput } from '$lib/contracts/playerCapabilities';
 import { readableMemorySummary } from '$lib/services/ai/context/mtheriosSummaryFormat';
 import type { Story, StoryEntry, Character, Location, Item, Entry, EntryRelationship, ConversationMemoryEntry, WorldEvent, FactionEntryState, CharacterEntryState, LocationEntryState, ItemEntryState, EmbeddedImage, Agreement, FactionActionRecord, RumorRecord, Arc, Saga, Chapter, Scheme, StoryThread } from '$lib/types';
-import { projectionReconciliationPlan } from './backendProjectionSync';
+import { projectionReconciliationPlan, staleWindowEntryIds, windowHoldsWholeTranscript } from './backendProjectionSync';
 import { latestStoredContextReceipt } from '$lib/services/backendTurnContext';
 import { importLocalStoryToBackend, pullBackendChanges, pushPendingBackendOps, queueBackendSyncOp } from '$lib/services/backendMemory';
 import { openEngineEventStream, streamEventAlreadyLoaded, type EngineStreamEvent, type EngineStreamSubscription } from '$lib/services/engineStream';
@@ -296,8 +296,16 @@ class StoryStore {
 	private _engineStream: EngineStreamSubscription | null = null;
 	private _engineProjectionRefreshTimer: ReturnType<typeof setTimeout> | null = null;
 	private _engineProjectionRefreshInFlight = false;
+	/** A refresh was asked for while one was in flight; it runs once that one ends. */
+	private _engineProjectionRefreshAgain = false;
 	/** Server time (ms) the loaded projection was read; stream events from before then are already in it. */
 	private _projectionServedAt: number | null = null;
+	/** The story version of the last full projection applied; a connect status ahead of it means a catch-up is due. */
+	private _projectionVersion: number | null = null;
+	/** The run the composer is following. It applies that turn's result itself, so the stream need not refetch for it. */
+	followedAgentRunId: string | null = null;
+	/** The latest run the stream reported as finished; the composer following it asks for its result at once. */
+	agentRunSignal = $state.raw<{ runId: string; status: string; at: number } | null>(null);
 	lastTurnPerformance = $state<TurnPerformanceSummary | null>(null);
 	lastContextReceipt = $state<TurnContextReceipt | null>(null);
 
@@ -465,7 +473,11 @@ class StoryStore {
 		try {
 			this.campaignProjection = bootstrap.projection ?? null;
 			this._projectionServedAt = null;
-			if (bootstrap.projection) this.noteProjectionServedAt((bootstrap as Served<BootstrapResponse>).servedAt);
+			this._projectionVersion = null;
+			if (bootstrap.projection) {
+				this.noteProjectionServedAt((bootstrap as Served<BootstrapResponse>).servedAt);
+				this._projectionVersion = asNumber(asRecord(bootstrap.projection.story).serverVersion, bootstrap.serverVersion);
+			}
 			const projectionEntryRows = bootstrap.projection?.entries?.length ? bootstrap.projection.entries : bootstrap.entries;
 			const entries = projectionEntryRows
 				.map((row) => this.serverEntryToLocal(row))
@@ -605,20 +617,37 @@ class StoryStore {
 		}
 	}
 
-	private async applyCampaignProjection(projection: CampaignProjection): Promise<void> {
+	/**
+	 * Applies a server projection to the open story. `entryLimit` is the number of passages the request asked for,
+	 * when known (windowHoldsWholeTranscript). Returns false when the projection was dropped: it belongs to another
+	 * story, or the player opened another story while it was being applied.
+	 */
+	private async applyCampaignProjection(projection: CampaignProjection, options: { entryLimit?: number | null } = {}): Promise<boolean> {
 		if (!this.currentStory?.serverStoryId || this.currentStory.serverStoryId !== asString(projection.story.id, this.currentStory.serverStoryId)) {
-			return;
+			return false;
 		}
+		// Every await below can outlast a story switch; a result for the story that was open must not reach the next one.
+		const storyId = this.currentStory.id;
+		const serverStoryId = this.currentStory.serverStoryId;
+		const stillOpen = (): boolean => this.currentStory?.id === storyId && this.currentStory.serverStoryId === serverStoryId;
 		this.campaignProjection = projection;
 		const entries = projection.entries
 			.map((row) => this.serverEntryToLocal(row))
 			.filter((entry): entry is StoryEntry => Boolean(entry));
 		await bulkPutStoryEntries(entries);
-		this.entries = mergeControlSurfaceEntryWindow(this.entries, entries, {
+		if (!stillOpen()) return false;
+		// Passages deleted on another device (or taken back by a rewrite there) leave this one too.
+		const projectedVersion = asNumber(asRecord(projection.story).serverVersion, Number.NaN);
+		const wholeTranscript = windowHoldsWholeTranscript(projection.entries.length, options.entryLimit);
+		const staleIds = new Set(await this.entriesGoneFromServer(entries, wholeTranscript, projectedVersion));
+		if (!stillOpen()) return false;
+		const kept = staleIds.size > 0 ? this.entries.filter((entry) => !staleIds.has(entry.id)) : this.entries;
+		this.entries = mergeControlSurfaceEntryWindow(kept, entries, {
 			limit: DEFAULT_CONTROL_SURFACE_ENTRY_WINDOW,
 			anchor: 'newest',
 		});
-		this.promptEntries = mergePromptEntryWindow(this.promptEntries, entries);
+		this.promptEntries = mergePromptEntryWindow(removePromptEntriesById(this.promptEntries, staleIds), entries);
+		if (Number.isFinite(projectedVersion)) this._projectionVersion = projectedVersion;
 		this.entryCount = Math.max(projection.counts.entries, this.entries.length);
 		this.lastContextReceipt = latestStoredContextReceipt(this.entries, this.currentStory.serverStoryId) ?? this.lastContextReceipt;
 		this.oldestLoadedEntryPosition = this.entries[0]?.position ?? null;
@@ -644,6 +673,7 @@ class StoryStore {
 				bulkPutLocations(projectedLocations),
 				bulkPutItems(projectedItems),
 			]);
+			if (!stillOpen()) return false;
 			// One merge per list: replacing a reactive list once per record cost ~n² proxied reads for the whole cast.
 			this.lorebookEntries = mergeProjectedById(this.lorebookEntries, projectedLoreEntries);
 			this.characters = mergeProjectedById(this.characters, projectedCharacters);
@@ -660,10 +690,11 @@ class StoryStore {
 			.map((row) => this.serverSagaToLocal(row))
 			.filter((saga): saga is Saga => Boolean(saga));
 		const [localChapters, localArcs, localSagas] = await Promise.all([
-			getChapters(this.currentStory.id),
-			getArcs(this.currentStory.id),
-			getSagas(this.currentStory.id),
+			getChapters(storyId),
+			getArcs(storyId),
+			getSagas(storyId),
 		]);
+		if (!stillOpen()) return false;
 		const chapterPlan = projectionReconciliationPlan(localChapters, chapters, projection.counts.chapters);
 		const arcPlan = projectionReconciliationPlan(localArcs, arcs, projection.counts.arcs);
 		const sagaPlan = projectionReconciliationPlan(localSagas, sagas, projection.counts.sagas);
@@ -673,7 +704,10 @@ class StoryStore {
 			bulkPutArcs(arcPlan.upserts),
 			bulkPutSagas(sagaPlan.upserts),
 		]);
-		const serverVersion = asNumber(projection.story.serverVersion, this.currentStory.serverVersion ?? 1);
+		if (!stillOpen()) return false;
+		// The version never goes back: a projection read before a turn this browser already applied would otherwise
+		// make the next equally old projection look current (entriesGoneFromServer).
+		const serverVersion = Math.max(asNumber(projection.story.serverVersion, this.currentStory.serverVersion ?? 1), this.currentStory.serverVersion ?? 0);
 		const projectedMetadata = asRecord(storyRow.metadata);
 		const projectedSettings = storyRow.settings == null
 			? null
@@ -714,14 +748,37 @@ class StoryStore {
 			serverVersion,
 			syncStatus: 'synced',
 		});
+		return stillOpen();
 	}
 
-	async refreshCampaignProjection(limit = INITIAL_TRANSCRIPT_LOAD_LIMIT): Promise<CampaignProjection | null> {
+	/** The loaded passages a fresh projection shows the server no longer has (staleWindowEntryIds), removed from the browser copy. */
+	private async entriesGoneFromServer(projected: StoryEntry[], windowIsWholeTranscript: boolean, projectedVersion: number): Promise<string[]> {
+		const current = this.currentStory;
+		if (!current || this.entries.length === 0) return [];
+		// An edit of this device that has not reached the server (pending, or refused and waiting for repair) keeps everything.
+		const hasPendingLocalOps = await getSyncOpsForStory(current.id)
+			.then((ops) => ops.some((op) => op.status !== 'applied'))
+			.catch(() => true);
+		if (this.currentStory?.id !== current.id) return [];
+		const staleIds = staleWindowEntryIds(this.entries, projected, {
+			windowIsWholeTranscript,
+			projectionIsCurrent: Number.isFinite(projectedVersion) && projectedVersion >= (this.currentStory.serverVersion ?? 0),
+			hasPendingLocalOps,
+		});
+		await Promise.all(staleIds.map((id) => deleteStoryEntry(id).catch((error) => console.warn('[Story] stale passage not removed from the browser copy:', error))));
+		return staleIds;
+	}
+
+	/** `timeoutMs` gives up on a request that gets no answer (RequestTimeoutError) instead of waiting on it for ever. */
+	async refreshCampaignProjection(limit = INITIAL_TRANSCRIPT_LOAD_LIMIT, options: { timeoutMs?: number } = {}): Promise<CampaignProjection | null> {
 		const current = this.currentStory;
 		if (!current?.serverStoryId) return null;
-		const projection = await fetchBackendStoryProjection(current.serverStoryId, limit);
+		// The server returns at most 200 passages (clampLimit in projections.ts); asking for more would make a full
+		// window look like the whole story to windowHoldsWholeTranscript.
+		const entryLimit = Math.max(1, Math.min(200, Math.trunc(limit)));
+		const projection = await fetchBackendStoryProjection(current.serverStoryId, entryLimit, options.timeoutMs ? { timeoutMs: options.timeoutMs } : {});
 		if (this.currentStory?.id !== current.id) return null;
-		await this.applyCampaignProjection(projection);
+		if (!await this.applyCampaignProjection(projection, { entryLimit })) return null;
 		this.noteProjectionServedAt(projection.servedAt);
 		return projection;
 	}
@@ -772,6 +829,12 @@ class StoryStore {
 					this.queueEngineProjectionRefresh(localStoryId, generation);
 				},
 				onError: (error) => this.recordEngineStreamError(error, localStoryId, generation),
+				// The stream reconnects by itself; each new connection opens with the server's status and replay,
+				// which onRefreshRequested turns into one catch-up refresh when the server is ahead.
+				onConnectionChange: (connected) => {
+					if (!this.isCurrentLoad(localStoryId, generation)) return;
+					this.engineStreamStatus = { ...this.engineStreamStatus, connected, error: connected ? null : this.engineStreamStatus.error };
+				},
 			});
 			this.engineStreamStatus = {
 				...this.engineStreamStatus,
@@ -789,6 +852,8 @@ class StoryStore {
 			this._engineProjectionRefreshTimer = null;
 		}
 		this._engineProjectionRefreshInFlight = false;
+		this._engineProjectionRefreshAgain = false;
+		this.agentRunSignal = null;
 		this._engineStream?.close();
 		this._engineStream = null;
 		this.engineStreamStatus = emptyEngineStreamStatus();
@@ -797,6 +862,10 @@ class StoryStore {
 
 	private recordEngineStreamEvent(event: EngineStreamEvent, localStoryId: string, generation: number): void {
 		if (!this.isCurrentLoad(localStoryId, generation)) return;
+		const finishedRun = event.type === 'state.changed' ? asRecord(event.data.agentRun) : null;
+		if (finishedRun && typeof finishedRun.runId === 'string') {
+			this.agentRunSignal = { runId: finishedRun.runId, status: asString(finishedRun.status), at: Date.now() };
+		}
 		if (event.type === 'gm.activity') {
 			const stage = asString(event.data.stage);
 			const label = asString(event.data.label);
@@ -847,12 +916,27 @@ class StoryStore {
 	}
 
 	private projectionAlreadyCovers(event: EngineStreamEvent): boolean {
-		return streamEventAlreadyLoaded(event, { servedAt: this._projectionServedAt, counts: this.campaignProjection?.counts ?? null });
+		return streamEventAlreadyLoaded(event, {
+			servedAt: this._projectionServedAt,
+			counts: this.campaignProjection?.counts ?? null,
+			projectionVersion: this._projectionVersion,
+			storyVersion: this.currentStory?.serverVersion ?? null,
+			followedRunId: this.followedAgentRunId,
+		});
 	}
 
-	private queueEngineProjectionRefresh(localStoryId: string, generation: number): void {
+	/**
+	 * One projection refresh for any number of stream events: a burst is gathered for 200 ms, only one request runs
+	 * at a time, and a change that arrives while it runs is not dropped but refreshed once more after it (a second
+	 * later, so a busy story costs at most one request at a time).
+	 */
+	private queueEngineProjectionRefresh(localStoryId: string, generation: number, delayMs = 200): void {
 		if (!this.isCurrentLoad(localStoryId, generation)) return;
 		this.engineStreamStatus = { ...this.engineStreamStatus, refreshPending: true };
+		if (this._engineProjectionRefreshInFlight) {
+			this._engineProjectionRefreshAgain = true;
+			return;
+		}
 		if (this._engineProjectionRefreshTimer) return;
 		this._engineProjectionRefreshTimer = setTimeout(() => {
 			this._engineProjectionRefreshTimer = null;
@@ -862,11 +946,15 @@ class StoryStore {
 				.catch((error) => this.recordEngineStreamError(error, localStoryId, generation))
 				.finally(() => {
 					this._engineProjectionRefreshInFlight = false;
-					if (this.isCurrentLoad(localStoryId, generation)) {
-						this.engineStreamStatus = { ...this.engineStreamStatus, refreshPending: false };
+					if (!this.isCurrentLoad(localStoryId, generation)) return;
+					if (this._engineProjectionRefreshAgain) {
+						this._engineProjectionRefreshAgain = false;
+						this.queueEngineProjectionRefresh(localStoryId, generation, 1_000);
+						return;
 					}
+					this.engineStreamStatus = { ...this.engineStreamStatus, refreshPending: false };
 				});
-		}, 200);
+		}, delayMs);
 	}
 
 	private serverEntityToLorebookEntry(row: JsonRecord): Entry | null {
@@ -990,6 +1078,7 @@ class StoryStore {
 			description: asNullableString(row.description),
 			visited: current || asNumber(state.visitCount, 0) > 0 || asBoolean(state.visited),
 			current,
+			picture: locationPictureUrl(row),
 			connections: legacyConnections.length > 0 ? legacyConnections : asStringArray(state.connections),
 			metadata: asRecord(row.metadata),
 			branchId: null,
@@ -1901,7 +1990,7 @@ class StoryStore {
 			if (serverStoryId) {
 				try {
 					const projection = await fetchBackendStoryProjection(serverStoryId, INITIAL_TRANSCRIPT_LOAD_LIMIT);
-					if (this.currentStory?.id === current.id) await this.applyCampaignProjection(projection);
+					if (this.currentStory?.id === current.id) await this.applyCampaignProjection(projection, { entryLimit: INITIAL_TRANSCRIPT_LOAD_LIMIT });
 				} catch (error) {
 					console.warn('[Story] backend campaign projection unavailable; continuing with sync changes:', error);
 				}
@@ -1950,8 +2039,16 @@ class StoryStore {
 		if (!this.currentStory || this.currentStory.id !== submittedStoryId) return response;
 		const current = this.currentStory;
 		try {
+			// Raised before the first await: the new passages go into memory at once, and a refresh that read the
+			// story before this turn was saved must look older than them for as long as they are being stored
+			// (entriesGoneFromServer), or it would delete the reply the player is about to read.
+			this.currentStory = {
+				...this.currentStory,
+				serverVersion: Math.max(response.serverVersion, this.currentStory.serverVersion ?? 0),
+			};
 			await this.mirrorBackendEntries(response.entries);
 			await this.applyBackendSyncChanges(response.syncChanges);
+			if (this.currentStory?.id !== current.id) return response;
 			this.lastTurnPerformance = response.performance;
 			this.lastContextReceipt = response.contextReceipt;
 			this.currentStory = {
@@ -2314,56 +2411,31 @@ class StoryStore {
 		}
 	}
 
-	/**
-	 * Sync presence onto the matching character lorebook Entry's state.
-	 * Without this the lorebook's CharacterEntryState.isPresent / lastSeenLocation
-	 * drift from the live Character.metadata.lastSeenLocation forever.
-	 */
-	private async syncLorebookPresence(charName: string, isPresent: boolean, locationName: string | null) {
-		// Match by canonical name OR alias — the classifier emits names as they
-		// appeared in prose ("Lord Stark") but the canonical entry might be
-		// "Eddard Stark" with "Lord Stark" listed in aliases. Without alias
-		// matching, the lookup silently misses and isPresent never updates.
-		const needle = charName.toLowerCase();
-		const matches = this.lorebookEntries.filter(e => {
-			if (e.type !== 'character') return false;
-			if (e.name?.toLowerCase() === needle) return true;
-			return (e.aliases ?? []).some(a => a?.toLowerCase() === needle);
-		});
-		const target = matches.length === 1 ? matches[0] : undefined;
-		if (!target) return;
-		const oldState = target.state as import('$lib/types').CharacterEntryState;
-		const newState: import('$lib/types').CharacterEntryState = {
-			...oldState,
-			type: 'character',
-			isPresent,
-			lastSeenLocation: locationName,
-		};
-		const now = Date.now();
-		try {
-			const result = await patchCanonicalLorebookEntry(target.id, { state: newState, metadata: { ...target.metadata, automaticCharacterUpdate: automaticCharacterUpdate(oldState as unknown as Record<string, unknown>, newState as unknown as Record<string, unknown>, this.entries.at(-1)?.id ? [this.entries.at(-1)!.id] : []) }, updatedAt: now });
-			if (result.serverVersion && this.currentStory) {
-				this.currentStory = { ...this.currentStory, serverVersion: result.serverVersion, syncStatus: 'synced' };
-			}
-			this.lorebookEntries = this.lorebookEntries.map(e =>
-				e.id === target.id ? { ...e, state: newState, updatedAt: now } : e,
-			);
-		} catch (e) {
-			console.warn(`[Story] syncLorebookPresence failed for ${charName}:`, e);
-		}
-	}
-
 	async clearPresence(characterId: string) {
 		const char = this.characters.find(c => c.id === characterId);
 		if (!char) return;
-		const meta = { ...(char.metadata ?? {}) };
+		const meta: Record<string, unknown> = { ...(char.metadata ?? {}), currentLocation: null, currentLocationId: null };
 		delete meta.lastSeenLocation;
 		const updated = { ...char, metadata: meta };
 		const result = await saveCanonicalCharacter(updated);
 		this.applyCanonicalVersion(result.serverVersion);
 		this.upsertProjectedLoreEntry(result.entry);
 		this.upsertProjectedCharacter(characterId, result.character);
-		await this.syncLorebookPresence(char.name, false, null);
+		this.clearProjectedPlacement(characterId);
+	}
+
+	/** The projection's copy of a character after Remove presence, so every placement reader agrees at once. */
+	private clearProjectedPlacement(characterId: string): void {
+		const projection = this.campaignProjection;
+		if (!projection?.entities) return;
+		this.campaignProjection = {
+			...projection,
+			entities: projection.entities.map((row) => {
+				if (row.id !== characterId || !row.state || typeof row.state !== 'object') return row;
+				const { currentLocation: _l, currentLocationId: _i, lastSeenLocation: _s, present: _p, ...state } = row.state as Record<string, unknown>;
+				return { ...row, state: { ...state, isPresent: false } };
+			}),
+		};
 	}
 
 	async updateStoryDetails(details: { title: string; headerPrompt: string; description: string }) {

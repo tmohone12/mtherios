@@ -372,6 +372,8 @@ export interface Location {
   description: string | null
   visited: boolean
   current: boolean
+  /** Address of the place's one picture (a game image asset or an http(s) link); null or absent when it has none. */
+  picture?: string | null
   /** @deprecated Rich connection data lives in LocationEntryState.connections (lorebook). This field is unused. */
   connections: string[]
   metadata: Record<string, unknown> | null
@@ -1281,6 +1283,7 @@ export type ProviderType =
   | 'google-agent-platform' // OpenAI-compatible Gemini Enterprise Agent Platform via ADC proxy
   | 'anthropic-proxy' // Local proxy for Claude subscription users
   | 'kimi' // Moonshot AI — Kimi K2 family, OpenAI-compatible
+  | 'sogni' // api.sogni.ai: image generation only, never a text model
 
 // API Profile for saving OpenAI-compatible endpoint configurations
 export interface APIProfile {
@@ -1343,6 +1346,8 @@ export interface UISettings {
   readerFocus?: boolean
   /** Desktop rail collapsed to icons. */
   railCollapsed?: boolean
+  /** Reader: the "In this scene" strip, speaker portraits beside dialogue and the Add portrait offer. On unless false. */
+  storyPortraits?: boolean
   autoScroll: boolean
   showScrollToTop: boolean
   showScrollToBottom: boolean
