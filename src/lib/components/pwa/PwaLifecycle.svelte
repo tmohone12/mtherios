@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { updates } from './updates.svelte';
 	import { Share } from 'lucide-svelte';
 	import { version as clientVersion } from '$app/environment';
 	import { Button, Notice } from '$lib/components/ui';
@@ -28,7 +29,7 @@
 	let showInstallCoach = $state(false);
 	let waitingWorker = $state<ServiceWorker | null>(null);
 	/** The build the server last reported; null until it answers. */
-	let serverVersion = $state<string | null>(null);
+	const serverVersion = $derived(updates.server);
 	/** The server build this page already reloaded for (read once from sessionStorage). */
 	let reloadedFor = $state<string | null>(null);
 	let reloading = $state(false);
@@ -65,18 +66,29 @@
 	async function checkForUpdate(reason: UpdateCheckReason) {
 		const now = Date.now();
 		if (!shouldCheckForUpdate({ reason, now, lastCheckAt, online: navigator.onLine, visible: document.visibilityState === 'visible' })) return;
+		if (updates.checking) return;
+		updates.checking = true;
 		lastCheckAt = now;
 		// An installed iOS app is resumed, never navigated, so nothing else triggers this check. The look for a new
 		// worker can stay pending on a resumed app; the version request below does not wait on it for long.
-		await settleWithin(registration?.update().then(noteWaitingWorker).catch(() => { /* offline or the server is restarting */ }), UPDATE_LOOKUP_LIMIT_MS);
+		const controller = new AbortController();
+		const timeout = setTimeout(() => controller.abort(), 10000);
 		try {
-			const response = await fetch('/api/app/version', { cache: 'no-store' });
-			if (!response.ok) return;
+			await settleWithin(registration?.update().then(noteWaitingWorker), UPDATE_LOOKUP_LIMIT_MS);
+			const response = await fetch('/api/app/version', { cache: 'no-store', signal: controller.signal });
+			if (!response.ok) throw new Error('Version unavailable');
 			const reported = parseServerVersion(await response.json());
-			if (reported) serverVersion = reported;
+			if (!reported) throw new Error('Invalid build');
+			updates.server = reported;
+			updates.checkedAt = Date.now();
+			updates.failed = false;
 		} catch {
 			// Unreachable server: the next foreground, reconnect or interval asks again.
 			lastCheckAt = null;
+			updates.failed = true;
+		} finally {
+			clearTimeout(timeout);
+			updates.checking = false;
 		}
 	}
 
@@ -93,7 +105,15 @@
 		});
 	}
 
+	$effect(() => {
+		updates.waiting = waitingWorker !== null;
+		updates.online = online;
+		updates.refreshing = reloadRequested || reloading;
+	});
+
 	onMount(() => {
+		updates.check = () => void checkForUpdate('launch');
+		updates.refresh = () => void reloadUpdate();
 		online = navigator.onLine;
 		reloadedFor = readReloadRecord()?.version || null;
 		const displayStandalone = matchMedia('(display-mode: standalone)').matches;
@@ -158,6 +178,7 @@
 		}
 
 		return () => {
+			updates.check = updates.refresh = () => {};
 			removeEventListener('offline', handleOffline);
 			removeEventListener('online', handleOnline);
 			removeEventListener('pageshow', handlePageShow);

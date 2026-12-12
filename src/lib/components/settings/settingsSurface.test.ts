@@ -25,6 +25,13 @@ const OWNED = [
 describe('settings modal', () => {
 	const modal = read('settings/SettingsModal.svelte');
 
+	it('offers Software updates independently of the temporary notice', () => {
+		expect(modal.includes("label: 'Software updates'")).toBe(true);
+		expect(modal.includes('<SoftwareUpdates')).toBe(true);
+		const panel = read('settings/SoftwareUpdates.svelte');
+		for (const text of ['Installed version', 'Hal server version', 'Last successful check', 'Check for updates', 'Force refresh']) expect(panel).toContain(text);
+	});
+
 	it('keeps the shell contracts other surfaces rely on', () => {
 		for (const name of ['requestClose', 'navigate', 'focusDialog', 'mayLeaveModels', 'selectTab']) {
 			expect(modal).toMatch(new RegExp(`\\bfunction ${name}\\(`));
