@@ -140,16 +140,20 @@ class AppStore {
 		this.restoringHistory = false;
 	}
 
-	async init() {
+	async init(terminalReady: Promise<void> = Promise.resolve()) {
 		this.disposeNavigation();
 		try {
-			const onboarded = await getSetting('onboardingComplete');
-			const lastStory = await getSetting('lastStoryId');
-			const lastShelf = await getSetting('lastShelfId');
-			const catalog = await refreshStoryCatalog().catch((error) => {
-				console.warn('[App] Backend story catalog unavailable during startup:', error);
-				return null;
-			});
+			// Overlap independent reads, but don't trigger story loading before settings settle.
+			const [onboarded, lastStory, lastShelf, catalog] = await Promise.all([
+				getSetting('onboardingComplete'),
+				getSetting('lastStoryId'),
+				getSetting('lastShelfId'),
+				refreshStoryCatalog().catch((error) => {
+					console.warn('[App] Backend story catalog unavailable during startup:', error);
+					return null;
+				}),
+				terminalReady,
+			]);
 			const catalogStoryIds = new Set((catalog ?? []).map((story) => story.id));
 			this.knownStoryIds = new Map();
 			for (const story of catalog ?? []) {

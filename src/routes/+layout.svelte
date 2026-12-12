@@ -25,8 +25,8 @@
 		window.addEventListener('resize', syncViewport);
 		void (async () => {
 			await settings.init();
-			await refreshTerminalLlmSettings().catch(error => console.warn('[Settings] Terminal settings unavailable:', error));
-			await app.init();
+			const terminalReady = refreshTerminalLlmSettings().catch(error => console.warn('[Settings] Terminal settings unavailable:', error));
+			await app.init(terminalReady);
 		})();
 		return () => {
 			app.disposeNavigation();
