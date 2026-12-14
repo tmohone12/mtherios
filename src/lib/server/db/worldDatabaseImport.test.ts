@@ -1,4 +1,9 @@
+import { storyEventTypeSchema } from '$lib/contracts/memory';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+
+it('normalizes legacy discovery events for import', () => {
+	expect(storyEventTypeSchema.parse('discovery')).toBe('clue_discovery');
+});
 import { continuityWarnings, entities, entityAliases, memoryNodes, shelves, stories } from './schema';
 
 const dbMocks = vi.hoisted(() => ({

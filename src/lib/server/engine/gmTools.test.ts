@@ -164,6 +164,19 @@ describe('deterministic GM tools', () => {
 		expect(loaded.resources).toEqual([{ id: 'resource_after_old_cap' }]);
 	});
 
+	it('keeps stale placement and invalid endpoints out of actor evidence', () => {
+		const data = fixture();
+		for (const targetEntityId of ['npc_lord', 'loc_court', 'loc_docks']) data.relationships.push({
+			...data.relationships[0], id: targetEntityId, type: 'located-in', targetEntityId, bidirectional: false,
+		});
+		const result = buildActorBrief(data, { name: 'Mira', eventLimit: 4 });
+		expect(result.data.relationships).toHaveLength(2);
+	});
+	it('resolves a state-only alias', () => {
+		const data = fixture();
+		data.entities.find(row => row.id === 'npc_mira')!.state = { aliases: ['Regent'] };
+		expect(buildActorBrief(data, { name: 'Regent', eventLimit: 4 }).data).toMatchObject({ actor: { name: 'Mira' } });
+	});
 	it('keeps actor beliefs separate from narrator truth and exposes faction pressure with evidence', () => {
 		const result = buildActorBrief(fixture(), { name: 'Lady Mira', eventLimit: 4 });
 		const data = result.data as any;

@@ -75,6 +75,7 @@ export const stories = pgTable('stories', {
 	settings: jsonb('settings').$type<Record<string, unknown> | null>().default(null),
 	headerPrompt: text('header_prompt'),
 	currentLocationId: text('current_location_id'),
+	currentLocationSpot: text('current_location_spot'),
 	currentTurn: integer('current_turn').notNull().default(0),
 	currentWorldTime: text('current_world_time'),
 	metadata: jsonb('metadata').$type<Record<string, unknown>>().notNull().default(jsonObject),

@@ -71,7 +71,7 @@ export const locationSaveArgsSchema = z.object({
 	locationId: z.string().min(1),
 	expectedVersion: z.number().int().nonnegative(),
 	parentLocationId: z.string().min(1).nullable().optional(),
-	locationKind: locationKindSchema.optional(),
+	locationKind: locationKindSchema.nullable().optional(),
 	/** Left out keeps the current picture; null clears it; a string is an https address or an uploaded data: URL. */
 	picture: locationPictureSchema.nullable().optional(),
 	lore: z.object({

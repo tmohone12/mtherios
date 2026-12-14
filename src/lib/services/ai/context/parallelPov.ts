@@ -54,7 +54,7 @@ export function parseParallelPovCommand(input: string): ParallelPovRequest | nul
 	const body = (slash?.[1] ?? legacy?.[1] ?? '').trim().replace(/^(?:pov|point\s+of\s+view)(?:\s+of)?\s*[:,-]?\s+/i, '');
 	if (!body) return null;
 	if (/^(?:gm|game\s+master|narrator)\b/i.test(body)) return null;
-	if (OPEN_POV_OPENER.test(body)) {
+	if (OPEN_POV_OPENER.test(body) || /^in\b/i.test(body) || /^[Tt]he\s+\p{Ll}/u.test(body)) {
 		if (!CONTINUE_POV.test(body)) return { character: OPEN_POV_CHARACTER, direction: compact(body, 600) };
 		const rest = compact(body.replace(CONTINUE_POV, '').replace(/^[\s,.:;-]+/, ''), 580);
 		return { character: OPEN_POV_CHARACTER, direction: rest ? `continue the latest parallel POV: ${rest}` : 'continue the latest parallel POV' };

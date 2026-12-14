@@ -119,8 +119,9 @@ export async function saveLocationWorkspace(storyId: string, rawArgs: z.input<ty
 		// Kind and picture share the state column, so one save writes both from the same starting state.
 		const state = { ...record(location.state) };
 		let stateChanged = false;
-		if (args.locationKind !== undefined && args.locationKind !== state.locationKind) {
-			state.locationKind = args.locationKind;
+		if (args.locationKind !== undefined && args.locationKind !== (state.locationKind ?? null)) {
+			if (args.locationKind === null) delete state.locationKind;
+			else state.locationKind = args.locationKind;
 			stateChanged = true;
 			operations.push({ op: 'replace', path: `/entities/${location.id}/state/locationKind`, before: record(location.state).locationKind ?? null, value: args.locationKind });
 			changed.push({ table: 'entities', id: location.id, field: 'state.locationKind' });

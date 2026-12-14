@@ -99,7 +99,8 @@
 		const parsed = locationLoreSchema.safeParse(fact?.metadata.locationLore);
 		editor = { ...(fact ? { id: fact.id } : {}), title: fact?.title ?? '', statement: fact?.statement ?? '',
 			locationLore: parsed.success ? parsed.data : { version: 1, category: 'identity', scope: 'descendants', origin: fact ? 'foundation' : 'campaign', salience: 'core', exceptionToFactIds: [] },
-			validFromTurn: data.currentTurn, validToTurn: null };
+			validFromTurn: typeof fact?.metadata.validFromTurn === 'number' ? fact.metadata.validFromTurn : data.currentTurn,
+			validToTurn: typeof fact?.metadata.validToTurn === 'number' ? fact.metadata.validToTurn : null };
 	}
 	/** Sentence-case display for schema values such as 'situational' or 'needs_review'. */
 	function label(value: string): string {
@@ -225,7 +226,7 @@
 				<Button size="sm" variant="ghost" icon={Pencil} disabled={dirty || loading || atTurn !== undefined} onclick={() => { editingHierarchy = true; }}>Edit</Button>
 			</div>
 			{#if editingHierarchy}
-				<form class="panel" onsubmit={(event) => { event.preventDefault(); void save({ parentLocationId: parentId, ...(kind ? { locationKind: kind } : {}) }); }}>
+				<form class="panel" onsubmit={(event) => { event.preventDefault(); void save({ parentLocationId: parentId, locationKind: kind || null }); }}>
 					<label class="field"><span class="ui-label">Kind</span><select class="ui-select" bind:value={kind}><option value="">Unspecified</option>{#each locationKindSchema.options as value}<option value={value}>{label(value)}</option>{/each}</select></label>
 					<p class="note">Parent: {parentName || 'No containing place assigned'}</p>
 					<div class="search">

@@ -272,6 +272,7 @@ function storyValue(row: JsonRecord, importedAt: string): typeof stories.$inferI
 		settings: row.settings == null ? null : asRecord(row.settings),
 		headerPrompt: asNullableString(row.headerPrompt),
 		currentLocationId: asNullableString(row.currentLocationId),
+		currentLocationSpot: row.currentLocationId ? asNullableString(row.currentLocationSpot) : null,
 		currentTurn: asNumber(row.currentTurn, 0),
 		currentWorldTime: asNullableString(row.currentWorldTime),
 		metadata: {
@@ -1077,6 +1078,9 @@ export async function importWorldDatabaseBundle(input: unknown) {
 		}
 		increment(counts, 'entries', tables.entries.length);
 
+		// Bare names can repeat under different parents. Defer only this story's
+		// insert projections until the transaction has restored containment.
+		await tx.execute(sql`select set_config('mythengine.import_location_story', ${storyId}, true)`);
 		for (const row of tables.entities) await tx.insert(entities).values(entityValue(row, storyId, importedAt));
 		increment(counts, 'entities', tables.entities.length);
 		const mapAssetIds = new Map<string, string>();
@@ -1100,6 +1104,8 @@ export async function importWorldDatabaseBundle(input: unknown) {
 
 		for (const row of tables.relationships) await tx.insert(relationships).values(relationshipValue(row, storyId, importedAt));
 		increment(counts, 'relationships', tables.relationships.length);
+		await tx.execute(sql`select set_config('mythengine.import_location_story', '', true)`);
+		await tx.execute(sql`select refresh_location_nodes(${storyId})`);
 
 		for (const row of tables.factions) await tx.insert(factions).values(factionValue(row, storyId, importedAt));
 		increment(counts, 'factions', tables.factions.length);

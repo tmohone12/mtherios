@@ -1681,6 +1681,7 @@ export async function createContextCheckpoint(storyId: string, input: unknown = 
 			story: {
 				id: story.id,
 				currentLocationId: story.currentLocationId,
+				currentLocationSpot: story.currentLocationSpot,
 				currentTurn: story.currentTurn,
 				currentWorldTime: story.currentWorldTime,
 				metadata: story.metadata,
@@ -1761,6 +1762,7 @@ export async function revertToContextCheckpoint(storyId: string, input: unknown)
 		}
 		await tx.update(stories).set({
 			currentLocationId: asNullableString(storySnapshot.currentLocationId),
+			currentLocationSpot: storySnapshot.currentLocationId ? asNullableString(storySnapshot.currentLocationSpot) : null,
 			currentTurn: asNumber(storySnapshot.currentTurn, checkpoint.currentTurn),
 			currentWorldTime: asNullableString(storySnapshot.currentWorldTime),
 			metadata: {

@@ -2828,6 +2828,7 @@ describe('turn prompt harness', () => {
 					headerPrompt: 'The story starts in 296 AC on the protagonist nameday, the 15th day of the 8th moon.',
 					currentTurn: 1065,
 					currentWorldTime: 'old stale Crimson Spire clock',
+					currentLocationSpot: null,
 					currentLocationId: 'loc_crimson_spire',
 					metadata: {},
 				}),

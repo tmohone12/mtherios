@@ -780,6 +780,7 @@ async function withFactionListDetails(storyId: string, page: JsonRecord[]): Prom
 }
 
 export async function getWorldRecord(storyId: string, type: string, recordId: string) {
+	if (type === 'faction_goals') type = 'factionGoals';
 	const spec = specFor(type);
 	const filters = [sql`${sql.raw(q(spec.idColumn))} = ${recordId}`];
 	if (storyId !== '__app__') filters.push(sql`${sql.raw(q(spec.storyColumn))} = ${storyId}`);
@@ -1042,6 +1043,9 @@ export async function patchWorldRecord(storyId: string, type: string, recordId: 
 		const setClauses = editable.map(({ column, value }) => {
 			return sql`${sql.raw(q(column))} = ${valueExpression(spec, column, value)}`;
 		});
+		if (type === 'stories' && editable.some(item => item.column === 'current_location_id' && item.value !== existing.current_location_id)) {
+			setClauses.push(sql`current_location_spot = null`);
+		}
 		const versionColumn = spec.versionColumn === undefined ? 'server_version' : spec.versionColumn;
 		if (versionColumn) setClauses.push(sql`${sql.raw(q(versionColumn))} = ${serverVersion}`);
 		if (spec.updatedColumn) setClauses.push(sql`${sql.raw(q(spec.updatedColumn))} = ${updatedAt}`);

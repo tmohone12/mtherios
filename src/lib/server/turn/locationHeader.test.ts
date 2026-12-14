@@ -1,10 +1,18 @@
 import { describe, expect, it } from 'vitest';
-import { isUnnamedSpot, knownPlaceForHeader, newLocationNameForHeader, parseHeaderPlace } from './locationHeader';
+import { isUnnamedSpot, knownPlaceForHeader, newLocationNameForHeader, parseHeaderPlace, planScenePath } from './locationHeader';
+
+it('plans against scoped local names even when other regions use the same names', () => {
+	const places = [{ id: 'bay', name: 'Bay' }, { id: 'city', name: 'Port City' },
+		{ id: 'other', name: 'Port City' }, { id: 'tower', name: 'Port City - Tower' }, { id: 'room', name: 'Suite' }];
+	const parents = new Map([['city', 'bay'], ['other', 'valley'], ['tower', 'city'], ['room', 'tower']]);
+	const plan = planScenePath('Bay - PORT  CITY - Tower - Suite', places, parents, new Set(parents.keys()));
+	expect(plan).toMatchObject({ tiers: ['city', 'tower', 'room'].map(id => ({ known: { id } })) });
+});
 
 const seeded = [
 	{ id: 'loc_palace', name: 'The Palace of the Triarchs' },
-	{ id: 'loc_stair', name: "The Triarchs' Stair" },
-	{ id: 'loc_hall', name: 'The Hall of the Three Thrones' },
+	{ id: 'loc_stair', name: "The Triarchs' Stair", region: 'The Palace of the Triarchs' },
+	{ id: 'loc_hall', name: 'The Hall of the Three Thrones', region: 'The Palace of the Triarchs' },
 	{ id: 'loc_volantis', name: 'Volantis' },
 	{ id: 'loc_red_keep', name: "King's Landing - The Red Keep" },
 ];
@@ -48,6 +56,9 @@ describe('scene header places', () => {
 	});
 
 	it('does not guess between two base records unless the region settles it', () => {
+		expect(knownPlaceForHeader('Meereen - Great Hall', [{ id: 'm', name: 'Meereen' }, { id: 'h', name: 'Great Hall' }])).toBeNull();
+		expect(knownPlaceForHeader("Meereen - The Triarchs' Stair", seeded)).toBeNull();
+		expect(knownPlaceForHeader("Meereen - The Triarchs' Stair", [...seeded.slice(0, 1), { ...seeded[1], region: 'Volantis' }, { id: 'm', name: 'Meereen' }])).toBeNull();
 		const two = [...seeded, { id: 'loc_stair_2', name: "The Palace of the Triarchs - The Triarchs' Stair" }];
 		expect(knownPlaceForHeader("The Palace of the Triarchs - The Triarchs' Stair, the upper flight", two)?.id).toBe('loc_stair_2');
 		expect(knownPlaceForHeader("The Triarchs' Stair, the upper flight", two)?.id).toBe('loc_stair');

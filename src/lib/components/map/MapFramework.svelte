@@ -143,7 +143,7 @@
 		return () => controller.abort();
 	});
 
-	const atlasMatches = $derived(atlasPreset ? matchStoryToAtlas(atlasPreset, locations, roster.byLocation) : []);
+	const atlasMatches = $derived(atlasPreset ? matchStoryToAtlas(atlasPreset, locations, roster.byLocation, story.campaignProjection?.entities) : []);
 	const atlasTypes = $derived([...new Set(atlasMatches.map(entry => entry.place.type))].sort());
 	const atlasResults = $derived(searchAtlasPlaces(atlasMatches, atlasFilter, { type: atlasType, storyOnly: atlasStoryOnly }));
 	const atlasVisiblePins = $derived(atlasResults.flatMap(entry => entry.place.point ? [{ entry, point: entry.place.point }] : []));

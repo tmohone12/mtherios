@@ -443,7 +443,8 @@ async function retireCanonicalRecord(input: {
 	}
 }
 
-async function* loadRows(storyId: string, type: string, recordId?: string | null): AsyncGenerator<JsonRecord> {
+type Freshness = { collection: string; model: string; hashes: Map<string, string> };
+async function* loadRows(storyId: string, type: string, recordId?: string | null, freshness?: Freshness): AsyncGenerator<JsonRecord> {
 	const spec = WORLD_RECORD_TYPES[type];
 	if (!spec) return;
 	const requestedRecordId = recordId?.trim() ?? '';
@@ -477,6 +478,12 @@ async function* loadRows(storyId: string, type: string, recordId?: string | null
 				`) as JsonRecord[];
 				page = attachEntityAliasesForCanonicalSearch(page, aliasRows);
 			}
+		}
+		if (freshness) {
+			freshness.hashes.clear();
+			const ids = page.filter(row => row.id && canonicalSearchRecordIsUsable(type, row))
+				.map(row => canonicalSearchIndexRecordId(storyId, type, String(row.id), freshness.collection));
+			if (ids.length) await loadFreshHashes(ids, freshness);
 		}
 		for (const row of page) yield row;
 		if (requestedRecordId || rows.length < LOAD_PAGE_SIZE) return;
@@ -575,16 +582,10 @@ async function upsertIndexRow(input: {
 	});
 }
 
-async function hasFreshIndexRow(input: {
-	storyId: string;
-	type: string;
-	recordId: string;
-	collection: string;
-	contentHash: string;
-	model: string;
-}) {
-	const [existing] = await getDb()
+async function loadFreshHashes(ids: string[], freshness: Freshness) {
+	const markers = await getDb()
 		.select({
+			id: searchIndexRecords.id,
 			contentHash: searchIndexRecords.contentHash,
 			model: searchIndexRecords.model,
 			status: searchIndexRecords.status,
@@ -592,14 +593,13 @@ async function hasFreshIndexRow(input: {
 			metadata: searchIndexRecords.metadata,
 		})
 		.from(searchIndexRecords)
-		.where(eq(searchIndexRecords.id, canonicalSearchIndexRecordId(input.storyId, input.type, input.recordId, input.collection)))
-		.limit(1);
-	return existing?.status === 'indexed'
-		&& existing.contentHash === input.contentHash
-		&& existing.model === input.model
-		&& asRecord(existing.metadata).payloadVersion === SEARCH_PAYLOAD_VERSION
-		&& typeof existing.qdrantPointId === 'string'
-		&& existing.qdrantPointId.length > 0;
+		.where(inArray(searchIndexRecords.id, ids)).limit(ids.length);
+	for (const marker of markers) {
+		if (marker.status === 'indexed' && marker.model === freshness.model && marker.qdrantPointId
+			&& asRecord(marker.metadata).payloadVersion === SEARCH_PAYLOAD_VERSION) {
+			freshness.hashes.set(marker.id, marker.contentHash);
+		}
+	}
 }
 
 type IndexCanonicalRecordsInput = {
@@ -728,9 +728,10 @@ async function indexCanonicalRecordsUnlocked(
 	let retired = 0;
 	let processed = 0;
 	const maxRecords = Math.max(1, Math.trunc(input.maxRecords ?? 40));
+	const freshness = input.recreate ? undefined : { collection, model: config.model, hashes: new Map<string, string>() };
 	for (const type of selectedTypes) {
 		let foundTarget = false;
-		for await (const row of loadRows(input.storyId, type, input.recordId)) {
+		for await (const row of loadRows(input.storyId, type, input.recordId, freshness)) {
 			foundTarget = true;
 			const recordId = String(row.id ?? '');
 			if (!recordId) continue;
@@ -749,14 +750,7 @@ async function indexCanonicalRecordsUnlocked(
 			const contentHash = hashText(text);
 			const pointId = uuidFromHash(hashText(`${input.storyId}:${type}:${recordId}`));
 			const refs = sourceRefs(row);
-			if (!input.recreate && await hasFreshIndexRow({
-				storyId: input.storyId,
-				type,
-				recordId,
-				collection,
-				contentHash,
-				model: config.model,
-			})) {
+			if (freshness?.hashes.get(canonicalSearchIndexRecordId(input.storyId, type, recordId, collection)) === contentHash) {
 				skipped += 1;
 				continue;
 			}

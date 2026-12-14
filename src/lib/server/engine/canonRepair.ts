@@ -936,7 +936,7 @@ export async function mergeEntities(input: {
 			now,
 		});
 		if (keep.type === 'location') {
-			if (story.currentLocationId === source.id) await tx.update(stories).set({ currentLocationId: keep.id }).where(eq(stories.id, input.storyId));
+			if (story.currentLocationId === source.id) await tx.update(stories).set({ currentLocationId: keep.id, currentLocationSpot: null }).where(eq(stories.id, input.storyId));
 			const locatedEntities = await tx.select().from(entities).where(eq(entities.storyId, input.storyId));
 			for (const row of locatedEntities) {
 				if (row.id === source.id) continue; // Retain the retired record as historical evidence.

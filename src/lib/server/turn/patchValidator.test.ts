@@ -1308,10 +1308,10 @@ describe('applyValidatedTurnUpdate', () => {
 
 	const stairRows = [
 		{ id: 'loc_palace', storyId: 'story_1', type: 'location', name: 'The Palace of the Triarchs', description: 'Eleven thousand rooms.', state: {} },
-		{ id: 'loc_stair', storyId: 'story_1', type: 'location', name: "The Triarchs' Stair", description: 'Three hundred steps of black stone.', state: { current: true } },
+		{ id: 'loc_stair', storyId: 'story_1', type: 'location', name: "The Triarchs' Stair", description: 'Three hundred steps of black stone.', state: { current: true, region: 'The Palace of the Triarchs' } },
 	];
 	const applyHeader = (location: string, rows = stairRows) => {
-		const mock = createDbMock({ story: { ...storyRow, currentLocationId: 'loc_palace' }, entityRows: rows.map(row => ({ ...row })) });
+		const mock = createDbMock({ story: { ...storyRow, currentLocationId: 'loc_palace' }, persistEntities: true, entityRows: rows.map(row => ({ status: 'active', ...row })) });
 		dbMocks.getDb.mockReturnValue(mock.db);
 		return applyValidatedTurnUpdate({
 			storyId: 'story_1', playerEntryId: 'entry_player', assistantEntryId: 'entry_assistant',
@@ -1332,6 +1332,30 @@ describe('applyValidatedTurnUpdate', () => {
 		expect(storyUpdates.find(value => value.currentLocationId === 'loc_stair')).toBeTruthy();
 	});
 
+	it('accepts only directed, acyclic location links and rejects invalid endpoints', async () => {
+		const mock = createDbMock({ entityRows: [...entityRows, ...stairRows].map(row => ({ ...row, status: 'active' })) });
+		dbMocks.getDb.mockReturnValue(mock.db);
+		const links = [["The Triarchs' Stair", 'The Palace of the Triarchs', 'part-of'],
+			['The Palace of the Triarchs', "The Triarchs' Stair", 'part-of'],
+			['Mira', 'Valen', 'located-in'], ['Ash Bridge', 'Valen', 'allied-with']];
+		await applyValidatedTurnUpdate({ storyId: 'story_1', playerEntryId: 'player', assistantEntryId: 'assistant',
+			narration: 'They stand on the stair inside the palace.', parseWarnings: [], retrievedMemoryIds: [], serverVersion: 15,
+			update: worldStateUpdateSchema.parse({ relationships: links.map(([sourceName, targetName, type]) => ({ sourceName, targetName, type, bidirectional: false, strength: 1 })) }) });
+		expect(mock.insertCalls.filter(call => call.table === relationships).map(call => call.value)).toMatchObject([
+			{ sourceEntityId: 'loc_stair', targetEntityId: 'loc_palace', type: 'part-of' },
+		]);
+	});
+	it('stores an airborne spot without creating a place and separates nested named tiers', async () => {
+		const spot = await applyHeader('The Palace of the Triarchs - high above the cloud-deck');
+		expect(spot.locations.map(row => row.id)).toEqual(['loc_palace']);
+		expect(spot.storyUpdates).toContainEqual(expect.objectContaining({ currentLocationSpot: 'high above the cloud-deck' }));
+		const nested = await applyHeader('The Palace of the Triarchs - Great Tower - Royal Suite, eastern balcony');
+		expect(nested.locations.map(row => row.name)).toEqual(['The Palace of the Triarchs - Great Tower', 'The Palace of the Triarchs - Great Tower - Royal Suite']);
+		expect(nested.insertCalls.filter(call => call.table === relationships).map(call => call.value)).toMatchObject([
+			{ sourceEntityId: nested.locations[0].id, targetEntityId: 'loc_palace' },
+			{ sourceEntityId: nested.locations[1].id, targetEntityId: nested.locations[0].id },
+		]);
+	});
 	it('gives a named sub-place its own record and names a new place without its unnamed spot', async () => {
 		const named = await applyHeader("The Palace of the Triarchs - The Triarchs' Stair, the Slave's Landing");
 		expect(named.locations.map(value => value.name)).toEqual(["The Palace of the Triarchs - The Triarchs' Stair, the Slave's Landing"]);
@@ -1339,6 +1363,11 @@ describe('applyValidatedTurnUpdate', () => {
 
 		const fresh = await applyHeader('The Palace of the Triarchs - The Upper Court, the fountain');
 		expect(fresh.locations.map(value => value.name)).toEqual(['The Palace of the Triarchs - The Upper Court']);
+		expect(fresh.locations[0].state).toMatchObject({ locationKind: 'site' });
+		expect(fresh.insertCalls.find(call => call.table === relationships)?.value).toMatchObject({
+			sourceEntityId: fresh.locations[0].id, targetEntityId: 'loc_palace', type: 'part-of', bidirectional: false,
+			sourceEntryIds: ['entry_assistant'],
+		});
 	});
 
 	it('parses the live emoji scene header after placeholders have been replaced', async () => {

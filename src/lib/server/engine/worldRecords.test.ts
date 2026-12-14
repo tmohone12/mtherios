@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { listWorldRecords, patchWorldRecord } from './worldRecords';
+import { getWorldRecord, listWorldRecords, patchWorldRecord } from './worldRecords';
 import { PgDialect } from 'drizzle-orm/pg-core';
 
 const dbMocks = vi.hoisted(() => ({
@@ -23,6 +23,10 @@ beforeEach(() => {
 	dbMocks.enqueueStoryVaultSyncJob.mockResolvedValue('job_vault');
 });
 
+it('accepts the database name for faction goals on read', async () => {
+	dbMocks.getDb.mockReturnValue({ execute: vi.fn().mockResolvedValue([]) });
+	await expect(getWorldRecord('story', 'faction_goals', 'missing')).rejects.toThrow('Record not found');
+});
 describe('patchWorldRecord', () => {
 	it('fails stale writes before changing canon, audit or jobs', async () => {
 		const execute = vi.fn().mockResolvedValue([{ id: 'npc', story_id: 'story_alpha', type: 'character', server_version: 12 }]);

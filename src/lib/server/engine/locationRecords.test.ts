@@ -116,6 +116,11 @@ describe('location picture saves', () => {
 		mocks.importAsset.mockImplementation(async (_tx: unknown, input: { createdKeys: string[] }) => { input.createdKeys.push(`${ASSET_ID}.png`); return ASSET_ID; });
 	});
 
+	it('clears an explicit kind without erasing unrelated state', async () => {
+		const db = database();
+		await saveLocationWorkspace('story', { locationId: 'room', expectedVersion: 4, locationKind: null });
+		expect(db.entityState()).toEqual({ terrain: 'stone' });
+	});
 	it('saves an image address on the location state and records the change', async () => {
 		const db = database();
 		const result = await saveLocationWorkspace('story', { locationId: 'room', expectedVersion: 4, picture: ' https://example.test/harbor.jpg ' });

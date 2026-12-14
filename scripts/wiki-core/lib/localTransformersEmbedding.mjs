@@ -97,13 +97,19 @@ export async function embedInline(texts, options = {}) {
 	const extractor = await loadPipeline(model, cacheDir);
 	const run = inlineQueue.then(async () => {
 		const vectors = [];
-		for (let index = 0; index < texts.length; index += MAX_BATCH) {
+		const requested = Number(options.batchSize ?? process.env.WIKI_EMBED_BATCH);
+		const size = Number.isSafeInteger(requested) && requested > 0 ? Math.min(requested, MAX_BATCH) : 8;
+		for (let index = 0; index < texts.length; index += size) {
 			signal?.throwIfAborted();
-			const batch = texts.slice(index, index + MAX_BATCH).map((text) => (typeof text === 'string' && text.trim() ? text : ' '));
+			const batch = texts.slice(index, index + size).map((text) => (typeof text === 'string' && text.trim() ? text : ' '));
 			const output = await extractor(batch, { pooling: 'mean', normalize: true });
-			const rows = output.tolist();
-			if (rows.length !== batch.length) throw new Error(`Local embedding returned ${rows.length} vectors for ${batch.length} inputs.`);
-			for (const row of rows) vectors.push(truncateVector(Array.from(row, (value) => Number(value)), dimensions));
+			try {
+				const rows = output.tolist();
+				if (rows.length !== batch.length) throw new Error(`Local embedding returned ${rows.length} vectors for ${batch.length} inputs.`);
+				for (const row of rows) vectors.push(truncateVector(Array.from(row, Number), dimensions));
+			} finally {
+				output.dispose?.();
+			}
 		}
 		return vectors;
 	});

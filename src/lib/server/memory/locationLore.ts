@@ -1,4 +1,4 @@
-import { and, asc, eq, inArray } from 'drizzle-orm';
+import { and, asc, eq, inArray, sql } from 'drizzle-orm';
 import { getDb } from '$lib/server/db/client';
 import { entities, facts, relationships } from '$lib/server/db/schema';
 import { locationKindSchema, locationLoreSchema, type LocationLoreContext, type LocationContextFact } from '$lib/contracts/locationLore';
@@ -7,7 +7,7 @@ import { countTokens } from '$lib/utils/tokens';
 type Place = Pick<typeof entities.$inferSelect, 'id' | 'storyId' | 'type' | 'name' | 'description' | 'status' | 'visibility' | 'state' | 'metadata' | 'sourceEntryIds'>;
 type Edge = Pick<typeof relationships.$inferSelect, 'id' | 'storyId' | 'sourceEntityId' | 'targetEntityId' | 'type' | 'bidirectional' | 'metadata'>;
 type Fact = Pick<typeof facts.$inferSelect, 'id' | 'storyId' | 'subjectEntityId' | 'type' | 'title' | 'statement' | 'status' | 'visibility' | 'metadata' | 'sourceEntryIds' | 'sourceEventIds' | 'sourcePatchIds'>;
-type Reader = Pick<ReturnType<typeof getDb>, 'select'>;
+type Reader = Pick<ReturnType<typeof getDb>, 'select'> & Partial<Pick<ReturnType<typeof getDb>, 'execute'>>;
 const MAX_ANCESTORS = 8;
 
 function record(value: unknown): Record<string, unknown> {
@@ -107,6 +107,17 @@ export function resolveLocationLore(input: {
 /** Bounded direct reads do not depend on a bootstrap page, search index or the wording of an action. */
 export async function loadLocationLore(input: { storyId: string; locationId: string | null; atTurn: number; db?: Reader }): Promise<LocationLoreContext> {
 	const db = input.db ?? getDb();
+	// A single snapshot for current scenes. Historical turns, overflow, or an
+	// incomplete projection use the bounded dated walk below instead.
+	if (input.locationId && db.execute) {
+		const [row] = await db.execute<{ places: Place[] | null; edges: Edge[] | null; claims: Fact[] | null }>(
+			sql`select * from location_lore_rows(${input.storyId}, ${input.locationId}, ${input.atTurn})`);
+		if (row?.places && (row.edges?.length ?? 0) <= 100 && (row.claims?.length ?? 0) <= 400) {
+			const result = resolveLocationLore({ ...input, places: row.places, relationships: row.edges ?? [], facts: row.claims ?? [] });
+			const ids = new Set(row.places.map(place => place.id));
+			if (!row.edges?.some(edge => isEffectiveContainment(edge, input.atTurn) && !ids.has(edge.targetEntityId))) return result;
+		}
+	}
 	const places: Place[] = [];
 	const edges: Edge[] = [];
 	let parentOverflow = false;

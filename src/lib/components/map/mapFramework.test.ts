@@ -36,6 +36,20 @@ it('searches accents, apostrophes and aliases, filters by type, and keeps unmapp
 });
 
 describe('common atlas place names', () => {
+	it('follows projected parents only through visible places', () => {
+		const atlas = parseAtlasPreset(fixture, 'fixture');
+		const locations = [{ id: 'city', name: 'Copper Harbor' }, { id: 'room', name: 'Suite', current: true }] as Location[];
+		const rows = [{ id: 'room', parentLocationId: 'city' }];
+		expect(matchStoryToAtlas(atlas, locations, new Map(), rows).find(item => item.isCurrent)?.place.id).toBe('harbor');
+		expect(matchStoryToAtlas(atlas, locations.slice(1), new Map(), rows).some(item => item.isCurrent)).toBe(false);
+	});
+	it('rolls legacy sublocations up to the city pin without duplicating people', () => {
+		const atlas = parseAtlasPreset(fixture, 'fixture');
+		const person = { id: 'p', name: 'Visitor' };
+		const locations = [{ id: 'city', name: 'Copper Harbor' }, { id: 'room', name: 'Copper Harbor - The Tower - Suite', current: true }] as Location[];
+		const matched = matchStoryToAtlas(atlas, locations, new Map([['room', [person]], ['city', [person]]]));
+		expect(matched.find(entry => entry.place.id === 'harbor')).toMatchObject({ isCurrent: true, presentCharacters: [person], matchedLocations: locations });
+	});
 	const places = [
 		{ id: 'steps', name: 'The Steps', type: 'Castle', point: { x: 0.2, y: 0.4 } },
 		{ id: 'marsh', name: 'The Marsh (Saltmere)', type: 'Landmark', point: { x: 0.5, y: 0.7 } },

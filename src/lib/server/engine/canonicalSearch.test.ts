@@ -127,6 +127,18 @@ describe('canonical search indexing', () => {
 			.toBe('search_story_1_events_event_1_collection_1');
 	});
 
+	it('checks freshness once per page, including the final partial page', async () => {
+		const rows = Array.from({ length: 501 }, (_, i) => ({ id: `e_${i}`, title: 'Event' }));
+		const select = vi.fn(() => ({ from: () => ({ where: () => ({ limit: async () => [] }) }) }));
+		mocks.getDb.mockReturnValue({ select, execute: vi.fn().mockResolvedValueOnce(rows.slice(0, 500)).mockResolvedValueOnce(rows.slice(500)),
+			insert: () => ({ values: () => ({ onConflictDoUpdate: async () => {} }) }) });
+		mocks.memoryEmbeddingConfig.mockReturnValue({ model: 'test', dimensions: 1 });
+		mocks.embedMemoryText.mockResolvedValue([1]);
+		vi.stubGlobal('fetch', vi.fn(async () => new Response('{}')));
+		const result = await indexCanonicalRecords({ storyId: 'story_1', recordTypes: ['events'], maxRecords: 501 });
+		expect(result.indexed).toBe(501);
+		expect(select).toHaveBeenCalledTimes(2);
+	});
 	it('retires a legacy truncated index row while reindexing a long record id', async () => {
 		const inserted: Array<Record<string, unknown>> = [];
 		const deleteRow = vi.fn().mockResolvedValue(undefined);

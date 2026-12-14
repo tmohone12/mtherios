@@ -31,7 +31,7 @@ export function embeddingConfig(overrides = {}) {
 		openAiBaseUrl: overrides.openAiBaseUrl ?? process.env.WIKI_EMBED_BASE_URL ?? process.env.OPENAI_BASE_URL ?? (provider === 'openrouter' ? 'https://openrouter.ai/api/v1' : 'http://127.0.0.1:1234/v1'),
 		openAiApiKey: overrides.openAiApiKey ?? process.env.WIKI_EMBED_API_KEY ?? (provider === 'openrouter' ? process.env.OPENROUTER_API_KEY : '') ?? process.env.OPENAI_API_KEY ?? '',
 		customUrl: overrides.customUrl ?? process.env.WIKI_EMBED_URL ?? '',
-		batchSize: Number(overrides.batchSize ?? process.env.WIKI_EMBED_BATCH ?? (isLocalTransformersProvider(provider) ? 32 : 8)),
+		batchSize: Number(overrides.batchSize ?? process.env.WIKI_EMBED_BATCH ?? 8),
 		dimensions: Math.max(1, Number(overrides.dimensions ?? process.env.WIKI_EMBED_DIMENSIONS ?? defaultEmbeddingDimensions(provider))),
 	};
 }
@@ -41,13 +41,41 @@ export async function embedText(text, config = embeddingConfig()) {
 	return vectors[0];
 }
 
+let nextBatch = 0;
+async function embedInParent(texts, config) {
+	const size = Number.isSafeInteger(config.batchSize) && config.batchSize > 0 ? Math.min(config.batchSize, 32) : 8;
+	const vectors = [];
+	for (let start = 0; start < texts.length; start += size) {
+		const id = ++nextBatch;
+		const rows = await new Promise((resolve, reject) => {
+			function cleanup() {
+				process.off('message', receive);
+				process.off('disconnect', disconnected);
+			}
+			function disconnected() { cleanup(); reject(new Error('Wiki embedding parent disconnected')); }
+			function receive(message) {
+				if (message.id !== id) return;
+				cleanup();
+				if (message.error) reject(new Error(message.error)); else resolve(message.vectors);
+			}
+			if (!process.connected) return disconnected();
+			process.on('message', receive);
+			process.once('disconnect', disconnected);
+			process.send({ id, texts: texts.slice(start, start + size) }, error => { if (error) disconnected(); });
+		});
+		vectors.push(...rows);
+	}
+	return vectors;
+}
+
 export async function embedMany(texts, config = embeddingConfig()) {
 	if (texts.length === 0) return [];
 	if (process.env.MYTHENGINE_WIKI_EMBED_MAX_REQUESTS === '0' && (config.customUrl || !isInProcessEmbeddingProvider(config.provider))) throw new Error('Scoped wiki query has no external embedding request allowance.');
 	if (config.customUrl) return embedCustom(texts, config);
 	if (config.provider === 'local' || config.provider === 'local-hash') return texts.map((text) => localHashEmbedding(text, config.dimensions));
 	if (isLocalTransformersProvider(config.provider)) {
-		return embedWithLocalTransformers(texts, { model: config.model, dimensions: config.dimensions, cacheDir: resolveModelCacheDir() });
+		if (process.env.MYTHENGINE_WIKI_PARENT_EMBED === '1') return embedInParent(texts, config);
+		return embedWithLocalTransformers(texts, { batchSize: config.batchSize, model: config.model, dimensions: config.dimensions, cacheDir: resolveModelCacheDir() });
 	}
 	if (config.provider === 'openai' || config.provider === 'openai-compatible' || config.provider === 'openrouter') return embedOpenAi(texts, config);
 	if (config.provider === 'ollama') {

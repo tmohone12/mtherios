@@ -2,6 +2,9 @@ import { describe, expect, it } from 'vitest';
 import { isParallelPovEntry, latestNarrationForPov, OPEN_POV_CHARACTER, parseParallelPovCommand, renderParallelPovDirective } from './parallelPov';
 
 describe('persisted parallel POV scope', () => {
+	it.each(['/pov In the courtyard', '/pov The city wakes'])('keeps scene direction out of the actor name: %s', input => {
+		expect(parseParallelPovCommand(input)?.character).toBe(OPEN_POV_CHARACTER);
+	});
 	it('splits natural language focus from the character and leaves GM research out of POV', () => {
 		expect(parseParallelPovCommand('/pov Daenerys asks Su Lan how they met')).toEqual({ character: 'Daenerys', direction: 'asks Su Lan how they met' });
 		expect(parseParallelPovCommand('/pov Mei Lin doing whatever')).toEqual({ character: 'Mei Lin', direction: 'doing whatever' });

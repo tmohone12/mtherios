@@ -1,4 +1,4 @@
-import { and, desc, eq, inArray, isNotNull, notInArray, or, sql } from 'drizzle-orm';
+import { and, desc, eq, getTableColumns, inArray, isNotNull, notInArray, or, sql } from 'drizzle-orm';
 import { isLegacyScoreRow, readFactionHoldings } from '$lib/contracts/factionHoldings';
 import type { CampaignProjection, CampaignVaultStatus, EngineCacheStatus } from '$lib/contracts/engine';
 import { getDb } from '$lib/server/db/client';
@@ -319,6 +319,8 @@ export async function getCampaignProjection(
 	const entryLimit = clampLimit(options.entryLimit, 80);
 	const entityLimit = normalizeEntityLimit(options.entityLimit);
 	const includeFullCast = options.includeFullCast === true && entityLimit > 0;
+	const projectedEntities = { ...getTableColumns(entities), parentLocationId: sql<string | null>`case when ${entities.type} = 'location' then
+		(select parent_location_id from location_nodes where location_id = entities.id and story_id = entities.story_id) end` };
 	const chapterLimit = clampLimit(options.chapterLimit, 200);
 	const arcLimit = clampLimit(options.arcLimit, 80);
 	const sagaLimit = clampLimit(options.sagaLimit, 40);
@@ -368,14 +370,14 @@ export async function getCampaignProjection(
 						.orderBy(desc(entities.updatedAt))
 						.limit(FULL_CAST_ENTITY_LIMIT),
 					db
-						.select()
+						.select(projectedEntities)
 						.from(entities)
 						.where(and(eq(entities.storyId, storyId), notInArray(entities.type, CAST_ENTITY_TYPES)))
 						.orderBy(desc(entities.updatedAt))
 						.limit(entityLimit),
 				]).then(([castRows, otherRows]) => [...castRows, ...otherRows])
 				: db
-					.select()
+					.select(projectedEntities)
 					.from(entities)
 					.where(eq(entities.storyId, storyId))
 					.orderBy(desc(entities.updatedAt))

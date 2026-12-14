@@ -10,7 +10,8 @@ import {
 	type MtheriosAppConfig,
 } from '$lib/server/app/config';
 import { markStoryVaultIndexed, resolveWikiTarget, withFreshStoryVault } from './storyVault';
-import { withWikiQueryEmbedding } from './wikiQueryEmbedding';
+import { withWikiQueryEmbedding, wikiQueryEmbeddingConfig } from './wikiQueryEmbedding';
+import { runLocalWikiChild } from '../../../../scripts/wiki-core/lib/wikiEmbeddingChild.mjs';
 import { currentServerProviderHooks } from '$lib/server/turn/provider';
 
 const execFileAsync = promisify(execFile);
@@ -436,7 +437,11 @@ async function runScript(scriptName: string, args: string[], config: MtheriosApp
 	const scriptPath = path.resolve(process.cwd(), 'scripts', 'wiki-core', scriptName);
 	try {
 		const { stdout, stderr } = await withWikiQueryEmbedding(scriptName, args, wikiRuntimeEnv(config), env => {
-			const run = execFileAsync(process.execPath, [scriptPath, ...args], {
+			const embedding = wikiQueryEmbeddingConfig(args, env);
+			const run = embedding.provider === 'transformers' && !embedding.customUrl
+				? runLocalWikiChild(scriptPath, args, embedding, { env, signal: currentServerProviderHooks()?.signal,
+					timeout, maxBuffer: MAX_BUFFER, background: options.background })
+				: execFileAsync(process.execPath, [scriptPath, ...args], {
 				cwd: process.cwd(),
 				env,
 				signal: currentServerProviderHooks()?.signal,

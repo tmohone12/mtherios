@@ -162,7 +162,7 @@ const storyEventTypeEnumSchema = z.enum([
 ]);
 
 export const storyEventTypeSchema = z.preprocess(
-	(value) => value === 'imported_lore_event' ? 'imported_memory' : value,
+	(value) => value === 'imported_lore_event' ? 'imported_memory' : value === 'discovery' ? 'clue_discovery' : value,
 	storyEventTypeEnumSchema,
 );
 

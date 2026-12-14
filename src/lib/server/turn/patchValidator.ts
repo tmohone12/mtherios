@@ -34,7 +34,9 @@ import { entityResolutionSummary, isCharacterTitleOnlyName, resolveEntityIdentit
 import { worldStateUpdateSchema, worldStateTimelineEventSchema, type WorldStateTimelineEvent, type WorldStateUpdate } from '$lib/services/ai/tools/schemas';
 import { isParallelPovEntry } from '$lib/services/ai/context/parallelPov';
 import { durableCharacterEventMemoryList } from './characterEventMemory';
-import { knownPlaceForHeader, newLocationNameForHeader } from './locationHeader';
+import { knownPlaceForHeader, localKey, newLocationNameForHeader, parseHeaderPlace, planScenePath, scenePath } from './locationHeader';
+import { validateLocationParent } from '$lib/server/engine/locationRecords';
+import { isEffectiveContainment } from '$lib/server/memory/locationLore';
 import { applyGameplayEffects, hasGameplayEffects } from './gameplayEffects';
 import { isPlayerCharacterRecord, quoteInSource, removeMisplacedMechanics, type GameplayEffectReceipt } from '$lib/contracts/gameplayEffects';
 import { boundCharacterIdentity } from '$lib/server/engine/characterContinuity';
@@ -754,6 +756,7 @@ async function upsertEntity(
 		entityResolver: entityResolutionSummary(resolution),
 		...(!existing && options.creationEvidence ? { sourceType: 'gm_auto_character', creationEvidence: options.creationEvidence } : {}),
 	};
+	if (type === 'location' && !existing && parseHeaderPlace(canonicalName).region) nextState.locationKind ??= 'site';
 	const isUpdate = Boolean(existing);
 	await db.insert(entities).values({
 		id: entityId,
@@ -1425,12 +1428,97 @@ export async function applyValidatedTurnUpdate(
 
 		// The story's places, so a scene header resolves onto the place it stands in instead of becoming a new,
 		// empty record for every spot (locationHeader.ts).
-		const knownLocations = input.update.locations.length || narrationAnchor?.location
-			? (await tx.select({ id: entities.id, storyId: entities.storyId, type: entities.type, name: entities.name, description: entities.description, status: entities.status })
-				.from(entities).where(and(eq(entities.storyId, input.storyId), eq(entities.type, 'location'))).limit(3000))
-				.filter(row => row.type === 'location' && (row.storyId ?? input.storyId) === input.storyId && row.status !== 'inactive' && row.status !== 'archived')
+		const knownLocations = input.update.locations.length || narrationAnchor?.location || input.update.relationships.some(rel => rel.type === 'part-of')
+			? (await tx.select({ id: entities.id, storyId: entities.storyId, type: entities.type, name: entities.name, description: entities.description, status: entities.status, state: entities.state })
+				.from(entities).where(and(eq(entities.storyId, input.storyId), eq(entities.type, 'location'))).limit(3001))
+				.filter(row => row.type === 'location' && (row.storyId ?? input.storyId) === input.storyId)
+				.map(row => ({ ...row, region: String(recordValue(row.state).region ?? '') }))
 			: [];
-		const knownPlace = (name: string) => knownPlaceForHeader(name, knownLocations);
+		// Never infer a reparenting or resurrect closed history. Both header and
+		// extracted links run under the story lock and share the editor's cycle check.
+		const containment = knownLocations.length ? await tx.select().from(relationships)
+			.where(and(eq(relationships.storyId, input.storyId), eq(relationships.type, 'part-of'))).limit(10001) : [];
+		const byLocationId = new Map(knownLocations.map(row => [row.id, row]));
+		const parentNames = new Map<string, string>();
+		const parents = new Map<string, string>();
+		const withHistory = new Set(containment.map(edge => edge.sourceEntityId));
+		for (const edge of containment) {
+			if (!isEffectiveContainment(edge, currentTurn)) continue;
+			const name = byLocationId.get(edge.targetEntityId)?.name;
+			parentNames.set(edge.sourceEntityId, parentNames.has(edge.sourceEntityId) || recordValue(edge.metadata).visibility === 'secret' ? '' : name ?? '');
+			if (parentNames.get(edge.sourceEntityId)) parents.set(edge.sourceEntityId, edge.targetEntityId);
+			else parents.delete(edge.sourceEntityId);
+		}
+		for (const place of knownLocations) place.region = parentNames.get(place.id) ?? place.region;
+		const places = [...knownLocations];
+		const unavailable = (p: typeof places[number]) => p.status === 'inactive' || p.status === 'archived';
+		const linkPlace = async (childId: string, parentId: string, sourceField: string) => {
+			const history = containment.filter(edge => edge.sourceEntityId === childId && edge.type === 'part-of');
+			if (history.length || containment.length > 10000 || knownLocations.length > 3000) {
+				if (!history.some(edge => edge.targetEntityId === parentId)) warnings.push('Skipped conflicting or unverified location parent.');
+				return;
+			}
+			const child = places.find(p => p.id === childId);
+			if (!child || places.some(p => parents.get(p.id) === parentId && localKey(p.name) === localKey(child.name))) {
+				warnings.push('Skipped ambiguous scoped location link.');
+				return;
+			}
+			try {
+				validateLocationParent({ storyId: input.storyId, childId, parentId, turn: currentTurn, places, relationships: containment });
+			} catch (error) {
+				warnings.push(`Skipped containment: ${String(error)}`);
+				return;
+			}
+			const edge = { id: id('rel'), storyId: input.storyId, sourceEntityId: childId, targetEntityId: parentId,
+				type: 'part-of', bidirectional: false, metadata: { validFromTurn: currentTurn }, label: null, strength: 1,
+				sourceEntryIds: [input.assistantEntryId], sourceEventIds: [], sourcePatchIds: patchIds,
+				serverVersion: input.serverVersion, createdAt, updatedAt: createdAt };
+			await tx.insert(relationships).values(edge);
+			containment.push(edge);
+			parents.set(childId, parentId);
+			withHistory.add(childId);
+			affectedEntityIds.push(childId, parentId);
+			await insertSourceRefs(tx, { storyId: input.storyId, targetTable: 'relationships', targetRecordId: edge.id,
+				targetRecordField: 'type', sourceField, sourceEntryIds: edge.sourceEntryIds, sourcePatchIds: patchIds,
+				confidence: 0.88, rationale: 'Scene containment', serverVersion: input.serverVersion, now: createdAt });
+		};
+		const recordPlace = async (childId: string, name: string, sourceField: string, parentId?: string) => {
+			if (!places.some(row => row.id === childId)) places.push({ id: childId, storyId: input.storyId, name,
+				type: 'location', status: 'active', state: {}, description: null, region: '' });
+			if (parentId) await linkPlace(childId, parentId, sourceField);
+		};
+		const knownPlace = (name: string) => knownPlaceForHeader(name, knownLocations.filter(p => !unavailable(p)));
+		type PreparedPlace = { name: string; known?: typeof places[number] | null; parentId?: string; kind?: string };
+		const preparePlace = async (header: string, sourceField: string, explicit?: { id: string; name: string }): Promise<PreparedPlace | null> => {
+			const plan = planScenePath(header, places, parents, withHistory);
+			if (typeof plan === 'string') {
+				warnings.push(`Skipped ${plan}.`);
+				return null;
+			}
+			if (!plan.root) return explicit ? { name: explicit.name } : { name: plan.name, known: knownPlace(plan.name) ?? knownPlace(header) };
+			// Check identity on the read-only plan, before materializing even the first missing tier.
+			const leaf = plan.tiers.at(-1)!;
+			if (explicit && leaf.known?.id !== explicit.id) {
+				warnings.push('Skipped scene path with conflicting location ID.');
+				return null;
+			}
+			if (knownLocations.length > 3000 || containment.length > 10000 || unavailable(plan.root) || plan.tiers.some(t => t.known && unavailable(t.known))) {
+				warnings.push('Skipped incomplete or inactive location path.');
+				return null;
+			}
+			let parentId = plan.root.id;
+			for (const tier of plan.tiers.slice(0, -1)) {
+				const childId = tier.known?.id ?? await upsertEntity(tx, input.storyId, 'location', tier.name, null,
+					{ locationKind: tier.kind }, [input.assistantEntryId], [], patchIds, input.serverVersion, createdAt,
+					continuityLedger, false, { primaryScene, sourceField });
+				if (!childId) return null;
+				await recordPlace(childId, tier.name, sourceField, parentId);
+				if (parents.get(childId) !== parentId) return null;
+				parentId = childId;
+			}
+			const fillKind = !leaf.known || (!withHistory.has(leaf.known.id) && !recordValue(leaf.known.state).locationKind);
+			return { ...leaf, parentId, kind: fillKind ? leaf.kind : undefined };
+		};
 		const samePlaceName = (left: string, right: string) => normalizeName(left) === normalizeName(right)
 			|| (knownPlace(left) !== null && knownPlace(left)?.id === knownPlace(right)?.id)
 			|| normalizeName(newLocationNameForHeader(left)) === normalizeName(newLocationNameForHeader(right));
@@ -1464,11 +1552,22 @@ export async function applyValidatedTurnUpdate(
 				connections: location.connections,
 			};
 			// A known place keeps its own name and description; a scene's spot does not rename or redescribe it.
-			const known = location.entityId ? null : knownPlace(location.name);
+			const header = narrationAnchor?.location;
+			let prepared: PreparedPlace | null;
+			if (!location.entityId) {
+				prepared = await preparePlace(location.name, 'locations');
+			} else if (index === currentLocationIndex && header && samePlaceName(location.name, header)) {
+				prepared = await preparePlace(header, 'locations', { id: location.entityId, name: location.name });
+			} else {
+				prepared = { name: location.name };
+			}
+			if (!prepared) continue;
+			const { name, known, parentId, kind } = prepared;
 			const entityId = await upsertEntity(tx, input.storyId, 'location',
-				known?.name ?? (location.entityId ? location.name : newLocationNameForHeader(location.name)),
+				known?.name ?? name,
 				known ? known.description : location.description, {
 				...locationState,
+				...(kind ? { locationKind: kind } : {}),
 			}, [input.assistantEntryId], [], patchIds, input.serverVersion, createdAt, continuityLedger, warnings.length > 0, {
 				entityId: known?.id ?? location.entityId,
 				sourceField: 'locations',
@@ -1477,20 +1576,25 @@ export async function applyValidatedTurnUpdate(
 			if (entityId) {
 				turnRecordedPlace = true;
 				affectedEntityIds.push(entityId);
+				await recordPlace(entityId, name, 'locations', parentId);
 				if (index === currentLocationIndex) sceneLocationId = entityId;
 			} else {
 				warnings.push(`Location reference "${location.name}" needs identity review; the primary scene anchor was preserved.`);
 			}
 		}
-		if (currentLocationIndex < 0 && narrationAnchor?.location) {
-			const known = knownPlace(narrationAnchor.location);
-			const entityId = await upsertEntity(tx, input.storyId, 'location', known?.name ?? newLocationNameForHeader(narrationAnchor.location), known ? known.description : null, {
+		const preparedHeader = currentLocationIndex < 0 && narrationAnchor?.location
+			? await preparePlace(narrationAnchor.location, 'narration_header') : null;
+		if (preparedHeader) {
+			const { name, known, parentId, kind } = preparedHeader;
+			const entityId = await upsertEntity(tx, input.storyId, 'location', known?.name ?? name, known ? known.description : null, {
+				...(kind ? { locationKind: kind } : {}),
 				...(primaryScene ? { current: true } : {}),
 			}, [input.assistantEntryId], [], patchIds, input.serverVersion, createdAt, continuityLedger, warnings.length > 0,
 			{ primaryScene, sourceField: 'narration_header', ...(known ? { entityId: known.id } : {}) });
 			if (entityId) {
 				turnRecordedPlace = true;
 				affectedEntityIds.push(entityId);
+				await recordPlace(entityId, name, 'narration_header', parentId);
 				sceneLocationId = entityId;
 			} else {
 				warnings.push('Narration location needs identity review; the primary scene anchor was preserved.');
@@ -1947,6 +2051,18 @@ export async function applyValidatedTurnUpdate(
 				warnings.push(`Skipped relationship ${rel.sourceName} -> ${rel.targetName}: missing entity.`);
 				continue;
 			}
+			const touchesPlace = source.type === 'location' || target.type === 'location';
+			if (rel.type === 'part-of' && touchesPlace) {
+				if (source.type === 'location' && target.type === 'location' && !rel.bidirectional) {
+					await linkPlace(source.id, target.id, 'relationships');
+				} else warnings.push('Skipped invalid location containment endpoints or direction.');
+				continue;
+			}
+			if ((rel.type === 'located-in' && (target.type !== 'location' || rel.bidirectional || source.id === target.id))
+				|| (rel.type === 'allied-with' && touchesPlace)) {
+				warnings.push(`Skipped invalid ${rel.type} endpoints.`);
+				continue;
+			}
 			affectedEntityIds.push(source.id, target.id);
 			const [existingRelationship] = await tx.select().from(relationships).where(and(
 				eq(relationships.storyId, input.storyId),
@@ -1959,17 +2075,7 @@ export async function applyValidatedTurnUpdate(
 					: and(eq(relationships.sourceEntityId, source.id), eq(relationships.targetEntityId, target.id)),
 			)).limit(1);
 			const relId = existingRelationship?.id ?? id('rel');
-			if (rel.type === 'part-of' && (source.type === 'location' || target.type === 'location')) {
-				if (existingRelationship && !existingRelationship.bidirectional && source.type === 'location' && target.type === 'location') continue;
-				queueUnresolvedEntityReference(continuityLedger, {
-					storyId: input.storyId, type: 'location', name: source.name, description: source.description,
-					state: { proposedParentLocationId: target.id }, sourceEntryIds: [input.assistantEntryId], sourcePatchIds: patchIds,
-					sourceField: 'relationships', serverVersion: input.serverVersion, now: createdAt,
-					metadata: { referenceContext: 'location_containment', childLocationId: source.id, proposedParentLocationId: target.id },
-				});
-				warnings.push(`Proposed containment for "${source.name}" needs review in the location workspace.`);
-				continue;
-			}
+
 			const strength = normalizedRelationshipStrength(rel.strength);
 			const relationshipAudience = await knownAudience(rel.known_by, rel.evidence);
 			const relationshipMetadata = { ...recordValue(existingRelationship?.metadata), knownBy: relationshipAudience, knownByActor: false, knowledgeEvidence: relationshipAudience.length ? rel.evidence : null };
@@ -2748,16 +2854,22 @@ export async function applyValidatedTurnUpdate(
 
 		// The story label follows the clock: a POV scene that moved it moves the story's time too.
 		const storyWorldTime = clockChange?.status === 'applied' ? clockChange.label : primaryScene ? nextWorldTime : currentWorldTime;
+		const selectedName = input.update.locations[currentLocationIndex]?.name;
+		const spotHeader = narrationAnchor?.location && (!selectedName || samePlaceName(narrationAnchor.location, selectedName))
+			? narrationAnchor.location : selectedName;
+		const spotChange = primaryScene && sceneLocationId && spotHeader ? { currentLocationSpot: scenePath(spotHeader).spot } : {};
 		if (!isSupplemental) {
 			await tx.update(stories).set({
 				currentTurn: currentTurn + 1,
+				...spotChange,
 				currentWorldTime: storyWorldTime,
 				currentLocationId: nextCurrentLocationId,
 				serverVersion: input.serverVersion,
 				updatedAt: createdAt,
 			}).where(eq(stories.id, input.storyId));
-		} else if (storyWorldTime !== currentWorldTime || (primaryScene && nextCurrentLocationId !== currentLocationId)) {
+		} else if (storyWorldTime !== currentWorldTime || (primaryScene && (sceneLocationId || nextCurrentLocationId !== currentLocationId))) {
 			await tx.update(stories).set({
+				...spotChange,
 				currentWorldTime: storyWorldTime,
 				currentLocationId: nextCurrentLocationId,
 				serverVersion: input.serverVersion,

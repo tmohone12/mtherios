@@ -182,9 +182,11 @@ function resolveActor(data: GmToolData, idValue?: string, nameValue?: string): R
 	const wanted = normalize(nameValue ?? idValue ?? '');
 	if (!wanted) return null;
 	const aliases = aliasMap(data);
-	const entity = data.entities.find((row) => normalize(row.name) === wanted
-		|| (aliases.get(row.id) ?? []).some((alias) => normalize(alias) === wanted));
-	if (entity) return { kind: 'entity', entity };
+	const exact = data.entities.filter(row => normalize(row.name) === wanted);
+	const matches = exact.length ? exact : data.entities.filter(row =>
+		[...strings(asRecord(row.state).aliases, 40), ...(aliases.get(row.id) ?? [])].some(alias => normalize(alias) === wanted));
+	if (matches.length > 1) return null;
+	if (matches.length) return { kind: 'entity', entity: matches[0] };
 	const faction = data.factions.find((row) => normalize(row.name) === wanted);
 	return faction ? { kind: 'faction', faction } : null;
 }
@@ -383,7 +385,7 @@ export function buildActorDecisionView(data: ActorDecisionData, rawArgs: ActorDe
 	const publicProjects = data.projects.filter((row) => factionIds.includes(row.factionId) && isOpenFactionProject(row) && publicVisibility(row.visibility));
 	const publicResources = data.resources.filter((row) => factionIds.includes(row.factionId) && row.status === 'available' && publicVisibility(row.visibility));
 	// The actor's own view of others; another character's attitude toward the actor is that character's private state.
-	const relations = data.relationships.filter((row) => row.sourceEntityId === actor.id).slice(0, 16);
+	const relations = currentRelationships(data).filter((row) => row.sourceEntityId === actor.id).slice(0, 16);
 	const personalKeys = new Set([actor.id, normalize(actor.name)]);
 	const agreementsForActor = data.agreements.filter((row) => {
 		if (row.status !== 'active' && row.status !== 'contested') return false;
@@ -424,6 +426,20 @@ export function buildActorDecisionView(data: ActorDecisionData, rawArgs: ActorDe
 	};
 }
 
+/** Old graph assertions are evidence, not a second source of current placement. */
+function currentRelationships(data: Pick<GmToolData, 'entities' | 'relationships' | 'story'>) {
+	const byId = new Map(data.entities.map(row => [row.id, row]));
+	return data.relationships.filter(edge => {
+		const source = byId.get(edge.sourceEntityId), target = byId.get(edge.targetEntityId);
+		if (edge.type === 'allied-with') return source?.type !== 'location' && target?.type !== 'location';
+		if (edge.type !== 'located-in') return true;
+		if (!source || target?.type !== 'location' || edge.bidirectional || source.id === target.id) return false;
+		const state = asRecord(source.state);
+		const location = state.isProtagonist && data.story.currentLocationId ? data.story.currentLocationId : state.currentLocationId;
+		return !location || location === target.id;
+	});
+}
+
 export function buildActorBrief(data: GmToolData, rawArgs: ActorBriefArgs): EvidenceReceipt<JsonRecord> {
 	const args = actorBriefArgsSchema.parse(rawArgs);
 	const actor = resolveActor(data, args.actorId, args.name);
@@ -432,7 +448,7 @@ export function buildActorBrief(data: GmToolData, rawArgs: ActorBriefArgs): Evid
 	const entityId = actor.kind === 'entity' ? actor.entity.id : actor.faction.entityId;
 	const actorFactions = factionForActor(data, actor);
 	const factionIds = actorFactions.map((row) => row.id);
-	const relationRows = entityId ? data.relationships.filter((row) => row.sourceEntityId === entityId || row.targetEntityId === entityId) : [];
+	const relationRows = entityId ? currentRelationships(data).filter((row) => row.sourceEntityId === entityId || row.targetEntityId === entityId) : [];
 	const beliefRows = entityId ? data.beliefs.filter((row) => row.believerEntityId === entityId) : [];
 	const agreementRows = data.agreements.filter((row) => (row.status === 'active' || row.status === 'contested') && row.parties.some((party) => {
 		const key = normalize(party);
@@ -674,7 +690,7 @@ export function buildRelationshipWeb(data: GmToolData, rawArgs: RelationshipWebA
 	for (const row of data.entities) actorById.set(row.id, { kind: 'entity', entity: row });
 	for (const row of data.factions) actorById.set(row.id, { kind: 'faction', faction: row });
 	const edges: JsonRecord[] = [];
-	for (const row of data.relationships) edges.push({
+	for (const row of currentRelationships(data)) edges.push({
 		id: row.id, sourceId: row.sourceEntityId, targetId: row.targetEntityId, type: row.type,
 		label: row.label, strength: row.strength, bidirectional: row.bidirectional, evidenceIds: sources(row),
 	});

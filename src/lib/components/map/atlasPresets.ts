@@ -85,10 +85,31 @@ export function atlasPositionFor(preset: AtlasPreset, location: StoryPlace): Atl
  */
 export function matchStoryToAtlas<Person extends AtlasPerson = AtlasPerson>(
 	preset: AtlasPreset, locations: Location[], peopleByLocation: ReadonlyMap<string, readonly Person[]> = new Map(),
+	entities: readonly Record<string, unknown>[] = [],
 ): AtlasMatch<Person>[] {
+	const visible = new Map(locations.map(location => [location.id, location]));
+	const parents = new Map(entities.flatMap(row => typeof row.id === 'string' && typeof row.parentLocationId === 'string'
+		? [[row.id, row.parentLocationId] as const] : []));
 	const places = new Map<string, AtlasMatch<Person>>(preset.places.map(place => [place.id, { place, matchedLocations: [], isCurrent: false, presentCharacters: [] }]));
 	for (const location of locations) {
-		const match = places.get(findStoryPlace(preset, location)?.id ?? '');
+		// Old scene records carry their path in the name. Roll up only on the
+		// roster, never seed a second physical pin at the city's coordinates.
+		let place = findStoryPlace(preset, location);
+		let current = location;
+		const seen = new Set<string>();
+		while (!place && parents.has(current.id) && !seen.has(current.id)) {
+			seen.add(current.id);
+			const parent = visible.get(parents.get(current.id)!);
+			if (!parent) break;
+			current = parent;
+			place = findStoryPlace(preset, current);
+		}
+		const path = parents.has(location.id) ? [] : location.name.split(/\s+[-–—]\s+/);
+		while (!place && path.length > 1) {
+			path.pop();
+			place = findStoryPlace(preset, { name: path.join(' - ') });
+		}
+		const match = places.get(place?.id ?? '');
 		if (!match) continue;
 		match.matchedLocations.push(location);
 		match.isCurrent ||= location.current;

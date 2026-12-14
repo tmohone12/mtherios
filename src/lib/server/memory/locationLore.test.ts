@@ -115,6 +115,14 @@ describe('scoped location lore', () => {
 		expect(locationLoreSchema.safeParse({ version: 1, category: 'law', scope: 'self', origin: 'campaign', salience: 'core', forceNpcResponse: true }).success).toBe(false);
 	});
 
+	it('uses one projection read without bypassing scope or visibility', async () => {
+		const data = fixture();
+		let reads = 0;
+		const db = { execute: async () => { reads++; return [{ places: data.places, edges: data.relationships, claims: data.facts }]; } };
+		const resolved = await loadLocationLore({ storyId: 'story', locationId: 'Chambers', atTurn: 20, db: db as never });
+		expect(resolved).toEqual(resolveLocationLore({ ...data, storyId: 'story', locationId: 'Chambers', atTurn: 20 }));
+		expect(reads).toBe(1);
+	});
 	it('loads the exact ancestry independently of a broad entity page', async () => {
 		const data = fixture();
 		const queued: unknown[][] = [
