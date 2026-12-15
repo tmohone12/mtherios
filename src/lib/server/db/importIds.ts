@@ -26,7 +26,7 @@ export function remapImportedRecordIds<T extends object>(bundle: T): T {
 		if (value && typeof value === 'object') {
 			return Object.fromEntries(Object.entries(value).map(([field, item]) => [field, remap(item, field)]));
 		}
-		if (typeof value === 'string' && (key === 'id' || key.endsWith('Id') || key.endsWith('Ids') || key === 'parties' || key === 'mergedInto')) {
+		if (typeof value === 'string' && (key === 'id' || key.endsWith('Id') || key.endsWith('Ids') || key === 'parties' || key === 'knownBy' || key === 'mergedInto')) {
 			return ids.get(value) ?? value;
 		}
 		return value;

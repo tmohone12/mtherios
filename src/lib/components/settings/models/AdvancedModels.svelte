@@ -72,7 +72,7 @@
 	let nicknameDraft = $state('');
 
 	const labels = $derived(profileLabels(view));
-	const groups = $derived(modelRoleIds.map(role => ({ role, tasks: view.tasks.filter(task => task.definition.role === role) })).filter(group => group.tasks.length));
+	const groups = $derived(modelRoleIds.map(role => ({ role, tasks: view.tasks.filter(task => task.definition.role === role && task.definition.id !== 'sceneImagePrompt' && task.definition.id !== 'imageGeneration') })).filter(group => group.tasks.length));
 	const customizedCount = $derived(view.tasks.filter(task => isCustomized(task.override)).length);
 	const fallbackCount = $derived(view.roles.reduce((count, role) => count + (role.setting?.fallbackProfileIds.length ?? 0), 0)
 		+ view.tasks.reduce((count, task) => count + (task.override?.fallbackProfileIds.length ?? 0), 0));
@@ -452,7 +452,7 @@
 			<div class="adv-block">
 				<h5 class="adv-title">Backup models</h5>
 				<span class="adv-muted">Used only when the main model fails; never another role's model automatically. Summaries and the World Chronicle use these.</span>
-				{#each modelRoleIds as role (role)}
+				{#each modelRoleIds.filter(id => id !== 'image') as role (role)}
 					<div class="task-field">
 						<span class="adv-label">{MODEL_ROLES[role].label}</span>
 						{@render backups({ kind: 'role', id: role }, view.roles.find(item => item.id === role)?.setting?.fallbackProfileIds ?? [], null)}

@@ -10,7 +10,6 @@ import { getDb } from '$lib/server/db/client';
 import { contentBundleSchema, contentImportSchema, contentListSchema, contentHistorySchema, contentRestoreSchema, contentOrganizeSchema, contentReadSchema, contentScopeSchema, contentTypeSaveSchema, contentUpdateSchema, contentWriteSchema, type ContentDefinition, type ContentField, type ContentItem, type ContentType } from '$lib/contracts/content';
 import { assertSafeJson, mergeJsonUpdate, MutationError } from './mutationSafety';
 import { validateContentData, validateContentDefinition, validateContentFolder } from './contentValidation';
-import { enqueueAutomaticCover } from './automaticCovers';
 
 type Db = ReturnType<typeof getDb>;
 type Tx = Parameters<Parameters<Db['transaction']>[0]>[0];
@@ -153,7 +152,6 @@ export async function writeContentInTransaction(tx: Tx, input: unknown, actor?: 
   const current = request.id ? await itemRow(tx, request, request.id) : null;
   if (!current && request.expectedRevision !== undefined) throw new MutationError('INVALID_CONTENT', 'New items cannot have an expected revision.');
   const saved = await persistItem(tx, request, current, current ? 'Replace document' : 'Create document', actor);
-  if (!current) await enqueueAutomaticCover(tx, saved.item);
   return saved;
 }
 export async function writeContent(input: unknown) {

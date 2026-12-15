@@ -8,7 +8,8 @@
 	import LocationWorkspace from './LocationWorkspace.svelte';
 	import { app, type LoreTarget } from '$lib/stores/app.svelte';
 	import WorldPlanningView from './WorldPlanningView.svelte';
-	import { Button, CodeBlock, Disclosure, EmptyState, Field, IconButton, Menu, MenuItem, MenuSeparator, NavItem, Notice, PageHeader, Pill, SearchInput, Sheet, Switch } from '$lib/components/ui';
+	import { usablePortrait } from '../story/sceneCast';
+	import { Avatar, Button, CodeBlock, Disclosure, EmptyState, Field, IconButton, Menu, MenuItem, MenuSeparator, NavItem, Notice, PageHeader, Pill, SearchInput, Sheet, Switch } from '$lib/components/ui';
 	import {
 		Activity,
 		ArrowLeft,
@@ -25,6 +26,7 @@
 		FileClock,
 		Flag,
 		GitBranch,
+		Network,
 		Handshake,
 		History,
 		Lightbulb,
@@ -93,8 +95,9 @@
 		updatedAt?: string | null;
 	};
 
-	let { storyId: fixedStoryId = null, title = 'Lore', onDirtyChange } = $props<{
+	let { storyId: fixedStoryId = null, shelfId = null, title = 'Lore', onDirtyChange } = $props<{
 		storyId?: string | null;
+		shelfId?: string | null;
 		title?: string;
 		onDirtyChange?: (dirty: boolean) => void;
 	}>();
@@ -219,7 +222,7 @@
 	const activeSectionLabel = $derived(sections.find((item) => item.id === activeSection)?.label ?? activeSection);
 	let showTable = $state(false);
 
-	const selectedStory = $derived(stories.find((story) => story.id === selectedStoryId) ?? null);
+	const selectedStory = $derived(fixedStoryId && shelfId ? { id: fixedStoryId, shelfId, title } : stories.find((story) => story.id === selectedStoryId) ?? null);
 	const isStoryLocked = $derived(Boolean(fixedStoryId));
 	const isRecordSection = $derived(activeSection !== 'jobs' && activeSection !== 'llmSettings');
 	const isReadOnlySection = $derived(activeSection === 'apiCallLogs');
@@ -483,6 +486,10 @@
 	}
 
 	function recordTitle(row: JsonRecord): string {
+		if (activeSection === 'transcript' && typeof row.position === 'number') {
+			const kind = row.type === 'user_action' ? 'Player move' : row.type === 'narration' ? 'Narration' : humanize(row.type);
+			return 'Entry ' + (row.position + 1) + ' · ' + kind;
+		}
 		if (activeSection === 'jobs') return stringValue(row.type).replaceAll('_', ' ');
 		if (isNpcCandidateSection()) return npcCandidateName(row) || formatProposalSummary(row);
 		if (isReviewSection() || row.proposalType) return formatProposalSummary(row);
@@ -608,6 +615,10 @@
 
 	async function loadStories() {
 		status = '';
+		if (fixedStoryId && shelfId) {
+			selectedStoryId = fixedStoryId;
+			return;
+		}
 		const body = await runEngineCommand('__app__', 'story.list');
 		stories = Array.isArray(body.stories) ? body.stories as StorySummary[] : [];
 		if (fixedStoryId) selectedStoryId = fixedStoryId;
@@ -675,7 +686,7 @@
 		if (!visibleSections.some((item) => item.id === activeSection)) {
 			ensureActiveSectionVisible();
 			loadSection();
-		}
+		} else if (showDiagnostics) void loadSection();
 	}
 
 	function selectCategory(event: Event) {
@@ -755,8 +766,9 @@
 			else if (sectionId === 'llmSettings') body = await runEngineCommand('__app__', 'settings.llm.list');
 			else if (sectionId === 'apiCallLogs') body = await runEngineCommand(storyId, 'apiCallLogs.list', { limit: 60 });
 			else {
-				const args: JsonRecord = { type: recordCommandType(sectionId), q: searchQuery, limit: sectionId === 'npcCandidates' ? 100 : 60 };
+				const args: JsonRecord = { type: recordCommandType(sectionId), q: searchQuery, limit: sectionId === 'npcCandidates' ? 100 : 60, view: showDiagnostics ? 'full' : 'list' };
 				if (cursor) args.cursor = cursor;
+				if (!cursor && !isMobile && !showDiagnostics && !selectedRecord) args.firstDetail = true;
 				body = await runEngineCommand(storyId, 'world.records', args);
 			}
 			if (!isCurrent()) return false;
@@ -772,7 +784,7 @@
 				: record.id === selectedRecord?.id);
 			if (currentRecord && (cursor || hasUnsavedChanges)) return true;
 			const nextRecord = currentRecord ?? records[0];
-			if (nextRecord) await selectRecord(nextRecord, false);
+			if (nextRecord && (!isMobile || showMobileDetail || currentRecord)) await selectRecord(nextRecord, false, asRecord(body.firstDetail));
 			else clearSelection();
 			return isCurrent();
 		} catch (error) {
@@ -783,7 +795,7 @@
 		}
 	}
 
-	async function selectRecord(row: JsonRecord, openDetail = true) {
+	async function selectRecord(row: JsonRecord, openDetail = true, bundled?: JsonRecord | null) {
 		if (openDetail && (hasUnsavedChanges || saving)) return;
 		const storyId = selectedStoryId;
 		const sectionId = activeSection;
@@ -802,8 +814,9 @@
 		}
 		isDetailLoading = true;
 		try {
-			const body = await runEngineCommand(storyId || '__app__', 'world.record.get', {
+			const body = bundled && asRecord(bundled.record)?.id === row.id ? bundled : await runEngineCommand(storyId || '__app__', 'world.record.get', {
 				type: recordCommandType(sectionId),
+				sourceView: showDiagnostics ? 'full' : 'links',
 				recordId: String(row.id),
 			});
 			if (!isCurrent()) return;
@@ -831,6 +844,7 @@
 		try {
 			const body = await runEngineCommand(storyId || '__app__', 'world.record.get', {
 				type: recordCommandType(sectionId),
+				sourceView: showDiagnostics ? 'full' : 'links',
 				recordId,
 			});
 			if (requestId !== detailRequest || storyId !== selectedStoryId) return false;
@@ -1254,7 +1268,7 @@
 	});
 
 	$effect(() => {
-		if (!fixedStoryId || selectedStoryId === fixedStoryId) return;
+		if (!loreReady || !fixedStoryId || selectedStoryId === fixedStoryId) return;
 		selectedStoryId = fixedStoryId;
 		void loadSection();
 	});
@@ -1448,7 +1462,10 @@
 								{@const isSelected = selectedRecord === row || Boolean(row.id && selectedRecord?.id === row.id)}
 								{@const inactive = isRecordSection && !isReviewSection() && row.status === 'inactive'}
 								{@const rank = activeSection === 'characters' ? stringValue(asRecord(row.state)?.rank).trim() : ''}
-								<button type="button" class="lore-entry" class:selected={isSelected} class:entry-inactive={inactive} aria-pressed={isSelected} disabled={hasUnsavedChanges || saving} onclick={() => selectRecord(row)}>
+								<button type="button" class="lore-entry" class:portrait-entry={activeSection === 'characters'} class:selected={isSelected} class:entry-inactive={inactive} aria-pressed={isSelected} disabled={hasUnsavedChanges || saving} onclick={() => selectRecord(row)}>
+									{#if activeSection === 'characters'}
+										<span class="entry-face"><Avatar size={40} name={recordTitle(row)} src={usablePortrait(stringValue(asRecord(row.state)?.portrait))} /></span>
+									{/if}
 									<span class="entry-title"><span class="entry-name">{recordTitle(row)}</span>{#if asRecord(row.state)?.current === true}<Pill tone="accent">Current</Pill>{/if}{#if inactive}<Pill>Inactive</Pill>{/if}</span>
 									{#if rank && rank.length <= 90}<span class="entry-meta">{rank}</span>{/if}
 									{#if recordSubtitle(row)}<span class="entry-excerpt">{recordSubtitle(row)}</span>{/if}
@@ -1486,9 +1503,19 @@
 						{:else if !selectedRecord}
 							<EmptyState icon={BookOpen} title="No entry selected" description="Choose an entry to see its details." />
 						{:else}
-							<header class="detail-title">
+							{@const isPerson = activeSection === 'characters'}
+							<header class="detail-title" class:character-heading={isPerson}>
+								{#if isPerson}
+									<span class="detail-face"><Avatar name={recordTitle(selectedRecord)} src={usablePortrait(stringValue(asRecord(editorRecord?.state)?.portrait))} size={96} shape="portrait" /></span>
+								{/if}
 								{#if recordEyebrow(selectedRecord)}<p class="detail-eyebrow">{recordEyebrow(selectedRecord)}</p>{/if}
 								<h2>{recordTitle(selectedRecord)}</h2>
+								{#if isStoryLocked && !editMode && ['characters', 'locations', 'items', 'concepts', 'memoryNodes'].includes(activeSection)
+										&& ['public', 'player_known'].includes(stringValue(selectedRecord.visibility))}
+									<button type="button" class="memory-link" onclick={() => selectedRecord && app.openRelatedMemory(recordTitle(selectedRecord))}>
+										<Network size={15} aria-hidden="true" /> Related memories <ArrowUpRight size={13} aria-hidden="true" />
+									</button>
+								{/if}
 								{#if notableStatus(selectedRecord.status) || notableVisibility(selectedRecord.visibility)}
 									<div class="detail-pills">
 										{#if notableStatus(selectedRecord.status)}<Pill tone={selectedRecord.status === 'inactive' ? 'warning' : statusTone(selectedRecord.status)}>{humanize(selectedRecord.status)}</Pill>{/if}
@@ -2188,4 +2215,41 @@
 		.detail-content { padding: var(--space-3) var(--space-4) var(--space-10); }
 	}
 	@media (prefers-reduced-motion: reduce) { .lore-entry { transition: none; } }
+
+	.lore-workspace { background: linear-gradient(135deg, var(--well), var(--bg-primary) 68%); }
+	.lore-toolbar { border-bottom: 1px solid var(--border-secondary); padding-block: 14px; }
+	.lore-header :global(h1) { font: 600 36px/1.1 var(--font-display); }
+	.lore-body { padding-top: 12px; }
+	.nav-group-label { color: var(--text-accent); font: 600 var(--fs-18)/1.4 var(--font-display); margin-bottom: 5px; }
+	.lore-navigation :global(.nav-item) { min-height: 38px; }
+	.list-title { font: 600 23px/1.15 var(--font-display); }
+	.lore-entry { border: 1px solid transparent; padding-block: 13px; }
+	.lore-entry.selected { border-color: var(--story-rule); background: linear-gradient(115deg, var(--accent-soft), var(--bg-secondary)); }
+	.portrait-entry { grid-template-columns: 40px minmax(0, 1fr); column-gap: 12px; align-content: start; }
+	.portrait-entry > span:not(.entry-face) { grid-column: 2; }
+	.entry-face { grid-column: 1; grid-row: 1 / 4; display: flex; align-self: start; border-radius: 50%; box-shadow: 0 0 0 1px var(--story-rule); }
+	.entry-name, .entry-excerpt { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; line-clamp: 2; overflow: hidden; }
+	.entry-name { font-weight: var(--weight-strong); }
+	.lore-detail { background: linear-gradient(160deg, color-mix(in srgb, var(--jade) 4%, var(--bg-secondary)), var(--bg-secondary) 38%); border: 1px solid var(--border-secondary); border-radius: 14px 0 0; }
+	.detail-toolbar { border-bottom: 1px solid var(--border-secondary); }
+	.detail-content { padding-top: 22px; }
+	.detail-title { gap: 5px; border-bottom: 1px solid var(--story-rule); padding-bottom: 20px; }
+	.detail-title h2 { font: 600 clamp(30px, 3vw, 39px)/1.1 var(--font-display); }
+	.detail-eyebrow { color: var(--text-accent); }
+	.character-heading { grid-template-columns: auto minmax(0, 1fr); align-items: center; column-gap: 20px; }
+	.character-heading > :not(.detail-face) { grid-column: 2; }
+	.detail-face { grid-row: 1 / span 4; grid-column: 1; display: flex; overflow: hidden; align-self: center; border-radius: 12px; box-shadow: 0 0 0 2px var(--story-rule); }
+	.memory-link { display: inline-flex; align-items: center; font-weight: var(--weight-medium); min-height: 32px; padding: 5px 9px; margin-top: 3px; gap: 7px; justify-self: start; border-radius: 6px; background: color-mix(in srgb, var(--jade) 8%, transparent); font-size: var(--fs-12); color: var(--jade); }
+	.memory-link:hover { background: var(--tint-2); }
+	@container lore (min-width: 640px) {
+		.lore-detail { margin-right: 14px; margin-bottom: 12px; border-radius: 14px; }
+	}
+	@container lore (max-width: 639px) {
+		.lore-body { padding-top: 2px; }
+		.detail-content { padding-top: 16px; }
+		.character-heading { column-gap: 13px; }
+		.detail-title h2 { font-size: 27px; }
+		.lore-toolbar { padding-block: 9px; }
+		.lore-detail { border-radius: 0; }
+	}
 </style>

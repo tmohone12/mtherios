@@ -9,7 +9,7 @@ import { refreshStoryCatalog } from '$lib/services/serverStories';
 export type WorkspacePanel = 'content' | 'library' | 'database' | 'engine';
 /** Retired panel ids that old bookmarks and the PWA still use; each resolves to a current panel. */
 export type WorkspacePanelAlias = 'terminal';
-export type StoryTab = 'play' | 'lore' | 'chapters' | 'map';
+export type StoryTab = 'play' | 'lore' | 'chapters' | 'memory' | 'map';
 /** Where Lore should land when it opens; WorldExplorer reads it, then clears it. */
 export type LoreTarget = { storyId?: string; section?: string; recordId?: string; query?: string };
 /** The Settings tab (and Models role) to show when the modal opens. */
@@ -17,7 +17,7 @@ export type SettingsTarget = { tab?: string; role?: string };
 const historyKey = 'mythengineViewIndex';
 const workspacePanels: WorkspacePanel[] = ['content', 'library', 'database', 'engine'];
 const panelAliases: Record<WorkspacePanelAlias, WorkspacePanel> = { terminal: 'engine' };
-const storyTabs: StoryTab[] = ['play', 'lore', 'chapters', 'map'];
+const storyTabs: StoryTab[] = ['play', 'lore', 'chapters', 'memory', 'map'];
 
 /** Display names for the workspace panels (rail, tab bar and document titles). */
 export const workspaceLabels: Record<WorkspacePanel, string> = { library: 'Library', database: 'Lore', content: 'Documents', engine: 'System' };
@@ -119,8 +119,9 @@ class AppStore {
 		this.currentStoryId = next.storyId;
 		this.workspacePanel = next.panel;
 		this.storyTab = next.tab;
+		this.memoryQuery = null;
 		this.pendingStoryEntryId = null;
-		this.showWizard = !this.onboardingComplete;
+		this.showWizard = false;
 		this.persistStory();
 		this.writeLocation(true);
 	};
@@ -170,6 +171,8 @@ class AppStore {
 			const explicitView = params?.has('story') || params?.has('workspace') || params?.has('source');
 			const location = params ? this.readLocation() : null;
 			this.currentStoryId = explicitView ? location?.storyId ?? null : recoveredStoryId;
+			// The library, imports and recall work before a narrator is connected.
+			// Only the explicit New story action enters the setup wizard.
 			this.onboardingComplete = onboarded === 'true' || Boolean(this.currentStoryId || recoveredStoryId);
 			if (this.currentStoryId) this.knownStoryIds.set(this.currentStoryId, this.currentStoryId);
 			this.workspacePanel = location?.panel ?? 'library';
@@ -183,7 +186,7 @@ class AppStore {
 				await deleteSetting('lastStoryId');
 			}
 
-			this.showWizard = !this.onboardingComplete;
+			this.showWizard = false;
 			if (typeof window !== 'undefined') {
 				const index = window.history.state?.[historyKey];
 				this.historyIndex = Number.isSafeInteger(index) ? index : 0;
@@ -218,6 +221,7 @@ class AppStore {
 	openStory(storyId: string) {
 		if (!this.canNavigate()) return false;
 		storyId = this.knownStoryIds.get(storyId) ?? storyId;
+		this.memoryQuery = null;
 		this.pendingStoryEntryId = null;
 		this.currentStoryId = storyId;
 		this.knownStoryIds.set(storyId, storyId);
@@ -270,6 +274,7 @@ class AppStore {
 		if (!this.canNavigate()) return false;
 		this.workspacePanel = panel;
 		this.currentStoryId = null;
+		this.memoryQuery = null;
 		this.pendingStoryEntryId = null;
 		this.storyTab = 'play';
 		this.showWizard = false;
@@ -278,10 +283,25 @@ class AppStore {
 		return true;
 	}
 
+	// A one-time handoff. Search terms stay out of URLs and persistent settings.
+	private memoryQuery: string | null = null;
+
+	openRelatedMemory(query: string) {
+		if (!this.currentStoryId || !this.selectStoryTab('memory')) return;
+		this.memoryQuery = query.slice(0, 500);
+	}
+
+	takeMemoryQuery() {
+		const result = this.memoryQuery;
+		this.memoryQuery = null;
+		return result ?? '';
+	}
+
 	selectStoryTab(tab: StoryTab) {
 		if (!storyTabs.includes(tab)) return false;
 		if (tab === this.storyTab) return true;
 		if (!this.canNavigate()) return false;
+		if (tab !== 'memory') this.memoryQuery = null;
 		this.storyTab = tab;
 		this.writeLocation();
 		return true;
@@ -295,6 +315,7 @@ class AppStore {
 
 	closeStory(options: { replace?: boolean } = {}) {
 		if (!this.canNavigate()) return false;
+		this.memoryQuery = null;
 		this.pendingStoryEntryId = null;
 		this.currentStoryId = null;
 		this.storyTab = 'play';

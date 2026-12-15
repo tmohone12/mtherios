@@ -3,7 +3,7 @@ import { PgDialect } from 'drizzle-orm/pg-core';
 import { memoryRetrieveRequestSchema } from '$lib/contracts/memory';
 import type { MemoryNode } from '$lib/contracts/memory';
 import { buildMemoryPacket } from './ranking';
-import { dedupeMemoryCandidates, filterIneligibleGeneratedFactionMemories, memoryCorrectionCondition, transcriptMemoryCandidates, withAuthoritativeStoryAnchor } from './retrieval';
+import { recallNamePhrases, playerTranscriptCondition, dedupeMemoryCandidates, filterIneligibleGeneratedFactionMemories, memoryCorrectionCondition, transcriptMemoryCandidates, withAuthoritativeStoryAnchor } from './retrieval';
 
 function eventMemory(overrides: Partial<MemoryNode>): MemoryNode {
 	return {
@@ -29,6 +29,24 @@ function eventMemory(overrides: Partial<MemoryNode>): MemoryNode {
 	};
 }
 
+describe('journal recall lookups', () => {
+	it('uses normalized names, titles and aliases without unbounded lookups', () => {
+		expect(recallNamePhrases('Has Ysra-Vale spoken to Orren?')).toEqual(expect.arrayContaining(['ysra vale', 'orren']));
+		expect(recallNamePhrases('?!')).toEqual([]);
+		const large = recallNamePhrases(Array.from({ length: 5_000 }, (_, i) => 'name' + i).join(' '));
+		expect(large).toContain('name4999');
+		expect(large.length).toBeLessThanOrEqual(385);
+	});
+	it('checks visibility on the evidence and the input it answers', () => {
+		const dialect = new PgDialect();
+		const player = dialect.sqlToQuery(playerTranscriptCondition()!).sql;
+		expect(player).toContain("p.metadata->>'visibility'");
+		expect(player).toContain("p.metadata->>'secrecy'");
+		expect(player).toContain('p.position = ');
+		expect(dialect.sqlToQuery(playerTranscriptCondition(true)!).sql).not.toContain("p.metadata->>'secrecy'");
+	});
+});
+
 describe('memory correction dependencies', () => {
 	it('looks up linked sources and topic revisions using parameters, not query wording', () => {
 		const predicate = memoryCorrectionCondition([eventMemory({
@@ -45,6 +63,19 @@ describe('memory correction dependencies', () => {
 });
 
 describe('dedupeMemoryCandidates', () => {
+	it('uses one context slot for a turn event and its matching narration but keeps new evidence', () => {
+		const same = eventMemory({ id: 'transcript_reply', title: 'Earlier narration', sourceEntryIds: ['reply'] });
+		const turn = eventMemory({ title: 'Turn resolved', metadata: { eventType: 'scene_transition' },
+			sourceEntryIds: ['move', 'reply'] });
+		const request = memoryRetrieveRequestSchema.parse({ storyId: turn.storyId, query: 'ships' });
+		const packet = buildMemoryPacket([turn, same], request);
+		expect(packet.nodes).toHaveLength(1);
+		expect(packet.retrievalTrace.some(row => row.reason === 'redundant_cluster')).toBe(true);
+		for (const other of [{ ...turn, title: 'Ship arrives' }, { ...turn, content: 'More ships arrive later.' },
+			{ ...turn, sourceEntryIds: ['different'] }]) {
+			expect(buildMemoryPacket([same, other], request).nodes).toHaveLength(2);
+		}
+	});
 	it('collapses stored and live event projections while keeping live canon and the higher score', () => {
 		const liveProjection = eventMemory({ id: 'event_memory_event_arrival', content: 'Live canonical arrival.', score: 4 });
 		const storedProjection = eventMemory({ id: 'mem_event_event_arrival', content: 'Stale projected arrival.', score: 7 });

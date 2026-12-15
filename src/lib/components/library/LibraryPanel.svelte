@@ -1,6 +1,8 @@
 <script lang="ts">
-	import { ArchiveRestore, ArrowRight, BookOpen, FileText, Plus, RefreshCw, Search, Trash2, Upload } from 'lucide-svelte';
+	import { ArchiveRestore, ArrowRight, BookOpen, Network, FileText, Plus, RefreshCw, Search, Trash2, Upload } from 'lucide-svelte';
 	import { app } from '$lib/stores/app.svelte';
+	import CompassRose from '$lib/components/ui/CompassRose.svelte';
+	import { postEngineCommand } from '$lib/services/backendMemory';
 	import {
 		createBackendShelf,
 		deleteStoryEverywhere,
@@ -260,6 +262,41 @@
 		}
 	}
 
+	let creatingSample = $state(false);
+	async function createSample() {
+		if (creatingSample) return;
+		creatingSample = true;
+		try {
+			const { saltLanternBundle } = await import('./saltLantern');
+			const result = await postEngineCommand('__app__', 'database.importWorldBundle', {
+				bundle: saltLanternBundle,
+				options: { preserveIds: false, replaceExisting: false, syncWiki: false },
+			}) as { storyId: string; projectId: string };
+			// Build the readable vault only. A full import sync can enqueue paid embeddings.
+			void postEngineCommand(result.storyId, 'wiki.storyVault.materialize', { clean: false, index: false })
+				.catch(() => { if (alive) notify('warning', 'The story is saved. You can retry wiki sync from System.'); });
+			await loadLibrary();
+			if (!alive) return;
+			const sample = stories.find(row => row.serverStoryId === result.storyId || row.id === result.storyId);
+			app.openShelf(result.projectId);
+			app.completeOnboarding(sample?.id ?? result.storyId);
+		} catch {
+			if (alive) {
+				pageNotice = { tone: 'danger', message: 'The sample could not be opened. Check your library and connection before retrying.' };
+				await loadLibrary();
+			}
+		} finally {
+			creatingSample = false;
+		}
+	}
+
+	function openMemory(target: Story) {
+		if (app.openStory(target.id)) {
+			app.openShelf(target.shelfId ?? 'shelf_default');
+			app.selectStoryTab('memory');
+		}
+	}
+
 	async function handleImported() {
 		await loadLibrary();
 	}
@@ -302,20 +339,35 @@
 
 		{#if allView && latestStory}
 			{@const latest = latestStory}
-			<section class="continue ui-card" aria-labelledby="continue-title">
+			<section class="continue" aria-labelledby="continue-title">
+				<img class="cover" src="/journal/haven.webp" alt="" fetchpriority="high" />
 				<div class="continue-text">
-					<div class="continue-eyebrow">
-						<Pill tone="accent">Continue reading</Pill>
-						{#if !media.phone && latest.genre}<Pill>{latest.genre}</Pill>{/if}
+					<div class="continue-eyebrow"><CompassRose size={24} /> Continue reading
+						{#if latest.genre}<span>{latest.genre}</span>{/if}
 					</div>
 					<h2 id="continue-title" class="continue-title">{latest.title}</h2>
-					<p class="ui-meta">
-						{#if !media.phone && latestShelf && latestShelf.name !== latest.title}<span>{latestShelf.name}</span>{/if}
-						<span>{updatedLabel(latest.updatedAt)}</span>
+					{#if latest.description}<p class="continue-description">{latest.description}</p>{/if}
+					<p class="cover-meta">
+						{#if latestShelf && latestShelf.name !== latest.title}{latestShelf.name} · {/if}
+						{updatedLabel(latest.updatedAt)}
 					</p>
-					{#if !media.phone && latest.description}<p class="continue-description">{latest.description}</p>{/if}
+					<div class="cover-actions">
+						<Button variant="primary" icon={BookOpen} iconEnd={ArrowRight} aria-label="Continue {latest.title}" onclick={() => openStory(latest)}>Continue</Button>
+						{#if latest.serverStoryId}
+							<button class="cover-link" type="button" onclick={() => openMemory(latest)}><Network size={16} aria-hidden="true" /> Memory</button>
+						{/if}
+					</div>
 				</div>
-				<Button variant="primary" iconEnd={ArrowRight} aria-label="Continue {latest.title}" onclick={() => openStory(latest)}>Continue</Button>
+			</section>
+		{:else if allView && !loadingStories && !storiesError && !catalogWarning && !shelvesError}
+			<section class="continue welcome" aria-labelledby="welcome-title">
+				<img class="cover" src="/journal/scriptorium.webp" alt="" fetchpriority="high" />
+				<div class="continue-text">
+					<div class="continue-eyebrow"><CompassRose size={26} /> MythEngine</div>
+					<h2 id="welcome-title" class="continue-title">Your first story</h2>
+					<p class="continue-description">Create a world or bring one from a story file. You can read, edit lore and explore memories before connecting a narrator.</p>
+					<div class="cover-actions">{@render createActions()}</div>
+				</div>
 			</section>
 		{/if}
 
@@ -328,7 +380,7 @@
 				<button type="button" class="chip chip-new" onclick={() => (createShelfOpen = true)}><Plus size={14} aria-hidden="true" />New shelf</button>
 				<button type="button" class="chip" aria-pressed={showTrash} onclick={showTrashView}><Trash2 size={14} aria-hidden="true" />Trash<span class="chip-count">{archivedStories.length}</span></button>
 			</div>
-			{#if !showTrash}
+			{#if !showTrash && visibleStories.length}
 				<div class="tools">
 					<SearchInput label="Search stories" placeholder="Search stories" bind:value={searchQuery} class="tools-search" />
 					<select class="ui-select tools-sort" aria-label="Sort stories" bind:value={sortOrder}>
@@ -390,6 +442,16 @@
 			<EmptyState compact icon={RefreshCw} title="Loading stories…" />
 		{:else if visibleStories.length === 0 && (shelvesError || storiesError || catalogWarning)}
 			<EmptyState icon={BookOpen} title="Stories are unavailable" description="Reconnect and retry to refresh your collection." />
+		{:else if allView && visibleStories.length === 0}
+			<section class="sample" aria-label="Sample story">
+				<img src="/journal/haven.webp" alt="" />
+				<div>
+					<p class="sample-label">Illustrated sample</p>
+					<h2>The Salt Lantern</h2>
+					<p>Read a scene on the drowned coast and trace what each witness remembers. Adds a copy to your library.</p>
+				</div>
+				<Button variant="secondary" iconEnd={ArrowRight} loading={creatingSample} onclick={() => void createSample()}>Explore sample</Button>
+			</section>
 		{:else if visibleStories.length === 0}
 			<EmptyState
 				icon={BookOpen}
@@ -445,13 +507,8 @@
 
 <style>
 	.library-scroll { height: 100%; min-height: 0; overflow-y: auto; overscroll-behavior: contain; }
-	.library-page { display: grid; gap: var(--space-5); max-width: 72rem; margin: 0 auto; padding: var(--space-8) var(--gutter) var(--space-12); }
+	.library-page { display: grid; gap: var(--space-5); max-width: 80rem; margin: 0 auto; padding: var(--space-8) var(--gutter) var(--space-12); }
 
-	.continue { position: relative; display: flex; align-items: center; gap: var(--space-5); padding: var(--space-6); background: var(--surface-hero); border-left: 3px solid var(--text-accent); }
-	.continue-text { display: grid; flex: 1 1 auto; gap: var(--space-2); min-width: 0; }
-	.continue-eyebrow { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); }
-	.continue-title { overflow: hidden; color: var(--text-primary); font: var(--weight-medium) var(--fs-22) / var(--lh-tight) var(--font-display); letter-spacing: -0.01em; text-overflow: ellipsis; white-space: nowrap; }
-	.continue-description { display: -webkit-box; overflow: hidden; -webkit-box-orient: vertical; -webkit-line-clamp: 2; line-clamp: 2; max-width: 60ch; color: var(--text-secondary); font-size: var(--fs-13); line-height: var(--lh-ui); }
 
 	.project-banner { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--space-4); padding: var(--space-5); background: var(--surface-hero); }
 	.project-banner-body { display: grid; flex: 1 1 20rem; gap: var(--space-2); min-width: 0; }
@@ -488,11 +545,54 @@
 	}
 	@media (max-width: 639px) {
 		.library-page { gap: var(--space-4); padding-top: var(--space-5); padding-bottom: var(--space-8); }
-		.continue { padding: var(--space-3) var(--space-3) var(--space-3) var(--space-4); }
-		.continue-title { font-size: var(--fs-16); }
 		.chips { flex: 1 1 100%; flex-wrap: nowrap; margin-inline: calc(var(--gutter) * -1); padding-inline: var(--gutter); }
 		.chips .chip { flex-shrink: 0; }
 		.tools { flex: 1 1 100%; }
 		.story-grid { grid-template-columns: minmax(0, 1fr); gap: var(--space-3); }
+	}
+
+	.library-page :global(h1) { font: 600 clamp(32px, 4vw, 44px)/1.08 var(--font-display); }
+	.continue {
+		position: relative; isolation: isolate; display: flex; align-items: center; overflow: hidden;
+		min-height: clamp(300px, 27vw, 400px); background: var(--cover-ink); border-radius: 18px;
+		border: 1px solid var(--story-rule); box-shadow: var(--elevation-card); color: var(--cover-text);
+	}
+	.continue.welcome { min-height: clamp(340px, 32vw, 452px); }
+	.cover, .continue::before, .continue::after { position: absolute; inset: 0; width: 100%; height: 100%; }
+	.cover { z-index: -3; object-fit: cover; object-position: 68% 53%; }
+	.continue::before { content: ''; z-index: -2; background: linear-gradient(90deg, color-mix(in srgb, var(--cover-ink) 97%, transparent), color-mix(in srgb, var(--cover-ink) 72%, transparent) 37%, transparent 72%), linear-gradient(0deg, color-mix(in srgb, var(--cover-ink) 56%, transparent), transparent 58%); }
+	.continue::after { content: ''; pointer-events: none; inset: 9px; border-radius: 11px; width: auto; height: auto; border: 1px solid color-mix(in srgb, var(--cover-gold) 26%, transparent); }
+	.continue-text { min-width: 0; width: min(62%, 620px); padding: clamp(32px, 4vw, 64px); padding-right: 0; }
+	.continue-eyebrow, .cover-actions, .cover-link { display: flex; align-items: center; gap: 10px; }
+	.continue-eyebrow { color: var(--cover-gold); font-size: var(--fs-13); font-weight: var(--weight-medium); flex-wrap: wrap; }
+	.continue-eyebrow span { padding-left: 12px; border-left: 1px solid var(--accent-line); color: var(--cover-text); }
+	.continue-title { font: 600 clamp(44px, 5vw, 70px)/1 var(--font-display); letter-spacing: -0.025em; margin-top: 13px; overflow-wrap: anywhere; color: var(--cover-title); text-wrap: balance; }
+	.continue-description { margin-top: 14px; max-width: 49ch; font: 400 var(--fs-16)/1.7 var(--font-story); color: var(--cover-text); display: -webkit-box; overflow: hidden; -webkit-line-clamp: 3; line-clamp: 3; -webkit-box-orient: vertical; }
+	.cover-meta { font-size: var(--fs-12); margin-top: 12px; color: var(--cover-text); }
+	.cover-actions { flex-wrap: wrap; gap: 12px; margin-top: 24px; }
+	.cover-link { min-height: 40px; padding: 0 15px; border-radius: var(--r-md); font-size: var(--fs-13); color: var(--cover-title); border: 1px solid var(--accent-line); background: color-mix(in srgb, var(--cover-ink) 55%, transparent); }
+	.cover-link:hover { color: var(--cover-gold); border-color: var(--cover-gold); }
+	.sample { display: flex; align-items: center; gap: 24px; border: 1px solid var(--border-primary); background: var(--bg-secondary); padding: 16px 24px 16px 16px; border-radius: 16px; }
+	.sample > div { flex: 1; }
+	.sample img { border-radius: 9px; width: 24%; height: 138px; object-fit: cover; object-position: 73% center; }
+	.sample p { max-width: 62ch; color: var(--text-muted); line-height: 1.6; font-size: var(--fs-14); }
+	.sample .sample-label { color: var(--text-accent); font-size: var(--fs-12); }
+	.sample h2 { font: 600 28px/1.3 var(--font-display); margin: 3px 0; }
+	@media (max-width: 900px) {
+		.sample { flex-wrap: wrap; gap: 14px; padding: 16px; }
+		.sample > div { flex-basis: 62%; }
+		.continue-text { width: 76%; }
+	}
+	@media (max-width: 639px) {
+		.continue, .continue.welcome { min-height: 358px; align-items: end; }
+		.cover { height: 72%; object-position: 72% center; }
+		.continue::before { background: linear-gradient(to bottom, transparent 6%, color-mix(in srgb, var(--cover-ink) 50%, transparent) 28%, var(--cover-ink) 69%); }
+		.continue-text { padding: 105px 22px 26px; width: 100%; }
+		.continue-title { font-size: clamp(36px, 10vw, 48px); margin-top: 8px; }
+		.continue-description { font-size: var(--fs-14); line-height: 1.6; }
+		.welcome .continue-description { -webkit-line-clamp: 5; line-clamp: 5; }
+		.cover-actions { margin-top: 16px; gap: 8px; }
+		.sample img { width: 100%; height: 108px; }
+		.continue-eyebrow span { display: none; }
 	}
 </style>

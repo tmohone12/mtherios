@@ -1,5 +1,6 @@
 import { importCanonicalWorkspace } from '$lib/server/engine/canonicalContent';
 import { importContentSnapshot, previewContentImportConflicts } from '$lib/server/engine/content';
+import { importJournalIllustrations } from '$lib/server/engine/illustrationPortability';
 import { importStoryImageCards } from '$lib/server/engine/storyImageCards';
 import { remapPortraitAssetUrls } from '$lib/server/engine/portraitAssetPortability';
 import { importImageAsset } from '$lib/server/engine/imageAssets';
@@ -1007,6 +1008,7 @@ export async function importWorldDatabaseBundle(input: unknown) {
   const portraitSourceGameId = asString(originalStory.id);
   const portraitSourceProjectId = asString(originalStory.shelfId);
   const originalCanonical=tables.canonicalContent;
+	const originalEntries = tables.entries;
 	if (!request.options.preserveIds) tables = remapImportedRecordIds(tables);
 	assertUniqueEntryPositions(tables.entries);
 	assertKnownEventTypes(tables.events);
@@ -1077,6 +1079,12 @@ export async function importWorldDatabaseBundle(input: unknown) {
 			await tx.insert(storyEntries).values(entryValue(row, storyId, importedAt, index));
 		}
 		increment(counts, 'entries', tables.entries.length);
+		if (request.bundle.journalIllustrations?.length) {
+			const entryIds = new Map(originalEntries.map((row, i) => [asString(row.id), asString(tables.entries[i].id)]));
+			increment(counts, 'journalIllustrations', await importJournalIllustrations(tx, {
+				projectId: resolvedShelf.shelfId, gameId: storyId,
+			}, request.bundle.journalIllustrations, entryIds, createdAssetKeys));
+		}
 
 		// Bare names can repeat under different parents. Defer only this story's
 		// insert projections until the transaction has restored containment.

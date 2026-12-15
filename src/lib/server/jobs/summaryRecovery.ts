@@ -50,7 +50,8 @@ function stable(value: any): any {
 export const recoveryHash = (value: unknown): string => createHash('sha256').update(JSON.stringify(stable(value)) ?? 'undefined').digest('hex');
 const usd = (input: number, output: number, route:RecoveryRoute=RECOVERY_ROUTE) => Math.ceil(((input * route.inputUsdPerMillion + output * route.outputUsdPerMillion) / 1e6) * route.feeMultiplier * 1e9) / 1e9;
 const tableFor = (kind: 'chapter' | 'arc') => { if (kind !== 'chapter' && kind !== 'arc') throw Error('Invalid summary kind'); return kind === 'chapter' ? 'chapters' : 'arcs'; };
-const canonicalRow = (r: Row) => Object.fromEntries(Object.keys(r).sort().map(k => [k, r[k]]));
+// Stored ranking data changes neither an earlier recovery hash nor the rollback payload.
+const canonicalRow = (r: Row) => Object.fromEntries(Object.keys(r).filter(key => key !== 'memory_search_vector').sort().map(k => [k, r[k]]));
 const rowHash = (rows: Row[]) => recoveryHash(rows.map(canonicalRow));
 
 async function snapshot(db: Query, storyId: string) {

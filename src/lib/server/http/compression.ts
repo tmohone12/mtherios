@@ -4,8 +4,8 @@ import { brotliCompress, constants, gzip } from 'node:zlib';
 const brotli = promisify(brotliCompress);
 const gzipAsync = promisify(gzip);
 
-/** Below this a response is sent as it is: compressing it costs more than it saves. */
-export const COMPRESSION_MIN_BYTES = 16 * 1024;
+/** Keep compact transcript and lore pages eligible even when the summary fits under 16 KiB. */
+export const COMPRESSION_MIN_BYTES = 8 * 1024;
 
 /**
  * Text bodies worth compressing. Event streams are excluded: they are long-lived and must reach the

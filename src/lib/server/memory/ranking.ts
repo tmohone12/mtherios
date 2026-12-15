@@ -162,7 +162,7 @@ function integer(value: unknown): number | null {
 	return typeof value === 'number' && Number.isInteger(value) && value >= 0 ? value : null;
 }
 
-function storyTurn(node: MemoryNode): number | null {
+export function storyTurn(node: MemoryNode): number | null {
 	const metadata = asRecord(node.metadata);
 	return integer(metadata?.occurredTurn)
 		?? integer(metadata?.validFromTurn)
@@ -352,7 +352,7 @@ function useHybridRanking(): boolean {
 	return typeof process !== 'undefined' && process.env.MTHERIOS_MEMORY_RANKING_MODE === 'hybrid';
 }
 
-function isUnsafeDurableMemory(node: MemoryNode): boolean {
+export function isUnsafeDurableMemory(node: MemoryNode): boolean {
 	const metadata = asRecord(node.metadata);
 	const flagged = (value: unknown) => value === true
 		|| value === 1
@@ -398,6 +398,9 @@ function scoreExplanation(node: MemoryNode, request: MemoryRetrieveRequest): Mem
 	const ageDecay = turnDistance === null && age != null && age > 180 ? Math.min(1.8, ((age - 180) / 365) * Math.max(0.25, 1 - node.importance)) : 0;
 	const locationScore = request.locationId && node.locationId === request.locationId ? 2 : 0;
 	const sceneEntityScore = overlaps(node.entityIds, request.sceneEntityIds) ? 2.5 : 0;
+	// A verified alias links to its memories without placing its owner in the scene.
+	const matchIds = (request as MemoryRetrieveRequest & { mentionedEntityIds?: string[] }).mentionedEntityIds ?? [];
+	const linkedScore = !sceneEntityScore && overlaps(node.entityIds, matchIds) ? 1.6 : 0;
 	const threadScore = overlaps(node.threadIds, request.threadIds) ? 2 : 0;
 	const factionScore = request.currentFactionId && node.factionIds.includes(request.currentFactionId) ? 2 : 0;
 	const plotScore = node.type === 'plot_ledger' ? 0.75 : 0;
@@ -429,6 +432,7 @@ function scoreExplanation(node: MemoryNode, request: MemoryRetrieveRequest): Mem
 		- ageDecay
 		+ locationScore
 		+ sceneEntityScore
+		+ linkedScore
 		+ threadScore
 		+ factionScore
 		+ plotScore
@@ -455,6 +459,7 @@ function scoreExplanation(node: MemoryNode, request: MemoryRetrieveRequest): Mem
 		ageDecay > 0 ? `age decay -${ageDecay.toFixed(2)}` : '',
 		locationScore > 0 ? `same location ${request.locationId}` : '',
 		sceneEntities.length > 0 ? `scene entity ${sceneEntities.slice(0, 4).join(', ')}` : '',
+		linkedScore ? 'linked name' : '',
 		openThreads.length > 0 ? `thread ${openThreads.slice(0, 4).join(', ')}` : '',
 		factionScore > 0 ? `current faction ${request.currentFactionId}` : '',
 		plotScore > 0 ? 'plot ledger' : '',
@@ -531,6 +536,12 @@ export function scoreMemoryNode(node: MemoryNode, request: MemoryRetrieveRequest
 }
 
 function revisionRelevance(nodes: MemoryNode[], request: MemoryRetrieveRequest): Map<string, number> {
+	// With no topic or revision edges there is no relevance to propagate. The normal
+	// scorer below already visits every eligible candidate, including rarity weights.
+	if (!nodes.some(node => {
+		const metadata = asRecord(node.metadata) ?? {};
+		return MEMORY_REVISION_KEYS.some(key => key in metadata) || MEMORY_SUPERSESSION_KEYS.some(key => key in metadata);
+	})) return new Map();
 	const scores = new Map(nodes.map(node => [node.id, scoreMemoryNode(node, request)]));
 	const scope = (node: MemoryNode) => `${node.storyId}:${node.type === 'npc_belief' ? `belief:${asRecord(node.metadata)?.believerEntityId ?? node.entityIds[0] ?? node.id}` : 'canon'}`;
 	// Match the bounded correction closure in retrieval. Relevance follows explicit
@@ -558,6 +569,20 @@ function revisionRelevance(nodes: MemoryNode[], request: MemoryRetrieveRequest):
 		}
 	}
 	return scores;
+}
+
+/** A turn event is a copy of the first 2,000 characters of its narration. If an
+ * actual transcript excerpt is already represented, do not pay for it twice.
+ * A named event, an independent fact or the end of a long passage still counts. */
+function sameTurnExcerpt(a: MemoryNode, b: MemoryNode) {
+	const event = a.title === 'Turn resolved' ? a : b;
+	const entry = event === a ? b : a;
+	if (event.title !== 'Turn resolved' || event.storyId !== entry.storyId || entry.title !== 'Earlier narration'
+		|| !entry.id.startsWith('transcript_') || !event.sourceEntryIds.includes(entry.id.slice('transcript_'.length))
+		|| (event.metadata as JsonRecord | null)?.eventType !== 'scene_transition') return false;
+	const compact = (value: string) => value.replace(/\s+/g, ' ').trim();
+	const excerpt = compact(entry.content);
+	return excerpt.length > 0 && compact(event.content).includes(excerpt);
 }
 
 export function buildMemoryPacket(
@@ -622,7 +647,8 @@ export function buildMemoryPacket(
 		let lineTokens = traceTokenEstimate(node);
 
 		const cluster = repeatedWorldTickCluster(node);
-		if (cluster && (selectedClusterCounts.get(cluster) ?? 0) >= 2) {
+		if ((cluster && (selectedClusterCounts.get(cluster) ?? 0) >= 2)
+			|| (selected.length < maxNodes && selected.some(prior => sameTurnExcerpt(node, prior)))) {
 			reason = 'redundant_cluster';
 			droppedRedundant += 1;
 		} else if (selected.length >= maxNodes) {

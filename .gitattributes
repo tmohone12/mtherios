@@ -1,2 +1,5 @@
 # Node entrypoints start with a shebang; a CRLF checkout breaks module loaders that import them.
 scripts/**/*.mjs text eol=lf
+/deploy/vps/** text eol=lf
+scripts/**/*.sh text eol=lf
+static/journal/**/*.webp binary

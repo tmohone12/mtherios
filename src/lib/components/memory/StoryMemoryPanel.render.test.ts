@@ -4,11 +4,12 @@ import { resolve } from 'node:path';
 import { render } from 'svelte/server';
 import StoryMemoryPanel from './StoryMemoryPanel.svelte';
 
-// Server render of the first paint (no onMount): the Chapters toolbar, with no page heading.
+// Server render of the first paint before chapter data arrives.
 describe('Chapters tab', () => {
-	it('leads with the view switch, search and tools menu instead of a page heading', () => {
+	it('keeps search, view switching and tools beside the illustrated chronicle', () => {
 		const { body } = render(StoryMemoryPanel, { props: { storyId: 'story_a' } });
-		expect(body).not.toMatch(/<h2[^>]*>/);
+		expect(body).toMatch(/<h2[^>]*>Chronicle<\/h2>/);
+		expect(body).toContain('chronicle-cover');
 		expect(body).toContain('aria-label="Search chapters, arcs and sagas"');
 		expect(body).toContain('aria-label="Chapter tools"');
 		for (const view of ['Chapters', 'Arcs', 'Sagas']) expect(body).toContain(`<span>${view}</span>`);

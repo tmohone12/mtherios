@@ -165,7 +165,6 @@ class SettingsStore {
 		autoScroll: true,
 		showScrollToTop: true,
 		showScrollToBottom: true,
-		imageGenerationMode: 'none',
 		imageStyle: 'asoiaf',
 		imageCustomStyle: '',
 		imageSize: '1024x1024',
@@ -181,6 +180,7 @@ class SettingsStore {
 		retrievedLoreEntryLimit: 8,
 		conversationMemoryLimit: 6,
 		backendMemoryTokenBudget: DEFAULT_BACKEND_MEMORY_TOKEN_BUDGET,
+		economyMode: true,
 		recentDialogueTokens: DEFAULT_RECENT_DIALOGUE_TOKENS,
 		recentDialogueTurns: DEFAULT_RECENT_DIALOGUE_TURNS,
 		snapshotTokenCap: 0,
@@ -338,6 +338,7 @@ class SettingsStore {
 		this.uiSettings.railCollapsed = this.uiSettings.railCollapsed === true;
 		// On by default, and for settings saved before the preference existed.
 		this.uiSettings.storyPortraits = this.uiSettings.storyPortraits !== false;
+		this.uiSettings.economyMode = this.uiSettings.economyMode !== false;
 		this.uiSettings.recentDialogueTokens = normalizeRecentDialogueTokens(this.uiSettings.recentDialogueTokens);
 		this.uiSettings.recentDialogueTurns = normalizeRecentDialogueTurns(this.uiSettings.recentDialogueTurns);
 		this.uiSettings.maxMessages = this.clampNumber(this.uiSettings.maxMessages, 1, 1000, 250);

@@ -164,7 +164,6 @@ export interface StorySettings {
   tone?: string
   themes?: string[]
   visualProseMode?: boolean // Enable HTML/CSS visual output mode
-  imageGenerationMode?: 'none' | 'agentic' | 'inline' // Image generation strategy
   backgroundImagesEnabled?: boolean
   referenceMode?: boolean
 }
@@ -1346,12 +1345,12 @@ export interface UISettings {
   readerFocus?: boolean
   /** Desktop rail collapsed to icons. */
   railCollapsed?: boolean
+  journalCollapsed?: boolean
   /** Reader: the "In this scene" strip, speaker portraits beside dialogue and the Add portrait offer. On unless false. */
   storyPortraits?: boolean
   autoScroll: boolean
   showScrollToTop: boolean
   showScrollToBottom: boolean
-  imageGenerationMode: 'none' | 'inline' | 'agentic'
   imageStyle: string
   imageCustomStyle?: string
   imageSize: string
@@ -1369,6 +1368,7 @@ export interface UISettings {
   retrievedLoreEntryLimit: number
   conversationMemoryLimit: number
   backendMemoryTokenBudget: number
+  economyMode?: boolean
   recentDialogueTokens: number
   recentDialogueTurns: number
   snapshotTokenCap: number // 0 = unlimited (context window is the limit)

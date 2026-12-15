@@ -52,7 +52,7 @@
 				tone: appStatus ? (appStatus.ok === true ? 'success' : 'danger') : systemHealth.error ? 'danger' : 'neutral',
 			},
 			{
-				label: 'Database (Qdrant)',
+				label: 'Vector search (Qdrant)',
 				value: projection ? (projection.qdrantOk ? 'ok' : 'down') : 'unknown',
 				tone: projection ? (projection.qdrantOk ? 'success' : 'danger') : 'neutral',
 			},

@@ -26,7 +26,6 @@
 		/** Blocks every action while the owner is saving some other way. */
 		disabled: boolean;
 		/** True while a generation is already running somewhere else. */
-		generatePending?: boolean;
 		/** Short status line, such as a finished generation. */
 		message?: string;
 		error?: string;
@@ -40,7 +39,7 @@
 		onsettings: (target: 'agents' | 'image-model') => void;
 	};
 
-	let { name, noun, changeLabel, triggerText, triggerVariant = 'secondary', triggerTitle, hasPicture, urlOpen = $bindable(), urlDraft = $bindable(), saving, generating, disabled, generatePending = false,
+	let { name, noun, changeLabel, triggerText, triggerVariant = 'secondary', triggerTitle, hasPicture, urlOpen = $bindable(), urlDraft = $bindable(), saving, generating, disabled,
 		message = '', error = '', accept = 'image/*', onfile, ongenerate, onopenurl, onsaveurl, onclear, onsettings }: Props = $props();
 
 	let fileInput = $state<HTMLInputElement | null>(null);
@@ -54,7 +53,7 @@
 		{#snippet trigger({ props })}
 			<Button variant={triggerVariant} size="sm" icon={ImagePlus} loading={busy} aria-label={changeLabel} title={triggerTitle} {...props}>{triggerText ?? (noun === 'portrait' ? 'Portrait' : 'Picture')}</Button>
 		{/snippet}
-		<MenuItem label="Generate {noun}" icon={Sparkles} disabled={blocked || generatePending} onselect={ongenerate} />
+		<MenuItem label="Generate {noun}" hint="Dreamina · review price" icon={Sparkles} disabled={blocked} onselect={ongenerate} />
 		<MenuItem label="Upload image" icon={Camera} hint="Up to 3 MB" disabled={blocked} onselect={() => fileInput?.click()} />
 		<MenuItem label="Paste image URL" icon={Link2} disabled={blocked} onselect={onopenurl} />
 		{#if hasPicture}

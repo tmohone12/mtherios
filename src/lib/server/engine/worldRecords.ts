@@ -1,9 +1,9 @@
 import {canonicalExtensionDefinition,extensionValues} from './canonicalExtensions';
 import { MutationError, assertExpectedRevision, mergeJsonUpdate, validateRecordField, type MutationActor } from './mutationSafety';
 import { recordPatchRequestSchema } from '$lib/contracts/engine';
-import { and, eq, inArray, sql } from 'drizzle-orm';
+import { and, eq, getTableColumns, inArray, sql } from 'drizzle-orm';
 import { getDb } from '$lib/server/db/client';
-import { entities, factionResources, patchProposals, sourceRefs, statePatches, storyEntries, storyEvents } from '$lib/server/db/schema';
+import { entities, factionResources, memoryNodes, patchProposals, sourceRefs, statePatches, storyEntries, storyEvents } from '$lib/server/db/schema';
 import { readFactionHoldings, summarizeFactionHoldings } from '$lib/contracts/factionHoldings';
 import { enqueueBackendJob, enqueueStoryVaultSyncJob } from '$lib/server/jobs/outbox';
 import type { RecordPatchRequest } from '$lib/contracts/engine';
@@ -705,9 +705,38 @@ export function listWorldRecordTypes(): string[] {
 	return Object.keys(WORLD_RECORD_TYPES);
 }
 
+// Generated search vectors are internal indexes. Keep them out of editable rows,
+// patches, command results and exports even for a full record request.
+function recordColumns(table: string) {
+	return table === 'memory_nodes'
+		? sql.join(Object.values(getTableColumns(memoryNodes)).map(column => sql.identifier(column.name)), sql`, `)
+		: sql`*`;
+}
+
+// Keep long biographies, inline portraits, evidence, embeddings and provider receipts out of list pages.
+// Only use static expressions on tables whose list renderer has a defined set of fields.
+function listColumns(table: string) {
+	switch (table) {
+		case 'entities':
+			return sql`id, name, type, status, visibility, left(description, 160) as description,
+				jsonb_strip_nulls(jsonb_build_object('rank', left(state->>'rank', 100),
+					'bio', left(state->>'bio', 160), 'region', left(state->>'region', 100),
+					'current', state->'current',
+					'portrait', case when left(state->>'portrait', 12) = '/api/assets/' or left(state->>'portrait', 9) = '/journal/'
+						then left(state->>'portrait', 512) end)) as state, server_version, updated_at`;
+		case 'memory_nodes':
+			return sql`id, title, type, visibility, importance, left(summary, 160) as summary,
+				left(content, 160) as content, server_version, updated_at`;
+		case 'story_entries':
+			return sql`id, type, position, left(content, 160) as content, server_version, updated_at`;
+		default:
+			return sql`*`;
+	}
+}
+
 export async function listWorldRecords(
 	storyId: string,
-	options: { type?: string; q?: string; cursor?: string | null; limit?: number } = {},
+	options: { type?: string; q?: string; cursor?: string | null; limit?: number; view?: 'list' | 'full'; firstDetail?: boolean } = {},
 ) {
 	const type = options.type || 'entities';
 	const spec = specFor(type);
@@ -732,7 +761,7 @@ export async function listWorldRecords(
 		? sql`order by ${exactLocationFirst}${sql.raw(q(spec.updatedColumn))} desc, ${sql.raw(q(spec.idColumn))} asc`
 		: sql`order by ${sql.raw(q(spec.idColumn))} asc`;
 	const rows = await getDb().execute(sql`
-		select *
+		select ${options.view === 'list' ? listColumns(spec.table) : recordColumns(spec.table)}
 		from ${sql.raw(q(spec.table))}
 		where ${sql.join(filters, sql` and `)}
 		${order}
@@ -741,7 +770,15 @@ export async function listWorldRecords(
 	`);
 	let page = rows.slice(0, limit) as JsonRecord[];
 	if (type === 'factions') page = await withFactionListDetails(storyId, page);
+	// On the first desktop page, the editor needs the first record immediately.
+	// Mobile, pagination, searches with an existing selection and exports skip this.
+	const firstId = page[0]?.id;
+	const firstDetail = options.firstDetail && options.view === 'list' && !offset && typeof firstId === 'string'
+		&& ['characters', 'locations', 'concepts', 'items', 'entities', 'transcript', 'memoryNodes'].includes(type)
+		? await getWorldRecord(storyId, type, firstId, 'links').catch(() => undefined)
+		: undefined;
 	return {
+		...(firstDetail ? { firstDetail } : {}),
 		storyId,
 		type,
 		records: page,
@@ -779,14 +816,14 @@ async function withFactionListDetails(storyId: string, page: JsonRecord[]): Prom
 	return enriched.sort((left, right) => Number(left.status !== 'active') - Number(right.status !== 'active'));
 }
 
-export async function getWorldRecord(storyId: string, type: string, recordId: string) {
+export async function getWorldRecord(storyId: string, type: string, recordId: string, sourceView: 'links' | 'full' = 'full') {
 	if (type === 'faction_goals') type = 'factionGoals';
 	const spec = specFor(type);
 	const filters = [sql`${sql.raw(q(spec.idColumn))} = ${recordId}`];
 	if (storyId !== '__app__') filters.push(sql`${sql.raw(q(spec.storyColumn))} = ${storyId}`);
 	for (const [column, value] of Object.entries(spec.fixedFilters ?? {})) filters.push(sql`${sql.raw(q(column))} = ${value}`);
 	const rows = await getDb().execute(sql`
-		select *
+		select ${recordColumns(spec.table)}
 		from ${sql.raw(q(spec.table))}
 		where ${sql.join(filters, sql` and `)}
 		limit 1
@@ -794,15 +831,20 @@ export async function getWorldRecord(storyId: string, type: string, recordId: st
 	const record = rows[0] as JsonRecord | undefined;
 	if (!record) throw new Error(`Record not found: ${type}/${recordId}`);
 	const refs = sourceRefIds(record);
+	const linksOnly = sourceView === 'links';
 	const [sourceEntries, sourceEvents, sourcePatches] = await Promise.all([
 		refs.sourceEntryIds.length
-			? getDb().select().from(storyEntries).where(and(eq(storyEntries.storyId, String(record[spec.storyColumn])), inArray(storyEntries.id, refs.sourceEntryIds)))
+			? getDb().select(linksOnly
+				? { id: storyEntries.id, content: sql<string>`left(${storyEntries.content}, 180)` }
+				: getTableColumns(storyEntries)).from(storyEntries).where(and(eq(storyEntries.storyId, String(record[spec.storyColumn])), inArray(storyEntries.id, refs.sourceEntryIds)))
 			: [],
 		refs.sourceEventIds.length
-			? getDb().select().from(storyEvents).where(and(eq(storyEvents.storyId, String(record[spec.storyColumn])), inArray(storyEvents.id, refs.sourceEventIds)))
+			? getDb().select(linksOnly ? { id: storyEvents.id, title: storyEvents.title } : getTableColumns(storyEvents))
+				.from(storyEvents).where(and(eq(storyEvents.storyId, String(record[spec.storyColumn])), inArray(storyEvents.id, refs.sourceEventIds)))
 			: [],
 		refs.sourcePatchIds.length
-			? getDb().select().from(statePatches).where(and(eq(statePatches.storyId, String(record[spec.storyColumn])), inArray(statePatches.id, refs.sourcePatchIds)))
+			? getDb().select(linksOnly ? { id: statePatches.id, reason: sql<string>`left(${statePatches.reason}, 180)` } : getTableColumns(statePatches))
+				.from(statePatches).where(and(eq(statePatches.storyId, String(record[spec.storyColumn])), inArray(statePatches.id, refs.sourcePatchIds)))
 			: [],
 	]);
 	return {
@@ -892,7 +934,7 @@ export async function patchWorldRecord(storyId: string, type: string, recordId: 
 		if (storyId !== '__app__') filters.push(sql`${sql.raw(q(spec.storyColumn))} = ${storyId}`);
 		for (const [column, value] of Object.entries(spec.fixedFilters ?? {})) filters.push(sql`${sql.raw(q(column))} = ${value}`);
 		const existingRows = await tx.execute(sql`
-			select *
+			select ${recordColumns(spec.table)}
 			from ${sql.raw(q(spec.table))}
 			where ${sql.join(filters, sql` and `)}
 			limit 1
@@ -1054,7 +1096,7 @@ export async function patchWorldRecord(storyId: string, type: string, recordId: 
 			update ${sql.raw(q(spec.table))}
 			set ${sql.join(setClauses, sql`, `)}
 			where ${sql.raw(q(spec.idColumn))} = ${recordId}
-			returning *
+			returning ${recordColumns(spec.table)}
 		`);
 		const movedTo = type === 'stories' ? editable.find(item => item.column === 'current_location_id')?.value : null;
 		if (typeof movedTo === 'string' && movedTo && movedTo !== existing.current_location_id) await movePlayerToStoryLocation(tx, recordStoryId, movedTo, serverVersion, updatedAt, asObject((rows[0] as JsonRecord | undefined ?? existing).settings).playerEntityId);
@@ -1099,7 +1141,7 @@ export async function createWorldRecord(storyId:string,type:string,fields:JsonRe
   // The insert, validated patch, history, audit and outbox share the caller's transaction.
   const columns=['id','story_id','name',...Object.keys(spec.fixedFilters??{})];
   const values=[recordId,storyId,name,...Object.values(spec.fixedFilters??{})];
-  const [initial]=await transaction.execute(sql`insert into ${sql.raw(q(spec.table))} (${sql.join(columns.map(column=>sql.raw(q(column))),sql`, `)}) values (${sql.join(values.map(value=>sql`${value}`),sql`, `)}) returning *`);
+  const [initial]=await transaction.execute(sql`insert into ${sql.raw(q(spec.table))} (${sql.join(columns.map(column=>sql.raw(q(column))),sql`, `)}) values (${sql.join(values.map(value=>sql`${value}`),sql`, `)}) returning ${recordColumns(spec.table)}`);
   const result=await patchWorldRecord(storyId,type,recordId,{updates:{...fields,name},expectedVersion:Number(initial.server_version),jsonMode:'replace',reason},{role:'client',id:'local-client'},transaction);
   if(type!=='factions') await transaction.execute(sql`insert into entity_aliases(id,story_id,entity_id,alias,normalized_alias,server_version) select ${id('alias')},${storyId},${recordId},${name},trim(regexp_replace(lower(${name}), '[^a-z0-9]+', ' ', 'g')),${result.serverVersion} where trim(regexp_replace(lower(${name}), '[^a-z0-9]+', ' ', 'g'))<>''`);
   return result.record;

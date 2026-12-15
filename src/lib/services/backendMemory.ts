@@ -102,6 +102,11 @@ export async function postEngineCommand(
 	return response.result;
 }
 
+export async function fetchMemoryGraph(storyId: string, request: import('$lib/contracts/memoryGraph').MemoryGraphRequest) {
+	const { memoryGraphSchema } = await import('$lib/contracts/memoryGraph');
+	return memoryGraphSchema.parse(await postEngineCommand(storyId, 'memory.graph', request, undefined, { timeoutMs: 12_000 }));
+}
+
 export async function previewBackendTurn(request: TurnRequest): Promise<TurnPreviewResponse> {
 	const raw = await postEngineCommand(request.storyId, 'turn.preview', request as unknown as Record<string, unknown>, request.clientTurnId);
 	return turnPreviewResponseSchema.parse(raw);

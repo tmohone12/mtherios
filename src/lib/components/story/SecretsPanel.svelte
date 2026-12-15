@@ -137,7 +137,7 @@
 			<span class="ui-meta"><span>{armedCount} armed</span><span>{total} hidden</span>{#if revealedCount}<span>{revealedCount} revealed</span>{/if}</span>
 		{/snippet}
 		<div class="secrets">
-			<p class="ui-hint">A secret is a hidden fact. Give it leak conditions and the narrator brings it out when one holds; the fact then becomes player knowledge with a source-linked event.</p>
+			<p class="ui-hint">Choose when each secret can surface. The narrator records the reveal and links it to the story.</p>
 			<div class="secrets-toolbar">
 				<SearchInput label="Filter secrets" placeholder="Filter secrets" bind:value={filter} class="secrets-search" />
 				<Switch label="Show revealed" bind:checked={showRevealed} />
@@ -164,7 +164,7 @@
 										<p class="ui-hint"><Pill tone="warning">Armed</Pill> Leaks when {secret.leak.conditions.map(condition => describeSecretLeakCondition(condition, names)).join(', or ')}.{#if secret.leak.how} How: {secret.leak.how}{/if}</p>
 										{#if Object.keys(secret.asks).length}<p class="ui-hint">Asked so far: {Object.entries(secret.asks).map(([id, count]) => `${names.entity(id) ?? id} ×${count}`).join(', ')}</p>{/if}
 									{:else}
-										<p class="ui-hint">No leak conditions; stays hidden until you reveal it.</p>
+										<p class="ui-hint">This stays hidden until you reveal it.</p>
 									{/if}
 								</div>
 								{#if !secret.revealed}

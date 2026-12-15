@@ -784,6 +784,7 @@ export const turnRequestSchema = z.object({
 		presentNpcIds: z.array(z.string()).default([]),
 		threadIds: z.array(z.string()).default([]),
 		currentFactionId: z.string().nullable().optional(),
+		economyMode: z.boolean().optional(),
 		memoryTokenBudget: z.number().int().min(160).max(2400).optional(),
 		contextBudget: z.number().int().min(0).max(200000).optional(),
 		recentDialogueTokens: z.number().int().min(512).max(64000).optional(),

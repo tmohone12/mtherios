@@ -34,7 +34,8 @@ vi.mock('$lib/server/wiki/storyVault', () => ({
 	deleteStoryVaultArtifacts: vi.fn(),
 }));
 
-vi.mock('$lib/server/engine/projections', () => ({
+vi.mock('$lib/server/engine/projections', async (original) => ({
+	...await original<typeof import('$lib/server/engine/projections')>(),
 	getCampaignProjection: vi.fn(),
 }));
 
@@ -273,22 +274,27 @@ describe('backend bootstrap projection limits', () => {
 	});
 
 	it('asks the projection for the full cast only when the bootstrap caller did', async () => {
-		// Every query answers with the story row; only the call made to the projection loader is checked.
+		// The projection owns the transcript count, including when the browser does not request top-level entries.
 		const chain: Record<string, unknown> = {};
 		for (const method of ['select', 'from', 'where', 'orderBy', 'limit']) chain[method] = () => chain;
 		chain.then = (resolve: (rows: unknown[]) => unknown) => resolve([{ id: 'story_1', serverVersion: 3, position: 0, number: 1 }]);
 		dbMocks.getDb.mockReturnValue(chain);
 		const loadProjection = vi.mocked(getCampaignProjection);
+		loadProjection.mockResolvedValue({ counts: { entries: 431 } } as Awaited<ReturnType<typeof getCampaignProjection>>);
 
 		loadProjection.mockClear();
 		await getBootstrap('story_1', { includeFullCast: true });
-		expect(loadProjection).toHaveBeenCalledWith('story_1', { entryLimit: 80, includeFullCast: true });
+		expect(loadProjection).toHaveBeenCalledWith('story_1', { entryLimit: 80, includeFullCast: true }, undefined);
 
 		for (const options of [{}, { includeFullCast: false }]) {
 			loadProjection.mockClear();
 			await getBootstrap('story_1', options);
-			expect(loadProjection).toHaveBeenCalledWith('story_1', { entryLimit: 80 });
+			expect(loadProjection).toHaveBeenCalledWith('story_1', { entryLimit: 80 }, undefined);
 		}
+		const result = await getBootstrap('story_1', { browserView: true });
+		expect(loadProjection).toHaveBeenLastCalledWith('story_1', { entryLimit: 80, browserView: true }, expect.objectContaining({ id: 'story_1' }));
+		expect(result.entryCount).toBe(431);
+		expect(result.projection.chapters).toEqual([]);
 	});
 });
 

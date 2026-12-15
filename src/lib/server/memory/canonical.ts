@@ -3,11 +3,13 @@ import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { boundCharacterIdentity } from '$lib/server/engine/characterContinuity';
 import { exportContentSnapshot } from '$lib/server/engine/content';
+import { exportJournalIllustrations } from '$lib/server/engine/illustrationPortability';
 import { exportStoryImageCards } from '$lib/server/engine/storyImageCards';
 import { exportLocationMapAssets } from '$lib/server/engine/locationMapPortability';
 import { exportPortraitAssets, pictureAssetSources } from '$lib/server/engine/portraitAssetPortability';
 import { and, asc, desc, eq, gt, gte, inArray, lt, ne, sql } from 'drizzle-orm';
 import { getDb } from '$lib/server/db/client';
+import { recallColumns } from '$lib/server/db/recallColumns';
 import { playerCapabilitiesSchema, readPlayerCapabilities } from '$lib/contracts/playerCapabilities';
 import { agentSettingsDocumentSchema } from '$lib/contracts/agentTools';
 import { projectImageStyleSchema } from '$lib/contracts/imageStyle';
@@ -419,6 +421,15 @@ export async function createBackendStory(input: unknown) {
 	};
 }
 
+/** Resolve old client identifiers without deserializing an entire campaign catalog on every engine command. */
+export async function findBackendStoryId(id: string): Promise<string> {
+	const [match] = await getDb().select({ id: stories.id }).from(stories)
+		.where(sql`${stories.id} = ${id} or (${stories.clientStoryId} = ${id}
+			and (${stories.metadata}->'archived') is distinct from 'true'::jsonb)`)
+		.orderBy(desc(sql`${stories.id} = ${id}`), desc(stories.updatedAt), stories.id).limit(1);
+	return match?.id ?? id;
+}
+
 export async function listBackendStories(options: { shelfId?: string | null; includeArchived?: boolean } = {}) {
 	const shelfId = typeof options.shelfId === 'string' && options.shelfId.trim() ? options.shelfId.trim() : null;
 	const rows = await getDb()
@@ -689,7 +700,6 @@ export async function getBootstrap(storyId: string, options: Partial<EngineCampa
 
 	const [
 		entriesRows,
-		entryCountRows,
 		entityRows,
 		relationshipRows,
 		factionRows,
@@ -714,7 +724,6 @@ export async function getBootstrap(storyId: string, options: Partial<EngineCampa
 			.where(eq(storyEntries.storyId, storyId))
 			.orderBy(desc(storyEntries.position))
 			.limit(limits.entryLimit),
-		db.select({ count: sql<number>`count(*)::int` }).from(storyEntries).where(eq(storyEntries.storyId, storyId)),
 		limits.entityLimit === 0 || browserView ? Promise.resolve([]) : db.select().from(entities).where(includeSecret ? eq(entities.storyId, storyId) : and(eq(entities.storyId, storyId), ne(entities.visibility, 'secret'))).orderBy(desc(entities.updatedAt)).limit(limits.entityLimit),
 		limits.relationshipLimit === 0 || browserView ? Promise.resolve([]) : db.select().from(relationships).where(eq(relationships.storyId, storyId)).limit(limits.relationshipLimit),
 		limits.factionLimit === 0 || browserView ? Promise.resolve([]) : db.select().from(factions).where(eq(factions.storyId, storyId)).limit(limits.factionLimit),
@@ -732,8 +741,8 @@ export async function getBootstrap(storyId: string, options: Partial<EngineCampa
 			? eq(storyEvents.storyId, storyId)
 			: and(eq(storyEvents.storyId, storyId), ne(storyEvents.visibility, 'secret'), eq(storyEvents.status, 'committed'))).orderBy(desc(storyEvents.createdAt)).limit(limits.eventLimit),
 		limits.patchLimit === 0 || browserView ? Promise.resolve([]) : db.select().from(statePatches).where(eq(statePatches.storyId, storyId)).orderBy(desc(statePatches.createdAt)).limit(limits.patchLimit),
-		limits.memoryNodeLimit === 0 ? Promise.resolve([]) : db.select().from(memoryNodes).where(and(eq(memoryNodes.storyId, storyId), sql`coalesce(${memoryNodes.metadata}->>'playerDeleted', 'false') != 'true'`, includeSecret ? undefined : ne(memoryNodes.visibility, 'secret'))).orderBy(desc(memoryNodes.updatedAt)).limit(limits.memoryNodeLimit),
-		getCampaignProjection(storyId, { entryLimit: limits.entryLimit, ...(options.includeFullCast === true ? { includeFullCast: true } : {}), ...(browserView ? { browserView: true } : {}) }),
+		limits.memoryNodeLimit === 0 ? Promise.resolve([]) : db.select(recallColumns()).from(memoryNodes).where(and(eq(memoryNodes.storyId, storyId), sql`coalesce(${memoryNodes.metadata}->>'playerDeleted', 'false') != 'true'`, includeSecret ? undefined : ne(memoryNodes.visibility, 'secret'))).orderBy(desc(memoryNodes.updatedAt)).limit(limits.memoryNodeLimit),
+		getCampaignProjection(storyId, { entryLimit: limits.entryLimit, ...(options.includeFullCast === true ? { includeFullCast: true } : {}), ...(browserView ? { browserView: true } : {}) }, browserView ? story : undefined),
 	]);
 	const sortedChapters = [...chapterRows].sort((a, b) => a.number - b.number);
 	const sortedArcs = [...arcRows].sort((a, b) => a.number - b.number);
@@ -742,7 +751,7 @@ export async function getBootstrap(storyId: string, options: Partial<EngineCampa
 		story: browserView ? browserStoryRow(story) : story,
 		serverVersion: story.serverVersion,
 		entries: [...entriesRows].sort((a, b) => a.position - b.position),
-		entryCount: Number(entryCountRows[0]?.count ?? entriesRows.length),
+		entryCount: projection.counts.entries,
 		entities: entityRows,
 		relationships: relationshipRows,
 		factions: factionRows,
@@ -2963,6 +2972,7 @@ async function exportBackendStorySnapshot(storyId: string, db: Tx) {
 		worldDatabase,
 		authoredContent: await exportContentSnapshot(db, { projectId: story.shelfId, gameId: storyId }),
 		storyImages: await exportStoryImageCards(db, story.shelfId, storyId),
+		journalIllustrations: await exportJournalIllustrations(db, { projectId: story.shelfId, gameId: storyId }),
 		locationMapAssets: await exportLocationMapAssets(story.shelfId, storyId, [...locationMapRows.map(row => row.map), ...locationMapRevisionRows.map(row => row.location_map_revisions.snapshot)]),
 		// Character portraits and location pictures share one asset list in the bundle.
 		portraitAssets: await exportPortraitAssets({ projectId: story.shelfId, gameId: storyId },

@@ -876,6 +876,14 @@ export async function getConversationMemory(storyId: string): Promise<Conversati
 	return db.conversationMemory.where('storyId').equals(storyId).toArray();
 }
 
+/** Only collect the newest significant conversations for the GM brief. */
+export async function getRecentBeliefs(storyId: string): Promise<ConversationMemoryEntry[]> {
+	return db.conversationMemory.where('[storyId+storyPosition]')
+		.between([storyId, -Infinity], [storyId, Infinity]).reverse()
+		.filter(row => row.importance === 'critical' || row.importance === 'significant')
+		.limit(8).toArray();
+}
+
 export async function getNpcConversationMemory(storyId: string, npcEntryId: string): Promise<ConversationMemoryEntry[]> {
 	return db.conversationMemory.where('[storyId+npcEntryId]').equals([storyId, npcEntryId]).toArray();
 }

@@ -1,0 +1,102 @@
+<script lang="ts">
+	import { untrack } from 'svelte';
+	import { ExternalLink, Paintbrush, RefreshCw } from 'lucide-svelte';
+	import { Button, Field, Notice, Sheet } from '$lib/components/ui';
+	import { DREAMINA_IMAGE, type DreaminaConnection, type DreaminaEntity, type DreaminaIllustration } from '$lib/contracts/dreamina';
+	import { requestIllustration } from '$lib/services/dreamina';
+	import DreaminaAccount from '../settings/DreaminaAccount.svelte';
+
+	let { storyId, entryId, passage, brief, target, initial, onUpdate, onClose } : {
+		storyId: string; entryId: string; passage: string; brief?: () => string; target?: DreaminaEntity; initial?: DreaminaIllustration;
+		onUpdate: (picture: DreaminaIllustration) => void; onClose: () => void;
+	} = $props();
+	let connection = $state<DreaminaConnection | null>(null);
+	let busy = $state(false);
+	let issue = $state('');
+	let picture = $state.raw<DreaminaIllustration | undefined>(untrack(() => initial));
+	const portrait = $derived(target?.kind === 'portrait');
+	const title = $derived(portrait ? 'Create a portrait' : target ? 'Illustrate this place' : 'Illustrate this passage');
+	let prompt = $state(untrack(() => {
+		const style = target?.kind === 'portrait'
+			? 'Painterly fantasy portrait, soft side light. '
+			: 'Painterly fantasy illustration, cinematic light, no lettering. ';
+		return initial?.prompt ?? (style + (brief?.() || passage).trim()).slice(0, 1800).trimEnd();
+	}));
+	const ready = $derived(connection?.state === 'connected');
+	const waiting = $derived(picture?.state === 'running' || picture?.state === 'checking' || picture?.state === 'draft');
+
+	async function submit(action: 'quote' | 'generate' | 'resume' | 'check') {
+		if (busy) return;
+		const args = action === 'quote' ? { id: crypto.randomUUID(), prompt, ...(target ?? { entryId }) }
+			: action === 'generate' ? { id: picture!.id, creditLimit: picture!.creditLimit }
+			: { id: picture!.id };
+		busy = true;
+		issue = '';
+		try {
+			picture = await requestIllustration(storyId, action, args);
+			onUpdate(picture);
+			if (picture.state === 'complete') onClose();
+		} catch {
+			issue = action === 'quote' ? 'The quote could not be verified. Review your account and canvas before retrying.'
+				: 'The server did not confirm the result. Check the existing request before starting another.';
+		} finally {
+			busy = false;
+		}
+	}
+
+	$effect(() => {
+		if (!waiting || picture?.message || busy || issue) return;
+		const timer = setTimeout(() => void submit('check'), 3500);
+		return () => clearTimeout(timer);
+	});
+</script>
+
+<Sheet open {title} subtitle="One image · {DREAMINA_IMAGE.name} · {DREAMINA_IMAGE.resolution} · {portrait ? '3:4' : DREAMINA_IMAGE.ratio}"
+	side="center" size="md" {onClose} beforeClose={() => !busy}>
+	<div class="scene-brief">
+		<DreaminaAccount compact bind:connection />
+		{#if target && !waiting}
+			<p class="ui-hint">This will set the {portrait ? 'portrait' : 'picture'} for {passage}. A newer edit always takes priority.</p>
+		{/if}
+		{#if picture?.state === 'quoted'}
+			<p class="prompt">{picture.prompt}</p>
+			<div class="quote">
+				<strong>Up to {picture.creditLimit} {picture.creditLimit === 1 ? 'credit' : 'credits'}</strong>
+				<p>This is the most Dreamina can charge your personal account for this picture. A changed draft or higher price needs a new review.</p>
+			</div>
+		{:else if waiting}
+			<p role="status">{picture?.state === 'running' ? 'The illustration request is saved. You can close this window and check it again later.' : 'Checking the saved request…'}</p>
+		{:else}
+			<Field label="Image prompt" hint="Only this text goes to Dreamina. Getting a price saves a draft in a dedicated Dreamina canvas.">
+				{#snippet children(f)}
+					<textarea class="ui-input" id={f.id} aria-describedby={f.describedBy} rows="6" maxlength="1800" bind:value={prompt} disabled={busy}></textarea>
+				{/snippet}
+			</Field>
+		{/if}
+		{#if picture?.canvas}
+			<a class="canvas" href={picture.canvas} target="_blank" rel="noopener noreferrer">Open the Dreamina canvas <ExternalLink size={15} /></a>
+		{/if}
+		{#if picture?.message || issue}<Notice tone="warning">{issue || picture?.message}</Notice>{/if}
+	</div>
+	{#snippet footer()}
+		{#if picture?.state === 'quoted' && !issue}
+			<Button variant="ghost" disabled={busy} onclick={() => { prompt = picture?.prompt ?? prompt; picture = undefined; }}>Edit prompt</Button>
+			<Button variant="primary" icon={Paintbrush} disabled={!ready} loading={busy} onclick={() => void submit('generate')}>Approve &amp; generate</Button>
+		{:else if waiting || (issue && picture?.state === 'quoted')}
+			<Button variant="ghost" disabled={busy} onclick={onClose}>Close</Button>
+			<Button variant="secondary" icon={RefreshCw} loading={busy} onclick={() => void submit('resume')}>Check request</Button>
+		{:else}
+			<Button variant="ghost" disabled={busy} onclick={onClose}>Cancel</Button>
+			<Button variant="primary" icon={Paintbrush} disabled={!ready || prompt.trim().length < 8} loading={busy} onclick={() => void submit('quote')}>Get price</Button>
+		{/if}
+	{/snippet}
+</Sheet>
+
+<style>
+	.scene-brief { display: grid; gap: 16px; font: 400 var(--fs-14)/1.6 var(--font-ui); color: var(--text-secondary); }
+	textarea { resize: vertical; min-height: 130px; max-height: 32svh; line-height: 1.55; }
+	.prompt { white-space: pre-wrap; overflow-wrap: anywhere; }
+	.quote { background: var(--bg-secondary); padding: 16px; border-radius: var(--r-lg); }
+	.quote strong { color: var(--text-accent); font: 600 var(--fs-18)/1.6 var(--font-ui); }
+	.canvas { display: inline-flex; align-items: center; gap: 8px; color: var(--text-accent); }
+</style>

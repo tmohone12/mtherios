@@ -51,11 +51,16 @@ export const storyImageExportSchema = z.object({
 export const locationMapAssetExportSchema = z.object({ id: z.string().min(1).max(200), visibility: z.literal('public'),
 	mediaType: z.enum(['image/png','image/jpeg','image/webp']), sha256: z.string().regex(/^[a-f0-9]{64}$/),
 	bytesBase64: z.string().min(1).max(13_333_336) }).strict();
+// A portable picture includes no account, prompt, approval, canvas or remote job identifiers.
+export const journalIllustrationsSchema = z.array(z.object({
+	entryId: z.string().min(1).max(256), asset: locationMapAssetExportSchema,
+}).strict()).max(5000);
 export const locationMapExportSchema = z.object({ locationId: z.string().min(1).max(200), revision: z.number().int().positive(), map: locationMapBodySchema }).strict();
 const storyExportFieldsSchema = z.object({
 	shelf: worldDatabaseJsonRecordSchema.optional(),
 	authoredContent: contentBundleSchema.optional(),
 	storyImages: z.array(storyImageExportSchema).max(5000).optional(),
+	journalIllustrations: journalIllustrationsSchema.optional(),
 	locationMapAssets: z.array(locationMapAssetExportSchema).max(500).optional(),
 	portraitAssets: z.array(locationMapAssetExportSchema).max(500).optional(),
 	exportedAt: z.number(),
@@ -112,6 +117,7 @@ export const worldDatabaseBundleSchema = z.object({
 	shelf: worldDatabaseJsonRecordSchema.optional(),
 	authoredContent: contentBundleSchema.optional(),
 	storyImages: z.array(storyImageExportSchema).max(5000).optional(),
+	journalIllustrations: journalIllustrationsSchema.optional(),
 	locationMapAssets: z.array(locationMapAssetExportSchema).max(500).optional(),
 	portraitAssets: z.array(locationMapAssetExportSchema).max(500).optional(),
 	schemaVersion: z.number().int().positive().optional(),

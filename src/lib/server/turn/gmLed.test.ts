@@ -118,6 +118,18 @@ describe('GM-led update block', () => {
 		expect(parseStateExtractionResult(JSON.stringify({ update: {}, dueEventFeedback: [] })).operationCount).toBe(0);
 	});
 
+	it('carries the quoted knowledge of explicit witnesses into timeline validation', () => {
+		const claim = { kind: 'witnessed', known_by: ['Mira'], text: 'the lamp go out', evidence: 'Mira saw the lamp go out.' };
+		const instruction = gmLedInstruction({ tools: [] });
+		expect(instruction).toContain('actor_claims');
+		expect(instruction).toContain('known_by');
+		const update = readGmWorldUpdateArgs({ timeline_events: [
+			{ title: 'The light goes out', type: 'reveal', status: 'committed', actor_claims: [claim] },
+		] }).update;
+		const parsed = parseStateExtractionResult(JSON.stringify({ update, dueEventFeedback: [] }));
+		expect(parsed.update.timeline_events[0].actor_claims).toEqual([claim]);
+	});
+
 	it('lets the GameMaster record how a person changed', () => {
 		const characters = GM_WORLD_UPDATE_FIELDS.find(([name]) => name === 'characters')?.[1] ?? '';
 		expect(characters).toContain('developments is how a person grows over the story');

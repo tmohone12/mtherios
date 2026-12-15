@@ -1,7 +1,8 @@
 <script lang="ts">
 	import { onMount, onDestroy } from 'svelte';
 	import { locationKindSchema, locationLoreSchema, locationPictureUrl, type LocationLore, type LocationLoreContext } from '$lib/contracts/locationLore';
-	import { uuid } from '$lib/utils/uuid';
+	import { buildLocationPicturePrompt } from '$lib/services/ai/image/locationPrompt';
+	import EntityIllustrator from '../story/EntityIllustrator.svelte';
 	import LocationMapEditor from './LocationMapEditor.svelte';
 	import LocationPicture from './LocationPicture.svelte';
 	import { Button, Disclosure, Notice } from '$lib/components/ui';
@@ -17,6 +18,7 @@
 		openSource: (type: string, id: string) => void;
 		onDirty: (dirty: boolean) => void;
 	} = $props();
+	let artist = $state<EntityIllustrator>();
 	let data = $state<Workspace | null>(null);
 	let loading = $state(true);
 	let saving = $state(false);
@@ -44,6 +46,20 @@
 	$effect(() => onDirty(dirty));
 	onDestroy(() => { alive = false; onDirty(false); });
 	onMount(() => { void reload(); });
+
+	// Only the visibility-filtered scene context can supply the editable public art brief.
+	function placeBrief() {
+		if (!data) return '';
+		const { chain, facts } = data.context;
+		const site = chain.at(-1);
+		if (site?.id !== locationId) return data.location.name;
+		return buildLocationPicturePrompt({
+			name: site.name, description: site.description, kind: site.kind,
+			containedIn: chain.slice(0, -1).map(parent => parent.name),
+			lore: facts.map(fact => ({ title: fact.title, statement: fact.statement,
+				category: fact.lore.category, inherited: fact.inherited })),
+		});
+	}
 
 	async function reload(cursor?: string) {
 		const sequence = ++request;
@@ -87,12 +103,9 @@
 		await runCommand('world.location.save', { locationId, expectedVersion: data.storyVersion, picture, reason: picture === null ? 'Cleared the location picture.' : 'Set the location picture.' });
 		await reload();
 	}
-	/** One generated picture, only when the menu asks. The server reads the place and builds the request; the browser sends no prompt. */
 	async function generatePicture(): Promise<{ applied?: boolean; reason?: string }> {
-		if (!data?.projectId) throw new Error('Save this story to the server before generating a picture.');
-		const result = await runCommand('image.location.request', { projectId: data.projectId, gameId, locationId, callId: uuid() });
-		await reload();
-		return (result.imageResult ?? {}) as { applied?: boolean; reason?: string };
+		if (!data?.projectId || !artist) throw new Error('Save this story to the server before generating a picture.');
+		return artist.open();
 	}
 	function editFact(fact?: Fact) {
 		if (!data || saving) return;
@@ -117,6 +130,10 @@
 	{#if error}<Notice tone="danger">{error}</Notice>{/if}
 	{#if loading && !data}<p class="note">Loading this place and its lore…</p>{/if}
 	{#if data}
+		{#key gameId + ':' + locationId}
+			<EntityIllustrator bind:this={artist} storyId={gameId} target={{ kind: 'location', entityId: locationId }}
+				name={data.location.name} brief={placeBrief} onSaved={() => reload()} />
+		{/key}
 		<LocationPicture name={data.location.name} pictureUrl={data.pictureUrl ?? locationPictureUrl(data.location)} disabled={editing || loading}
 			onsave={savePicture} ongenerate={generatePicture} onbusy={(busy) => { pictureBusy = busy; }} />
 		<nav aria-label="Containing places" class="breadcrumbs">

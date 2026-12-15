@@ -127,6 +127,8 @@ export const recordPatchRequestSchema = z.object({
 }).strict();
 
 export const engineWorldRecordDetailArgsSchema = z.object({
+	/** Only return labels and IDs for attachments. The record itself stays complete. */
+	sourceView: z.enum(['links', 'full']).optional(),
 	type: z.string().min(1),
 	recordId: z.string().min(1),
 });
@@ -141,6 +143,9 @@ export const engineCharacterDraftUpdateArgsSchema = z.object({
 
 export const worldRecordsQuerySchema = z.object({
 	type: z.string().default('entities'),
+	/** List rows are previews. Editors must still fetch the complete record and its sources. */
+	view: z.enum(['list', 'full']).optional(),
+	firstDetail: z.boolean().optional(),
 	q: z.string().default(''),
 	cursor: z.string().nullable().default(null),
 	limit: z.number().int().min(1).max(200).default(50),

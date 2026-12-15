@@ -202,9 +202,13 @@ describe('World panel visibility', () => {
 		expect(cast).toContain('New character');
 	});
 
-	it.each(['plot', 'world', 'factions', 'diagnostics'])('renders the GM %s tab', tab => {
+	it.each(['plot', 'world', 'factions', 'art', 'diagnostics'])('renders the GM %s tab', tab => {
 		const { body } = render(WorldDrawer, { props: { open: true, tab } });
 		expect(body).toContain('aria-label="GM sections"');
+		if (tab === 'art') {
+			expect(body).toContain('Dreamina');
+			expect(body).not.toContain('SECRET_NPC_NOTE');
+		}
 		if (tab === 'world') expect(body.indexOf('World Chronicle')).toBeLessThan(body.indexOf('Living World'));
 		if (tab === 'diagnostics') expect(body).toContain('Memory processing');
 	});
@@ -264,7 +268,7 @@ describe('World panel visibility', () => {
 		story.characters = story.characters.map(row => row.id === 'npc_secret' ? { ...row, portrait: '/api/assets/portraits/secret.png' } : row);
 		const cast = render(WorldDrawer, { props: { open: true, tab: 'cast' } }).body;
 		expect(cast).toContain('src="/api/assets/portraits/secret.png"');
-		expect(cast).toMatch(/avatar--portrait[^>]*--avatar-size:\s*56px/);
+		expect(cast).toMatch(/avatar--portrait[^>]*--avatar-size:\s*72px/);
 		expect(cast).not.toContain('portrait-button');
 
 		// "Edit in GM view" opens the editor: the GM can view and set the portrait of a secret character.

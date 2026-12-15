@@ -292,7 +292,7 @@
 				<p>Each job's model, as the server runs it. Changing one job never changes another unless you choose "Everything using it".</p>
 			</div>
 			<div class="models-rows">
-				{#each modelRoleIds as role (role)}
+				{#each modelRoleIds.filter(id => id !== 'image') as role (role)}
 					{@const recentTask = RECENT_TASK[role]}
 					<RoleRow {view} {role} {connections} calls={recentTask ? recentCalls?.[recentTask] ?? null : undefined} {openPanel}
 						highlighted={highlight?.kind === 'role' && highlight.id === role} onTogglePanel={togglePanel} onClosePanel={() => openPanel = null}

@@ -62,6 +62,24 @@ describe('app view navigation', () => {
 		expect(app.currentStoryId).toBe('story-b');
 	});
 
+	it('opens a memory deep link and keeps the search term out of browser history', async () => {
+		const { window } = browser('http://localhost/?story=server-b&tab=memory');
+		await app.init();
+		expect(app.currentStoryId).toBe('story-b');
+		expect(app.storyTab).toBe('memory');
+		app.selectStoryTab('lore');
+		app.openRelatedMemory('Orren');
+		expect(app.storyTab).toBe('memory');
+		expect(window.location.href).not.toContain('Orren');
+		expect(app.takeMemoryQuery()).toBe('Orren');
+		expect(app.takeMemoryQuery()).toBe('');
+		app.openRelatedMemory('Do not carry this to another story');
+		expect(app.openStorySource('story-b', 'entry-2')).toBe(true);
+		expect(app.storyTab).toBe('play');
+		expect(app.pendingStoryEntryId).toBe('entry-2');
+		expect(app.takeMemoryQuery()).toBe('');
+	});
+
 	it('restores explicit Story tabs and workspace views while retaining source links', async () => {
 		const { window, history } = browser('http://localhost/?story=server-b&tab=chapters&source=content%3Anote%401&project=shelf-b');
 		await app.init();

@@ -1,0 +1,59 @@
+# Optional single-library stack for an existing VPS. Use one Compose project per person.
+services:
+  app:
+    build:
+      context: ../..
+      dockerfile: deploy/vps/Dockerfile
+      args:
+        REVISION: ${MYTHENGINE_GIT_COMMIT:-local}
+        UPDATE_BRANCH: ${MYTHENGINE_UPDATE_BRANCH:-codex/journal-private-vps}
+    init: true
+    restart: unless-stopped
+    read_only: true
+    security_opt: ["no-new-privileges:true"]
+    cap_drop: ["ALL"]
+    tmpfs: ["/tmp:mode=1777,size=256m"]
+    ports: ["127.0.0.1:${MYTHENGINE_PORT:-5174}:5174"]
+    environment:
+      ORIGIN: ${ORIGIN:?Set this library's public HTTPS origin}
+      DATABASE_URL: postgres://mythengine:${DB_PASSWORD:?Set a unique URL-safe database password}@db:5432/mythengine
+      QDRANT_URL: http://vectors:6333
+      MYTHENGINE_WIKI_AUTO_INDEX: "false"
+      MYTHENGINE_LOCAL_EMBEDDINGS: "false"
+      MYTHENGINE_GITHUB_TOKEN: ${MYTHENGINE_GITHUB_TOKEN:-}
+      BODY_SIZE_LIMIT: 64M
+    volumes: ["library:/app/data", "account:/home/node"]
+    depends_on:
+      db: { condition: service_healthy }
+      vectors: { condition: service_started }
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:5174/_session/alive').then(r=>process.exit(r.status===204?0:1)).catch(()=>process.exit(1))"]
+      interval: 15s
+      timeout: 5s
+      retries: 10
+  db:
+    image: pgvector/pgvector:pg16@sha256:00ba258a66dac104fd5171074a0084462a64a1369d8513f3d0a634e2f24d15bc
+    restart: unless-stopped
+    volumes: ["postgres:/var/lib/postgresql/data"]
+    environment:
+      POSTGRES_DB: mythengine
+      POSTGRES_USER: mythengine
+      POSTGRES_PASSWORD: ${DB_PASSWORD:?Set a unique URL-safe database password}
+    command: ["postgres", "-c", "shared_buffers=32MB", "-c", "max_connections=40"]
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "mythengine", "-d", "mythengine"]
+      interval: 5s
+      retries: 30
+  vectors:
+    image: qdrant/qdrant@sha256:0425e3e03e7fd9b3dc95c4214546afe19de2eb2e28ca621441a56663ac6e1f46
+    restart: unless-stopped
+    environment:
+      QDRANT__TELEMETRY_DISABLED: "true"
+      QDRANT__STORAGE__PERFORMANCE__MAX_SEARCH_THREADS: "2"
+      QDRANT__STORAGE__OPTIMIZERS__MAX_OPTIMIZATION_THREADS: "1"
+    volumes: ["vectors:/qdrant/storage"]
+volumes:
+  library:
+  account:
+  postgres:
+  vectors:
