@@ -831,7 +831,16 @@ function isTransientStatus(status: number | undefined): boolean {
 	return status === 408 || status === 409 || status === 425 || status === 429 || (typeof status === 'number' && status >= 500);
 }
 
+// Node fetch can expire before the configured run deadline. The provider may
+// already have accepted and billed the request when no response arrives.
+function isProviderReadTimeout(error: unknown): boolean {
+	const cause = error instanceof Error ? error.cause : undefined;
+	return !!cause && typeof cause === 'object' && 'code' in cause
+		&& (cause.code === 'UND_ERR_HEADERS_TIMEOUT' || cause.code === 'UND_ERR_BODY_TIMEOUT');
+}
+
 function isTimeoutError(error: unknown): boolean {
+	if (isProviderReadTimeout(error)) return true;
 	if (error && typeof error === 'object' && 'name' in error && (error as { name?: unknown }).name === 'AbortError') return true;
 	return error instanceof Error && /timed out/i.test(error.message);
 }
@@ -882,6 +891,7 @@ function makeGenerationAbortSignal(timeoutMs: number, externalSignal?: AbortSign
 }
 
 function generationErrorMessage(error: unknown, timeoutMs: number): string {
+	if (isProviderReadTimeout(error)) return 'The model took too long to respond. Check the original request before retrying. A shorter context or a faster model may help.';
 	if (error instanceof Error && error.message) return error.message;
 	if (error && typeof error === 'object' && 'name' in error && (error as { name?: unknown }).name === 'AbortError') {
 		return `Server LLM request timed out after ${timeoutMs}ms`;

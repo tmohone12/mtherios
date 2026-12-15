@@ -27,7 +27,7 @@ export async function getAgentSettings(input: unknown) {
 	const { projectId, gameId } = agentSettingsReadSchema.parse(input);
 	const scope = await readScope(getDb(), projectId, gameId);
 	const modelSettings = await loadModelSettings();
-	const profiles = ['assistant', 'batchAuthoring', 'activeRecall', 'imageGeneration'].flatMap(taskId => {
+	const profiles = ['assistant', 'batchAuthoring', 'activeRecall'].flatMap(taskId => {
 		const { setting, provenance } = resolveModelTaskFromSnapshot(taskId, modelSettings);
 		// An environment default for a disabled optional task is not a configured profile.
 		return setting && (setting.enabled || provenance.source !== 'environment')

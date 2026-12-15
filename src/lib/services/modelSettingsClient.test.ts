@@ -14,15 +14,15 @@ import type { ModelSettingsIntent } from './modelRolePlanner';
 
 const CONFLICT = 'Model settings changed since they were loaded. Reload and apply the change again.';
 
-function view(revision: string, imageEnabled: boolean | null = null): ModelSettingsView {
+function view(revision: string, suggestionsEnabled: boolean | null = null): ModelSettingsView {
 	return {
 		revision,
 		profiles: [],
 		roles: modelRoleIds.map(role => ({ ...MODEL_ROLES[role], setting: null })),
 		tasks: activeModelTasks().map(definition => ({
 			definition,
-			override: definition.id === 'imageGeneration' && imageEnabled !== null
-				? { taskId: 'imageGeneration', profileId: null, enabled: imageEnabled, parameters: {}, systemPromptOverride: null, fallbackProfileIds: [], budget: {}, metadata: {}, revision: 1 }
+			override: definition.id === 'suggestions' && suggestionsEnabled !== null
+				? { taskId: 'suggestions', profileId: null, enabled: suggestionsEnabled, parameters: {}, systemPromptOverride: null, fallbackProfileIds: [], budget: {}, metadata: {}, revision: 1 }
 				: null,
 			provenance: {
 				taskId: definition.id, role: definition.role, source: 'none', profileId: null, profileRevision: null, providerType: null, model: null,
@@ -51,7 +51,7 @@ function stubCommands(replies: Reply[]) {
 	return requests;
 }
 
-const turnImageOff: ModelSettingsIntent = { kind: 'roleEnabled', role: 'image', enabled: false };
+const turnSuggestionsOff: ModelSettingsIntent = { kind: 'taskOverride', taskId: 'suggestions', patch: { enabled: false } };
 
 afterEach(() => {
 	vi.unstubAllGlobals();
@@ -73,11 +73,11 @@ describe('model settings client', () => {
 		const requests = stubCommands([{ status: 'succeeded', result: view('r2', false) }]);
 		let current = view('r1');
 		const refreshMirror = vi.fn(async () => { throw new Error('mirror down'); });
-		const outcome = await saveIntent(() => current, next => { current = next; }, turnImageOff, 'Image generation off', { refreshMirror });
+		const outcome = await saveIntent(() => current, next => { current = next; }, turnSuggestionsOff, 'Suggestions off', { refreshMirror });
 		expect(outcome).toMatchObject({ status: 'saved', replanned: false });
 		expect(current.revision).toBe('r2');
 		expect(refreshMirror).toHaveBeenCalledOnce();
-		expect(requests[0]).toMatchObject({ command: 'settings.models.save', args: { expectedRevision: 'r1', tasks: [expect.objectContaining({ taskId: 'imageGeneration', enabled: false })] } });
+		expect(requests[0]).toMatchObject({ command: 'settings.models.save', args: { expectedRevision: 'r1', tasks: [expect.objectContaining({ taskId: 'suggestions', enabled: false })] } });
 	});
 
 	it('re-plans the same intent once from fresh settings after a conflict', async () => {
@@ -87,7 +87,7 @@ describe('model settings client', () => {
 			{ status: 'succeeded', result: view('r6', false) },
 		]);
 		let current = view('r1');
-		const outcome = await saveIntent(() => current, next => { current = next; }, turnImageOff, 'Image generation off', { refreshMirror: async () => {} });
+		const outcome = await saveIntent(() => current, next => { current = next; }, turnSuggestionsOff, 'Suggestions off', { refreshMirror: async () => {} });
 		expect(outcome).toMatchObject({ status: 'saved', replanned: true });
 		expect(requests.map(request => request.command)).toEqual(['settings.models.save', 'settings.models.get', 'settings.models.save']);
 		expect(requests[2].args.expectedRevision).toBe('r5');
@@ -102,16 +102,16 @@ describe('model settings client', () => {
 			{ status: 'succeeded', result: view('r7') },
 		]);
 		let current = view('r1');
-		const outcome = await saveIntent(() => current, next => { current = next; }, turnImageOff, 'Image generation off', { refreshMirror: async () => {} });
-		expect(outcome).toEqual({ status: 'conflict', summary: 'Image generation off', intent: turnImageOff });
+		const outcome = await saveIntent(() => current, next => { current = next; }, turnSuggestionsOff, 'Suggestions off', { refreshMirror: async () => {} });
+		expect(outcome).toEqual({ status: 'conflict', summary: 'Suggestions off', intent: turnSuggestionsOff });
 		expect(current.revision).toBe('r7');
 	});
 
 	it('never re-sends an intent that carries a key', async () => {
 		const requests = stubCommands([{ status: 'failed', error: CONFLICT }, { status: 'succeeded', result: view('r5') }]);
 		let current = view('r1');
-		const intent: ModelSettingsIntent = { ...turnImageOff, secrets: [{ ref: 'env:OPENAI_API_KEY', value: 'sk-test' }] };
-		const outcome = await saveIntent(() => current, next => { current = next; }, intent, 'Image key', { refreshMirror: async () => {} });
+		const intent: ModelSettingsIntent = { ...turnSuggestionsOff, secrets: [{ ref: 'env:OPENAI_API_KEY', value: 'sk-test' }] };
+		const outcome = await saveIntent(() => current, next => { current = next; }, intent, 'Provider key', { refreshMirror: async () => {} });
 		expect(outcome.status).toBe('conflict');
 		expect(requests.filter(request => request.command === 'settings.models.save')).toHaveLength(1);
 		expect(current.revision).toBe('r5');
@@ -131,11 +131,11 @@ describe('model settings client', () => {
 	it('does nothing for a no-op and throws other errors', async () => {
 		const requests = stubCommands([{ status: 'failed', error: 'Decisions needs a supported decision model.' }]);
 		let current = view('r1', false);
-		const outcome = await saveIntent(() => current, next => { current = next; }, turnImageOff, 'noop', { refreshMirror: async () => {} });
+		const outcome = await saveIntent(() => current, next => { current = next; }, turnSuggestionsOff, 'noop', { refreshMirror: async () => {} });
 		expect(outcome).toEqual({ status: 'unchanged' });
 		expect(requests).toHaveLength(0);
 		current = view('r1');
-		await expect(saveIntent(() => current, next => { current = next; }, turnImageOff, 'x', { refreshMirror: async () => {} }))
+		await expect(saveIntent(() => current, next => { current = next; }, turnSuggestionsOff, 'x', { refreshMirror: async () => {} }))
 			.rejects.toThrow('Decisions needs a supported decision model.');
 		expect(current.revision).toBe('r1');
 	});

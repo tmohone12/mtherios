@@ -92,7 +92,7 @@
 	const contextPlaceholder = $derived(model ? `Auto · ${compactTokens(getModelContextWindowInfo(model, null).tokens)}` : 'Auto');
 	const effective = $derived<Record<string, unknown>>(primary ? effectiveTaskParameters(view, primary.definition.id) : {});
 	const ownModelId = $derived(primaryOverride?.profileId && primaryOverride.profileId !== profile?.id ? primaryOverride.profileId : null);
-	const roleTasks = $derived(view.tasks.filter(task => task.definition.id !== 'sceneImagePrompt' && task.definition.role === role && task.definition.id !== MODEL_ROLES[role].primaryTaskId));
+	const roleTasks = $derived(view.tasks.filter(task => task.definition.role === role && task.definition.id !== MODEL_ROLES[role].primaryTaskId));
 	const followers = $derived(roleTasks.filter(task => !task.override?.profileId));
 	const ownValueTasks = $derived(roleTasks.filter(task => task.override?.profileId || Object.keys(task.definition.parameterDefaults).length
 		|| Object.keys(task.override?.parameters ?? {}).some(key => key !== 'contextBudget')));

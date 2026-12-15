@@ -3,7 +3,7 @@
 	import { Eye, EyeOff, KeyRound, Loader2, TriangleAlert, X } from 'lucide-svelte';
 	import { PROVIDERS } from '$lib/services/ai/sdk/providers/config';
 	import { connectionProblem, isDefaultEndpoint, keyRefProblem, normalizeBaseUrl, normalizeKeyRefInput, providerConfig, providerName } from '$lib/services/ai/sdk/providers/connections';
-	import { connectionKey, connectionOf, deriveConnections, keyRefForProvider, type ModelConnection, type ModelConnectionSummary } from '$lib/services/modelRolePlanner';
+	import { connectionKey, connectionOf, deriveConnections, keyRefForProvider, providerServesPicker, type ModelConnection, type ModelConnectionSummary } from '$lib/services/modelRolePlanner';
 	import { probeConnection, saveServerKeys, type ModelSettingsView } from '$lib/services/modelSettingsClient';
 	import { panelKeys, rememberProbe, type IntentRunner } from './ModelPicker.svelte';
 
@@ -34,7 +34,7 @@
 	const LOCAL_HOSTS = ['ollama', 'lmstudio', 'llamacpp'];
 	/** No usable server default endpoint (kimi's catalog URL is a dev-only proxy; 'google' has none). */
 	const ENDPOINT_REQUIRED = ['openai-compatible', 'google', 'kimi'];
-	const OTHER = Object.keys(PROVIDERS).filter(id => !POPULAR.includes(id) && !ON_SERVER_PC.includes(id))
+	const OTHER = Object.keys(PROVIDERS).filter(id => providerServesPicker(id, 'text') && !POPULAR.includes(id) && !ON_SERVER_PC.includes(id))
 		.sort((a, b) => providerName(a).localeCompare(providerName(b)));
 
 	function startProvider(): string {
