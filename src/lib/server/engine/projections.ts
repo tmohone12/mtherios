@@ -311,20 +311,45 @@ export function buildCampaignProjection(
 	};
 }
 
+/** Fetch the browser window without copying large historical JSON into Node first. */
+function browserEntryColumns() {
+	return {
+		...getTableColumns(storyEntries),
+		metadata: sql<typeof storyEntries.$inferSelect.metadata>`case when jsonb_typeof(${storyEntries.metadata}) = 'object'
+			then ${storyEntries.metadata} - array['dueEventCandidates','engineCache','wikiContextCitations','retrievedMemoryIds','generationTimings']::text[]
+			else ${storyEntries.metadata} end`,
+	};
+}
+
+function browserEntityColumns() {
+	const { sourcePatchIds: _patches, sourceEventIds: _events, ...columns } = getTableColumns(entities);
+	return {
+		...columns,
+		metadata: sql<typeof entities.$inferSelect.metadata>`case when jsonb_typeof(${entities.metadata}) = 'object'
+			then ${entities.metadata} - 'entityResolver' else ${entities.metadata} end`,
+		state: sql<typeof entities.$inferSelect.state>`case when jsonb_typeof(${entities.state}) = 'object'
+			then ${entities.state} - 'eventMemory' else ${entities.state} end`,
+	};
+}
+
 export async function getCampaignProjection(
 	storyId: string,
 	options: CampaignProjectionOptions = {},
+	/** Browser bootstrap already has the story and its own history lists. Never accept this from wire args. */
+	bootstrapStory?: typeof stories.$inferSelect,
 ): Promise<CampaignProjection> {
 	const db = getDb();
 	const entryLimit = clampLimit(options.entryLimit, 80);
 	const entityLimit = normalizeEntityLimit(options.entityLimit);
 	const includeFullCast = options.includeFullCast === true && entityLimit > 0;
-	const projectedEntities = { ...getTableColumns(entities), parentLocationId: sql<string | null>`case when ${entities.type} = 'location' then
+	const reusingBootstrap = options.browserView === true && bootstrapStory?.id === storyId;
+	const entityColumns = options.browserView ? browserEntityColumns() : getTableColumns(entities);
+	const projectedEntities = { ...entityColumns, parentLocationId: sql<string | null>`case when ${entities.type} = 'location' then
 		(select parent_location_id from location_nodes where location_id = entities.id and story_id = entities.story_id) end` };
 	const chapterLimit = clampLimit(options.chapterLimit, 200);
 	const arcLimit = clampLimit(options.arcLimit, 80);
 	const sagaLimit = clampLimit(options.sagaLimit, 40);
-	const [story] = await db.select().from(stories).where(eq(stories.id, storyId)).limit(1);
+	const [story] = reusingBootstrap ? [bootstrapStory] : await db.select().from(stories).where(eq(stories.id, storyId)).limit(1);
 	if (!story) throw new Error(`Story not found: ${storyId}`);
 
 	const [
@@ -340,21 +365,15 @@ export async function getCampaignProjection(
 		threadRows,
 		schemeNodeRows,
 		recentEventRows,
-		entryCountRows,
+		counts,
 		chapterRows,
-		chapterCountRows,
 		arcRows,
-		arcCountRows,
 		sagaRows,
-		sagaCountRows,
-		entityCountRows,
-		eventCountRows,
-		memoryNodeCountRows,
 		vaultStatus,
 		cacheStatus,
 	] = await Promise.all([
 		db
-			.select()
+			.select(options.browserView ? browserEntryColumns() : getTableColumns(storyEntries))
 			.from(storyEntries)
 			.where(eq(storyEntries.storyId, storyId))
 			.orderBy(desc(storyEntries.position))
@@ -364,7 +383,7 @@ export async function getCampaignProjection(
 			: includeFullCast
 				? Promise.all([
 					db
-						.select()
+						.select(entityColumns)
 						.from(entities)
 						.where(and(eq(entities.storyId, storyId), inArray(entities.type, CAST_ENTITY_TYPES)))
 						.orderBy(desc(entities.updatedAt))
@@ -424,7 +443,7 @@ export async function getCampaignProjection(
 			eq(memoryNodes.storyId, storyId),
 			sql`${memoryNodes.metadata}->>'sourceType' = 'scheme_import'`,
 		)),
-		db.select({
+		reusingBootstrap ? [] : db.select({
 			id: storyEvents.id,
 			title: storyEvents.title,
 			body: storyEvents.body,
@@ -438,31 +457,33 @@ export async function getCampaignProjection(
 			eq(storyEvents.storyId, storyId),
 			sql`(jsonb_array_length(${storyEvents.threadIds}) > 0 or ${storyEvents.metadata}->>'plotBrain' = 'true')`,
 		)).orderBy(desc(storyEvents.updatedAt)).limit(100),
-		db.select({ count: sql<number>`count(*)::int` }).from(storyEntries).where(eq(storyEntries.storyId, storyId)),
-		db
+		// One snapshot and one round trip for every counter. Each subquery can use its story index.
+		db.execute(sql`select
+			(select count(*)::int from story_entries where story_id = ${storyId}) as entries,
+			(select count(*)::int from chapters where story_id = ${storyId}) as chapters,
+			(select count(*)::int from arcs where story_id = ${storyId}) as arcs,
+			(select count(*)::int from sagas where story_id = ${storyId}) as sagas,
+			(select count(*)::int from entities where story_id = ${storyId}) as entities,
+			(select count(*)::int from story_events where story_id = ${storyId}) as events,
+			(select count(*)::int from memory_nodes where story_id = ${storyId}) as memories`),
+		reusingBootstrap ? [] : db
 			.select()
 			.from(chapters)
 			.where(eq(chapters.storyId, storyId))
 			.orderBy(desc(chapters.number))
 			.limit(chapterLimit),
-		db.select({ count: sql<number>`count(*)::int` }).from(chapters).where(eq(chapters.storyId, storyId)),
-		db
+		reusingBootstrap ? [] : db
 			.select()
 			.from(arcs)
 			.where(eq(arcs.storyId, storyId))
 			.orderBy(desc(arcs.number))
 			.limit(arcLimit),
-		db.select({ count: sql<number>`count(*)::int` }).from(arcs).where(eq(arcs.storyId, storyId)),
-		db
+		reusingBootstrap ? [] : db
 			.select()
 			.from(sagas)
 			.where(eq(sagas.storyId, storyId))
 			.orderBy(desc(sagas.number))
 			.limit(sagaLimit),
-		db.select({ count: sql<number>`count(*)::int` }).from(sagas).where(eq(sagas.storyId, storyId)),
-		db.select({ count: sql<number>`count(*)::int` }).from(entities).where(eq(entities.storyId, storyId)),
-		db.select({ count: sql<number>`count(*)::int` }).from(storyEvents).where(eq(storyEvents.storyId, storyId)),
-		db.select({ count: sql<number>`count(*)::int` }).from(memoryNodes).where(eq(memoryNodes.storyId, storyId)),
 		getCampaignVaultStatus(storyId),
 		getEngineCacheStatus(storyId),
 	]);
@@ -484,13 +505,13 @@ export async function getCampaignProjection(
 		chapters: [...chapterRows].sort((a, b) => a.number - b.number),
 		arcs: [...arcRows].sort((a, b) => a.number - b.number),
 		sagas: [...sagaRows].sort((a, b) => a.number - b.number),
-		entryCount: Number(entryCountRows[0]?.count ?? entryRows.length),
-		chapterCount: Number(chapterCountRows[0]?.count ?? chapterRows.length),
-		arcCount: Number(arcCountRows[0]?.count ?? arcRows.length),
-		sagaCount: Number(sagaCountRows[0]?.count ?? sagaRows.length),
-		entityCount: Number(entityCountRows[0]?.count ?? 0),
-		eventCount: Number(eventCountRows[0]?.count ?? 0),
-		memoryNodeCount: Number(memoryNodeCountRows[0]?.count ?? 0),
+		entryCount: Number(counts[0]?.entries ?? entryRows.length),
+		chapterCount: Number(counts[0]?.chapters ?? chapterRows.length),
+		arcCount: Number(counts[0]?.arcs ?? arcRows.length),
+		sagaCount: Number(counts[0]?.sagas ?? sagaRows.length),
+		entityCount: Number(counts[0]?.entities ?? 0),
+		eventCount: Number(counts[0]?.events ?? 0),
+		memoryNodeCount: Number(counts[0]?.memories ?? 0),
 		vaultStatus,
 		cacheStatus,
 	}, { entryLimit, entityLimit, chapterLimit, arcLimit, sagaLimit, includeFullCast });

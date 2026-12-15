@@ -27,6 +27,15 @@ describe('response compression', () => {
 		expect(brotliDecompressSync(bytes).toString('utf8')).toBe(big);
 	});
 
+	it('still compresses a compact transcript page under 16 KiB', async () => {
+		const page = JSON.stringify({ entries: Array.from({ length: 60 }, (_, i) =>
+			({ id: i, content: 'The lantern glows. '.repeat(10) })) });
+		expect(page.length).toBeLessThan(16 * 1024);
+		const response = await compressResponse(request('br'), json(page, { 'content-length': String(page.length) }));
+		expect(response.headers.get('content-encoding')).toBe('br');
+		expect(brotliDecompressSync(Buffer.from(await response.arrayBuffer())).toString()).toBe(page);
+	});
+
 	it('uses gzip when brotli is not accepted', async () => {
 		const response = await compressResponse(request('gzip'), json(big));
 		expect(response.headers.get('content-encoding')).toBe('gzip');

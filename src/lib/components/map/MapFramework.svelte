@@ -10,13 +10,14 @@
 	import {
 		Compass, Eye, EyeOff, Globe, History, Layers, Lock, Map as MapIcon, MapPin,
 		LocateFixed, Maximize2, Navigation, Pentagon, Plus, RotateCcw, Save, Sparkles,
-		Trash2, Users, ZoomIn, ZoomOut,
+		Trash2, Users, ZoomIn, ZoomOut, ArrowLeft,
 	} from 'lucide-svelte';
 	import { emptyLocationMap, type LocationMapBody } from '$lib/contracts/locationMap';
 	import { postEngineCommand } from '$lib/services/backendMemory';
 	import { story } from '$lib/stores/story.svelte';
+	import { app } from '$lib/stores/app.svelte';
 	import { Button, EmptyState, IconButton, Notice, Pill, SearchInput, Segmented } from '$lib/components/ui';
-	import { ASOIAF_PRESET_ID, loadAtlasPreset, matchStoryToAtlas, searchAtlasPlaces, type AtlasPreset } from './atlasPresets';
+	import { storyAtlasId, loadAtlasPreset, matchStoryToAtlas, searchAtlasPlaces, type AtlasPreset } from './atlasPresets';
 	import {
 		MAP_DEFAULTS,
 		buildMapRoster,
@@ -63,7 +64,9 @@
 
 	// Top-level view: World Atlas vs Canonical Local Map
 	let viewKind = $state<ViewKind>(untrack(() => initialView));
+	const presetId = $derived(storyAtlasId(story.campaignProjection?.story.metadata));
 	let atlasPreset = $state<AtlasPreset | null>(null);
+	let placeLimit = $state(32);
 	let atlasError = $state('');
 	let atlasLoadAttempt = $state(0);
 	let atlasSvg = $state<SVGSVGElement | null>(null);
@@ -135,7 +138,11 @@
 		void atlasLoadAttempt;
 		const controller = new AbortController();
 		atlasError = '';
-		void loadAtlasPreset(ASOIAF_PRESET_ID, fetch, controller.signal).then(preset => {
+		atlasPreset = null;
+		selectedAtlasPinId = '';
+		atlasFilter = '';
+		atlasType = '';
+		void loadAtlasPreset(presetId, fetch, controller.signal).then(preset => {
 			if (!controller.signal.aborted) atlasPreset = preset;
 		}).catch(cause => {
 			if (!controller.signal.aborted) atlasError = cause instanceof Error ? cause.message : 'Could not load the atlas.';
@@ -705,7 +712,7 @@
 		<div class="map-bar-title">
 			<MapIcon size={18} class="map-bar-icon" aria-hidden="true" />
 			<h2 class="map-heading">
-				{viewKind === 'atlas' ? (atlasPreset?.title ?? 'World Atlas') : (activeLocation?.name ?? 'Local Maps')}
+				{viewKind === 'atlas' ? (atlasPreset?.title ?? (atlasError ? 'Places' : 'World Atlas')) : (activeLocation?.name ?? 'Local Maps')}
 			</h2>
 			<Pill tone="accent">Beta</Pill>
 			{#if viewKind === 'atlas' && atlasCurrentPin}
@@ -735,24 +742,64 @@
 	{#if statusNote}<div class="map-banner"><Notice tone="info" onDismiss={() => (statusNote = '')}>{statusNote}</Notice></div>{/if}
 
 	{#if viewKind === 'atlas' && !atlasPreset}
-		<div class="map-empty">
-			{#if atlasError}
-				<div>
-					<p role="status">{atlasError}</p>
-					<Button variant="secondary" size="sm" onclick={() => (atlasLoadAttempt += 1)}>Retry atlas</Button>
+		{#if atlasError}
+			<section class="place-index" aria-label="Story locations">
+				<div class="directory">
+					<header class="directory-head">
+						<div>
+							<span>{story.currentStory?.title}</span>
+							<h2>Known places</h2>
+							<p class="ui-hint">Explore the locations recorded in Lore or open a local map.</p>
+						</div>
+						{#if locations.length}
+							<SearchInput label="Find a location" placeholder="Find a location…" bind:value={locationFilter} />
+						{/if}
+					</header>
+					{#each filteredLocations.slice(0, placeLimit) as location (location.id)}
+						<article class="place-detail">
+							<MapPin size={20} aria-hidden="true" />
+							<div>
+								<h3>{location.name} {#if location.current}<Pill tone="success">You are here</Pill>{/if}</h3>
+								{#if location.description}<p>{location.description}</p>{/if}
+								{#if peopleAt(roster, location.id).length}
+									<MapPeople people={peopleAt(roster, location.id)} label="People at {location.name}" />
+								{/if}
+								<div class="place-actions">
+									{#if gameId}<Button size="sm" variant="secondary" icon={MapIcon} onclick={() => openLocalMapFor(location.id)}>Open local map</Button>{/if}
+									<Button size="sm" variant="ghost" onclick={() => app.openLore({ storyId: story.currentStory?.id, section: 'locations', recordId: location.id })}>Lore</Button>
+									<Button size="sm" variant="ghost" onclick={() => app.openRelatedMemory(location.name)}>Related memories</Button>
+								</div>
+							</div>
+						</article>
+					{:else}
+						{#if locations.length}
+							<p class="ui-hint">No places match this search.</p>
+						{:else}
+							<EmptyState title="No locations recorded" icon={MapPin} description="Add your first location in Lore to begin a map." />
+							<Button size="sm" variant="secondary" onclick={() => app.openLore({ storyId: story.currentStory?.id, section: 'locations' })}>Open locations</Button>
+						{/if}
+					{/each}
+					{#if filteredLocations.length > placeLimit}
+						<Button size="sm" variant="ghost" onclick={() => placeLimit += 32}>Show more places</Button>
+					{/if}
+					<footer class="place-actions">
+						<p class="ui-hint" role="status">{atlasError}</p>
+						<Button variant="ghost" size="sm" icon={RotateCcw} onclick={() => (atlasLoadAttempt += 1)}>Retry atlas</Button>
+					</footer>
 				</div>
-			{:else}
-				<p role="status">Loading atlas preset…</p>
-			{/if}
-		</div>
+			</section>
+		{:else}
+			<div class="map-empty"><p role="status">Loading atlas preset…</p></div>
+		{/if}
 	{:else if viewKind === 'atlas' && atlasPreset}
-		<div class="map-body atlas-body">
-			<aside class="map-sidebar atlas-sidebar" aria-label="Atlas navigation">
+		<div class="map-body atlas-body" class:has-landmark={!!selectedAtlasEntry}>
+			<aside class="map-sidebar atlas-sidebar" aria-label="Atlas navigation" aria-hidden={!!selectedAtlasEntry}>
 				<div class="sidebar-section">
 					<div class="sidebar-head">
-						<h3>Find a place</h3>
-						<span class="sidebar-count" aria-live="polite">{atlasVisiblePins.length} mapped · {atlasResults.length - atlasVisiblePins.length} without pins</span>
+						<h3>Places</h3>
+						<span class="sidebar-count" aria-live="polite">{atlasVisiblePins.length} mapped{#if atlasResults.length > atlasVisiblePins.length} · {atlasResults.length - atlasVisiblePins.length} without pins{/if}</span>
 					</div>
+					{#if atlasMatches.length > 5}
 					<SearchInput label="Find a place" placeholder="Find a place…" bind:value={atlasFilter} />
 					<select class="ui-input" aria-label="Place type" bind:value={atlasType}>
 						<option value="">All place types</option>
@@ -761,6 +808,9 @@
 					<button type="button" class="chip atlas-filter-chip" aria-pressed={atlasStoryOnly} onclick={() => (atlasStoryOnly = !atlasStoryOnly)}>
 						Story locations only ({atlasMatchedCount})
 					</button>
+					{:else}
+					<p class="ui-hint">{atlasPreset.subtitle}</p>
+					{/if}
 				</div>
 				<ul class="place-list atlas-results" aria-label="Search results">
 					{#each atlasResults as entry (entry.place.id)}
@@ -780,7 +830,7 @@
 				</ul>
 			</aside>
 
-			<section class="map-stage" aria-label="World Atlas canvas">
+			<section class="map-stage" aria-label="World Atlas canvas" class:small-atlas={atlasMatches.length <= 5}>
 				<!-- svelte-ignore a11y_no_noninteractive_tabindex, a11y_no_noninteractive_element_interactions (The focused viewport supports keyboard pan, zoom, and reset.) -->
 				<div class="viewport" role="application" tabindex="0" aria-label="Interactive atlas viewport" class:is-panning={panning} use:blockPageGesture
 					onpointerdown={onPointerDown} onpointermove={onPointerMove} onpointerup={onPointerUp} onpointercancel={onPointerUp} onwheel={onWheel} ondblclick={onDoubleClick} onkeydown={onViewportKeydown}>
@@ -800,12 +850,12 @@
 									onkeydown={event => { if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); selectAtlasResult(place.id); } }}>
 									<title>{place.name} ({place.type})</title>
 									{#if isPlayerPin}<circle r="14" class="atlas-beacon" />{/if}
-									<circle r="9" fill="transparent" />
+									<circle r={atlasMatches.length <= 5 ? 22 : 9} fill="transparent" />
 									{#if place.iconUrl}
 										<image href={place.iconUrl} x="-7" y="-7" width="14" height="14" />
 										{#if isSelected || isPlayerPin}<circle r="8" class="atlas-ring" />{/if}
 									{:else}<circle r={radius} class="atlas-dot" stroke-width="1.4" />{/if}
-									<text x="0" y="-10" text-anchor="middle" class="svg-label atlas-label" font-size="9"
+									<text x="0" y="-10" text-anchor="middle" class="svg-label atlas-label" font-size={atlasMatches.length <= 5 ? 12 : 9}
 										class:is-always-visible={isPlayerPin || isSelected || isMatched}>{place.name}</text>
 								</g>
 							{/each}
@@ -820,12 +870,14 @@
 						<IconButton label="Reset view" icon={Maximize2} size="sm" variant="solid" onclick={resetViewport} />
 					</div>
 				</div>
+				<p class="atlas-caption">{atlasPreset.credits}</p>
 			</section>
 
-			<aside class="map-inspector" aria-label="Landmark details">
-				{#if selectedAtlasEntry}
-					{@const place = selectedAtlasEntry.place}
+			{#if selectedAtlasEntry}
+				{@const place = selectedAtlasEntry.place}
+				<aside class="map-inspector" aria-label="Landmark details">
 					<div class="inspector-section">
+						<Button size="sm" variant="ghost" icon={ArrowLeft} onclick={() => { selectedAtlasPinId = ''; resetViewport(); }}>All places</Button>
 						<div class="sidebar-head"><h3>{place.name}</h3><Pill tone="accent">{place.type}</Pill></div>
 						{#if !place.point}<p class="ui-hint">No verified position in this atlas.</p>{/if}
 						{#if place.reason}<p class="ui-hint">{place.reason}</p>{/if}
@@ -839,6 +891,10 @@
 											<div class="atlas-linked-head"><span class="atlas-linked-name">{loc.name}</span>{#if loc.current}<Pill tone="success">You are here</Pill>{/if}</div>
 											{#if loc.description}<p class="inspector-desc">{loc.description}</p>{/if}
 											{#if gameId}<Button variant="secondary" size="sm" icon={MapPin} onclick={() => openLocalMapFor(loc.id)}>Open local map</Button>{/if}
+											<div class="place-actions">
+												<Button size="sm" variant="ghost" onclick={() => app.openLore({ storyId: story.currentStory?.id, section: 'locations', recordId: loc.id })}>Lore</Button>
+												<Button size="sm" variant="ghost" onclick={() => app.openRelatedMemory(loc.name)}>Related memories</Button>
+											</div>
 										</li>
 									{/each}
 								</ul>
@@ -851,14 +907,8 @@
 							</div>
 						{/if}
 					</div>
-				{:else}
-					<div class="inspector-section">
-						<h3>{atlasPreset.subtitle}</h3>
-						<p class="ui-hint">Choose a search result to zoom to its pin, or drag the map to pan. Unmapped places are listed but have no pin.</p>
-						<p class="ui-hint">{atlasPreset.credits}</p>
-					</div>
-				{/if}
-			</aside>
+				</aside>
+			{/if}
 		</div>
 	{:else if !gameId}
 		<div class="map-empty">
@@ -1316,6 +1366,18 @@
 </div>
 
 <style>
+	.place-index { flex: 1; min-height: 0; overflow: auto; }
+	.directory { margin: 0 auto; max-width: 60rem; padding: clamp(16px, 4vw, 48px); }
+	.directory-head { display: flex; justify-content: space-between; align-items: center; gap: 16px; flex-wrap: wrap; padding-bottom: 24px; }
+	.directory-head span, .place-detail > :global(svg) { color: var(--text-accent); }
+	.directory-head span { font-size: var(--fs-13); }
+	.directory-head h2 { margin: 4px 0; font: var(--weight-medium) clamp(2rem, 4vw, 2.8rem)/1.15 var(--font-display); }
+	.place-detail { border-top: 1px solid var(--border-secondary); display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 14px; padding: 22px 0; overflow-wrap: anywhere; }
+	.place-detail > :global(svg) { margin-top: 5px; }
+	.place-detail h3 { color: var(--text-primary); font: var(--weight-medium) 1.5rem/1.2 var(--font-display); }
+	.place-detail p { font: 0.94rem/1.7 var(--font-story); color: var(--text-secondary); margin: 8px 0 12px; max-width: 64ch; }
+	.place-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 4px; margin-top: 8px; }
+	footer.place-actions { padding-top: 18px; border-top: 1px solid var(--border-secondary); }
 	.map-framework { display: flex; flex-direction: column; height: 100%; min-height: 0; background: var(--bg-primary); }
 	.map-bar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--space-3); padding: var(--space-3) var(--space-4); border-bottom: var(--border-w) solid var(--border-secondary); background: var(--bg-secondary); }
 	.map-bar-title { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); min-width: 0; }
@@ -1364,6 +1426,12 @@
 	.canvas-transform { width: min(94%, 64rem); max-height: 94%; transform-origin: center center; transition: transform 40ms linear; border-radius: var(--r-lg); overflow: hidden; box-shadow: var(--elevation-overlay); }
 	.atlas-canvas { aspect-ratio: var(--atlas-ratio); width: min(94cqw, calc(94cqh * var(--atlas-ratio)), 64rem); }
 	.atlas-body .viewport { container-type: size; }
+	.atlas-body { grid-template-columns: minmax(16rem, 18rem) minmax(0, 1fr); }
+	.atlas-body .map-stage { grid-column: 2; grid-row: 1; }
+	.atlas-body.has-landmark .atlas-sidebar { display: none; }
+	.atlas-body .map-inspector { grid-column: 1; grid-row: 1; width: auto; border-right: 1px solid var(--border-secondary); border-left: none; }
+	.atlas-body .sidebar-head h3, .atlas-body .inspector-section h3 { font: var(--weight-medium) 1.6rem/1.2 var(--font-display); }
+	.atlas-caption { color: var(--text-muted); padding: 0 20px 16px; font-size: var(--fs-13); text-align: center; max-height: 6em; overflow: auto; }
 	.atlas-sidebar { display: grid; grid-template-rows: max-content minmax(0, 1fr); min-height: 0; gap: var(--space-2); overflow: hidden; }
 	.atlas-results { align-content: start; min-height: 0; overflow-y: auto; }
 	.atlas-ring { fill: none; stroke: var(--text-accent); stroke-width: 2; }
@@ -1423,8 +1491,11 @@
 	@media (max-width: 960px) {
 		.map-body { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto minmax(20rem, 1fr) auto; overflow-y: auto; }
 		.map-sidebar { border-right: 0; border-bottom: var(--border-w) solid var(--border-secondary); max-height: 14rem; }
-		.atlas-body { grid-template-rows: 16rem minmax(15rem, 1fr) auto; }
-		.atlas-sidebar { max-height: none; }
+		.atlas-body { grid-template-columns: minmax(0, 1fr); grid-template-rows: clamp(19rem, 78vw, 30rem) minmax(18rem, 1fr); }
+		.atlas-body .map-stage { grid-column: 1; grid-row: 1; }
+		.atlas-body .map-inspector, .atlas-sidebar { grid-column: 1; grid-row: 2; max-height: none; border-right: none; }
+		.atlas-body .small-atlas .atlas-label { font-size: 18px; stroke-width: 5px; }
+		.atlas-caption { max-height: 4em; font-size: var(--fs-12); padding: 6px 16px; }
 		.map-inspector { width: auto; border-left: 0; border-top: var(--border-w) solid var(--border-secondary); }
 	}
 </style>

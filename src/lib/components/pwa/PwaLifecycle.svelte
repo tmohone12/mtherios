@@ -1,7 +1,7 @@
 <script lang="ts">
 	import { updates } from './updates.svelte';
 	import { Share } from 'lucide-svelte';
-	import { version as clientVersion } from '$app/environment';
+	import { dev, version as clientVersion } from '$app/environment';
 	import { Button, Notice } from '$lib/components/ui';
 	import { onMount } from 'svelte';
 	import {
@@ -39,6 +39,8 @@
 	let registration: ServiceWorkerRegistration | null = null;
 	let lastCheckAt: number | null = null;
 
+	let dismissedBuild = $state<string | null>(null);
+	const noticeBuild = $derived(serverVersion ?? 'waiting');
 	const notice = $derived(updateNotice({ waitingWorker: waitingWorker !== null, clientVersion, serverVersion, reloadedFor }));
 
 	function dismissInstallCoach() {
@@ -204,9 +206,9 @@
 	</aside>
 {/if}
 
-{#if notice !== 'none'}
+{#if !dev && notice !== 'none' && dismissedBuild !== noticeBuild}
 	<div class="pwa-toast pwa-bottom pwa-update">
-		<Notice title={notice === 'stuck' ? 'The update did not load' : 'A new version is ready'} tone={notice === 'stuck' ? 'warning' : 'info'}>
+		<Notice title={notice === 'stuck' ? 'The update did not load' : 'A new version is ready'} tone={notice === 'stuck' ? 'warning' : 'info'} onDismiss={() => { dismissedBuild = noticeBuild; }}>
 			{notice === 'stuck' ? 'Close the app completely and open it again. Your story and drafts are saved.' : 'Reload to update. Your story and drafts are saved.'}
 			{#snippet actions()}<Button variant="primary" size="sm" loading={reloading || reloadRequested} onclick={() => void reloadUpdate()}>{notice === 'stuck' ? 'Try again' : 'Reload'}</Button>{/snippet}
 		</Notice>
@@ -228,6 +230,9 @@
 	.pwa-toast :global(.ui-notice) { min-height: var(--tap); padding: 12px 14px; border-radius: inherit; }
 	.pwa-top { top: max(env(safe-area-inset-top), 12px); z-index: calc(var(--z-dialog) + 20); }
 	.pwa-bottom { bottom: max(env(safe-area-inset-bottom), 12px); }
-	.pwa-install { z-index: calc(var(--z-dialog) + 10); }
-	.pwa-update { z-index: calc(var(--z-dialog) + 30); }
+	.pwa-install { z-index: calc(var(--z-sheet) - 2); }
+	.pwa-update { z-index: calc(var(--z-sheet) - 1); }
+	@media (max-width: 767px) {
+		.pwa-bottom { bottom: calc(var(--tabbar-h) + env(safe-area-inset-bottom, 0px) + 12px); }
+	}
 </style>

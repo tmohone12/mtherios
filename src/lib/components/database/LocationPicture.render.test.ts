@@ -141,14 +141,13 @@ describe('location workspace picture wiring', () => {
 		runCommand.mockRejectedValueOnce(new Error('The story changed since this location was opened.'));
 		await expect(page.savePicture('https://example.test/a.png')).rejects.toThrow('story changed');
 	});
-	it('asks the server for one generated picture and never sends a prompt from the browser', async () => {
-		const runCommand = vi.fn(async () => ({ status: 'complete', imageResult: { applied: true } }));
-		const reload = vi.fn(async () => undefined);
-		const page = handlers('database/LocationWorkspace', ['generatePicture'], { runCommand, reload, uuid: () => 'call_1', locationId: 'harbor', gameId: 'story', data: { projectId: 'shelf' } });
+	it('opens the shared Dreamina approval sheet before generating a place picture', async () => {
+		const artist = { open: vi.fn(async () => ({ applied: true })) };
+		const page = handlers('database/LocationWorkspace', ['generatePicture'], { artist, data: { projectId: 'shelf' } });
 		expect(await page.generatePicture()).toEqual({ applied: true });
-		expect(runCommand).toHaveBeenCalledExactlyOnceWith('image.location.request', { projectId: 'shelf', gameId: 'story', locationId: 'harbor', callId: 'call_1' });
-		expect(reload).toHaveBeenCalledOnce();
-		page.data = {};
+		expect(artist.open).toHaveBeenCalledOnce();
+		expect(workspace).toContain("kind: 'location', entityId: locationId");
+		page.data = null;
 		await expect(page.generatePicture()).rejects.toThrow('Save this story to the server');
 	});
 });

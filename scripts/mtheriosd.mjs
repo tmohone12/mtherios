@@ -10,6 +10,7 @@ import { initVault } from './wiki-core/lib/init.mjs';
 
 import { resolveRuntimeOptions, buildRuntimeEnv, safeRuntimeSummary } from './runtime-config.mjs';
 import { readBuildIdentity } from './build.mjs';
+import { createPrivateAccess } from './private-access.mjs';
 
 export async function main(argv = process.argv.slice(2)) {
 	const options = resolveRuntimeOptions(argv);
@@ -162,11 +163,24 @@ async function runBuiltServer(options, env) {
 		ORIGIN: env.ORIGIN ?? new URL(options.appUrl).origin,
 		MYTHENGINE_BUILD_SOURCE: 'local-checkout',
 		MYTHENGINE_BUILD_ID: build.sourceSha256,
+		MYTHENGINE_GIT_COMMIT: build.gitHead || build.externalId || '',
+		MYTHENGINE_GIT_BRANCH: build.gitBranch || 'master',
+		MYTHENGINE_GIT_DIRTY: String(Boolean(build.dirty)),
 		MYTHENGINE_BUILD_ARTIFACT: build.artifactSha256,
 	});
 	Object.assign(process.env, env);
 	const { handler } = await import(pathToFileURL(handlerPath).href);
-	const server = createServer((request, response) => {
+	const privateAccess = await createPrivateAccess(env);
+	const server = createServer(async (request, response) => {
+		if (privateAccess) {
+			try {
+				if (await privateAccess(request, response)) return;
+			} catch {
+				if (!response.headersSent) response.statusCode = 503;
+				response.end('Unable to open this library.');
+				return;
+			}
+		}
 		handler(request, response, (error) => {
 			if (error) {
 				console.error(error);

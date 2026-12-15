@@ -22,7 +22,15 @@ export type AtlasPreset = z.infer<typeof presetSchema> & { backgroundUrl: string
 export type AtlasPerson = { id: string; name: string; portrait?: string | null; isPlayer?: boolean };
 export type AtlasMatch<Person extends AtlasPerson = AtlasPerson> = { place: AtlasPlace; matchedLocations: Location[]; isCurrent: boolean; presentCharacters: Person[] };
 type StoryPlace = { name: string; metadata?: Record<string, unknown> | null };
-const assetPath = (id: string) => `/maps/presets/${slug.parse(id)}`;
+// The illustrated sample ships with the app. User-installed atlases stay in the ignored presets folder.
+export const SALT_COAST_PRESET_ID = 'salt-coast';
+const assetPath = (id: string) => id === SALT_COAST_PRESET_ID ? '/journal/salt-coast' : `/maps/presets/${slug.parse(id)}`;
+
+export function storyAtlasId(metadata: unknown): string {
+	const fields = metadata && typeof metadata === 'object' ? metadata as Record<string, unknown> : {};
+	if (typeof fields.atlasPreset === 'string' && slug.safeParse(fields.atlasPreset).success) return fields.atlasPreset;
+	return fields.sample === 'salt-lantern' ? SALT_COAST_PRESET_ID : ASOIAF_PRESET_ID;
+}
 
 export function parseAtlasPreset(input: unknown, id: string): AtlasPreset {
 	const pack = presetSchema.parse(input);

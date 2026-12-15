@@ -360,10 +360,6 @@ async function advanceAssistantRun(request: z.infer<typeof sendSchema>, conversa
           await assertConnection();
           if (chatgptBinding) await assertCurrentChatgptBinding(chatgptBinding);
           const call = assistantToolSchema.parse({ tool: nativeCall.name, callId: nativeCall.id, args: nativeCall.arguments });
-          if (call.tool === 'generateImage') {
-            const [prior] = await getDb().execute(sql`select status from assistant_tool_calls where run_id=${runId} and call_id=${call.callId}`);
-            if (prior?.status === 'reserved') return { content: 'This image request was interrupted with an unknown outcome. Inspect its saved job before requesting another image.', isError: true, stopReason: 'image_outcome_unknown' };
-          }
           let result: unknown;
           try {
             result = await executeAssistantTool({ runId, conversationId: request.conversationId, projectId: request.projectId, gameId: request.gameId ?? null, signal, leaseOwner }, call);

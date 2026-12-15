@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { agentHistoryNarrationEntries, cancelBackendAgentRun, currentBackendAgentRun, getBackendAgentRun, getBackendAgentHistory, openBackendAgentRunStream, readBackendAgentSource, requestBackendSceneImage, respondBackendAgentRun, startBackendAgentRun, visibleRollPortrait } from './backendAgentRuns';
+import { agentHistoryNarrationEntries, cancelBackendAgentRun, currentBackendAgentRun, getBackendAgentRun, getBackendAgentHistory, openBackendAgentRunStream, readBackendAgentSource, respondBackendAgentRun, startBackendAgentRun, visibleRollPortrait } from './backendAgentRuns';
 import { postEngineCommand } from './backendMemory';
 import type { Character, StoryEntry } from '$lib/types';
 
@@ -97,13 +97,6 @@ it('attaches turn history to imported narration with remapped entry IDs', () => 
   expect([...agentHistoryNarrationEntries([entry('import_new_id', 'turn_one'), entry('narration_turn_two')])]).toEqual([
     ['turn_one', 'import_new_id'], ['turn_two', 'narration_turn_two'],
   ]);
-});
-
-it('receives a completed scene image from one API call with its saved turn origin', async () => {
-  vi.mocked(postEngineCommand).mockResolvedValue({ status: 'complete', jobId: 'job_1', styleRevision: 2, imageResult: { assetId: 'asset_1', url: '/api/assets/asset_1' } });
-  const input = { projectId: 'project_1', gameId: 'game_1', clientTurnId: 'turn_1', callId: 'manual_1' };
-  expect(await requestBackendSceneImage(input)).toMatchObject({ status: 'complete', imageResult: { url: '/api/assets/asset_1' } });
-  expect(postEngineCommand).toHaveBeenCalledWith('game_1', 'image.scene.request', input);
 });
 
 describe('visible roll portrait', () => {

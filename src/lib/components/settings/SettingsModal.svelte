@@ -1,5 +1,6 @@
 <script lang="ts">
 	import { X, Cpu, RefreshCw, Wrench, Palette, ScrollText, ImageIcon, Brain, FileText } from 'lucide-svelte';
+	import DreaminaAccount from './DreaminaAccount.svelte';
 	import SoftwareUpdates from './SoftwareUpdates.svelte';
 	import AgentSettingsPanel from './AgentSettingsPanel.svelte';
 	import ModelsPanel from './models/ModelsPanel.svelte';
@@ -10,9 +11,7 @@
 	import { story } from '$lib/stores/story.svelte';
 	import { app } from '$lib/stores/app.svelte';
 	import { settings } from '$lib/stores/settings.svelte';
-	import type { ModelRoleId, ModelTaskProvenance } from '$lib/contracts/modelTasks';
-	import { providerName } from '$lib/services/ai/sdk/providers/connections';
-	import { getModelSettings } from '$lib/services/modelSettingsClient';
+	import type { ModelRoleId } from '$lib/contracts/modelTasks';
 	import {
 		CONTEXT_BUDGET_STEPS,
 		contextBudgetSliderIndexToValue,
@@ -115,33 +114,6 @@
 		contextBudgetSliderIndex = contextBudgetValueToSliderIndex(settings.contextBudget);
 	});
 
-	// Images tab: the image job's model, read from the server each time the tab opens.
-	let imageModel = $state<ModelTaskProvenance | null>(null);
-	let imageModelError = $state('');
-	let imageModelRequest = 0;
-	const IMAGE_STATUS: Record<ModelTaskProvenance['status'], { word: string; pill: string }> = {
-		ready: { word: 'Ready', pill: 'ui-pill--ok' },
-		disabled: { word: 'Off', pill: 'ui-pill--off' },
-		needs_configuration: { word: 'Needs setup', pill: 'ui-pill--warn' },
-		retired: { word: 'Retired', pill: 'ui-pill--off' },
-	};
-
-	async function loadImageModel() {
-		const request = ++imageModelRequest;
-		imageModelError = '';
-		try {
-			const view = await getModelSettings();
-			if (request !== imageModelRequest) return;
-			imageModel = view.tasks.find(task => task.definition.id === 'imageGeneration')?.provenance ?? null;
-		} catch (error) {
-			if (request === imageModelRequest) imageModelError = error instanceof Error ? error.message : String(error);
-		}
-	}
-
-	$effect(() => {
-		if (open && activeTab === 'images') void loadImageModel();
-	});
-
 	function selectTab(tab: Tab, role?: ModelRoleId) {
 		if (tab !== 'models' && !mayLeaveModels()) return;
 		focusRole = role;
@@ -227,18 +199,6 @@
 		return saveContextBudgetValue(contextBudgetSliderIndexToValue(index));
 	}
 
-	// Images tab: a saved 'agentic' value behaves like 'inline'.
-	const IMAGE_MODES = [
-		{ value: 'none', label: 'Off', hint: 'Only on request' },
-		{ value: 'inline', label: 'After each turn', hint: 'Automatic scene image' },
-	];
-	const imageModeValue = $derived(settings.uiSettings.imageGenerationMode === 'agentic' ? 'inline' : settings.uiSettings.imageGenerationMode);
-
-	function chooseImageMode(mode: string) {
-		settings.uiSettings.imageGenerationMode = mode as UISettings['imageGenerationMode'];
-		void settings.saveUISettings();
-	}
-
 	// Interface tab: theme (hidden until THEME_CHOICES_READY) and reader text size save at once;
 	// AppearanceSync in +layout applies both to <html>.
 	const THEME_OPTIONS = [
@@ -267,10 +227,10 @@
 		{ id: 'agents', group: 'AI & tools', label: 'Agent tools', shortLabel: 'Tools', description: 'Choose how the GM and Assistant work, with separate project defaults and game overrides.', icon: Wrench },
 		{ id: 'prompts', group: 'Story experience', label: 'Prompts', shortLabel: 'Prompts', description: 'Shape the instructions behind your narrator and creative tools.', icon: FileText },
 		{ id: 'memory', group: 'Story experience', label: 'Memory', shortLabel: 'Memory', description: 'Give each scene the right balance of recent events and lasting history.', icon: Brain },
-		{ id: 'images', group: 'Story experience', label: 'Image generation', shortLabel: 'Images', description: 'Choose when scenes are illustrated. The image model is in Models; art direction is in Agent tools.', icon: ImageIcon },
+		{ id: 'images', group: 'Story experience', label: 'Image generation', shortLabel: 'Images', description: 'Connect Dreamina and review each picture before it costs credits.', icon: ImageIcon },
 		{ id: 'interface', group: 'Story experience', label: 'Interface', shortLabel: 'Interface', description: 'How story text reads on this device.', icon: Palette },
 		{ id: 'inspector', group: 'Advanced', label: 'Inspector', shortLabel: 'Inspector', description: 'Suggestion and story-setup requests from this browser. They run on the server with the server\'s model; turn requests are on each turn\'s receipt.', icon: ScrollText },
-		{ id: 'updates', group: 'Advanced', label: 'Software updates', shortLabel: 'Updates', description: 'Compare this device with Hal.', icon: RefreshCw },
+		{ id: 'updates', group: 'Advanced', label: 'Software updates', shortLabel: 'Updates', description: 'Compare your installed build with GitHub.', icon: RefreshCw },
 	];
 	const activeTabInfo = $derived(tabs.find(tab => tab.id === activeTab));
 
@@ -380,6 +340,11 @@
 						<MemoryProcessingStatus storyId={story.currentStory.serverStoryId} />
 					{/if}
 					<section class="models-section" aria-labelledby="memory-live-title">
+						<Switch class="setting-switch" label="Economy mode"
+							description="Send up to 6 recent turns, 680 memory tokens and 8,000 scene tokens. Keep smaller custom limits. Skip automatic memory embeddings and reserve wiki lookups for lore questions. Older details may be missed. Turn off to use the full limits below."
+							bind:checked={() => settings.uiSettings.economyMode === true, (on) => { settings.uiSettings.economyMode = on; }}
+							onchange={() => { void saveInterface(() => settings.saveUISettings()); }} />
+						{#if interfaceError}<p role="alert" class="ui-error">{interfaceError}</p>{/if}
 						<div class="section-top">
 							<div class="models-section-head">
 								<h4 id="memory-live-title">Live context</h4>
@@ -518,39 +483,14 @@
 				<!-- ═══ TAB: IMAGE GENERATION ═══ -->
 				{:else if activeTab === 'images'}
 				<div class="settings-stack">
-					<!-- Read-only: the image job's model comes from the server and is changed in Models. -->
-					<section class="models-section" aria-labelledby="images-model-title">
+					<DreaminaAccount />
+					<section class="models-section" aria-labelledby="dreamina-guide">
 						<div class="models-section-head">
-							<h4 id="images-model-title">Image model</h4>
-							<p>Scene images and character portraits use this job. Character appearance and scene details come from the saved game.</p>
+							<h4 id="dreamina-guide">Illustrate your journal</h4>
+							<p>Open a passage’s menu and choose Illustrate this passage. You can also browse recent scenes under World → GM view → Art.</p>
 						</div>
-						<div class="image-model">
-							<span class="min-w-0 break-words">
-								{#if imageModel?.model}
-									<span class="text-fg">{providerName(imageModel.providerType ?? '')} · <span class="font-mono text-xs">{imageModel.model}</span></span>
-								{:else if imageModel}
-									<span class="text-fg">None chosen</span>
-								{:else if imageModelError}
-									<span class="text-fg-muted">Could not load</span>
-								{:else}
-									<span class="text-fg-muted">Loading…</span>
-								{/if}
-							</span>
-							{#if imageModel}<span class="ui-pill {IMAGE_STATUS[imageModel.status].pill}">{IMAGE_STATUS[imageModel.status].word}</span>{/if}
-							<button type="button" class="ui-link text-xs" onclick={() => selectTab('models', 'image')}>Change in Models</button>
-						</div>
-						{#if imageModel?.status === 'needs_configuration' && imageModel.reason}<p class="text-xs text-warning">{imageModel.reason}</p>{/if}
-						{#if imageModelError}<p role="alert" class="ui-error">{imageModelError}</p>{/if}
-						<p class="ui-hint">Project art direction: <button type="button" class="ui-link" onclick={() => selectTab('agents')}>Agent tools → Project image style</button></p>
-					</section>
-
-					<section class="models-section" aria-labelledby="images-mode-title">
-						<div class="models-section-head">
-							<h4 id="images-mode-title">Generation mode <span class="section-scope">· this device</span></h4>
-							<p>Illustrate each new passage automatically after the turn completes. Images the Game Master requests itself follow Settings → Agent tools.</p>
-						</div>
-						<Segmented label="Generation mode" options={IMAGE_MODES} value={imageModeValue} onchange={chooseImageMode} />
-						<p class="ui-hint">{IMAGE_MODES.find(mode => mode.value === imageModeValue)?.hint ?? ''}</p>
+						<p class="ui-hint">Review your prompt, get a price and approve one image. Dreamina never runs automatically after a turn.</p>
+						<p class="ui-hint">For character portraits, open Cast in GM view. For a place, open the location in Lore.</p>
 					</section>
 				</div>
 
@@ -668,7 +608,6 @@
 
 	.settings-stack { display: grid; gap: var(--space-5); }
 	.section-top { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; }
-	.section-scope { color: var(--text-muted); font: var(--weight-regular) var(--fs-13) / var(--lh-ui) var(--font-ui); letter-spacing: 0; }
 	.dial { display: grid; gap: 8px; }
 	.dial + .dial { margin-top: 6px; }
 	.dial-head { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; }
@@ -678,7 +617,6 @@
 	.dial-controls { display: grid; grid-template-columns: minmax(0, 1fr) 6rem; align-items: center; gap: 12px; }
 	.dial-number { padding: 0 8px; font-family: var(--font-mono); font-size: var(--fs-13); text-align: right; font-variant-numeric: tabular-nums; }
 	.dial-ticks { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); color: var(--text-muted); font-size: var(--fs-12); font-variant-numeric: tabular-nums; }
-	.image-model { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; min-width: 0; color: var(--text-secondary); font-size: var(--fs-14); }
 	.setting-row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px 16px; min-width: 0; }
 	.setting-text { display: grid; gap: 2px; min-width: 0; }
 	.setting-label { color: var(--text-primary); font-size: var(--fs-14); line-height: var(--lh-ui); }

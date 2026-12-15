@@ -1,19 +1,17 @@
 <script lang="ts">
 	import { onMount } from 'svelte';
 	import { agentSettingLabels, type AgentSettingKey, type AgentSettingsDocument } from '$lib/contracts/agentTools';
-	import type { ProjectImageStyle } from '$lib/contracts/imageStyle';
 	import SourceMountSettings from './SourceMountSettings.svelte';
-	import { Button, Disclosure } from '$lib/components/ui';
+	import { Button } from '$lib/components/ui';
 
 	type ScopeRow = { id: string; name?: string; title?: string; shelfId?: string };
-	type SettingsView = { project: AgentSettingsDocument; game: AgentSettingsDocument | null; imageStyle: ProjectImageStyle; effective: Record<AgentSettingKey, boolean>; sources: Record<AgentSettingKey, string>; profiles: Array<{ service_id: string; model: string | null; enabled: boolean }> };
+	type SettingsView = { project: AgentSettingsDocument; game: AgentSettingsDocument | null; effective: Record<AgentSettingKey, boolean>; sources: Record<AgentSettingKey, string>; profiles: Array<{ service_id: string; model: string | null; enabled: boolean }> };
 	let projects = $state<ScopeRow[]>([]);
 	let games = $state<ScopeRow[]>([]);
 	let projectId = $state('');
 	let gameId = $state('');
 	let view = $state<SettingsView | null>(null);
 	let choices = $state<Partial<Record<AgentSettingKey, string>>>({});
-	let stylePrompt = $state('');
 	let busy = $state(false);
 	let message = $state('');
 	let requestNumber = 0;
@@ -21,7 +19,6 @@
 		{ title: 'Run your conversations', description: 'Choose how the Assistant runs its tools. GM turns always use the recoverable runtime; saved runs keep their original runtime and selected model.', keys: ['assistantPiRuntime'] },
 		{ title: 'At the game table', description: 'Give the GM tools to investigate the world and involve you in the scene.', keys: ['gmLed', 'gmInvestigation', 'gmResearch', 'gmAdaptiveResearch', 'gmNames', 'gmPlayerRolls', 'gmQuestions'] },
 		{ title: 'Your writing Assistant', description: 'Control how the Assistant asks for direction and works on project material.', keys: ['assistantQuestions', 'assistantSubagents'] },
-		{ title: 'Illustrate your world', description: 'Chat images and automatic project covers are independent choices.', keys: ['gmImages', 'assistantImages', 'automaticCovers'] },
 	];
 	const descriptions: Partial<Record<AgentSettingKey, string>> = {
 		assistantPiRuntime: 'Saves tool activity so a run can recover after a restart. Off uses the older Assistant runtime.',
@@ -48,7 +45,6 @@
 
 	function setView(value: SettingsView) {
 		view = value;
-		stylePrompt = value.imageStyle.prompt;
 		const overrides = (gameId ? value.game : value.project)?.overrides ?? {};
 		choices = Object.fromEntries((Object.keys(agentSettingLabels) as AgentSettingKey[]).map(key => [key, overrides[key] === undefined ? 'inherit' : String(overrides[key])]));
 	}
@@ -83,7 +79,7 @@
 		const current = gameId ? view.game! : view.project;
 		const changes: Record<string, boolean | null> = {};
 		for (const key of Object.keys(agentSettingLabels) as AgentSettingKey[]) {
-			if (gameId && key === 'automaticCovers') continue;
+			if (['gmImages', 'assistantImages', 'automaticCovers'].includes(key)) continue;
 			const value = choices[key] === 'inherit' ? undefined : choices[key] === 'true';
 			if (value !== current.overrides[key]) changes[key] = value ?? null;
 		}
@@ -91,18 +87,6 @@
 		busy = true; message = '';
 		try { setView(await command('settings.agent.save', { projectId, ...(gameId ? { gameId } : {}), expectedRevision: current.revision, changes })); message = 'Tool preferences saved.'; }
 		catch (error) { message = String(error); }
-		finally { busy = false; }
-	}
-
-	async function saveStyle() {
-		if (!view) return;
-		busy = true; message = '';
-		try {
-			const result = await command('settings.image.save', { projectId, expectedRevision: view.imageStyle.revision, prompt: stylePrompt });
-			view = { ...view, imageStyle: result.imageStyle };
-			stylePrompt = result.imageStyle.prompt;
-			message = 'Project image style saved.';
-		} catch (error) { message = String(error); }
 		finally { busy = false; }
 	}
 </script>
@@ -120,7 +104,7 @@
 				<p class="ui-hint group-description">{group.description}</p>
 				{#each group.keys as setting}
 					<label class="setting"><span class="setting-copy"><strong>{agentSettingLabels[setting]}</strong><small id={`agent-setting-hint-${setting}`}>{descriptions[setting]}</small><span class="effective" class:enabled={view.effective[setting]}>Saved: {view.effective[setting] ? 'On' : 'Off'} <span>· {view.sources[setting] === 'default' ? 'shipped default' : view.sources[setting]}</span></span></span>
-						<select class="ui-select" aria-label={agentSettingLabels[setting]} aria-describedby={`agent-setting-hint-${setting}`} bind:value={choices[setting]} disabled={busy || (!!gameId && setting === 'automaticCovers')}>
+						<select class="ui-select" aria-label={agentSettingLabels[setting]} aria-describedby={`agent-setting-hint-${setting}`} bind:value={choices[setting]} disabled={busy}>
 							<option value="inherit">{gameId ? 'Use project default' : 'Use shipped default'}</option><option value="true">On</option><option value="false">Off</option>
 						</select>
 					</label>
@@ -130,16 +114,6 @@
 		<div class="actions"><Button variant="primary" onclick={save} disabled={busy}>Save tool preferences</Button><Button variant="ghost" onclick={loadScope} disabled={busy}>Reload saved preferences</Button></div>
 		<p class="ui-hint save-status" role="status">{busy ? 'Updating preferences…' : message}</p>
 		<div class="model-note"><strong>Models are configured separately</strong><p>Assistant: {view.profiles.find(profile => profile.service_id === 'assistant' && profile.enabled)?.model ?? 'Configuration required'}<br />Batch helpers: {view.profiles.find(profile => profile.service_id === 'batchAuthoring' && profile.enabled)?.model ?? 'Configuration required'}</p><small>Choose these models in Settings → Models (Authoring).</small></div>
-		<Disclosure summary="Project image style" class="image-style">
-			<div class="image-style-body">
-				<label class="scope-field">
-					<span class="ui-label">Project image style instructions</span>
-					<small>Revision {view.imageStyle.revision}. Applies to automatic covers and image tools in this project. Chat image switches and automatic covers remain independent.</small>
-					<textarea class="ui-textarea" aria-label="Project image style instructions" bind:value={stylePrompt} maxlength="800" rows="4" disabled={busy}></textarea>
-				</label>
-				<div><Button onclick={saveStyle} disabled={busy || stylePrompt === view.imageStyle.prompt}>Save project image style</Button></div>
-			</div>
-		</Disclosure>
 		<SourceMountSettings {projectId} />
 	{:else if !busy && !projectId && !message}
 		<p class="empty-state">Create a project in the Library to set GM and Assistant preferences.</p>
@@ -168,8 +142,6 @@
 	.save-status { min-height: 1.5em; margin-top: calc(var(--space-3) * -1); }
 	.model-note { display: grid; gap: 6px; padding: var(--space-4); border-radius: var(--r-lg); background: var(--bg-tertiary); color: var(--text-secondary); font-size: var(--fs-13); overflow-wrap: anywhere; }
 	.model-note strong { color: var(--text-primary); font-weight: var(--weight-medium); }
-	.agent-preferences :global(.image-style) { background: var(--bg-tertiary); }
-	.image-style-body { display: grid; gap: var(--space-3); padding-top: var(--space-2); }
 	.empty-state { padding: var(--space-8) var(--space-4); color: var(--text-secondary); text-align: center; }
 	@media (max-width: 700px) {
 		.scope { grid-template-columns: 1fr; }

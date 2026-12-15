@@ -1,5 +1,6 @@
 import { DEFAULT_BACKEND_MEMORY_TOKEN_BUDGET, normalizeRecentDialogueTokens, normalizeRecentDialogueTurns } from '$lib/services/memorySettings';
 import { FIXED_CHAPTER_SETTINGS } from './chapterCadence';
+import { applyEconomyLimits } from '$lib/contracts/economy';
 import { normalizeBackendContextBudget } from '$lib/services/backendTurnContext';
 import { containsSceneActorMention } from '$lib/services/ai/context/sceneActorMention';
 
@@ -29,6 +30,7 @@ export interface BackendClientContextInput {
 	promptEntries?: EntryLike[];
 	currentActionText?: string;
 	backendMemoryTokenBudget?: number | null;
+	economyMode?: boolean;
 	contextBudget?: number | null;
 	recentDialogueTokens?: number | null;
 	recentDialogueTurns?: number | null;
@@ -159,7 +161,8 @@ export function buildBackendClientContext(input: BackendClientContextInput) {
 		...relevantNpcIds,
 	])];
 
-	return {
+	return applyEconomyLimits({
+		...(input.economyMode ? { economyMode: true } : {}),
 		sceneEntityIds,
 		presentNpcIds: relevantNpcIds,
 		locationId: currentLocation?.id ?? null,
@@ -171,5 +174,5 @@ export function buildBackendClientContext(input: BackendClientContextInput) {
 			: { recentDialogueTurns: normalizeRecentDialogueTurns(input.recentDialogueTurns) }),
 		// Older servers read these wire keys; the cadence itself is fixed in chapterCadence.ts.
 		...FIXED_CHAPTER_SETTINGS,
-	};
+	});
 }

@@ -37,22 +37,18 @@ export function selectPlannerToolCalls<T extends { tool: AgentTool; callId: stri
 	const ids = new Set(prior.map(call => call.callId));
 	let lookupCount = prior.filter(call => lookups.has(call.tool as AgentTool)).length;
 	let usedNames = prior.some(call => call.tool === 'generateNames');
-	let usedImage = prior.some(call => call.tool === 'generateImage' || call.tool === 'generateFileImage');
 	for (const call of calls) {
 		if (selected.length + prior.length >= MAX_AGENT_TOOL_CALLS) break;
 		if (!enabled.includes(call.tool) || ids.has(call.callId)) continue;
 		if (lookups.has(call.tool) && lookupCount >= MAX_LOOKUPS) continue;
 		if (call.tool === 'generateNames' && usedNames) continue;
-		if ((call.tool === 'generateImage' || call.tool === 'generateFileImage') && usedImage) continue;
 		selected.push(call);
 		ids.add(call.callId);
 		if (lookups.has(call.tool)) lookupCount += 1;
 		if (call.tool === 'generateNames') usedNames = true;
-		if (call.tool === 'generateImage' || call.tool === 'generateFileImage') usedImage = true;
 		// The next decision must see this result before any more tools are chosen.
 		if (call.tool === 'askUserQuestion' || call.tool === 'askPlayerToRoll' || call.tool === 'update'
-			|| (call.tool === 'map' && (call.args as { action?: string }).action === 'save')
-			|| call.tool === 'generateImage' || call.tool === 'generateFileImage') break;
+			|| (call.tool === 'map' && (call.args as { action?: string }).action === 'save')) break;
 	}
 	return selected;
 }

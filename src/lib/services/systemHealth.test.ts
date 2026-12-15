@@ -23,6 +23,14 @@ describe('system health projection', () => {
 		expect(memory).toMatchObject({ runtimeOk: true, ollamaRequired: true, ollamaLabel: 'ok' });
 	});
 
+	it('distinguishes optional indexes from stale records when indexing is off', () => {
+		const wiki = { indexMissing: 2, indexStale: 1, vaultMissing: 1 };
+		expect(projectBackendStatus(status({ wiki, config: { wikiAutoIndexStoryVaults: false } })))
+			.toMatchObject({ indexAttention: 1, vaultAttention: 1, wikiAttention: 2 });
+		expect(projectBackendStatus(status({ wiki, config: { wikiAutoIndexStoryVaults: true } })))
+			.toMatchObject({ indexAttention: 3, wikiAttention: 4 });
+	});
+
 	it('names the configured embedding provider, memory first', () => {
 		expect(projectBackendStatus(status({ config: { memoryEmbeddingProvider: 'transformers', wikiEmbedProvider: 'openrouter' } }))).toMatchObject({ embeddingProvider: 'transformers', ollamaRequired: false });
 		expect(projectBackendStatus(status({ config: { memoryEmbeddingProvider: '', wikiEmbedProvider: 'openrouter' } }))).toMatchObject({ embeddingProvider: 'openrouter' });

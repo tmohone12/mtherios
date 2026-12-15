@@ -23,6 +23,43 @@ beforeEach(() => {
 	dbMocks.enqueueStoryVaultSyncJob.mockResolvedValue('job_vault');
 });
 
+it('bounds list columns while keeping complete detail and export records', async () => {
+	const execute = vi.fn().mockResolvedValue([{ id: 'npc' }]);
+	dbMocks.getDb.mockReturnValue({ execute });
+	await listWorldRecords('story', { type: 'characters', view: 'list' });
+	await listWorldRecords('story', { type: 'memoryNodes', view: 'list' });
+	await listWorldRecords('story', { type: 'characters' });
+	await getWorldRecord('story', 'characters', 'npc');
+	await getWorldRecord('story', 'memoryNodes', 'memo');
+	const dialect = new PgDialect();
+	const queries = execute.mock.calls.map(([query]) => dialect.sqlToQuery(query).sql);
+	expect(queries[0]).toMatch(/left\(description, 160\)/);
+	expect(queries[0]).not.toMatch(/select \*|metadata|eventMemory/i);
+	expect(queries[1]).toMatch(/left\(content, 160\)/);
+	expect(queries[1]).not.toContain('embedding');
+	expect(queries[2]).toMatch(/select \*/i);
+	expect(queries[3]).toMatch(/select \*/i);
+	expect(queries[4]).not.toMatch(/memory_search_vector|select \*/i);
+	expect(queries[4]).toContain('"content"');
+});
+
+it('bundles only the first desktop detail without saving a truncated preview as the record', async () => {
+	const full = { id: 'pilot', story_id: 'story', description: 'Long, detailed notes. '.repeat(500),
+		state: { role: 'pilot', inventory: ['a compass'] }, source_entry_ids: ['first'] };
+	const brief = { id: 'pilot', description: full.description.slice(0, 160) };
+	const execute = vi.fn().mockResolvedValueOnce([brief]).mockResolvedValueOnce([full]).mockResolvedValue([brief]);
+	const select = vi.fn().mockReturnValue({ from: () => ({ where: async () => [{ id: 'first', content: 'Orren heard a knock.' }] }) });
+	dbMocks.getDb.mockReturnValue({ execute, select });
+	const desktop = await listWorldRecords('story', { type: 'characters', view: 'list', firstDetail: true });
+	expect(desktop.records).toEqual([brief]);
+	expect(desktop.firstDetail?.record).toEqual(full);
+	expect(desktop.firstDetail?.sourceEntries).toHaveLength(1);
+	expect(Object.keys(select.mock.calls[0][0])).toEqual(['id', 'content']);
+	expect((await listWorldRecords('story', { type: 'characters', view: 'list', firstDetail: true, cursor: '60' })).firstDetail).toBeUndefined();
+	expect((await listWorldRecords('story', { type: 'characters', view: 'list' })).firstDetail).toBeUndefined();
+	expect(execute).toHaveBeenCalledTimes(4);
+});
+
 it('accepts the database name for faction goals on read', async () => {
 	dbMocks.getDb.mockReturnValue({ execute: vi.fn().mockResolvedValue([]) });
 	await expect(getWorldRecord('story', 'faction_goals', 'missing')).rejects.toThrow('Record not found');

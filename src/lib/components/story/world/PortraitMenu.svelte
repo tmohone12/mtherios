@@ -7,10 +7,10 @@
 	 * The menu markup and the file checks are shared with location pictures (PictureMenu.svelte, pictureMenu.ts).
 	 */
 	import { onDestroy, untrack } from 'svelte';
-	import { readBackendPortraitImageStatus, requestBackendPortraitImage, type BackendPortraitJobStatus } from '$lib/services/backendAgentRuns';
+	import { buildCharacterPortraitPrompt } from '$lib/services/ai/image/portraitPrompt';
+	import EntityIllustrator from '../EntityIllustrator.svelte';
 	import { app } from '$lib/stores/app.svelte';
 	import { story } from '$lib/stores/story.svelte';
-	import { uuid } from '$lib/utils/uuid';
 	import type { Character } from '$lib/types';
 	import PictureMenu from './PictureMenu.svelte';
 	import { editablePictureUrl, pictureFileError, readPictureFile } from './pictureMenu';
@@ -32,24 +32,13 @@
 	let portraitError = $state('');
 	let urlOpen = $state(false);
 	let urlDraft = $state('');
-	let job = $state<BackendPortraitJobStatus | null>(null);
+	let artist = $state<EntityIllustrator>();
+	let jobMessage = $state('');
 
 	const characterId = $derived(character.id);
 	const gameId = $derived(story.currentStory?.serverStoryId ?? '');
 	const busy = $derived(saving || generating);
 	const blocked = $derived(disabled || busy);
-	const jobPending = $derived(['queued', 'retry', 'running'].includes(job?.status ?? ''));
-	/** Whether a generation was started from this menu for this character since it was shown. */
-	let startedHere = $state(false);
-	const jobMessage = $derived.by(() => {
-		if (generating) return 'Generating image…';
-		// The reader's "Add portrait" offer reports only what the reader just asked for, never an older job's outcome.
-		if (!job || (mode === 'add' && !startedHere)) return '';
-		if (job.status === 'failed') return job.error || 'Portrait generation failed.';
-		if (job.imageResult?.reason === 'character_changed') return 'The character changed during generation; the newer portrait was kept.';
-		return job.imageResult?.applied ? 'Portrait ready.' : '';
-	});
-
 	/**
 	 * Whether this menu is still mounted and still showing that character. A request can outlive the menu (the
 	 * dossier is closed while a portrait generates); the caller's `character` may then be null, so it is not
@@ -122,46 +111,34 @@
 		if (blocked) return;
 		const id = character.id;
 		setBusy('generating', true, id);
-		startedHere = true;
-		portraitError = '';
+		portraitError = jobMessage = '';
 		try {
-			const current = story.currentStory;
-			if (!current?.serverStoryId || !current.shelfId) throw new Error('Save this story to the server before generating a portrait.');
-			const generated = await requestBackendPortraitImage({ projectId: current.shelfId, gameId: current.serverStoryId, characterId: id, callId: uuid() });
-			if (story.currentStory?.id === current.id) {
-				if (showsCharacter(id)) job = { ...generated, error: null };
-				if (generated.imageResult.applied) await story.refreshCampaignProjection();
+			if (!artist) throw new Error('Open the character again to draw a portrait.');
+			const result = await artist.open();
+			if (showsCharacter(id)) {
+				jobMessage = result.applied ? 'Portrait ready.' : result.reason === 'character_changed' ? 'The character changed. The newer portrait was kept.' : '';
 			}
 		} catch (error) {
-			portraitError = error instanceof Error ? error.message : 'Could not generate that portrait.';
+			portraitError = error instanceof Error ? error.message : 'Could not open Dreamina.';
 		}
 		setBusy('generating', false, id);
 	}
 
-	async function refreshPortraitJob(id: string) {
-		const current = story.currentStory;
-		if (!current?.serverStoryId || !current.shelfId) return;
-		const status = await readBackendPortraitImageStatus({ projectId: current.shelfId, gameId: current.serverStoryId, characterId: id });
-		if (story.currentStory?.id !== current.id) return;
-		if (showsCharacter(id)) job = status;
-		if (status?.status === 'complete' && status.imageResult?.applied && status.imageResult.url
-			&& story.characters.find(row => row.id === id)?.portrait !== status.imageResult.url)
-			await story.refreshCampaignProjection();
-	}
-
-	// A different character or story starts clean, then reads that character's last generation job.
 	$effect(() => {
-		const id = characterId;
-		const game = gameId;
+		void characterId;
+		void gameId;
 		untrack(() => {
-			job = null;
-			startedHere = false;
+			jobMessage = '';
 			urlOpen = false;
 			portraitError = '';
-			if (game) void refreshPortraitJob(id).catch(() => undefined);
 		});
 	});
 </script>
+
+{#key gameId + ':' + characterId}
+	<EntityIllustrator bind:this={artist} storyId={gameId} name={character.name} brief={() => buildCharacterPortraitPrompt(character)} target={{ kind: 'portrait', entityId: characterId }}
+		onSaved={async () => { await story.refreshCampaignProjection(); }} />
+{/key}
 
 <PictureMenu
 	name={character.name}
@@ -176,7 +153,6 @@
 	{saving}
 	{generating}
 	{disabled}
-	generatePending={jobPending}
 	message={jobMessage}
 	error={portraitError}
 	onfile={(event) => void loadPortraitFile(event)}

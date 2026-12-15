@@ -222,7 +222,7 @@ integration('manual scene image keeps its turn identity through queue, asset and
   }
 });
 
-integration('queues one automatic cover with the new document in the same transaction', async () => {
+integration('does not queue paid work when imported project settings enable automatic covers', async () => {
   const projectId = `shelf_image_${randomUUID()}`;
   const typeId = randomUUID();
   const rollback = new Error('rollback image queue smoke');
@@ -232,11 +232,9 @@ integration('queues one automatic cover with the new document in the same transa
       await tx.execute(sql`insert into shelves(id,name,slug,settings) values(${projectId},'Cover queue smoke',${projectId},${JSON.stringify({ agentTools: { schemaVersion: 1, revision: 1, overrides: { automaticCovers: true } }, imageStyle: { revision: 2, prompt: 'Muted watercolor and brass details' } })}::jsonb)`);
       await tx.execute(sql`insert into content_types(id,project_id,key,extension,name,definition) values(${typeId},${projectId},'smoke','smoke','Smoke',${JSON.stringify({ fields: {}, layout: [], defaults: {}, gmContextMode: 'searchable' })}::jsonb)`);
       await tx.execute(sql`update llm_service_settings set provider_type='openai',model='gpt-image-1',api_key_ref='env:MYTHENGINE_IMAGE_TEST_KEY',enabled=true where service_id='imageGeneration'`);
-      const created = await writeContentInTransaction(tx, { projectId, typeId, expectedTypeRevision: 1, title: 'A tall citadel', slug: 'tall-citadel', data: {} });
+      await writeContentInTransaction(tx, { projectId, typeId, expectedTypeRevision: 1, title: 'A tall citadel', slug: 'tall-citadel', data: {} });
       const jobs = await tx.execute(sql`select story_id,payload,max_attempts from backend_jobs where project_id=${projectId} and type='generate_image'`);
-      expect(jobs).toHaveLength(1);
-      expect(jobs[0]).toMatchObject({ story_id: null, max_attempts: 1, payload: { itemId: created.item.id, expectedCoverRevision: 0, kind: 'automatic_cover', styleRevision: 2 } });
-      expect((jobs[0].payload as { prompt: string }).prompt).toContain('Muted watercolor and brass details');
+      expect(jobs).toHaveLength(0);
       throw rollback;
     })).rejects.toBe(rollback);
     const [project] = await getDb().execute(sql`select id from shelves where id=${projectId}`);

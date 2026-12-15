@@ -26,6 +26,7 @@ import { buildFloorCandidates, floorAdherence, floorModeFrom, floorQuestions, fl
 import { applySecretLeakOutcome, evaluateSecretLeaks, isDirectQuestion, loadLeakableSecrets, renderSecretSurfacingNote, type SecretLeakEvaluation } from './secretLeaks';
 import { guessAddressee } from './gmLed';
 import { DEFAULT_BACKEND_MEMORY_TOKEN_BUDGET, normalizeRecentDialogueTokens, normalizeRecentDialogueTurns, RECENT_DIALOGUE_SAFETY_TOKENS } from '$lib/services/memorySettings';
+import { applyEconomyLimits } from '$lib/contracts/economy';
 import { FIXED_CHAPTER_SETTINGS } from '$lib/services/chapterCadence';
 import { isNarrativeControlInput } from '$lib/services/ai/context/controlInput';
 import { isOpenParallelPov, latestNarrationForPov, parseParallelPovCommand } from '$lib/services/ai/context/parallelPov';
@@ -695,10 +696,14 @@ export function isOutOfCharacterTurn(request: Pick<TurnRequest, 'playerText' | '
 }
 
 export function shouldPrefetchWikiContext(
-	request: Pick<TurnRequest, 'playerText' | 'actionType'>,
+	request: Pick<TurnRequest, 'playerText' | 'actionType' | 'clientContext'>,
 	signals?: WikiPrefetchSignals,
 ): boolean {
 	if (isOutOfCharacterTurn(request)) return false;
+	// Economy keeps the canonical timeline and local recall. Save the optional wiki
+	// lookup for a lore or research question, leaving explicit tool use available.
+	if (request.clientContext?.economyMode && !WIKI_PREFETCH_PATTERN.test(request.playerText)
+		&& !KNOWLEDGE_ACTION_PATTERN.test(request.playerText)) return false;
 	// Ordinary scenes need setting context too, even without an explicit lore question.
 	if (!signals) return true;
 	if (WIKI_PREFETCH_PATTERN.test(request.playerText)) return true;
@@ -3677,6 +3682,12 @@ function summarizePreparedTurnContext(
 	};
 }
 
+export function effectiveTurnRequest(input: unknown): TurnRequest {
+	const request = turnRequestSchema.parse(input);
+	if (request.clientContext) request.clientContext = applyEconomyLimits(request.clientContext);
+	return request;
+}
+
 export async function prepareServerTurnContext(
 	input: unknown,
 	options: {
@@ -3686,7 +3697,7 @@ export async function prepareServerTurnContext(
 		inspection?: boolean;
 	} = {},
 ): Promise<PreparedServerTurnContext> {
-	const request = turnRequestSchema.parse(input);
+	const request = effectiveTurnRequest(input);
 	const oocMode = isOutOfCharacterTurn(request);
 	const parallelPov = parseParallelPovCommand(request.playerText);
 	const oocResearchMode = oocMode && /\b(?:research|look up|search|remember|recall)\b/i.test(request.playerText);
@@ -3731,6 +3742,7 @@ export async function prepareServerTurnContext(
 		threadIds: request.clientContext?.threadIds ?? [],
 		currentFactionId: request.clientContext?.currentFactionId ?? null,
 		tokenBudget: memoryTokenBudget,
+		...(request.clientContext?.economyMode ? { includeSemantic: false } : {}),
 		// The canon timeline already sends each saga, unrolled arc and unrolled chapter once.
 		excludeHistorySummaries: true,
 	};
@@ -4263,7 +4275,7 @@ async function assertAuthoredContextFresh(prepared: PreparedServerTurnContext) {
 }
 
 export async function prepareServerTurn(input: unknown): Promise<PreparedServerTurnSummary> {
-	const request = turnRequestSchema.parse(input);
+	const request = effectiveTurnRequest(input);
 	const recorder = createTimingRecorder({
 		pipeline: 'backend.turn.prepare',
 		metadata: {
@@ -4702,7 +4714,7 @@ export function renderNarrationSpecialistContext(specialists: NarrationSpecialis
 
 export async function processServerTurn(input: unknown, options: ProcessServerTurnOptions = {}): Promise<TurnResponse> {
 	const turnStartedAt = monotonicNow();
-	const request = turnRequestSchema.parse(input);
+	const request = effectiveTurnRequest(input);
 	const { assertNoPendingAgentRun, assertAgentRunCanCommit } = await import('$lib/server/engine/agentRunGuard');
 	await assertNoPendingAgentRun(request.storyId, options.agentRunId);
 	const parallelPov = parseParallelPovCommand(request.playerText);
@@ -6193,7 +6205,7 @@ export async function processServerTurn(input: unknown, options: ProcessServerTu
 }
 
 export async function prepareServerTurnPreview(input: unknown): Promise<PreparedServerTurnPreview> {
-	const request = turnRequestSchema.parse(input);
+	const request = effectiveTurnRequest(input);
 	const startedAt = monotonicNow();
 	const recorder = createTimingRecorder({
 		pipeline: 'backend.turn.preview',
@@ -6238,6 +6250,7 @@ export async function prepareServerTurnPreview(input: unknown): Promise<Prepared
 		model: modelId,
 		providerType: prepared.narrativeProfile.providerType,
 		generation: prepared.narrativeGeneration,
+		economyMode: request.clientContext?.economyMode ?? false,
 		contextBudget: request.clientContext?.contextBudget ?? 0,
 		recentDialogueTokens: request.clientContext?.recentDialogueTokens ?? null,
 		recentDialogueTurns: request.clientContext?.recentDialogueTurns ?? null,

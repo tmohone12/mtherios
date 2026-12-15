@@ -37,7 +37,7 @@ test('puts the place before what it inherits and keeps the prompt bounded', () =
 			{ title: 'Lamp', statement: 'OWN_DETAIL a great oil lamp turns on a brass gimbal.', category: 'identity' },
 		],
 	});
-	expect(prompt.length).toBeLessThanOrEqual(2400);
+	expect(prompt.length).toBeLessThanOrEqual(1700);
 	expect(prompt.indexOf('OWN_DETAIL')).toBeGreaterThan(-1);
 	expect(prompt.indexOf('OWN_DETAIL')).toBeLessThan(prompt.indexOf('INHERITED_RULE_'));
 	expect(prompt.match(/INHERITED_RULE_/g)!.length).toBeLessThanOrEqual(5);

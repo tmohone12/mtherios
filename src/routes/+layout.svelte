@@ -1,6 +1,5 @@
 <script lang="ts">
 	import '../app.css';
-	import OnboardingWizard from '$lib/components/wizard/OnboardingWizard.svelte';
 	import { AppearanceSync, Splash } from '$lib/components/ui';
 	import { app } from '$lib/stores/app.svelte';
 	import { story } from '$lib/stores/story.svelte';
@@ -8,11 +7,15 @@
 	import { settings } from '$lib/stores/settings.svelte';
 	import { refreshTerminalLlmSettings } from '$lib/services/terminalSettings';
 	import { onMount, untrack, type Snippet } from 'svelte';
+	import { privateLibrary, watchPrivateSession } from '$lib/services/privateLibrary';
+	import { watchRepository } from '$lib/components/pwa/updates.svelte';
 	import PwaLifecycle from '$lib/components/pwa/PwaLifecycle.svelte';
 
 	let { children }: { children: Snippet } = $props();
 
 	onMount(() => {
+		const stopWatching = watchPrivateSession();
+		const stopRepository = watchRepository();
 		const viewport = window.visualViewport;
 		const syncViewport = () => {
 			document.documentElement.style.setProperty('--visual-viewport-height', `${viewport?.height ?? window.innerHeight}px`);
@@ -29,6 +32,8 @@
 			await app.init(terminalReady);
 		})();
 		return () => {
+			stopWatching();
+			stopRepository();
 			app.disposeNavigation();
 			viewport?.removeEventListener('resize', syncViewport);
 			viewport?.removeEventListener('scroll', syncViewport);
@@ -65,22 +70,28 @@
 	});
 </script>
 
-<PwaLifecycle />
+{#if !privateLibrary}<PwaLifecycle />{/if}
 <AppearanceSync theme={settings.uiSettings.theme} readerSize={settings.uiSettings.fontSize} />
 
 {#if app.loading}
 	<Splash title="Opening your workspace" subtitle="Gathering your stories and saved settings…" />
 {:else if app.showWizard}
-	<OnboardingWizard
-		shelfId={app.activeShelfId}
-		onComplete={(storyId) => app.completeOnboarding(storyId)}
-		onSkip={async () => {
-			const { setSetting } = await import('$lib/services/database');
-			await setSetting('onboardingComplete', 'true');
-			app.showWizard = false;
-			app.onboardingComplete = true;
-		}}
-	/>
+	{#await import('$lib/components/wizard/OnboardingWizard.svelte')}
+		<Splash title="Opening story setup" />
+	{:then wizard}
+		<wizard.default
+			shelfId={app.activeShelfId}
+			onComplete={(storyId) => app.completeOnboarding(storyId)}
+			onSkip={async () => {
+				const { setSetting } = await import('$lib/services/database');
+				await setSetting('onboardingComplete', 'true');
+				app.showWizard = false;
+				app.onboardingComplete = true;
+			}}
+		/>
+	{:catch}
+		<Splash title="Story setup could not load" subtitle="Refresh the page to try again." />
+	{/await}
 {:else}
 	{@render children()}
 {/if}

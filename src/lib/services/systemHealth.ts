@@ -80,7 +80,8 @@ export function projectBackendStatus(appStatus: unknown): SystemProjection | nul
 	const wiki = asRecord(backendStatus.wiki);
 	const ollamaRequired = config.wikiEmbedProvider === 'ollama' || config.memoryEmbeddingProvider === 'ollama';
 	const vaultAttention = numberField(wiki.vaultStale) + numberField(wiki.vaultMissing);
-	const indexAttention = numberField(wiki.indexStale) + numberField(wiki.indexMissing);
+	// A never-built vector index is expected with automatic indexing off. Stale ones still need attention.
+	const indexAttention = numberField(wiki.indexStale) + (config.wikiAutoIndexStoryVaults === false ? 0 : numberField(wiki.indexMissing));
 	const backendProjection = {
 		runtimeOk: backendStatus.ok === true && qdrant.ok === true && (!ollamaRequired || ollama.ok === true),
 		qdrantOk: qdrant.ok === true,

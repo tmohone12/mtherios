@@ -25,7 +25,7 @@
 	}
 </script>
 
-<Section title="Campaign facts" level={3} count={story.currentStory?.campaignState?.length ?? 0} description="Durable state supplied to the GM before historical recall. Updated after state extraction; not shared NPC knowledge. Removing a fact takes it out of the GM brief; the source history remains.">
+<Section title="Campaign facts" level={3} count={story.currentStory?.campaignState?.length ?? 0} description="The GM sees these facts before each turn. Removing one preserves the original passage.">
 	<div class="facts">
 		{#if error}<Notice tone="danger">{error}</Notice>{/if}
 		{#if story.currentStory?.campaignState?.length}
@@ -41,7 +41,7 @@
 				</ListRow>
 			{/each}
 		{:else}
-			<EmptyState compact title="No campaign facts recorded yet." description="Major durable changes are collected from new canonical turns; older history is not automatically backfilled." />
+			<EmptyState compact title="No campaign facts recorded yet." description="Consequences of new turns will appear here." />
 		{/if}
 	</div>
 </Section>

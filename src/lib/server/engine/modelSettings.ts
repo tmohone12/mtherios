@@ -391,12 +391,6 @@ export async function describeModelSettings(snapshot?: ModelSettingsSnapshot): P
 	};
 }
 
-/** Effective image task settings in the row shape image callers check (read-only). */
-export async function imageTaskSetting(db: Pick<Db, 'select'> = getDb()) {
-	const setting = resolveModelTaskFromSnapshot('imageGeneration', await loadModelSettings(db)).setting;
-	return setting ? { provider_type: setting.providerType, model: setting.model, api_key_ref: setting.apiKeyRef, enabled: setting.enabled } : undefined;
-}
-
 // ── Writes ──
 
 function revisionConflict(): Error {

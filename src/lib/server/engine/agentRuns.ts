@@ -35,8 +35,6 @@ import { runCompactResearch } from './research';
 import { publicResearchReceipt } from './researchHistory';
 import { NAME_RULES, nameCandidatePoolSize, nameRequestSchema, selectNameCandidates, takenNames } from './generatedNames';
 import { parseSystemDice, rollSystemDice } from './systemDice';
-import { reserveExplicitImage } from './imageRequests';
-import { completeDirectImageRequest } from './imageJobs';
 import { readStoryImageCardHistory } from './storyImageCards';
 import { getLocationMap, saveLocationMap } from './locationMaps';
 import { locationMapBodySchema, locationMapSaveSchema } from '$lib/contracts/locationMap';
@@ -104,15 +102,13 @@ const toolSchema = z.discriminatedUnion('tool', [
   z.object({ tool: z.literal('gmRollDice'), callId: z.string().min(1).max(200), args: z.object({ reason: z.string().trim().min(1).max(500), diceExpression: z.string().trim().min(1).max(200), fileName: z.string().trim().min(1).max(200).optional() }).strict() }).strict(),
   z.object({ tool: z.literal('askJev'), callId: z.string().min(1).max(200), args: askJevArgsSchema }).strict(),
   z.object({ tool: z.literal('generateNames'), callId: z.string().min(1).max(200), args: nameRequestSchema }).strict(),
-  z.object({ tool: z.literal('generateImage'), callId: z.string().min(1).max(200), args: z.object({ prompt: z.string().trim().min(1).max(1000) }).strict() }).strict(),
-  z.object({ tool: z.literal('generateFileImage'), callId: z.string().min(1).max(200), args: z.object({ fileName: z.string().trim().min(1).max(200), prompt: z.string().trim().min(1).max(1000) }).strict() }).strict(),
   z.object({ tool: z.literal('askPlayerToRoll'), callId: z.string().min(1).max(200), args: z.object({ reason: z.string().trim().min(1).max(500), diceExpression: z.string().trim().min(1).max(200), skillName: z.string().trim().min(1).max(100).optional(), targetCharacterSlug: z.string().trim().min(1).max(100).optional() }).strict() }).strict(),
   z.object({ tool: z.literal('update'), callId: z.string().min(1).max(200), args: z.object({ id: z.string().min(1).max(200), expectedRevision: z.number().int().positive(), expectedTypeRevision: z.number().int().positive(), changes: z.record(z.string(), z.unknown()) }).strict() }).strict(),
   z.object({ tool: z.literal('bash'), callId: z.string().min(1).max(200), args: z.object({ command: z.string().trim().min(1).max(2000) }).strict() }).strict(),
   z.object({ tool: z.literal('map'), callId: z.string().min(1).max(200), args: z.object({ action: z.enum(['get', 'save']), locationId: z.string().min(1).max(200), expectedRevision: z.number().int().min(0).optional(), map: locationMapBodySchema.optional(), reason: z.string().trim().min(1).max(2000).optional() }).strict() }).strict(),
 ]);
 type ToolCall = z.infer<typeof toolSchema>;
-const implemented = ['read', 'list', 'search', 'research', 'recall', 'bash', 'askUserQuestion', 'gmRollDice', 'askJev', 'askPlayerToRoll', 'generateNames', 'generateImage', 'generateFileImage', 'update', 'map'] as const satisfies readonly AgentTool[];
+const implemented = ['read', 'list', 'search', 'research', 'recall', 'bash', 'askUserQuestion', 'gmRollDice', 'askJev', 'askPlayerToRoll', 'generateNames', 'update', 'map'] as const satisfies readonly AgentTool[];
 /**
  * What every GM-led turn (turn/gmLed.ts) may use: the dice and the player's answers. The lore book's lookups
  * (search, read, recall, bash) join them only where the investigation switch is on: a story that turned
@@ -143,8 +139,6 @@ const toolDescriptions: Record<ToolCall['tool'], string> = {
   gmRollDice: 'Roll game-system dice on the server for a GM or NPC action. Optional fileName shows the public cover of one exact game file on the roll card. Returns raw faces, kept dice, group subtotals, and total; interpret success using the game rules.',
   askJev: 'Ask the configured Decisions model about one known NPC using that NPC\'s isolated beliefs and witnessed evidence. Keep the question under 300 characters and each plausible action under 200 characters. Set purpose to immediate_response only when options describe the NPC\'s immediate response to this player action; the turn can reuse that choice. The server adds a hold option. Its answer is advisory, not a completed action or a source of new facts.',
   generateNames: 'Get fresh names for a new character, place or organization before you introduce one. Give intent, count (3-6 is plenty) and, in culturalBlends or style, the culture or house the name belongs to. Every name returned has been checked against this story: no record carries it, no person shares its given name, and the candidates differ from one another. It never creates canon; you choose one and use it.',
-  generateImage: 'Generate one image directly for this GM game only when the player explicitly requests it. Gather the scene and ALL present participants using context/read/recall first, then compose a visual prompt with their saved bio appearance, species, current form, actions, scale and setting. Include everyone present; exclude merely mentioned/offscreen people. Use appropriate creature anatomy and scene framing; do not say portrait or impose human bodies on dragons. Wait for the API result; report completion only when its receipt includes the image asset.',
-  generateFileImage: 'Generate a new cover directly for one exact game document when the player explicitly asks for it. Resolve and read the scoped file first. Base character images on saved bio appearance and current species/form; avoid the word portrait and human framing for creatures. Wait for the API result before reporting completion.',
   askPlayerToRoll: 'Pause for a player-controlled server roll using the game rules. Supply a reason and a bounded dice expression.',
   update: 'Edit an existing game-owned custom content document only. Its ID and exact item/type revisions must come from that document, not a character, world record, campaign file, or story clock. Canonical world changes are handled by the turn update pipeline.',
   bash: `Read-only shell over this story's records, for exact lookups search misses: every transcript entry, chapter, arc, saga, character, location, item, faction, event, thread, belief, relationship, agreement and fact is a file. Supports ls, cat, grep (-i -n -c -l -v -w -o -E -F -A/-B/-C -m), head, tail, wc, find, sed -n 'A,Bp', sort, uniq -c, cut, pipes, && and ;. grep with no path searches everything; transcript files are named by position (/transcript/001523-player.md). Start with cat /README.md. Nothing can be written. Records not marked player_known are GM knowledge.`,
@@ -510,22 +504,20 @@ async function planNext(run: Row): Promise<Decision> {
   const actorDecision = await resolveServiceGeneration('actorDecision');
   const jevAvailable = Boolean(actorDecision.profile && isJevModel(actorDecision.generation.model));
   const usedNames = (run.observations as Array<{ tool?: string }>).some(observation => observation.tool === 'generateNames');
-  const usedImage = (run.observations as Array<{ tool?: string }>).some(observation => observation.tool === 'generateImage' || observation.tool === 'generateFileImage');
   const [ownedDocuments] = await getDb().execute(sql`select exists(select 1 from content_items where project_id=${run.project_id} and game_id=${run.game_id} and deleted_at is null and branch_id is null and pov_character is null) as available`);
   const rejectedUpdate = (run.observations as Array<{ tool?: string; result?: { status?: string } }>).some(observation => observation.tool === 'update' && observation.result?.status === 'invalid_target');
   const enabled = availablePlannerTools(implemented.filter(tool => {
     if (tool === 'update' && (!ownedDocuments?.available || rejectedUpdate)) return false;
     if (tool === 'askJev' && !jevAvailable) return false;
     if (tool === 'generateNames' && usedNames) return false;
-    if ((tool === 'generateImage' || tool === 'generateFileImage') && usedImage) return false;
     try { assertAgentToolAllowed({ role: 'gm', projectId: text(run.project_id), gameId: text(run.game_id) }, tool, { projectId: text(run.project_id), gameId: text(run.game_id) }, settings.effective, implemented); return true; } catch { return false; }
   }), priorCalls.map(row => text(row.tool)));
   const observations = (run.observations as unknown[]).slice(-6);
   const observationsText = formatAgentObservations(currentJevObservations(observations).rows, 1_800);
   const contextFingerprint = hash({ prompt: prepared.prompt.prompt, messages: prepared.prompt.messages, systemDynamic: prepared.narrativeSystemDynamic, settings: settings.sources });
   await getDb().execute(sql`update agent_runs set context_fingerprint=${contextFingerprint},settings_fingerprint=${hash(settings.effective)},updated_at=now() where id=${run.id} and status='running'`);
-  const instruction = `You are the GameMaster's bounded tool planner. The canonical game context follows as evidence. You may request multiple independent native tools in this round, within the remaining tool budget, or finish tool use. Tool results arrive in the next round; never make a call that depends on another call's unseen result. A player question, player roll, document or map change, or image request ends this round; wait for its result before planning more tools. Never narrate the turn here. Use only enabled tools: ${enabled.join(', ')}. Check consequential gaps in scene facts, history, actor knowledge, and rules; proactively use a bounded lookup when it can resolve a material uncertainty before narration. Stop looking once the evidence is sufficient. Research returns public, source-linked excerpts; recall can search GM-only history and lore, then read a specific hit. Keep recall results out of player and NPC knowledge until separately established. Let NPCs and the world make supported choices; do not ask the player to direct them. The update tool edits only existing game-owned custom documents whose item and type revisions were read from that document. Never use it for a character, canonical world record, campaign file, or story clock; canonical changes belong in the turn update pipeline. Ask a player question only when their choice is necessary. If the player explicitly leaves independent choices unresolved, ask each one separately before narration; ask only one question in this tool round. Give each independent choice its own descriptive option IDs; reuse those IDs if restating that choice. When a named NPC's consequential choice is uncertain, use askJev with that actor's ID and two to five concrete plausible actions. Set purpose to immediate_response when the options answer this player's immediate action, so the turn can reuse the result in narration and dialogue. A previous offer accepted by the player is settled evidence: include honoring the terms among plausible actions, not a repeat demand. Jev's actor-scoped answer is advice, not canon or a reason to override established behavior. Do not ask JEV for routine or already-settled reactions. For dice, use the game's actual rules and notation (such as 2d6+3, 4d6kh3, 2d20kl1, 6d6[Pool], or 4dF+2); never assume d20 or treat a sum as success without the rules. Use generateNames for a requested list of new names when enabled; candidates are not canon. ${usedNames ? 'Name candidates were already generated in this run. Use those exact candidates; do not request generateNames again.' : ''} Use image tools only when the player explicitly asks for an image, and report the returned image receipt accurately. ${usedImage ? 'An image was already requested in this run; do not request another image tool.' : ''} Never invent scope, roles, IDs, evidence, or a prior result. Previous validated observations: ${observationsText}. A player answer in these observations is accepted and cannot be retracted by you; do not ask the same choice again. Finish tool use when you have enough evidence for the turn.`;
   const prompt = prepared.narrativePrompt;
+  const instruction = `You are the GameMaster's bounded tool planner. The canonical game context follows as evidence. You may request multiple independent native tools in this round, within the remaining tool budget, or finish tool use. Tool results arrive in the next round; never make a call that depends on another call's unseen result. A player question, player roll, document change, or map change ends this round; wait for its result before planning more tools. Never narrate the turn here. Use only enabled tools: ${enabled.join(', ')}. Check consequential gaps in scene facts, history, actor knowledge, and rules; proactively use a bounded lookup when it can resolve a material uncertainty before narration. Stop looking once the evidence is sufficient. Research returns public, source-linked excerpts; recall can search GM-only history and lore, then read a specific hit. Keep recall results out of player and NPC knowledge until separately established. Let NPCs and the world make supported choices; do not ask the player to direct them. The update tool edits only existing game-owned custom documents whose item and type revisions were read from that document. Never use it for a character, canonical world record, campaign file, or story clock; canonical changes belong in the turn update pipeline. Ask a player question only when their choice is necessary. If the player explicitly leaves independent choices unresolved, ask each one separately before narration; ask only one question in this tool round. Give each independent choice its own descriptive option IDs; reuse those IDs if restating that choice. When a named NPC's consequential choice is uncertain, use askJev with that actor's ID and two to five concrete plausible actions. Set purpose to immediate_response when the options answer this player's immediate action, so the turn can reuse the result in narration and dialogue. A previous offer accepted by the player is settled evidence: include honoring the terms among plausible actions, not a repeat demand. Jev's actor-scoped answer is advice, not canon or a reason to override established behavior. Do not ask JEV for routine or already-settled reactions. For dice, use the game's actual rules and notation (such as 2d6+3, 4d6kh3, 2d20kl1, 6d6[Pool], or 4dF+2); never assume d20 or treat a sum as success without the rules. Use generateNames for a requested list of new names when enabled; candidates are not canon. ${usedNames ? 'Name candidates were already generated in this run. Use those exact candidates; do not request generateNames again.' : ''} Never invent scope, roles, IDs, evidence, or a prior result. Previous validated observations: ${observationsText}. A player answer in these observations is accepted and cannot be retracted by you; do not ask the same choice again. Finish tool use when you have enough evidence for the turn.`;
   const plannerService = await resolveServiceGeneration('gmToolPlanner');
   const profile = requireResolvedServiceProfile('gmToolPlanner', plannerService);
   const plannerInstruction = `${MAX_AGENT_TOOL_CALLS - priorCalls.length} tool calls remain. Avoid repeating completed lookups. For world.actor.brief supply args.actorId or args.name from known context. ${instruction}`;
@@ -593,7 +585,6 @@ async function planNext(run: Row): Promise<Decision> {
     const parsed = z.discriminatedUnion('kind', [z.object({ kind: z.literal('final'), text: z.string().max(1000).default('') }).strict(), z.object({ kind: z.literal('tool'), tool: z.string(), callId: z.string(), args: z.record(z.string(), z.unknown()) }).strict()]).parse(JSON.parse(value));
     if (parsed.kind === 'tool') {
       if (usedNames && parsed.tool === 'generateNames') return recordDecision(run, { kind: 'final', text: 'Name candidates ready.' });
-      if (usedImage && ['generateImage', 'generateFileImage'].includes(parsed.tool)) return recordDecision(run, { kind: 'final', text: 'Image already requested.' });
       const call = toolSchema.parse(parsed);
       return recordDecision(run, enabled.includes(call.tool) ? { kind: 'tool', call } : { kind: 'final', text: 'Planner requested an unavailable tool; continue using validated observations.' });
     }
@@ -811,8 +802,6 @@ async function executeCall(run: Row, call: ToolCall) {
     });
     return;
   }
-  if ((call.tool === 'generateImage' || call.tool === 'generateFileImage') && (run.observations as Array<{ tool?: string }>).some(observation => observation.tool === 'generateImage' || observation.tool === 'generateFileImage'))
-    throw new MutationError('TOOL_DENIED', 'An image was already requested in this GM run.');
   if (call.tool === 'generateNames') {
     let generated: Awaited<ReturnType<typeof generateServerTextWithMetrics>> | null = null;
     let result: { status: 'ok'; names: string[]; intent: string; note: string } | { status: 'unavailable'; reason: string };
@@ -847,24 +836,6 @@ async function executeCall(run: Row, call: ToolCall) {
         const usage = [...(current.usage as unknown[]), { model: generated.model, durationMs: generated.durationMs, ...generated.usage }].slice(-8);
         await tx.execute(sql`update agent_runs set usage=${JSON.stringify(usage)}::jsonb,updated_at=now() where id=${run.id}`);
       }
-      await completeCall(tx, current, call, result);
-    });
-    return;
-  }
-  if (call.tool === 'generateImage' || call.tool === 'generateFileImage') {
-    const receipt = await getDb().transaction(async tx => {
-      const current = await scopedRun(text(run.id), text(run.game_id), true, tx);
-      if (current.status !== 'running') throw new MutationError('REVISION_CONFLICT', 'Run stopped before the image request.');
-      const [savedCall] = await tx.execute(sql`select status from agent_tool_calls where run_id=${run.id} and call_id=${call.callId} for update`);
-      if (savedCall?.status === 'completed') return;
-      return reserveExplicitImage(tx, { role: 'gm', projectId: authority.projectId, gameId: authority.gameId,
-        runId: text(run.id), callId: call.callId, prompt: call.args.prompt,
-        ...(call.tool === 'generateFileImage' ? { fileName: call.args.fileName } : {}) });
-    });
-    if (!receipt) return;
-    const result = await completeDirectImageRequest(receipt);
-    await getDb().transaction(async tx => {
-      const current = await scopedRun(text(run.id), text(run.game_id), true, tx);
       await completeCall(tx, current, call, result);
     });
     return;

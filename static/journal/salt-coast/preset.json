@@ -1,0 +1,45 @@
+{
+	"version": 1,
+	"id": "salt-coast",
+	"title": "The Salt Coast",
+	"subtitle": "Lantern Quay at first ebb",
+	"width": 576,
+	"height": 384,
+	"background": "harbor.webp",
+	"credits": "A harbor chart from Rowan’s journal. Gold traces the street beneath the tide.",
+	"places": [
+		{
+			"id": "old-bridge",
+			"name": "Old Bridge",
+			"type": "Bridge",
+			"aliases": [
+				"The Old Bridge"
+			],
+			"point": {
+				"x": 0.443,
+				"y": 0.17
+			}
+		},
+		{
+			"id": "bellweather-lane",
+			"name": "Bellweather Lane",
+			"type": "Street",
+			"aliases": [
+				"Drowned street"
+			],
+			"point": {
+				"x": 0.4,
+				"y": 0.523
+			}
+		},
+		{
+			"id": "lantern-quay",
+			"name": "Lantern Quay",
+			"type": "Harbor",
+			"point": {
+				"x": 0.75,
+				"y": 0.451
+			}
+		}
+	]
+}

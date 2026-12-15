@@ -27,12 +27,13 @@ const save = (input: Record<string, unknown>) => modelSettingsSaveSchema.parse({
 
 afterEach(() => { keys.environment = {}; });
 
-describe('Sogni runs the image job and no text job', () => {
-	it('resolves for image generation when its key is set', () => {
+describe('Legacy Sogni profiles have no runnable tasks', () => {
+	it('cannot re-enable retired tasks through a saved profile or key', () => {
 		keys.environment = { SOGNI_API_KEY: 'k' };
 		const resolved = resolveModelTaskFromSnapshot('imageGeneration', snapshot({ gameMaster: 'text', classifier: 'text', summaries: 'text', image: 'sogni-img' }));
-		expect(resolved.missingReason).toBeNull();
-		expect(resolved.profile?.providerType).toBe('sogni');
+		expect(resolved.provenance).toMatchObject({ status: 'retired', enabled: false });
+		expect(resolved.profile).toBeNull();
+		expect(resolveModelTaskFromSnapshot('sceneImagePrompt', snapshot({ classifier: 'text' })).provenance.status).toBe('retired');
 	});
 
 	it('never resolves for narration, even when a saved row points a text role at it', () => {
@@ -49,7 +50,7 @@ describe('Sogni runs the image job and no text job', () => {
 		expect(() => validateModelSettingsSave(save({ tasks: [{ taskId: 'narrative', fallbackProfileIds: ['sogni-img'] }] }), profiles)).toThrow(refusal);
 	});
 
-	it('saves it for the image role and the image task', () => {
+	it('can read back old profile references during migration', () => {
 		expect(() => validateModelSettingsSave(save({ roles: [{ role: 'image', profileId: 'sogni-img' }] }), profiles)).not.toThrow();
 		expect(() => validateModelSettingsSave(save({ tasks: [{ taskId: 'imageGeneration', profileId: 'sogni-img' }] }), profiles)).not.toThrow();
 	});

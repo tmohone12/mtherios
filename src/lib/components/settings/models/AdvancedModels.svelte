@@ -325,55 +325,43 @@
 		</button>
 		{#if more}
 			<div class="task-details">
-				{#if id !== 'imageGeneration'}
-					<div class="task-grid">
-						<div class="task-field">
-							<label class="adv-label" for="model-task-{id}-temperature">Temperature</label>
-							<input id="model-task-{id}-temperature" type="number" min="0" max="2" step="0.05" inputmode="decimal"
-								value={override?.parameters?.temperature ?? ''} placeholder={typeof inherited.temperature === 'number' ? `Inherit · ${inherited.temperature}` : 'Inherit'}
-								onchange={event => commitOverride(task, 'temperature', event.currentTarget)}
-								class="w-full rounded-lg border border-[var(--border-primary)] bg-[var(--bg-primary)] px-3 font-mono text-[var(--text-primary)]" />
-						</div>
-						<div class="task-field">
-							<label class="adv-label" for="model-task-{id}-max-tokens">Max tokens</label>
-							<input id="model-task-{id}-max-tokens" type="number" min="128" max="65536" step="1" inputmode="numeric"
-								value={override?.parameters?.maxTokens ?? ''} placeholder={typeof inherited.maxTokens === 'number' ? `Inherit · ${inherited.maxTokens.toLocaleString()}` : 'Inherit'}
-								onchange={event => commitOverride(task, 'maxTokens', event.currentTarget)}
-								class="w-full rounded-lg border border-[var(--border-primary)] bg-[var(--bg-primary)] px-3 font-mono text-[var(--text-primary)]" />
-						</div>
-						<div class="task-field">
-							<label class="adv-label" for="model-task-{id}-reasoning">Reasoning</label>
-							<select id="model-task-{id}-reasoning" value={override?.parameters?.reasoningEffort ?? ''}
-								onchange={event => commitOverride(task, 'reasoningEffort', event.currentTarget)}
-								class="w-full rounded-lg border border-[var(--border-primary)] bg-[var(--bg-primary)] px-3 text-[var(--text-primary)]">
-								<option value="">Inherit{inherited.reasoningEffort ? ` · ${inherited.reasoningEffort}` : ''}</option>
-								{#each REASONING_LEVELS as level (level)}<option value={level}>{level}</option>{/each}
-								{#if override?.parameters?.reasoningEffort && !REASONING_LEVELS.includes(override.parameters.reasoningEffort)}
-									<option value={override.parameters.reasoningEffort}>{override.parameters.reasoningEffort} (saved)</option>
-								{/if}
-							</select>
-						</div>
-						<div class="task-field">
-							<label class="adv-label" for="model-task-{id}-requests">Requests per run</label>
-							<input id="model-task-{id}-requests" type="number" min="0" max="100" step="1" inputmode="numeric"
-								value={override?.budget?.maxRequests ?? ''} placeholder={`Built-in · ${task.definition.budget.maxRequests}`}
-								onchange={event => commitRequests(task, event.currentTarget)}
-								class="w-full rounded-lg border border-[var(--border-primary)] bg-[var(--bg-primary)] px-3 font-mono text-[var(--text-primary)]" />
-						</div>
+				<div class="task-grid">
+					<div class="task-field">
+						<label class="adv-label" for="model-task-{id}-temperature">Temperature</label>
+						<input id="model-task-{id}-temperature" type="number" min="0" max="2" step="0.05" inputmode="decimal"
+							value={override?.parameters?.temperature ?? ''} placeholder={typeof inherited.temperature === 'number' ? `Inherit · ${inherited.temperature}` : 'Inherit'}
+							onchange={event => commitOverride(task, 'temperature', event.currentTarget)}
+							class="w-full rounded-lg border border-[var(--border-primary)] bg-[var(--bg-primary)] px-3 font-mono text-[var(--text-primary)]" />
 					</div>
-					{#if id === 'narrative' && provenance.providerType !== 'anthropic' && provenance.providerType !== 'anthropic-proxy'}
-						<span class="task-meta">Narration on {providerName(provenance.providerType ?? '')} uses the provider's own output limit, so a max tokens value here is not sent with narration.</span>
-					{/if}
-				{:else}
-					<div class="task-grid">
-						<div class="task-field">
-							<label class="adv-label" for="model-task-{id}-requests">Requests per run</label>
-							<input id="model-task-{id}-requests" type="number" min="0" max="100" step="1" inputmode="numeric"
-								value={override?.budget?.maxRequests ?? ''} placeholder={`Built-in · ${task.definition.budget.maxRequests}`}
-								onchange={event => commitRequests(task, event.currentTarget)}
-								class="w-full rounded-lg border border-[var(--border-primary)] bg-[var(--bg-primary)] px-3 font-mono text-[var(--text-primary)]" />
-						</div>
+					<div class="task-field">
+						<label class="adv-label" for="model-task-{id}-max-tokens">Max tokens</label>
+						<input id="model-task-{id}-max-tokens" type="number" min="128" max="65536" step="1" inputmode="numeric"
+							value={override?.parameters?.maxTokens ?? ''} placeholder={typeof inherited.maxTokens === 'number' ? `Inherit · ${inherited.maxTokens.toLocaleString()}` : 'Inherit'}
+							onchange={event => commitOverride(task, 'maxTokens', event.currentTarget)}
+							class="w-full rounded-lg border border-[var(--border-primary)] bg-[var(--bg-primary)] px-3 font-mono text-[var(--text-primary)]" />
 					</div>
+					<div class="task-field">
+						<label class="adv-label" for="model-task-{id}-reasoning">Reasoning</label>
+						<select id="model-task-{id}-reasoning" value={override?.parameters?.reasoningEffort ?? ''}
+							onchange={event => commitOverride(task, 'reasoningEffort', event.currentTarget)}
+							class="w-full rounded-lg border border-[var(--border-primary)] bg-[var(--bg-primary)] px-3 text-[var(--text-primary)]">
+							<option value="">Inherit{inherited.reasoningEffort ? ` · ${inherited.reasoningEffort}` : ''}</option>
+							{#each REASONING_LEVELS as level (level)}<option value={level}>{level}</option>{/each}
+							{#if override?.parameters?.reasoningEffort && !REASONING_LEVELS.includes(override.parameters.reasoningEffort)}
+								<option value={override.parameters.reasoningEffort}>{override.parameters.reasoningEffort} (saved)</option>
+							{/if}
+						</select>
+					</div>
+					<div class="task-field">
+						<label class="adv-label" for="model-task-{id}-requests">Requests per run</label>
+						<input id="model-task-{id}-requests" type="number" min="0" max="100" step="1" inputmode="numeric"
+							value={override?.budget?.maxRequests ?? ''} placeholder={`Built-in · ${task.definition.budget.maxRequests}`}
+							onchange={event => commitRequests(task, event.currentTarget)}
+							class="w-full rounded-lg border border-[var(--border-primary)] bg-[var(--bg-primary)] px-3 font-mono text-[var(--text-primary)]" />
+					</div>
+				</div>
+				{#if id === 'narrative' && provenance.providerType !== 'anthropic' && provenance.providerType !== 'anthropic-proxy'}
+					<span class="task-meta">Narration on {providerName(provenance.providerType ?? '')} uses the provider's own output limit, so a max tokens value here is not sent with narration.</span>
 				{/if}
 				<span class="adv-muted">Blank inherits; a value equal to the inherited one is stored as inheritance.</span>
 
@@ -452,7 +440,7 @@
 			<div class="adv-block">
 				<h5 class="adv-title">Backup models</h5>
 				<span class="adv-muted">Used only when the main model fails; never another role's model automatically. Summaries and the World Chronicle use these.</span>
-				{#each modelRoleIds as role (role)}
+				{#each modelRoleIds.filter(id => id !== 'image') as role (role)}
 					<div class="task-field">
 						<span class="adv-label">{MODEL_ROLES[role].label}</span>
 						{@render backups({ kind: 'role', id: role }, view.roles.find(item => item.id === role)?.setting?.fallbackProfileIds ?? [], null)}

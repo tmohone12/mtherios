@@ -55,7 +55,6 @@ export const SERVICE_DEFINITIONS: Record<string, { label: string; description: s
 	memory: { label: 'Memory', description: 'Chapter summarization & retrieval', profile: 'memoryContext', defaultTemp: 0.3, defaultMaxTokens: 4096 },
 	loreManagement: { label: 'Lore Management', description: 'Discover and curate lorebook entries automatically', profile: 'memoryContext', defaultTemp: 0.3, defaultMaxTokens: 4096 },
 	entryRefinement: { label: 'Entry Refinement', description: 'Refine an entry with the memory and lore context', profile: 'memoryContext', defaultTemp: 0.4, defaultMaxTokens: 4096 },
-	imageGeneration: { label: 'Image Generation', description: 'Scene image generation', profile: 'image', defaultTemp: 0.7, defaultMaxTokens: 1024 },
 	strategicWorldBrain: { label: 'Strategic World Brain', description: 'Deep arc-level simulation for factions, schemes, plots, subplots, and world pressure', profile: 'narrative', defaultTemp: 0.45, defaultMaxTokens: 8192 },
 	arcCondensation: { label: 'Arc Condensation', description: 'Condense chapters into arc summaries', profile: 'memoryContext', defaultTemp: 0.3, defaultMaxTokens: 4096 },
 	sagaCondensation: { label: 'Saga Condensation', description: 'Condense arcs into long-term saga summaries', profile: 'memoryContext', defaultTemp: 0.25, defaultMaxTokens: 4096 },
@@ -83,7 +82,6 @@ export const SERVICE_PROFILES: ServiceProfile[] = [
 	{ id: 'memoryContext', label: 'Memory & Context', description: 'Turn memory extraction and chapter/arc history', icon: '🧠', serviceIds: ['classifier', 'memory', 'arcCondensation'] },
 	{ id: 'guidance', label: 'Player Guidance', description: 'Optional player-visible suggestions', icon: '🧭', serviceIds: ['suggestions'] },
 	{ id: 'assistant', label: 'Authoring Assistant', description: 'Authoring model and bounded batch helpers', icon: 'A', serviceIds: ['assistant', 'batchAuthoring'] },
-	{ id: 'image', label: 'Image Generation', description: 'Scene and character image generation', icon: '🎨', serviceIds: ['imageGeneration'] },
 ];
 
 /** Preserve old profile selections as explicit task overrides before changing group ownership. */
@@ -165,7 +163,6 @@ class SettingsStore {
 		autoScroll: true,
 		showScrollToTop: true,
 		showScrollToBottom: true,
-		imageGenerationMode: 'none',
 		imageStyle: 'asoiaf',
 		imageCustomStyle: '',
 		imageSize: '1024x1024',
@@ -181,6 +178,7 @@ class SettingsStore {
 		retrievedLoreEntryLimit: 8,
 		conversationMemoryLimit: 6,
 		backendMemoryTokenBudget: DEFAULT_BACKEND_MEMORY_TOKEN_BUDGET,
+		economyMode: true,
 		recentDialogueTokens: DEFAULT_RECENT_DIALOGUE_TOKENS,
 		recentDialogueTurns: DEFAULT_RECENT_DIALOGUE_TURNS,
 		snapshotTokenCap: 0,
@@ -338,6 +336,7 @@ class SettingsStore {
 		this.uiSettings.railCollapsed = this.uiSettings.railCollapsed === true;
 		// On by default, and for settings saved before the preference existed.
 		this.uiSettings.storyPortraits = this.uiSettings.storyPortraits !== false;
+		this.uiSettings.economyMode = this.uiSettings.economyMode !== false;
 		this.uiSettings.recentDialogueTokens = normalizeRecentDialogueTokens(this.uiSettings.recentDialogueTokens);
 		this.uiSettings.recentDialogueTurns = normalizeRecentDialogueTurns(this.uiSettings.recentDialogueTurns);
 		this.uiSettings.maxMessages = this.clampNumber(this.uiSettings.maxMessages, 1, 1000, 250);

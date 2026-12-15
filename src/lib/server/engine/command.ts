@@ -7,9 +7,6 @@ import { rewriteLastTurn } from '$lib/server/turn/turnUndo';
 import { engineFactionStandingSaveArgsSchema, engineSecretListArgsSchema, engineSecretRevealArgsSchema, engineSecretSaveArgsSchema } from '$lib/contracts/engine';
 import { contentCommand } from './content';
 import { selectContentCover } from './imageAssets';
-import { generateManualSceneImage } from './imageRequests';
-import { generatePortraitImage, readPortraitImageStatus } from './portraitImages';
-import { generateLocationPicture } from './locationImages';
 import { contentCoverSelectSchema } from '$lib/contracts/content';
 import { projectImageStyleSaveSchema } from '$lib/contracts/imageStyle';
 import { saveProjectImageStyle } from './imageStyle';
@@ -121,6 +118,7 @@ import {
 	type TurnSubmissionResponse,
 } from '$lib/contracts/memory';
 import { getCampaignProjection } from './projections';
+import { getMemoryGraph } from '$lib/server/memory/graph';
 import { getEngineCacheStatus } from './cache';
 import {
 	readCampaignPage,
@@ -145,6 +143,7 @@ import {
 	importIndexedDbBundle,
 	listContextCheckpoints,
 	listBackendStories,
+	findBackendStoryId,
 	listBackendShelves,
 	revertToContextCheckpoint,
 	updateBackendShelf,
@@ -309,7 +308,7 @@ export interface EngineCommandHandlers {
 	readCampaignPage?: (input: Parameters<typeof readCampaignPage>[0]) => Promise<CampaignPageReadResult>;
 	writeCampaignPage?: (input: Parameters<typeof writeCampaignPage>[0]) => Promise<CampaignVaultWriteResult>;
 	listWorldRecords?: (storyId: string, options?: Parameters<typeof listWorldRecordsFromStore>[1]) => Promise<JsonRecord>;
-	getWorldRecord?: (storyId: string, type: string, recordId: string) => Promise<JsonRecord>;
+	getWorldRecord?: (storyId: string, type: string, recordId: string, sourceView?: 'links' | 'full') => Promise<JsonRecord>;
 	patchWorldRecord?: (storyId: string, type: string, recordId: string, request: RecordPatchRequest) => Promise<JsonRecord>;
 	draftCharacterUpdate?: (storyId: string, args: CharacterDraftUpdateArgs) => Promise<JsonRecord>;
 	draftCharacterCreate?: (storyId: string, args: CharacterDraftCreateArgs) => Promise<JsonRecord>;
@@ -409,11 +408,12 @@ function stringField(value: unknown): string {
 
 async function resolveBackendStoryId(
 	storyId: string,
-	listStories: () => Promise<JsonRecord[]>,
+	listStories?: () => Promise<JsonRecord[]>,
 ): Promise<string> {
 	const clean = storyId.trim();
 	if (!clean || clean === '__app__') return clean;
 	try {
+		if (!listStories) return await findBackendStoryId(clean);
 		const rows = await listStories();
 		const match = rows.find((row) => stringField(row.id) === clean || stringField(row.clientStoryId) === clean);
 		return stringField(match?.id) || clean;
@@ -494,7 +494,7 @@ export async function executeEngineCommand(
 	const updateShelf = handlers.updateShelf ?? updateBackendShelf;
 	const deleteShelf = handlers.deleteShelf ?? deleteBackendShelf;
 	const listStories = handlers.listStories ?? listBackendStories;
-	request = { ...request, storyId: await resolveBackendStoryId(request.storyId, listStories) };
+	request = { ...request, storyId: await resolveBackendStoryId(request.storyId, handlers.listStories) };
 	const base = responseBase(request);
 	const createStory = handlers.createStory ?? createBackendStory;
 	const exportStory = handlers.exportStory ?? exportBackendStory;
@@ -679,39 +679,12 @@ export async function executeEngineCommand(
 				publishSucceededEvent(response);
 				return response;
 			}
-			case 'image.scene.request': {
-				const args = z.object({ projectId: z.string().min(1).max(200), gameId: z.string().min(1).max(200),
-					clientTurnId: z.string().min(1).max(200), callId: z.string().min(1).max(200),
-					prompt: z.string().trim().min(1).max(1000).optional() }).strict().parse(request.args);
-				if (request.storyId !== args.gameId) throw new MutationError('SCOPE_DENIED', 'Command game scope does not match the image origin.');
-				const result = await generateManualSceneImage(args);
-				const response = { ...base, status: 'succeeded', result, updatedAt: nowIso() } satisfies EngineCommandResponse;
-				publishSucceededEvent(response);
-				return response;
-			}
-			case 'image.portrait.request': case 'image.portrait.status': {
-				const scope = z.object({ projectId: z.string().min(1).max(200), gameId: z.string().min(1).max(200),
-					characterId: z.string().min(1).max(200) });
-				const args = (request.command === 'image.portrait.request' ? scope.extend({ callId: z.string().min(1).max(200) }) : scope)
-					.strict().parse(request.args);
-				if (request.storyId !== args.gameId) throw new MutationError('SCOPE_DENIED', 'Command game scope does not match the portrait target.');
-				const result = request.command === 'image.portrait.request'
-					? await generatePortraitImage(args as typeof args & { callId: string }) : await readPortraitImageStatus(args);
-				const response = { ...base, status: 'succeeded', result, updatedAt: nowIso() } satisfies EngineCommandResponse;
-				if (request.command === 'image.portrait.request') publishSucceededEvent(response);
-				return response;
-			}
-			case 'image.location.request': {
-				const args = z.object({ projectId: z.string().min(1).max(200), gameId: z.string().min(1).max(200),
-					locationId: z.string().min(1).max(200), callId: z.string().min(1).max(200) }).strict().parse(request.args);
-				if (request.storyId !== args.gameId) throw new MutationError('SCOPE_DENIED', 'Command game scope does not match the picture target.');
-				const result = await generateLocationPicture(args);
-				const response = { ...base, status: 'succeeded', result, projectionChanges: { location: { storyId: request.storyId, locationId: args.locationId } }, updatedAt: nowIso() } satisfies EngineCommandResponse;
-				// The picture is saved on the location record, so open stories refresh their projection.
-				publishEngineEvent({ storyId: request.storyId, type: 'state.changed', data: response.projectionChanges });
-				publishSucceededEvent(response);
-				return response;
-			}
+			case 'image.scene.request':
+			case 'image.portrait.request':
+			case 'image.portrait.status':
+			case 'image.location.request':
+				// Older, possibly offline clients must never bypass an explicit credit quote.
+				throw new MutationError('IMAGE_DISABLED', 'Reload the journal and review a Dreamina quote to create an illustration.');
 			case 'project.jobs.run':
 			case 'project.jobs.retry': {
 				if (request.storyId !== '__app__') throw new MutationError('SCOPE_DENIED', 'Project jobs require an explicit project scope.');
@@ -1671,7 +1644,9 @@ export async function executeEngineCommand(
 			}
 			case 'world.record.get': {
 				const args = engineWorldRecordDetailArgsSchema.parse(request.args ?? {});
-				const detail = await readWorldRecord(request.storyId, args.type, args.recordId);
+				const detail = args.sourceView === 'links'
+					? await readWorldRecord(request.storyId, args.type, args.recordId, 'links')
+					: await readWorldRecord(request.storyId, args.type, args.recordId);
 				const record = asRecord(detail.record);
 				const sourceEntries = Array.isArray(detail.sourceEntries) ? detail.sourceEntries : [];
 				const sourceEvents = Array.isArray(detail.sourceEvents) ? detail.sourceEvents : [];
@@ -2764,6 +2739,26 @@ export async function executeEngineCommand(
 						projectionChanges: response.projectionChanges,
 					},
 				});
+				return response;
+			}
+			case 'settings.dreamina.status': case 'settings.dreamina.login': case 'settings.dreamina.disconnect': {
+				if (request.storyId !== '__app__') throw new MutationError('SCOPE_DENIED', 'Dreamina connections belong to this library.');
+				const { dreaminaSession } = await import('./dreaminaCli');
+				const result = await dreaminaSession.command(request.command, request.args);
+				return { ...base, status: 'succeeded', result, updatedAt: nowIso() } satisfies EngineCommandResponse;
+			}
+			case 'image.dreamina.quote': case 'image.dreamina.generate': case 'image.dreamina.check':
+			case 'image.dreamina.resume': case 'image.dreamina.history': {
+				if (request.storyId === '__app__') throw new MutationError('SCOPE_DENIED', 'Choose a story before illustrating it.');
+				const { dreaminaSceneCommand } = await import('./dreaminaScenes');
+				const result = await dreaminaSceneCommand(request.storyId, request.command, request.args);
+				return { ...base, status: 'succeeded', result, updatedAt: nowIso() } satisfies EngineCommandResponse;
+			}
+			case 'memory.graph': {
+				const graph = await getMemoryGraph(request.storyId, request.args);
+				const response = { ...base, status: 'succeeded', result: graph,
+					projectionChanges: {}, updatedAt: nowIso() } satisfies EngineCommandResponse;
+				publishSucceededEvent(response);
 				return response;
 			}
 			case 'memory.retrieve': {

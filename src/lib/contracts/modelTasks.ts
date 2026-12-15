@@ -29,7 +29,7 @@ export const MODEL_ROLES: Record<ModelRoleId, ModelRoleDefinition> = {
 	summaries: { id: 'summaries', label: 'Summaries', description: 'Writes chapter and arc histories from source transcript; never establishes new events. In GM-led stories the GameMaster model writes them and this model is the backup.', primary: true, primaryTaskId: 'memory', requiresExplicitProfile: false },
 	decisions: { id: 'decisions', label: 'Decisions', description: 'Optional bounded NPC and faction choices and the per-turn scene floor, through a supported decision model.', primary: true, primaryTaskId: 'actorDecision', requiresExplicitProfile: true, capability: 'decisions' },
 	authoring: { id: 'authoring', label: 'Authoring', description: 'Optional authoring Assistant and bounded batch helpers.', primary: false, primaryTaskId: 'assistant', requiresExplicitProfile: true },
-	image: { id: 'image', label: 'Image generation', description: 'Optional scene, portrait and cover images outside the turn workflow.', primary: false, primaryTaskId: 'imageGeneration', requiresExplicitProfile: true, capability: 'image' },
+	image: { id: 'image', label: 'Legacy image settings', description: 'Kept for imported profiles. Manage artwork in Image generation.', primary: false, primaryTaskId: 'imageGeneration', requiresExplicitProfile: true, capability: 'image' },
 };
 
 export type ModelTaskTrigger = 'every_turn' | 'turn_when_warranted' | 'background_job' | 'on_demand' | 'explicit_tool';
@@ -66,8 +66,8 @@ export const MODEL_TASKS: Record<string, ModelTaskDefinition> = Object.fromEntri
 		contract: { input: 'turn context + tool catalog', output: 'tool calls' }, defaultEnabled: true, optional: true, parameterDefaults: {}, budget: { maxRequests: 6 }, status: 'active' }),
 	task({ id: 'nameGeneration', label: 'Name candidates', description: 'Validated name candidates for the GM tool; never creates canon.', role: 'classifier', owner: 'server/engine/agentRuns generateNames', trigger: 'on_demand',
 		contract: { input: 'naming request', output: 'name candidates' }, defaultEnabled: true, optional: true, parameterDefaults: {}, budget: { maxRequests: 1 }, status: 'active' }),
-	task({ id: 'sceneImagePrompt', label: 'Scene image prompt', description: 'Composes the cast and visual prompt for an explicit scene image request.', role: 'classifier', owner: 'server/engine/sceneImagePrompt', trigger: 'explicit_tool',
-		contract: { input: 'scene snapshot', output: 'image prompt' }, defaultEnabled: true, optional: true, parameterDefaults: {}, budget: { maxRequests: 1 }, status: 'active' }),
+	task({ id: 'sceneImagePrompt', label: 'Scene image prompt (retired)', description: 'Journal illustrations use the personal Dreamina connection.', role: 'classifier', owner: 'retired', trigger: 'explicit_tool',
+		contract: { input: 'none', output: 'none' }, defaultEnabled: false, optional: true, parameterDefaults: {}, budget: { maxRequests: 0 }, status: 'retired' }),
 	task({ id: 'memory', label: 'Chapter summaries', description: 'Chronological chapter history from a frozen source window. A GM-led story asks the GameMaster model first.', role: 'summaries', owner: 'server/jobs/summaryGeneration', trigger: 'background_job',
 		contract: { input: 'source accounts window', output: 'chronological memory' }, defaultEnabled: true, optional: false, parameterDefaults: {}, budget: { maxRequests: 8 }, status: 'active' }),
 	task({ id: 'arcCondensation', label: 'Arc summaries', description: 'Condenses ten validated chapters into an arc history, and arcs into sagas. A GM-led story asks the GameMaster model first.', role: 'summaries', owner: 'server/jobs/summaryGeneration', trigger: 'background_job',
@@ -100,8 +100,8 @@ export const MODEL_TASKS: Record<string, ModelTaskDefinition> = Object.fromEntri
 		contract: { input: 'conversation + scoped tools', output: 'reply + tool calls' }, defaultEnabled: false, optional: true, parameterDefaults: {}, budget: { maxRequests: 12 }, status: 'active' }),
 	task({ id: 'batchAuthoring', label: 'Batch authoring', description: 'Bounded batch helpers with a saved spend ceiling.', role: 'authoring', owner: 'server/engine/assistantBatchWorker', trigger: 'explicit_tool',
 		contract: { input: 'assigned record snapshots', output: 'validated decisions' }, defaultEnabled: false, optional: true, parameterDefaults: { temperature: 0.3, maxTokens: 4096 }, budget: { maxRequests: 1 }, status: 'active' }),
-	task({ id: 'imageGeneration', label: 'Image generation', description: 'Scene, portrait and cover images.', role: 'image', owner: 'server/engine/imageJobs', trigger: 'explicit_tool',
-		contract: { input: 'image prompt', output: 'image asset' }, defaultEnabled: true, optional: true, parameterDefaults: {}, budget: { maxRequests: 1 }, status: 'active' }),
+	task({ id: 'imageGeneration', label: 'Image generation (retired)', description: 'Journal illustrations use the personal Dreamina connection.', role: 'image', owner: 'retired', trigger: 'explicit_tool',
+		contract: { input: 'none', output: 'none' }, defaultEnabled: false, optional: true, parameterDefaults: {}, budget: { maxRequests: 0 }, status: 'retired' }),
 	task({ id: 'worldSimulation', label: 'World simulation (retired)', description: 'Retired browser world simulation.', role: 'gameMaster', owner: 'retired', trigger: 'background_job',
 		contract: { input: 'none', output: 'none' }, defaultEnabled: false, optional: true, parameterDefaults: {}, budget: { maxRequests: 0 }, status: 'retired' }),
 	task({ id: 'styleReviewer', label: 'Style review (retired)', description: 'Retired style review service.', role: 'gameMaster', owner: 'retired', trigger: 'background_job',

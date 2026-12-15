@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { Ellipsis, RotateCcw, Scissors, Trash2 } from 'lucide-svelte';
+	import { Ellipsis, Image, RotateCcw, Scissors, Trash2 } from 'lucide-svelte';
 	import type { StoryEntry } from '$lib/types';
 	import { IconButton, Menu, MenuItem } from '$lib/components/ui';
 
@@ -12,14 +12,18 @@
 		ondeletefrom?: (entry: StoryEntry) => void;
 		/** Only the story's latest reply can be rewritten; the composer takes over from here. */
 		onrewrite?: (entry: StoryEntry) => void;
+		onillustrate?: (entry: StoryEntry) => void;
 	};
 
-	let { entry, canDeleteFrom = true, ondelete, ondeletefrom, onrewrite }: Props = $props();
+	let { entry, canDeleteFrom = true, ondelete, ondeletefrom, onrewrite, onillustrate }: Props = $props();
 </script>
 
 <!-- One quiet ⋯ per message: faint on touch, shown on hover or keyboard focus on desktop (.reveal). -->
 <Menu label="Message actions">
 	{#snippet trigger({ props })}<IconButton label="Message actions" icon={Ellipsis} size="sm" class="reveal message-actions" {...props} />{/snippet}
+	{#if onillustrate}
+		<MenuItem label="Illustrate this passage" icon={Image} onselect={() => onillustrate(entry)} />
+	{/if}
 	{#if onrewrite}
 		<MenuItem label="Rewrite this reply…" icon={RotateCcw} hint="Send your move again with a note for the GM" onselect={() => onrewrite(entry)} />
 	{/if}

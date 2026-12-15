@@ -24,7 +24,8 @@ const MAX_DESCRIPTION = 900;
 const MAX_STATEMENT = 240;
 const MAX_OWN = 6;
 const MAX_INHERITED = 4;
-const MAX_PROMPT = 2400;
+// Leave room for the journal style within Dreamina's editable 1800-character field.
+const MAX_PROMPT = 1700;
 
 /** The part of authored text that is not a GM note: everything before the first [gm-only], [hidden] or [secret] marker. */
 function openText(value: string | null | undefined): string {

@@ -30,6 +30,7 @@ export async function harnessBuildId(root, sourceFiles = []) {
 		artifact: (process.env.MYTHENGINE_BUILD_ARTIFACT ?? process.env.MTHERIOS_BUILD_ARTIFACT)?.trim() || 'working-tree',
 		externalId: (process.env.MYTHENGINE_BUILD_ID ?? process.env.MTHERIOS_BUILD_ID)?.trim() || null,
 		gitHead: git(root, ['rev-parse', 'HEAD']) || null,
+		gitBranch: git(root, ['branch', '--show-current']) || null,
 		dirty: dirtyStatus.length > 0,
 		dirtyFileCount: dirtyStatus ? dirtyStatus.split(/\r?\n/).filter(Boolean).length : 0,
 		dirtyStatusSha256: sha256(dirtyStatus),

@@ -89,4 +89,9 @@
 	@media (max-width: 639px) {
 		.story-open { min-height: 0; padding: var(--space-4); padding-right: calc(var(--space-4) + 40px); }
 	}
+
+	.story-open { border-radius: 14px; border: 1px solid var(--border-secondary); background: linear-gradient(140deg, var(--bg-secondary) 50%, var(--well)); }
+	.story-title { font: 600 25px/1.18 var(--font-display); }
+	.story-accent { background: linear-gradient(180deg, transparent, var(--text-accent), transparent); }
+	.story-open:hover { border-color: var(--story-rule); }
 </style>

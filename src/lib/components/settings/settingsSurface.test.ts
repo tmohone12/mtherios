@@ -29,7 +29,7 @@ describe('settings modal', () => {
 		expect(modal.includes("label: 'Software updates'")).toBe(true);
 		expect(modal.includes('<SoftwareUpdates')).toBe(true);
 		const panel = read('settings/SoftwareUpdates.svelte');
-		for (const text of ['Installed version', 'Hal server version', 'Last successful check', 'Check for updates', 'Force refresh']) expect(panel).toContain(text);
+		for (const text of ['Installed version', 'Latest on GitHub', 'Last check', 'Check for updates', 'Reload journal', 'tmohone12/mtherios']) expect(panel).toContain(text);
 	});
 
 	it('keeps the shell contracts other surfaces rely on', () => {

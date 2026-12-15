@@ -73,7 +73,8 @@
 		font: var(--weight-medium) var(--fs-12) / var(--lh-tight) var(--font-ui);
 		transition: color var(--dur-1) var(--ease-out);
 	}
-	.tabbar-item.is-active { color: var(--text-accent); }
+	.tabbar-item.is-active { color: var(--text-accent); box-shadow: inset 0 2px var(--text-accent); background: linear-gradient(var(--accent-soft), transparent); }
+	@media (max-width: 380px) { .tabbar-item { padding-inline: 1px; } .tabbar-item:nth-child(4) { flex-grow: 1.3; } }
 	.tabbar-item:focus-visible { outline-offset: -4px; }
 	.tabbar-icon { position: relative; display: inline-flex; }
 	.tabbar-dot { position: absolute; top: -2px; right: -4px; width: 8px; height: 8px; box-shadow: 0 0 0 2px var(--bg-secondary); }

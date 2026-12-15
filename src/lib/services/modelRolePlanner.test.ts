@@ -379,8 +379,8 @@ describe('model role planner: drawer edits', () => {
 describe('model role planner: switches and task edits', () => {
 	it('stores enabled as null when it equals the default', () => {
 		expect(taskRow(plan(live, { kind: 'roleEnabled', role: 'decisions', enabled: false }), 'actorDecision')).toMatchObject({ enabled: null, parameters: { maxTokens: 8192 } });
-		expect(planIntent(live, { kind: 'roleEnabled', role: 'image', enabled: true })).toBeNull();
-		expect(taskRow(plan(live, { kind: 'roleEnabled', role: 'image', enabled: false }), 'imageGeneration')).toMatchObject({ enabled: false });
+		expect(() => planIntent(live, { kind: 'roleEnabled', role: 'image', enabled: true })).toThrow(/retired/);
+		expect(live.tasks.some(task => ['imageGeneration', 'sceneImagePrompt'].includes(task.definition.id))).toBe(false);
 		expect(taskRow(plan(live, { kind: 'taskOverride', taskId: 'suggestions', patch: { enabled: true } }), 'suggestions')).toMatchObject({ enabled: null, profileId: FLASH });
 		expect(() => planIntent(live, { kind: 'taskOverride', taskId: 'narrative', patch: { enabled: false } })).toThrow(/required/);
 	});
@@ -443,10 +443,10 @@ describe('model role planner: switches and task edits', () => {
 		expect(plan(buildView({ roles, profiles: nicknamed }), { kind: 'roleServerDefault', role: 'gameMaster' }).deleteProfileIds).toBeUndefined();
 	});
 
-	it('clears the image model and turns Image generation off', () => {
+	it('can clear an old image profile without recreating its retired job', () => {
 		const result = plan(live, { kind: 'clearRoleModel', role: 'image' });
 		expect(result.roles).toEqual([{ role: 'image', profileId: null, fallbackProfileIds: [], metadata: {} }]);
-		expect(result.tasks).toEqual([expect.objectContaining({ taskId: 'imageGeneration', enabled: false })]);
+		expect(result.tasks ?? []).toEqual([]);
 		const decisions = plan(live, { kind: 'clearRoleModel', role: 'decisions' });
 		expect(taskRow(decisions, 'actorDecision')).toMatchObject({ enabled: null, metadata: { decisionMode: 'psychology_then_action' } });
 	});
@@ -573,7 +573,7 @@ describe('model role planner: fallbacks, connections and saved configurations', 
 		const plans = [
 			plan(live, { kind: 'roleModel', role: 'gameMaster', connection: OPENROUTER, model: 'a/new-model' }),
 			plan(live, { kind: 'roleModel', role: 'image', connection: OPENROUTER, model: 'b/image-model' }),
-			plan(live, { kind: 'taskModel', taskId: 'imageGeneration', connection: { providerType: 'openai', baseUrl: null, apiKeyRef: 'env:OPENAI_API_KEY' }, model: 'gpt-image-2' }),
+			plan(live, { kind: 'taskModel', taskId: 'suggestions', connection: { providerType: 'openai', baseUrl: null, apiKeyRef: 'env:OPENAI_API_KEY' }, model: 'example-text-model' }),
 			plan(live, { kind: 'addFallback', target: { kind: 'task', id: 'memory' }, connection: OPENROUTER, model: 'c/backup' }),
 			plan(live, { kind: 'roleGeneration', role: 'image', patch: { contextWindowTokens: 4096 } }),
 		];
@@ -594,10 +594,10 @@ describe('model role planner: fallbacks, connections and saved configurations', 
 	});
 
 	it('attaches keys to a plan and marks the intent as carrying a secret', () => {
-		const intent: ModelSettingsIntent = { kind: 'roleEnabled', role: 'image', enabled: true, secrets: [{ ref: 'env:OPENAI_API_KEY', value: 'sk-test' }] };
+		const intent: ModelSettingsIntent = { kind: 'roleEnabled', role: 'decisions', enabled: true, secrets: [{ ref: 'env:OPENAI_API_KEY', value: 'sk-test' }] };
 		expect(planIntent(live, intent)).toEqual({ secrets: [{ ref: 'env:OPENAI_API_KEY', value: 'sk-test' }] });
 		expect(intentCarriesSecret(intent)).toBe(true);
-		expect(intentCarriesSecret({ kind: 'roleEnabled', role: 'image', enabled: true })).toBe(false);
+		expect(intentCarriesSecret({ kind: 'roleEnabled', role: 'decisions', enabled: true })).toBe(false);
 	});
 
 	it('resolves contents to reuse, edit or create', () => {
@@ -653,7 +653,7 @@ describe('model role planner: names, labels and derived views', () => {
 			['Anthropic', false, 'configured', null],
 		]);
 		expect(connections[0].profileIds).toEqual([GM, FLASH, JEV, MUSE, UI_ORPHAN]);
-		expect(connections[0].users.map(user => user.label)).toEqual(expect.arrayContaining(['GameMaster', 'Authoring', 'Classifier', 'Summaries', 'Decisions', 'Image generation']));
+		expect(connections[0].users.map(user => user.label)).toEqual(expect.arrayContaining(['GameMaster', 'Authoring', 'Classifier', 'Summaries', 'Decisions', 'Legacy image settings']));
 		expect(connections[1]).toMatchObject({ providerType: 'anthropic', baseUrl: null, keyRef: 'env:ANTHROPIC_API_KEY', profileIds: [LEGACY] });
 		// A role running the server default puts its environment connection in use.
 		const roles = liveRoles();
@@ -695,7 +695,7 @@ describe('model role planner: names, labels and derived views', () => {
 		const decisions = new Map(taskModelOptions(live, 'actorDecision').map(option => [option.id, option]));
 		expect(decisions.get(JEV)?.disabled).toBe(false);
 		expect(decisions.get(GM)).toMatchObject({ disabled: true, note: 'not a decision model' });
-		expect(taskModelOptions(live, 'imageGeneration').every(option => ['openai', 'nanogpt', 'openrouter'].includes(live.profiles.find(item => item.id === option.id)!.providerType))).toBe(true);
+		expect(taskModelOptions(live, 'imageGeneration')).toEqual([]);
 		// The task's current configuration stays selectable, with its note.
 		const overrides = liveOverrides();
 		overrides.dialogue = override('dialogue', { profileId: JEV });
@@ -852,9 +852,9 @@ describe('Sogni, an image-only provider', () => {
 		expect(providerHasFixedImageModels('openrouter')).toBe(false);
 	});
 
-	it('is selectable for the image task and disabled for every text task', () => {
+	it('offers no new image task and stays disabled for every text task', () => {
 		const view = withSogni();
-		expect(taskModelOptions(view, 'imageGeneration').find(option => option.id === SOGNI)).toMatchObject({ disabled: false, note: null });
+		expect(taskModelOptions(view, 'imageGeneration')).toEqual([]);
 		for (const taskId of ['narrative', 'classifier', 'memory']) {
 			expect(taskModelOptions(view, taskId).find(option => option.id === SOGNI)).toMatchObject({ disabled: true, note: 'image only' });
 		}

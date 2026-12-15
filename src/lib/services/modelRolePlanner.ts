@@ -759,7 +759,7 @@ function jobRole(user: ProfileUser): ModelRoleId | null {
  */
 export function taskModelOptions(view: ModelSettingsView, taskId: string): TaskModelOption[] {
 	const definition = modelTaskDefinition(taskId);
-	if (!definition) return [];
+	if (!definition || definition.status !== 'active') return [];
 	const state = stateOf(view);
 	const labels = profileLabels(view);
 	const current = view.tasks.find(task => task.definition.id === taskId)?.override?.profileId ?? null;
@@ -1159,7 +1159,7 @@ export function planRoleEnabled(view: ModelSettingsView, change: { role: ModelRo
 }
 
 /**
- * Clear a role's model. Decisions, Authoring and Image never inherit, so their job is turned
+ * Clear a role's model. Decisions and Authoring never inherit, so their job is turned
  * off too (Off, not Needs setup); a core role falls back to the server default.
  */
 export function planClearRoleModel(view: ModelSettingsView, change: { role: ModelRoleId }, options?: PlanOptions): ModelSettingsPlan | null {
@@ -1167,7 +1167,7 @@ export function planClearRoleModel(view: ModelSettingsView, change: { role: Mode
 	const definition = MODEL_ROLES[change.role];
 	pointRole(draft, change.role, null);
 	releasePrimaryOverride(draft, change.role);
-	if (definition.requiresExplicitProfile) setTaskEnabled(draft, definition.primaryTaskId, false);
+	if (definition.requiresExplicitProfile && modelTaskDefinition(definition.primaryTaskId)?.status === 'active') setTaskEnabled(draft, definition.primaryTaskId, false);
 	return finish(draft);
 }
 

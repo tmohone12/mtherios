@@ -97,25 +97,6 @@ export async function getBackendAgentHistory(storyId: string, clientTurnIds: str
 	return result;
 }
 
-export async function requestBackendSceneImage(input: { projectId: string; gameId: string; clientTurnId: string; callId: string }) {
-	return z.object({ status: z.literal('complete'), jobId: z.string(), styleRevision: z.number(), imageResult: imageResult })
-		.parse(await postEngineCommand(input.gameId, 'image.scene.request', input));
-}
-
-const imageResult = z.object({ assetId: z.string().optional(), applied: z.boolean().optional(), url: z.string().optional(), reason: z.string().optional() }).passthrough();
-const portraitJobStatus = z.object({ jobId: z.string(), status: z.string(), error: z.string().nullable(), imageResult: imageResult.nullable() });
-export type BackendPortraitJobStatus = z.infer<typeof portraitJobStatus>;
-
-export async function requestBackendPortraitImage(input: { projectId: string; gameId: string; characterId: string; callId: string }) {
-	return z.object({ status: z.literal('complete'), jobId: z.string(), expectedEntityVersion: z.number(), styleRevision: z.number(), imageResult })
-		.parse(await postEngineCommand(input.gameId, 'image.portrait.request', input));
-}
-
-export async function readBackendPortraitImageStatus(input: { projectId: string; gameId: string; characterId: string }): Promise<BackendPortraitJobStatus | null> {
-	const value = await postEngineCommand(input.gameId, 'image.portrait.status', input);
-	return value === null ? null : portraitJobStatus.parse(value);
-}
-
 /** The server starts a client turn ID once, so a start that ran into `timeoutMs` can be repeated with the same request. */
 export async function startBackendAgentRun(turn: TurnRequest, options: { timeoutMs?: number } = {}): Promise<BackendAgentRun> {
   const parsed = turnRequestSchema.parse(turn);

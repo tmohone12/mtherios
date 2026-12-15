@@ -3,8 +3,8 @@ import { shippedAgentSettings } from '$lib/contracts/agentTools';
 import { MutationError } from './mutationSafety';
 
 const roleTools: Record<AgentRole, readonly AgentTool[]> = {
-	gm: ['read', 'search', 'list', 'write', 'update', 'bash', 'map', 'askUserQuestion', 'askPlayerToRoll', 'gmRollDice', 'askJev', 'generateNames', 'research', 'recall', 'generateImage', 'generateFileImage'],
-	assistant: ['read', 'search', 'list', 'write', 'update', 'saveType', 'folder', 'bash', 'map', 'askUserQuestion', 'generateImage', 'revert', 'clearLayout', 'subagent', 'storyContent'],
+	gm: ['read', 'search', 'list', 'write', 'update', 'bash', 'map', 'askUserQuestion', 'askPlayerToRoll', 'gmRollDice', 'askJev', 'generateNames', 'research', 'recall'],
+	assistant: ['read', 'search', 'list', 'write', 'update', 'saveType', 'folder', 'bash', 'map', 'askUserQuestion', 'revert', 'clearLayout', 'subagent', 'storyContent'],
 	research: ['read', 'search', 'list'], batch: ['read', 'search', 'list', 'write', 'update'],
 };
 
@@ -16,7 +16,6 @@ export function allowedAgentTools(role: AgentRole, settings: typeof shippedAgent
 		if (tool === 'generateNames') return settings.gmNames;
 		if (tool === 'research' || tool === 'recall') return settings.gmResearch;
 		if (tool === 'subagent') return settings.assistantSubagents;
-		if (tool === 'generateImage' || tool === 'generateFileImage') return role === 'gm' ? settings.gmImages : settings.assistantImages;
 		return true;
 	});
 }

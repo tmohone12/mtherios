@@ -50,6 +50,15 @@ describe('server generation provider cache hints', () => {
 		vi.useRealTimers();
 	});
 
+	it.each(['UND_ERR_HEADERS_TIMEOUT', 'UND_ERR_BODY_TIMEOUT'])('does not buy a second response on a nested %s', async code => {
+		vi.stubGlobal('fetch', vi.fn().mockRejectedValue(new TypeError('fetch failed', { cause: { code } })));
+		await expect(generateServerTextWithMetrics({
+			profile: { providerType: 'openai', apiKey: 'test-key' } as any,
+			model: 'test-model', system: 'Test.', prompt: 'Wait.', timeoutMs: 900000, maxRetries: 2,
+		})).rejects.toThrow('Check the original request before retrying');
+		expect(fetch).toHaveBeenCalledTimes(1);
+	});
+
 	it('stops a pending request at the configured timeout', async () => {
 		vi.stubGlobal('fetch', vi.fn((_url: string, init: RequestInit) => new Promise((_resolve, reject) => {
 			init.signal?.addEventListener('abort', () => reject((init.signal as AbortSignal).reason), { once: true });

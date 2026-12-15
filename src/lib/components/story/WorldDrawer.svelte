@@ -7,12 +7,12 @@
 	 * none of it. Diagnostics data loads only while the Diagnostics tab is showing.
 	 */
 	import { tick, untrack } from 'svelte';
-	import { ArrowLeft, Database, Lock, MapPin, Plus, RefreshCw, RotateCcw, ScrollText, X } from 'lucide-svelte';
+	import { ArrowLeft, BookOpen, ChartNoAxesColumn, Database, Feather, Flag, Globe, Image, Lock, Network, Users, MapPin, Plus, RefreshCw, RotateCcw, ScrollText, X } from 'lucide-svelte';
 	import { normalizeRelation } from '$lib/services/ai/tools/helpers';
 	import { story } from '$lib/stores/story.svelte';
 	import { app } from '$lib/stores/app.svelte';
 	import { storyUi, type WorldFocus } from '$lib/stores/storyUi.svelte';
-	import { getConversationMemory, getSyncOpsForStory } from '$lib/services/database';
+	import { getRecentBeliefs, getSyncOpsForStory } from '$lib/services/database';
 	import { fetchEngineCacheStatus } from '$lib/services/serverStories';
 	import { displayText } from '$lib/utils/displayText';
 	import { relationshipBadge } from '$lib/utils/relationshipBadge';
@@ -37,26 +37,43 @@
 	import ProtagonistProfile from './world/ProtagonistProfile.svelte';
 	import { Avatar, Button, EmptyState, IconButton, Notice, Pill, SearchInput, Section, StatRow, StatusDot, Tabs, media, tabElementId, type TabItem } from '$lib/components/ui';
 	import type { EngineCacheSegmentDiagnostics } from '$lib/contracts/engine';
-	import type { Character, ConversationMemoryEntry, Entry, FactionActionRecord, FactionEntryState, SyncOutboxOp } from '$lib/types';
+	import type { DreaminaIllustration } from '$lib/contracts/dreamina';
+	import GmArt from './GmArt.svelte';
+	import type { StoryEntry, Character, ConversationMemoryEntry, Entry, FactionActionRecord, FactionEntryState, SyncOutboxOp } from '$lib/types';
 
-	type GmTab = 'brief' | 'cast' | 'plot' | 'world' | 'factions' | 'diagnostics';
+	type GmTab = 'brief' | 'cast' | 'plot' | 'world' | 'factions' | 'art' | 'diagnostics';
 	interface Props {
 		open: boolean;
 		tab?: string;
 		focus?: WorldFocus;
+		illustrations?: DreaminaIllustration[];
+		onIllustrate?: (entry: StoryEntry) => void;
 	}
 
-	let { open, tab = $bindable('brief'), focus = null }: Props = $props();
+	let { open, illustrations = [], onIllustrate, tab = $bindable('brief'), focus = null }: Props = $props();
 
 	const PANEL_ID = 'world-gm-panel';
-	const GM_TABS: Array<{ id: GmTab; label: string }> = [
-		{ id: 'brief', label: 'Brief' },
-		{ id: 'cast', label: 'Cast' },
-		{ id: 'plot', label: 'Plot' },
-		{ id: 'world', label: 'World' },
-		{ id: 'factions', label: 'Factions' },
-		{ id: 'diagnostics', label: 'Diagnostics' },
+	const GM_TABS: TabItem[] = [
+		{ id: 'brief', label: 'Brief', icon: BookOpen },
+		{ id: 'cast', label: 'Cast', icon: Users },
+		{ id: 'plot', label: 'Plot', icon: Feather },
+		{ id: 'world', label: 'World', icon: Globe },
+		{ id: 'factions', label: 'Factions', icon: Flag },
+		{ id: 'art', label: 'Art', icon: Image },
+		{ id: 'diagnostics', label: 'Diagnostics', icon: ChartNoAxesColumn },
 	];
+	const here = $derived(story.locations.find(place => place.current));
+	const when = $derived(story.campaignProjection?.story.currentWorldTime);
+	function traceBelief(query = '') {
+		storyUi.closeWorld();
+		app.openRelatedMemory(query);
+	}
+	let desk: HTMLDivElement;
+	function changeSection(next: string) {
+		tab = next;
+		// The sheet reuses its scrolling element across the six editors and the art gallery.
+		desk?.closest('.sheet-body')?.scrollTo({ top: 0 });
+	}
 	const tabItems = $derived<TabItem[]>(GM_TABS.map(item => ({ ...item, count: item.id === 'cast' && story.characters.length ? story.characters.length : undefined })));
 	const currentTab = $derived((GM_TABS.some(item => item.id === tab) ? tab : 'brief') as GmTab);
 	const diagnosticsActive = $derived(open && currentTab === 'diagnostics');
@@ -75,12 +92,9 @@
 		beliefSeedsFor = storyId;
 		beliefSeedsError = null;
 		try {
-			const memory = await getConversationMemory(storyId);
+			const memory = await getRecentBeliefs(storyId);
 			if (story.currentStory?.id !== storyId) return;
-			beliefSeeds = memory
-				.filter(entry => entry.importance === 'critical' || entry.importance === 'significant')
-				.sort((a, b) => b.storyPosition - a.storyPosition)
-				.slice(0, 8);
+			beliefSeeds = memory;
 		} catch (error) {
 			beliefSeedsFor = null;
 			beliefSeedsError = error instanceof Error ? error.message : 'Could not read NPC belief seeds.';
@@ -637,31 +651,56 @@
 	}
 </script>
 
-<div class="world-body">
-	<p class="gm-note"><Pill tone="warning" icon={Lock}>GM view · includes secrets</Pill></p>
+<div class="world-body" bind:this={desk}>
+	<header class="gm-mast">
+		<div class="gm-title">
+			<span class="gm-note"><Lock size={13} aria-hidden="true" />GM view · includes secrets</span>
+			<h2>{story.currentStory?.title || 'Game Master’s journal'}</h2>
+			{#if here || when}
+				<p>{#if here}<MapPin size={14} aria-hidden="true" />{here.name}{/if}{#if here && when}<span>·</span>{/if}{when ?? ''}</p>
+			{/if}
+		</div>
+		<div class="gm-tools">
+			<Button size="sm" variant="secondary" icon={Network} onclick={() => traceBelief()}>Memory graph</Button>
+			<Button size="sm" variant="primary" icon={Image} onclick={() => changeSection('art')}>Illustrate</Button>
+		</div>
+	</header>
 	<div class="world-tabbar">
-		<Tabs label="GM sections" items={tabItems} panelId={PANEL_ID} bind:value={() => currentTab, (next) => { tab = next; }} />
+		<Tabs label="GM sections" items={tabItems} panelId={PANEL_ID} bind:value={() => currentTab, changeSection} />
 	</div>
 
 	<div id={PANEL_ID} class="world-panel" role="tabpanel" aria-labelledby={tabElementId(PANEL_ID, currentTab)}>
 		{#if currentTab === 'brief'}
-			<CampaignFacts />
-			<SecretsPanel {open} />
-			<Section title="NPC belief seeds" level={3} count={beliefSeeds.length} description="Significant things NPCs learned in conversation. They shape what each NPC believes, not shared canon.">
+			<div class="gm-brief">
+				<div class="gm-column">
+					<div class="gm-card"><CampaignFacts /></div>
+					<div class="gm-card"><SecretsPanel {open} /></div>
+				</div>
+				<div class="gm-card gm-voices">
+			<Section title="What the cast believes" level={3} count={beliefSeeds.length} description="Each account reflects one character’s perspective. Open a memory to trace its source.">
 				{#if beliefSeedsError}<Notice tone="danger">{beliefSeedsError}</Notice>{/if}
 				{#if beliefSeeds.length}
 					<div class="row-list">
 						{#each beliefSeeds as memory (memory.id)}
-							<ListRow title={memory.npcName} meta="{memory.importance} · entry {memory.storyPosition}">
-								<p>{memory.topic}</p>
-								{#if memory.npcLearned.length > 0}<p class="ui-hint">{memory.npcLearned.slice(0, 3).join('; ')}</p>{/if}
-							</ListRow>
+							{@const witness = story.characters.find(c => c.id === memory.npcEntryId || c.name === memory.npcName)}
+							<button class="gm-memory" type="button" onclick={() => traceBelief(memory.npcName)}>
+								<Avatar name={memory.npcName} src={witness?.portrait} size={40} />
+								<span class="gm-thought">
+									<strong>{memory.npcName}</strong>
+									<span>{memory.topic}</span>
+									<small><Network size={13} aria-hidden="true" /> Trace memory · passage {memory.storyPosition}</small>
+								</span>
+							</button>
 						{/each}
 					</div>
 				{:else if !beliefSeedsError}
-					<EmptyState compact title="No significant NPC-specific memories yet." />
+					<EmptyState compact title="A character’s discoveries will appear here." />
 				{/if}
 			</Section>
+				</div>
+			</div>
+		{:else if currentTab === 'art'}
+			<GmArt {illustrations} {onIllustrate} />
 		{:else if currentTab === 'cast'}
 			{#if creatingCharacter}
 				<div class="detail">
@@ -686,7 +725,7 @@
 					{#key editingCharacter.id}<NpcEditor character={editingCharacter} onDone={closeCharacterDetail} />{/key}
 				</div>
 			{:else}
-				<Section id="gm-protagonist-profile" title="Protagonist profile" level={3} collapsible bind:open={profileOpen} description="Raw fields the GM reads: name, description, prompt, reputation and assets.">
+				<Section id="gm-protagonist-profile" title="Protagonist profile" level={3} collapsible bind:open={profileOpen} description="Edit the player’s identity, reputation, instructions and assets.">
 					<ProtagonistProfile />
 				</Section>
 				<Section title="Characters" level={3} count={story.characters.length}>
@@ -694,10 +733,10 @@
 					<div class="stack">
 						{#if castNotice}<Notice tone="success" onDismiss={() => castNotice = ''}>{castNotice}</Notice>{/if}
 						<SearchInput label="Search characters" placeholder="Search characters" bind:value={castSearch} />
-						<div class="row-list">
+						<div class="row-list gm-people">
 							{#each castCharacters as character (character.id)}
 								<ListRow title={character.name} label={character.relationship === 'self' ? 'Edit protagonist profile' : `Edit ${character.name}`} meta={characterMeta(character)} onclick={() => editCharacter(character)}>
-									{#snippet leading()}<Avatar name={character.name} src={character.portrait} size={56} shape="portrait" />{/snippet}
+									{#snippet leading()}<Avatar name={character.name} src={character.portrait} size={media.phone ? 56 : 72} shape="portrait" />{/snippet}
 									{#snippet trailing()}<IconButton label="Open {character.name} in Lore" icon={Database} size="sm" onclick={() => openInLore('characters', character)} />{/snippet}
 									{#if character.description}
 										<p class="line-clamp-3 whitespace-pre-line">{displayText(character.description)}</p>
@@ -1107,9 +1146,40 @@
 <style>
 	/* minmax(0, 1fr): an implicit auto column grows to the tab row's full width on a phone. */
 	.world-body { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--space-3); min-width: 0; }
-	.gm-note { display: flex; }
+	.gm-mast {
+		display: flex; align-items: end; justify-content: space-between; flex-wrap: wrap; gap: var(--space-4);
+		padding: clamp(18px, 3vw, 30px); overflow: hidden; border-radius: var(--r-lg);
+		background: linear-gradient(92deg, color-mix(in srgb, var(--cover-ink) 96%, transparent) 4%, color-mix(in srgb, var(--cover-ink) 76%, transparent) 42%, color-mix(in srgb, var(--cover-ink) 12%, transparent)), linear-gradient(0deg, color-mix(in srgb, var(--cover-ink) 60%, transparent), transparent), url('/journal/scriptorium.webp') 65% 56% / cover;
+		border: 1px solid var(--border-primary); color: var(--cover-title);
+	}
+	.gm-title { min-width: 0; display: grid; gap: var(--space-2); }
+	.gm-title h2 { color: inherit; font: 600 clamp(28px, 3vw, 40px)/1.08 var(--font-display); overflow-wrap: anywhere; }
+	.gm-title p, .gm-note, .gm-tools, .gm-thought small { display: flex; align-items: center; gap: var(--space-2); flex-wrap: wrap; }
+	.gm-title p { font-size: var(--fs-13); color: var(--cover-text); }
+	.gm-note { color: var(--cover-gold); font: 600 var(--fs-12)/1.4 var(--font-ui); letter-spacing: .12em; }
+	.gm-brief { display: grid; grid-template-columns: minmax(0, 1.12fr) minmax(0, 1fr); align-items: start; gap: var(--space-4); }
+	.gm-column { display: grid; min-width: 0; gap: var(--space-4); }
+	.gm-card { min-width: 0; border-radius: var(--r-lg); background: var(--bg-secondary); padding: var(--space-5); border: 1px solid var(--border-secondary); }
+	.gm-memory { display: flex; gap: var(--space-3); padding: var(--space-3) 0; text-align: left; align-items: start; color: var(--text-secondary); cursor: pointer; }
+	.gm-memory + .gm-memory { border-top: 1px solid var(--border-primary); }
+	.gm-memory:hover strong { color: var(--text-accent); }
+	.gm-thought { display: grid; gap: var(--space-1); overflow-wrap: anywhere; font: 400 var(--fs-14)/1.55 var(--font-story); }
+	.gm-thought strong { font: 600 var(--fs-18)/1.25 var(--font-display); color: var(--text-primary); }
+	.gm-thought small { color: var(--text-accent); font: 500 var(--fs-12)/1.6 var(--font-ui); margin-top: var(--space-1); }
+	.gm-people { grid-template-columns: repeat(auto-fit, minmax(min(100%, 340px), 1fr)); }
+	.gm-people > :global(*) { border: 1px solid var(--border-secondary); border-radius: var(--r-lg); background: var(--bg-secondary); padding: var(--space-2); }
+	@media(max-width: 839px) {
+		.gm-brief { grid-template-columns: minmax(0, 1fr); }
+		.gm-voices { grid-row: 1; }
+		.gm-card { padding: var(--space-4); }
+	}
+	@media(max-width: 639px) {
+		.gm-mast { gap: var(--space-3); padding: var(--space-4); }
+		.gm-tools { gap: var(--space-1); }
+		.gm-note { letter-spacing: .06em; }
+	}
 	/* Sticky under the sheet header, across the body's side padding. */
-	.world-tabbar { position: sticky; top: 0; z-index: 2; margin-inline: calc(var(--space-5) * -1); padding: var(--space-1) var(--space-5) 0; background: var(--bg-elevated); }
+	.world-tabbar { position: sticky; top: 0; z-index: 2; margin-inline: calc(var(--space-5) * -1); padding: var(--space-1) var(--space-5) 0; background: var(--bg-primary); }
 	/* Block flow: direct children, Sections included, sit --section-gap apart (Section adds no margin itself). */
 	.world-panel { min-width: 0; padding-top: var(--space-2); }
 	.world-panel > :global(*) + :global(*) { margin-top: var(--section-gap); }

@@ -104,7 +104,6 @@
 	const decisionMetadata = $derived(asRecord(primaryOverride?.metadata));
 	const floorMode = $derived(decisionMetadata.floorMode === 'off' || decisionMetadata.floorMode === 'shadow' ? decisionMetadata.floorMode : 'on');
 	const typesafe = $derived(providerType === 'openrouter' && /typesafe\/jev-/.test(model));
-	/** Decisions go through OpenRouter's Decisions API and images through its image path; neither takes a tier. */
 	const tierSupported = $derived(Boolean(profile) && supportsServiceTier(providerType) && role !== 'image' && role !== 'decisions');
 	const savedTier = $derived<ModelServiceTier | null>(isModelServiceTier(generation.serviceTier) ? generation.serviceTier : null);
 
@@ -398,11 +397,7 @@
 		</div>
 	{/if}
 
-	{#if role === 'image'}
-		<span class="drawer-help">Image models ignore temperature, reasoning and output limits.</span>
-		<span class="drawer-line">Illustrate after each turn: {settings.uiSettings.imageGenerationMode === 'none' ? 'Off' : 'After each turn'} (this device) · <button type="button" class="ui-link" onclick={() => onNavigate('images')}>change in Images</button></span>
-		<span class="drawer-line">Art direction: <button type="button" class="ui-link" onclick={() => onNavigate('agents')}>Agent Tools → Project image style</button></span>
-	{:else if !profile}
+	{#if !profile}
 		<span class="drawer-empty">{primary?.provenance.source === 'environment' ? 'Using the server default. Pick a model to customize.' : 'Pick a model to customize.'}</span>
 	{:else}
 		{#if others.length}
@@ -601,8 +596,7 @@
 	.drawer-wide { grid-column: 1 / -1; }
 	.drawer-field { display: grid; align-content: start; gap: 6px; min-width: 0; }
 	.drawer-label { display: inline-flex; align-items: center; gap: 6px; color: var(--text-secondary); font-size: var(--fs-12); font-weight: var(--weight-strong); }
-	.drawer-help, .drawer-line, .drawer-empty { color: var(--text-muted); font-size: var(--fs-12); line-height: 1.6; overflow-wrap: anywhere; }
-	.drawer-line { color: var(--text-secondary); font-size: var(--fs-12); }
+	.drawer-help, .drawer-empty { color: var(--text-muted); font-size: var(--fs-12); line-height: 1.6; overflow-wrap: anywhere; }
 	.drawer-empty { padding: 10px 12px; border: 1px dashed var(--border-primary); border-radius: var(--r-md); font-size: var(--fs-12); }
 	.drawer-impact, .drawer-warning { color: var(--warning); font-size: var(--fs-12); line-height: 1.6; }
 	.drawer-note { color: var(--text-secondary); font-size: var(--fs-12); line-height: 1.6; overflow-wrap: anywhere; }

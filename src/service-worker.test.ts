@@ -2,7 +2,7 @@ import { afterEach, expect, test, vi } from 'vitest';
 
 vi.mock('$service-worker', () => ({
 	build: ['/_app/immutable/app.js'],
-	files: ['/favicon.svg', '/maps/known-world.webp', '/maps/westeros.webp', '/maps/nested/essos.webp'],
+	files: ['/favicon.svg', '/journal/salt-coast/harbor.webp', '/journal/salt-coast/preset.json', '/maps/known-world.webp', '/maps/westeros.webp', '/maps/nested/essos.webp'],
 	prerendered: ['/about'],
 	version: 'test',
 }));

@@ -77,7 +77,7 @@ describe('WorldExplorer Lore targets (app.openLore)', () => {
 		const page = explorer();
 		page.runEngineCommand = engine();
 		await page.applyLoreTarget({ storyId: 'story_a', section: 'characters', recordId: mira.id });
-		expect(page.runEngineCommand).toHaveBeenCalledExactlyOnceWith('story_a', 'world.record.get', { type: 'characters', recordId: mira.id });
+		expect(page.runEngineCommand).toHaveBeenCalledExactlyOnceWith('story_a', 'world.record.get', { type: 'characters', sourceView: 'links', recordId: mira.id });
 		expect(page.selectedRecord.id).toBe(mira.id);
 		expect(page.focusedRecord).toBe(true);
 		expect(page.recordHistory).toEqual([]);

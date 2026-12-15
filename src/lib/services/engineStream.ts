@@ -213,6 +213,13 @@ export function extractTurnContextReceipt(event: EngineStreamEvent | null | unde
  * `world.planning.status`) and what a world search asked for. They change nothing a projection holds.
  */
 const READ_RECEIPT_KEYS = new Set(['gmTool', 'worldSearch']);
+// Some reads use the same receipt names as edits (worldRecord, memory, timeline).
+// Match the command exactly so an edit from another window still refreshes the story.
+const PROJECTION_READS = new Set([
+	'sync.pull', 'world.records', 'world.record.get', 'memory.retrieve', 'memory.graph',
+	'settings.dreamina.status', 'image.dreamina.history', 'image.dreamina.check',
+	'campaign.transcriptPage', 'campaign.entriesAround', 'timeline.brief', 'jobs.status',
+]);
 
 export function shouldRefreshCampaignProjection(event: EngineStreamEvent | null | undefined): boolean {
 	if (!event) return false;
@@ -239,7 +246,7 @@ export function shouldRefreshCampaignProjection(event: EngineStreamEvent | null 
 	}
 	if (event.type === 'command.succeeded') {
 		// Another client reading changes nothing; refreshing for it would make every device refetch in turn.
-		if (event.data.command === 'sync.pull') return false;
+		if (PROJECTION_READS.has(asString(event.data.command))) return false;
 		// A turn makes many GM lookups; a refresh for each would have every open device refetch the whole
 		// projection for the length of the turn. The turn's end publishes `state.changed`, which refreshes.
 		return Object.keys(asRecord(event.data.projectionChanges)).some((key) => !READ_RECEIPT_KEYS.has(key));

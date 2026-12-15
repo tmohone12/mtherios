@@ -3,7 +3,8 @@ vi.mock('$env/dynamic/private',()=>({env:process.env}));
 import { compactAgentRuntimeMessages, createAgentRuntimeBudget, runAgentRuntime, withAgentRuntimeBudget, type AgentRuntimeOptions, type AgentRuntimeState } from './agentRuntime';
 import { generateServerTextWithMetrics, type NativeToolCall, type ServerGenerationMessage } from '$lib/server/turn/provider';
 import { chooseJevOption } from '$lib/server/turn/jev';
-import { generateOpenAiImage } from './imageProvider';
+import { allowedAgentTools } from './agentPolicy';
+import { shippedAgentSettings } from '$lib/contracts/agentTools';
 
 afterEach(() => { vi.unstubAllGlobals(); vi.unstubAllEnvs(); vi.useRealTimers(); });
 const tool = { name: 'read', description: 'Read a bounded source.', parameters: { type: 'object', properties: { id: { type: 'string' } }, required: ['id'], additionalProperties: false } };
@@ -279,17 +280,11 @@ it.each([false,true])('typed Jev decisions with psychology=%s consume the parent
   expect(result.status).toBe('completed'); expect(result.budget.modelRequests).toBe(psychology ? 4 : 3); expect(result.budget.consumedTokens).toBe(psychology ? 62 : 51); expect(fetchMock).toHaveBeenCalledTimes(psychology ? 4 : 3);
 });
 
-it('an explicit image cannot escape the request cap and never logs base64 as a receipt', async () => {
-  const state = { messages: options().messages!, budget: createAgentRuntimeBudget() };
-  const save = vi.fn(async (_state: AgentRuntimeState) => {}), receipts: any[] = [];
-  const imageFetch = vi.fn(async () => Response.json({ data: [{ b64_json: 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVQIHWP4z8DwHwAFgAI/ScL/nwAAAABJRU5ErkJggg==' }], usage: { total_tokens: 7, cost: 0.04 } }));
-  const generate = () => generateOpenAiImage({ provider: 'openai', apiKey: 'secret', model: 'gpt-image-1', prompt: 'Castle.', fetchImpl: imageFetch as typeof fetch });
-  await withAgentRuntimeBudget({ state, limits: { maxRequests: 1 }, onSave: save,
-    onRequest: (_options, _index, request) => { receipts.push(request.serializedBody); } }, generate);
-  expect(state.budget.modelRequests).toBe(1); expect(state.budget.consumedCostUsd).toBe(0.04);
-  expect(receipts[0]).not.toContain('secret'); expect(receipts[0]).not.toContain('b64');
-  await expect(withAgentRuntimeBudget({ state, limits: { maxRequests: 1 }, onSave: save }, generate)).rejects.toThrow('request_budget_exhausted');
-  expect(imageFetch).toHaveBeenCalledOnce();
+it('cannot enable paid tools by loading old agent settings', () => {
+  const settings = { ...shippedAgentSettings, gmImages: true, assistantImages: true, automaticCovers: true };
+  for (const role of ['gm', 'assistant'] as const) {
+    expect(allowedAgentTools(role, settings, ['generateImage', 'generateFileImage'])).toEqual([]);
+  }
 });
 
 it('outer specialist scope reloads budget after a separately checkpointed narration request', async () => {

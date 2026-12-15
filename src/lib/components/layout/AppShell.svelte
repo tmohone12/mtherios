@@ -1,23 +1,25 @@
 <script lang="ts">
-	import { Activity, BookOpen, Compass, Database, Ellipsis, FileText, LibraryBig, Map as MapIcon, PanelLeft, Plus, ScrollText, Settings } from 'lucide-svelte';
+	import { Activity, BookOpen, Compass, Network, Database, Ellipsis, FileText, LibraryBig, LogOut, Map as MapIcon, PanelLeft, Plus, ScrollText, Settings } from 'lucide-svelte';
 	import { MediaQuery } from 'svelte/reactivity';
 	import { app, workspaceLabels, type StoryTab, type WorkspacePanel } from '$lib/stores/app.svelte';
 	import { story } from '$lib/stores/story.svelte';
 	import { storyUi } from '$lib/stores/storyUi.svelte';
+	import { repository } from '$lib/components/pwa/updates.svelte';
 	import { settings } from '$lib/stores/settings.svelte';
 	import { systemHealth } from '$lib/stores/systemHealth.svelte';
 	import { verdictLabel } from '$lib/services/systemHealth';
 	import { onMount } from 'svelte';
 	import { Brand, Button, IconButton, Menu, MenuItem, NavItem, Notice, Splash, TabBar, media, type IconComponent } from '$lib/components/ui';
-	import SettingsModal from '$lib/components/settings/SettingsModal.svelte';
-	import ContentWorkspace from '$lib/components/content/ContentWorkspace.svelte';
+	import { privateLibrary, signOut } from '$lib/services/privateLibrary';
 	import LibraryPanel from '$lib/components/library/LibraryPanel.svelte';
-	import WorldExplorer from '$lib/components/database/WorldExplorer.svelte';
-	import SystemPanel from '$lib/components/system/SystemPanel.svelte';
-	import StoryView from '$lib/components/story/StoryView.svelte';
 
 	type Panel = WorkspacePanel;
 	let activePanel = $derived(app.workspacePanel);
+	// Keep the dialog mounted after first use so its closing transition, focus return and tab state survive.
+	let settingsRequested = $state(false);
+	$effect(() => {
+		if (app.settingsOpen) settingsRequested = true;
+	});
 	onMount(() => app.registerNavigationGuard(canLeaveLore));
 	onMount(() => systemHealth.start());
 	let libraryVisit = $state(0);
@@ -48,6 +50,7 @@
 	const storyItems: Array<{ id: StoryTab; label: string; icon: IconComponent }> = [
 		{ id: 'play', label: 'Story', icon: BookOpen },
 		{ id: 'lore', label: 'Lore', icon: Database },
+		{ id: 'memory', label: 'Memory', icon: Network },
 		{ id: 'chapters', label: 'Chapters', icon: ScrollText },
 		{ id: 'map', label: 'Map', icon: MapIcon },
 	];
@@ -110,6 +113,14 @@
 	});
 </script>
 
+{#snippet opening(name: string)}
+	<div class="story-loading"><Splash inline title="Opening {name}" /></div>
+{/snippet}
+
+{#snippet loadError(name: string)}
+	<Notice tone="danger">Could not open {name}. Refresh to try again.</Notice>
+{/snippet}
+
 <svelte:head>{#if !inStory}<title>{workspaceLabels[activePanel]} · MythEngine</title>{/if}</svelte:head>
 
 <div class="app-shell app-frame">
@@ -119,7 +130,7 @@
 			<div class="rail-top">
 				<Brand compact={compactRail} size={compactRail ? 'sm' : 'md'} />
 				{#if !tablet.current}
-					<IconButton class="rail-toggle reveal" size="sm" icon={PanelLeft} label={compactRail ? 'Expand sidebar' : 'Collapse sidebar'} expanded={!compactRail} onclick={toggleRail} />
+					<IconButton class="rail-toggle" size="sm" icon={PanelLeft} label={compactRail ? 'Expand sidebar' : 'Collapse sidebar'} expanded={!compactRail} onclick={toggleRail} />
 				{/if}
 			</div>
 			{#if inStory}
@@ -145,20 +156,53 @@
 			{/if}
 			<div class="rail-spacer"></div>
 			<NavItem icon={Activity} label={workspaceLabels.engine} compact={compactRail} active={!inStory && activePanel === 'engine'} dot={systemDot} onclick={() => selectPanel('engine')} />
-			<NavItem icon={Settings} label="Settings" compact={compactRail} onclick={() => app.openSettings()} />
+			<NavItem icon={Settings} label="Settings" dot={repository.value?.state === 'available' || repository.value?.state === 'different' ? 'warn' : null} compact={compactRail} onclick={() => app.openSettings()} />
+			{#if privateLibrary}
+				<NavItem icon={LogOut} label="Sign out" compact={compactRail} onclick={() => { if (canLeaveLore()) signOut(); }} />
+			{/if}
 		</nav>
 	{/if}
 	<div class="app-column">
 		{#if navigationNotice}<div class="shell-notice"><Notice tone="warning">{navigationNotice}</Notice></div>{/if}
 		<main id="workspace-content" class="app-content" tabindex="-1">
-			{#if storyReady}
-				{#key app.currentStoryId}<StoryView />{/key}
-			{:else if inStory}
-				<div class="story-loading"><Splash inline title="Opening story" /></div>
+			{#if inStory}
+				{#await import('$lib/components/story/StoryView.svelte')}
+					{@render opening('story')}
+				{:then reader}
+					{#if storyReady}
+						{#key app.currentStoryId}<reader.default />{/key}
+					{:else}
+						{@render opening('story')}
+					{/if}
+				{:catch}
+					{@render loadError('the reader')}
+				{/await}
 			{:else if activePanel === 'library'}{#key libraryVisit}<LibraryPanel />{/key}
-			{:else if activePanel === 'content'}<ContentWorkspace onDirtyChange={updateLoreDirty} />
-			{:else if activePanel === 'database'}<WorldExplorer title={workspaceLabels.database} onDirtyChange={updateLoreDirty} />
-			{:else if activePanel === 'engine'}<SystemPanel />{/if}
+			{:else if activePanel === 'content'}
+				{#await import('$lib/components/content/ContentWorkspace.svelte')}
+					{@render opening('documents')}
+				{:then panel}
+					<panel.default onDirtyChange={updateLoreDirty} />
+				{:catch}
+					{@render loadError('documents')}
+				{/await}
+			{:else if activePanel === 'database'}
+				{#await import('$lib/components/database/WorldExplorer.svelte')}
+					{@render opening('Lore')}
+				{:then panel}
+					<panel.default title={workspaceLabels.database} onDirtyChange={updateLoreDirty} />
+				{:catch}
+					{@render loadError('Lore')}
+				{/await}
+			{:else if activePanel === 'engine'}
+				{#await import('$lib/components/system/SystemPanel.svelte')}
+					{@render opening('system')}
+				{:then panel}
+					<panel.default />
+				{:catch}
+					{@render loadError('system')}
+				{/await}
+			{/if}
 		</main>
 		{#if media.phone}
 			<TabBar label="Main" items={inStory ? storyTabs : workspaceTabs} hidden={chromeHidden || (inStory && storyUi.chromeTucked)} />
@@ -170,13 +214,25 @@
 	<Menu label="More" bind:open={mobileToolsOpen}>
 		{#snippet trigger()}{/snippet}
 		<MenuItem label={workspaceLabels.engine} icon={Activity} hint={systemStatus} onselect={() => selectPanel('engine')} />
-		<MenuItem label="Settings" icon={Settings} onselect={() => { settingsReturnFocus = moreOpener; app.openSettings(); }} />
+		<MenuItem label="Settings" hint={repository.value?.state === 'available' || repository.value?.state === 'different' ? 'GitHub update' : undefined} icon={Settings} onselect={() => { settingsReturnFocus = moreOpener; app.openSettings(); }} />
+		{#if privateLibrary}<MenuItem label="Sign out" icon={LogOut} onselect={() => { if (canLeaveLore()) signOut(); }} />{/if}
 	</Menu>
 {/if}
 
-<SettingsModal open={app.settingsOpen} initialTab={app.settingsTarget?.tab} initialRole={app.settingsTarget?.role} returnFocus={settingsReturnFocus} onClose={() => app.closeSettings()} />
+{#if settingsRequested || app.settingsOpen}
+	{#await import('$lib/components/settings/SettingsModal.svelte')}
+		<div class="dialog-loading" role="status">Opening settings…</div>
+	{:then modal}
+		<modal.default open={app.settingsOpen} initialTab={app.settingsTarget?.tab} initialRole={app.settingsTarget?.role} returnFocus={settingsReturnFocus} onClose={() => app.closeSettings()} />
+	{:catch}
+		{#if app.settingsOpen}
+			<div class="dialog-loading"><Notice tone="danger" onDismiss={() => app.closeSettings()}>Could not open settings. Refresh to try again.</Notice></div>
+		{/if}
+	{/await}
+{/if}
 
 <style>
+	.dialog-loading { position: fixed; inset: auto 16px 72px auto; z-index: var(--z-dialog); border-radius: var(--r-md); padding: 12px; color: var(--text-primary); background: var(--bg-elevated); }
 	.app-frame { display: flex; width: 100%; overflow: hidden; background: var(--bg-primary); }
 	.skip-link { position: fixed; left: 16px; top: -60px; z-index: calc(var(--z-dialog) + 20); padding: 10px 16px; border-radius: var(--r-md); background: var(--text-accent); color: var(--text-on-accent); font: var(--weight-medium) var(--fs-13) / var(--lh-tight) var(--font-ui); }
 	.skip-link:focus { top: 12px; }
@@ -196,4 +252,17 @@
 	.app-content { position: relative; flex: 1 1 auto; min-height: 0; overflow: hidden; }
 	.app-content:focus { outline: none; }
 	.story-loading { display: flex; height: 100%; flex-direction: column; }
+
+	.app-rail {
+		background: linear-gradient(170deg, var(--bg-secondary), var(--well) 62%, var(--bg-secondary));
+		border-right: 1px solid var(--border-secondary);
+		gap: 5px;
+	}
+	.rail-top { margin: 4px 0 14px; padding-bottom: 18px; border-bottom: 1px solid var(--story-rule); }
+	.rail-group { gap: 5px; margin-block: var(--space-2); padding-block: 12px; border-block: 1px solid var(--border-secondary); }
+	.rail-story-title { padding-bottom: 8px; font: 600 var(--fs-18)/1.3 var(--font-display); color: var(--text-accent); }
+	.app-rail.is-compact .rail-top { padding-bottom: 12px; }
+	@media (max-height: 680px) {
+		.rail-top, .rail-group { margin-block: 4px; padding-block: 4px; }
+	}
 </style>

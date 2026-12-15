@@ -1,16 +1,35 @@
 @import 'tailwindcss';
 
 /* =====================================================================
-   MythEngine "Quiet Ink" tokens.
+   MythEngine journal tokens.
    - Components use these tokens or the semantic utilities below; no hex/rgb/hsl,
      no raw Tailwind palette colours and no white/black alpha utilities.
    - Tailwind's radius scale is not redefined (--radius-sm..xl derive from --radius),
      so existing rounded-* utilities keep their size. New primitives use --r-*.
    - The existing --bg-, --text- and --border- names stay the source of truth.
-   - Fonts: no self-hosted files yet (the download is not approved). The stacks
-     below name Inter/Literata first only for machines that already have them,
-     then fall back without Palatino or the non-Variable Segoe UI.
+   - Variable fonts are bundled locally. System fallbacks cover other scripts.
    ===================================================================== */
+
+@font-face {
+	font-family: 'Inter Variable';
+	src: url('@fontsource-variable/inter/files/inter-latin-wght-normal.woff2') format('woff2');
+	font-style: normal; font-weight: 100 900; font-display: swap;
+}
+@font-face {
+	font-family: 'Literata Variable';
+	src: url('@fontsource-variable/literata/files/literata-latin-wght-normal.woff2') format('woff2');
+	font-style: normal; font-weight: 200 900; font-display: swap;
+}
+@font-face {
+	font-family: 'Literata Variable';
+	src: url('@fontsource-variable/literata/files/literata-latin-wght-italic.woff2') format('woff2');
+	font-style: italic; font-weight: 200 900; font-display: swap;
+}
+@font-face {
+	font-family: 'Cormorant Garamond';
+	src: url('@fontsource-variable/cormorant-garamond/files/cormorant-garamond-latin-wght-normal.woff2') format('woff2');
+	font-style: normal; font-weight: 300 700; font-display: swap;
+}
 
 @theme inline {
 	/* Semantic utilities that follow the theme live:
@@ -46,36 +65,42 @@
 :root,
 :root[data-theme='dark'] {
 	color-scheme: dark;
-	--bg-primary: #101310; /* canvas, reader, page; same colour as theme-color and the manifest */
-	--bg-secondary: #151915; /* rail, tab bar, composer field, quiet cards */
-	--bg-tertiary: #1c211b; /* hover, selected row, input fill, chips */
-	--bg-elevated: #222821; /* menus, popovers, sheets, dialogs */
+	--bg-primary: #0c141b; /* canvas, reader, page; same colour as theme-color and the manifest */
+	--bg-secondary: #111d25; /* rail, tab bar, composer field, quiet cards */
+	--bg-tertiary: #1a2933; /* hover, selected row, input fill, chips */
+	--bg-elevated: #20313b; /* menus, popovers, sheets, dialogs */
 	--bg-reader: var(--bg-primary);
-	--bg-scrim: rgb(4 6 4 / 0.62);
-	--text-primary: #ecebe3;
-	--text-secondary: #b6bbad;
-	--text-muted: #8c9385; /* ~5.9:1 on canvas: smallest text that must be read */
-	--text-faint: #666d60; /* ~3.5:1: placeholders, disabled, touch-visible icon hints only, never body text */
-	--text-reader: #d9d9cf;
-	--text-accent: #c6a66c; /* brass: one primary action per view, focus ring, brand, current item icon */
-	--accent-hover: #d4b77f;
-	--text-on-accent: #171b13;
-	--dialogue: #e3d0a2;
-	--border-primary: rgb(226 232 212 / 0.12); /* inputs, overlay ring */
-	--border-secondary: rgb(226 232 212 / 0.07); /* the rare hairline */
-	--success: #85b18f;
+	--bg-scrim: rgb(3 8 13 / 0.68);
+	--text-primary: #f0ebe0;
+	--text-secondary: #c0c9ca;
+	--text-muted: #96a9b1; /* ~5.9:1 on canvas: smallest text that must be read */
+	--text-faint: #738691; /* ~3.5:1: placeholders, disabled, touch-visible icon hints only, never body text */
+	--text-reader: #e7dfcd;
+	--text-accent: #e1bc77; /* brass: one primary action per view, focus ring, brand, current item icon */
+	--accent-hover: #f1cf91;
+	--text-on-accent: #21190e;
+	--dialogue: #efd19b;
+	--border-primary: rgb(198 214 223 / 0.17); /* inputs, overlay ring */
+	--border-secondary: rgb(198 214 223 / 0.095); /* the rare hairline */
+	--success: #86c9af;
 	--warning: #dba65e;
 	--danger: #e58e89; /* text-safe: 4.8:1 on --danger-soft over --bg-elevated */
 	--danger-fill: #a94a5a; /* destructive fills */
 	--on-danger: #fff4f2;
-	--info: #8db3c9;
+	--info: #96c4df;
 	--elevation-overlay: 0 18px 44px -14px rgb(0 0 0 / 0.6), 0 0 0 1px var(--border-primary);
 	--elevation-sheet: 0 -12px 48px -12px rgb(0 0 0 / 0.65);
 	--elevation-card: 0 2px 10px -4px rgb(0 0 0 / 0.45), inset 0 0 0 1px var(--border-secondary);
 	--elevation-card-hover: 0 10px 26px -12px rgb(0 0 0 / 0.65), inset 0 0 0 1px var(--accent-line);
 	--surface-hero: linear-gradient(135deg, color-mix(in srgb, var(--text-accent) 9%, var(--bg-secondary)) 0%, var(--bg-secondary) 55%, color-mix(in srgb, var(--bg-tertiary) 80%, var(--bg-secondary)) 100%);
-	--scrollbar-thumb: rgb(226 232 212 / 0.14);
+	--scrollbar-thumb: rgb(198 214 223 / 0.2);
 	--scrollbar-thumb-hover: color-mix(in srgb, var(--text-accent) 50%, transparent);
+}
+
+:root[data-theme='light'] {
+	--jade: #186961;
+	--iris: #695091;
+	--rust: #963d24;
 }
 
 /* ---------- LIGHT (warm paper). Offered in Settings only once SettingsModal's THEME_CHOICES_READY is true ---------- */
@@ -128,10 +153,20 @@
 	--tint-2: color-mix(in srgb, var(--text-primary) 8%, transparent);
 	--tint-3: color-mix(in srgb, var(--text-primary) 12%, transparent);
 
+	/* Fixed text and shade on the illustrated covers in either theme. */
+	--cover-ink: #08121b;
+	--cover-title: #fff4db;
+	--cover-text: #e0e8e7;
+	--cover-gold: #edc780;
+	--jade: #83cfc3;
+	--iris: #c2aedf;
+	--rust: #eaac8b;
+	--story-rule: color-mix(in srgb, var(--text-accent) 25%, var(--border-secondary));
+	--well: color-mix(in srgb, var(--bg-primary) 75%, var(--bg-secondary));
 	/* families */
 	--font-ui: 'Inter Variable', 'Segoe UI Variable Text', 'Segoe UI Variable', system-ui, -apple-system, Roboto, sans-serif;
 	--font-story: 'Literata Variable', 'Sitka Text', 'Iowan Old Style', 'Noto Serif', Georgia, serif;
-	--font-display: var(--font-story); /* titles: weight 500, letter-spacing -0.01em */
+	--font-display: 'Cormorant Garamond', Georgia, var(--font-story); /* titles: weight 500, letter-spacing -0.01em */
 	--font-mono: 'Cascadia Mono', ui-monospace, 'SFMono-Regular', Consolas, monospace;
 
 	/* UI type scale. 12px is the floor for ANY UI text. */
@@ -151,8 +186,8 @@
 	/* reader */
 	--reader-size: 1.1875rem; /* 19px, medium, desktop */
 	--reader-leading: 1.75;
-	--reader-gap: 0.95em; /* paragraph spacing; the only rule */
-	--reader-column: 44rem; /* ~66ch at 19px; the composer aligns to it */
+	--reader-gap: 0.85em; /* paragraph spacing; the only rule */
+	--reader-column: 47rem; /* ~66ch at 19px; the composer aligns to it */
 
 	/* spacing (4px base; Tailwind p-1..p-12 map 1:1) */
 	--space-1: 4px;
@@ -169,7 +204,7 @@
 
 	/* radii, prefixed so they never collide with Tailwind's --radius-* */
 	--r-sm: 6px; /* pills, tags, small chips */
-	--r-md: 8px; /* buttons, inputs, menu items, nav items */
+	--r-md: 9px; /* buttons, inputs, menu items, nav items */
 	--r-lg: 12px; /* cards, popovers, composer field, images */
 	--r-sheet: 16px; /* top corners of phone bottom sheets only */
 	--r-full: 999px;
@@ -181,8 +216,8 @@
 	--control-h: 36px;
 	--control-h-sm: 30px;
 	--tap: 44px;
-	--rail-w: 232px;
-	--rail-w-compact: 64px;
+	--rail-w: 222px;
+	--rail-w-compact: 72px;
 	--header-h: 56px;
 	--header-h-phone: 52px;
 	--tabbar-h: 56px;
@@ -333,7 +368,7 @@
 		font-optical-sizing: auto;
 		hyphens: auto;
 	}
-	.prose-mtherios p { margin: 0; }
+	.prose-mtherios :where(p) { margin: 0; }
 	.prose-mtherios > * + * { margin-top: var(--reader-gap); }
 	.prose-mtherios em,
 	.prose-mtherios .aside { font-style: italic; }

@@ -2,6 +2,8 @@
 	import { Send, Hand, MessageSquare, Brain, PenLine, Eye, Drama, Dices, Square, Loader2, ChevronDown, ScanSearch, RotateCcw } from 'lucide-svelte';
 	import { onMount, untrack } from 'svelte';
 	import { story } from '$lib/stores/story.svelte';
+	import { app } from '$lib/stores/app.svelte';
+	import { getModelSettings } from '$lib/services/modelSettingsClient';
 	import { settings } from '$lib/stores/settings.svelte';
 	import { storyUi } from '$lib/stores/storyUi.svelte';
 	import { fetchBackendEntriesAround, isTerminalReachabilityError, previewBackendTurn } from '$lib/services/backendMemory';
@@ -100,6 +102,17 @@
 	let draftEdited = false;
 	let draftRevision = 0;
 	const draftStoryId = $derived(story.currentStory?.id ?? '');
+	// Check readiness in the background, outside the reader's critical load path.
+	let needsNarrator = $state(false);
+	$effect(() => {
+		if (app.settingsOpen || !story.currentStory?.serverStoryId) return;
+		let alive = true;
+		void getModelSettings().then(view => {
+			if (alive) needsNarrator = view.tasks.some(task => task.definition.id === 'narrative' && task.provenance.status === 'needs_configuration');
+		}).catch(() => { /* Leave sending available on a transient settings failure. */ });
+		return () => { alive = false; };
+	});
+
 	const backendTurnEnabled = $derived(shouldUseTerminalEngineTurn(story.currentStory));
 	const backendStoryId = $derived(backendTurnEnabled ? story.currentStory?.serverStoryId?.trim() ?? '' : '');
 	/** A browser-only save: readable and exportable, but play continues only after import. */
@@ -118,6 +131,7 @@
 			contextBudget: settings.contextBudget,
 			recentDialogueTurns: settings.uiSettings.recentDialogueTurns,
 			memoryTokenBudget: settings.uiSettings.backendMemoryTokenBudget,
+			economyMode: settings.uiSettings.economyMode,
 		});
 	}
 
@@ -452,7 +466,7 @@
 			notices.push({ key: 'hydrating', tone: 'info', text: 'Loading memory and world state…' });
 		} else if (story.worldHydrationError) {
 			notices.push(storyServerUnavailable
-				? { key: 'server-down', tone: 'danger', text: "The story server isn't running. Start Mtherios on this computer to continue this story." }
+				? { key: 'server-down', tone: 'danger', text: "The story server is unavailable. Check your connection and try again." }
 				: { key: 'hydration', tone: 'warning', text: 'Memory load had trouble; context may be thin.' });
 		}
 		if (previewError) notices.push({ key: 'preview-error', tone: 'warning', text: `Context preview failed: ${previewError}`, dismiss: () => { previewError = null; } });
@@ -649,6 +663,7 @@
 			promptEntries: story.promptEntries,
 			currentActionText,
 			backendMemoryTokenBudget: settings.uiSettings.backendMemoryTokenBudget,
+			economyMode: settings.uiSettings.economyMode,
 			contextBudget: settings.contextBudget,
 			recentDialogueTurns: settings.uiSettings.recentDialogueTurns,
 		});
@@ -668,6 +683,7 @@
 		const currentStory = story.currentStory;
 		const serverStoryId = backendStoryId;
 		if (!inputValue.trim() || previewLoading || !serverStoryId || sendBlocked || !currentStory) return;
+		if (needsNarrator) { app.openSettings('models', 'gameMaster'); return; }
 		const requestId = ++previewRequestId;
 		const rawInput = inputValue.trim();
 		const content = buildSubmittedContent(rawInput, actionType);
@@ -776,6 +792,11 @@
 
 	async function handleSubmit() {
 		if (!inputValue.trim() || startingTurn || !story.currentStory || sendBlocked) return;
+		const command = parseSlashCommand(inputValue.trim());
+		if (needsNarrator && (!command || (command.ok && command.name !== 'roll'))) {
+			app.openSettings('models', 'gameMaster');
+			return;
+		}
 
 		const submittedInput = inputValue;
 		const submittedActionType = actionType;
@@ -786,7 +807,6 @@
 		const submittedDraftRevision = draftRevision;
 		const restoreDraft = () => restoreSubmittedDraft(submittedStoryId, submittedDraftRevision, submittedInput, submittedActionType);
 
-		const command = parseSlashCommand(rawInput);
 		if (command && !command.ok) {
 			await restoreDraft();
 			turnError = command.error;
@@ -1159,6 +1179,9 @@
 		</ul>
 	{/if}
 
+	{#if media.phone && needsNarrator && !resting}
+		<button class="configure-model phone-configure" type="button" onclick={() => app.openSettings('models', 'gameMaster')}>Choose a narrator to play</button>
+	{/if}
 	<div class="action-composer" class:is-resting={resting}>
 		<textarea
 			bind:this={inputElement}
@@ -1191,6 +1214,8 @@
 					<Loader2 size={14} class="animate-spin" aria-hidden="true" /><span>Sending your move…</span>
 				{:else if previewLoading}
 					<Loader2 size={14} class="animate-spin" aria-hidden="true" /><span>Preparing the context preview…</span>
+				{:else if needsNarrator}
+					<button class="configure-model" type="button" onclick={() => app.openSettings('models', 'gameMaster')}>Choose a narrator to play</button>
 				{:else if keyboardHint}
 					<span>Enter to send · Shift+Enter for a new line</span>
 				{/if}
@@ -1319,4 +1344,12 @@
 	.slash-option:hover, .slash-option:focus-visible { background: var(--tint-1); }
 	.slash-usage { color: var(--text-primary); font: var(--weight-medium) var(--fs-13) / var(--lh-tight) var(--font-mono); }
 	.slash-summary { color: var(--text-muted); font-size: var(--fs-12); }
+
+	.action-composer { background: linear-gradient(130deg, var(--bg-secondary), var(--well)); border-radius: 14px; border: 1px solid var(--story-rule); box-shadow: var(--elevation-card); }
+	.action-composer:focus-within { border-color: var(--text-accent); box-shadow: 0 0 0 3px var(--accent-soft); }
+	.composer-input { line-height: 1.65; }
+	.configure-model { color: var(--text-accent); font-size: var(--fs-12); text-align: left; overflow: hidden; text-overflow: ellipsis; }
+	.configure-model:hover { text-decoration: underline; }
+	.phone-configure { min-height: 28px; }
+	@media (max-width: 639px) { .composer-hint .configure-model { display: none; } }
 </style>

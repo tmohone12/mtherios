@@ -108,6 +108,14 @@ describe('engine stream client helpers', () => {
 	});
 
 	it('asks for no refresh when a command only read the story, as every GM tool call during a turn does', () => {
+		for (const command of ['world.records', 'world.record.get', 'memory.retrieve', 'memory.graph', 'campaign.transcriptPage', 'campaign.entriesAround']) {
+			expect(shouldRefreshCampaignProjection(event('command.succeeded', {
+				command, projectionChanges: { worldRecord: {}, memory: {}, transcript: {} },
+			}))).toBe(false);
+		}
+		expect(shouldRefreshCampaignProjection(event('command.succeeded', {
+			command: 'world.record.patch', projectionChanges: { worldRecord: { serverVersion: 9 } },
+		}))).toBe(true);
 		// world.actor.brief, world.scene.check and the other GM reads publish a receipt of what was looked up.
 		// A turn makes many of them; refetching the whole projection for each would run for the length of the turn.
 		expect(shouldRefreshCampaignProjection(event('command.succeeded', {

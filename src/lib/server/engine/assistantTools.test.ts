@@ -64,7 +64,7 @@ describe('Assistant tool arguments', () => {
 
   it('only claims a generated image with a completed asset receipt', () => {
     const call = { tool: 'generateImage', callId: 'image-one', args: { prompt: 'A moonlit keep' } };
-    expect(assistantToolSchema.parse(call)).toMatchObject(call);
+    expect(() => assistantToolSchema.parse(call)).toThrow();
     expect(() => assistantToolSchema.parse({ ...call, args: { ...call.args, projectId: 'other' } })).toThrow();
     expect(() => assertAssistantReplySupported('Generate an image', 'The image is ready.', [{ result: { status: 'queued', jobId: 'job-one' } }])).toThrow('completed image receipt');
     expect(() => assertAssistantReplySupported('Generate an image', 'The image is ready.', [{ tool: 'generateImage', result: { status: 'complete', imageResult: { assetId: 'asset' } } }])).not.toThrow();

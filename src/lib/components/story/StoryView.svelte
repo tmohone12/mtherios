@@ -1,38 +1,38 @@
 <script lang="ts">
 	import { story } from '$lib/stores/story.svelte';
-	import { app } from '$lib/stores/app.svelte';
+	import { app, type StoryTab } from '$lib/stores/app.svelte';
 	import { settings } from '$lib/stores/settings.svelte';
 	import { storyUi } from '$lib/stores/storyUi.svelte';
 	import { ai } from '$lib/services/ai';
-	import { uuid } from '$lib/utils/uuid';
 	import { displayText } from '$lib/utils/displayText';
 	import { publicCharacterDescription } from '$lib/utils/characterText';
 	import { imageUsageCostLabel } from '$lib/utils/imageUsage';
+	import type { DreaminaIllustration } from '$lib/contracts/dreamina';
+	import { illustrationHistory, requestIllustration } from '$lib/services/dreamina';
 	import ActionInput from './ActionInput.svelte';
 	import AssistantPanel from '$lib/components/content/AssistantPanel.svelte';
 	import DiceRollCard from './DiceRollCard.svelte';
 	import ResearchEvidenceCard from './ResearchEvidenceCard.svelte';
-	import { agentHistoryNarrationEntries, getBackendAgentHistory, narrationTurnId, readBackendDiceRoll, requestBackendSceneImage, visibleRollPortrait, type BackendAgentHistory, type BackendDiceRoll, type BackendImageJob, type BackendResearchTool } from '$lib/services/backendAgentRuns';
+	import { agentHistoryNarrationEntries, getBackendAgentHistory, readBackendDiceRoll, visibleRollPortrait, type BackendAgentHistory, type BackendDiceRoll, type BackendImageJob, type BackendResearchTool } from '$lib/services/backendAgentRuns';
 	import TurnDetails from './TurnDetails.svelte';
 	import { stateTrackingNotice } from './stateTrackingNotice';
 	import MessageActions from './MessageActions.svelte';
 	import SceneImage, { imageJobState } from './SceneImage.svelte';
 	import WorldPanel from './WorldPanel.svelte';
+	import JournalPanel from './JournalPanel.svelte';
+	import CompassRose from '../ui/CompassRose.svelte';
 	import WorldClockChip from './WorldClockChip.svelte';
 	import SceneCast from './SceneCast.svelte';
 	import { dialogueSpeakerNames, dropBrokenSpeakerPortrait, releaseSpeakerPortraitUrls, speakerPortraitOptions } from './sceneCast';
 	import { entityVisibilityIndex } from './world/playerVisibility';
-	import StoryMemoryPanel from '$lib/components/memory/StoryMemoryPanel.svelte';
-	import WorldExplorer from '$lib/components/database/WorldExplorer.svelte';
-	import MapFramework from '$lib/components/map/MapFramework.svelte';
 	import { exportChapterMemory, exportStoryJson, exportWikiVault } from './storyExports';
 	import { SCROLL_FOLLOW_THRESHOLD, arrivalScrollTop, firstNewEntryId, nextTuckState, pickReadingAnchor, readingAnchorShift, type ReadingAnchor, type TurnStartMark } from './readerScroll';
 	import { DEFAULT_CONTROL_SURFACE_ENTRY_WINDOW } from '$lib/stores/promptEntries';
 	import { deleteStoryEverywhere } from '$lib/services/serverStories';
 	import { formatNarrative, type FormatNarrativeOptions } from '$lib/utils/narrativeHtml';
 	import { gmTurnReceiptSchema, turnContextReceiptSchema, type GmTurnReceipt } from '$lib/contracts/memory';
-	import { Button, ConfirmDialog, Field, IconButton, Menu, MenuItem, MenuLabel, MenuSeparator, Meter, Notice, Sheet, media, sentinel } from '$lib/components/ui';
-	import { ArrowLeft, ArrowDown, Compass, Dices, Loader2, Image, Download, FileArchive, Focus, Minimize2, PenLine, Trash2, EllipsisVertical, ScrollText, Settings, Sparkles } from 'lucide-svelte';
+	import { Button, ConfirmDialog, Field, IconButton, Menu, MenuItem, MenuLabel, MenuSeparator, Meter, Notice, Sheet, Splash, media, sentinel } from '$lib/components/ui';
+	import { ArrowLeft, ArrowDown, PanelRight, Compass, Dices, Loader2, Image, Download, FileArchive, Focus, Minimize2, PenLine, Trash2, EllipsisVertical, ScrollText, Settings, Sparkles } from 'lucide-svelte';
 	import { MediaQuery } from 'svelte/reactivity';
 	import { tick, onDestroy, onMount, untrack } from 'svelte';
 	import type { Suggestion } from '$lib/services/ai/sdk/schemas/suggestions';
@@ -47,8 +47,6 @@
 	let suggestions = $state<Suggestion[]>([]);
 	let suggestionsLoading = $state(false);
 	let suggestionRequestId = 0;
-	let enrichmentRequestId = 0;
-	let imageRequestId = 0;
 	let enrichmentStoryId = '';
 	let activeTurnStoryId = '';
 	/** The last passage on screen when a turn was sent; the turn's own text starts right after it. Null until a turn is sent from this page. */
@@ -58,10 +56,6 @@
 	let initialScrollStoryId = '';
 
 	// Service output states
-	let sceneImageUrl = $state<string | null>(null);
-	let loadingImage = $state(false);
-	let imageError = $state<string | null>(null);
-	let enrichmentErrors = $state<string[]>([]);
 
 	// Story chrome: header, ⋮ menu, Story details and Delete
 	let exporting = $state(false);
@@ -131,15 +125,9 @@
 	let online = $state(true);
 
 	function invalidateEnrichments(): void {
-		enrichmentRequestId += 1;
-		imageRequestId += 1;
 		suggestionRequestId += 1;
 		suggestions = [];
 		suggestionsLoading = false;
-		sceneImageUrl = null;
-		loadingImage = false;
-		imageError = null;
-		enrichmentErrors = [];
 	}
 
 	/** The three ⋮ › Export items; a failure shows as a danger notice under the header. */
@@ -268,51 +256,94 @@
 		});
 	}
 
-	async function generateSceneImage() {
-		const originStoryId = story.currentStory?.id;
-		if (loadingImage || !originStoryId || story.entries.length === 0) return;
-		const requestId = ++imageRequestId;
-		loadingImage = true;
-		sceneImageUrl = null;
-		imageError = null;
-		try {
-			const generated = await generateServerSceneImage(uuid());
-			if (requestId === imageRequestId && story.currentStory?.id === originStoryId) {
-				sceneImageUrl = generated.imageResult.url ?? null;
-				await refreshImageHistory();
-			}
-		} catch (e) {
-			if (requestId !== imageRequestId || story.currentStory?.id !== originStoryId) return;
-			console.error('Image generation failed:', e);
-			imageError = e instanceof Error ? e.message : 'Image generation failed.';
-		}
-		if (requestId === imageRequestId && story.currentStory?.id === originStoryId) {
-			loadingImage = false;
-			scrollToBottom();
-		}
-	}
-
-	async function generateServerSceneImage(callId: string) {
-		const current = story.currentStory;
-		const narration = story.entries.filter(entry => entry.type === 'narration').at(-1);
-		const clientTurnId = narrationTurnId(narration);
-		if (!current?.serverStoryId || !current.shelfId || !clientTurnId) throw new Error('A saved game turn is required for a server image.');
-		return requestBackendSceneImage({ projectId: current.shelfId,
-			gameId: current.serverStoryId, clientTurnId, callId });
-	}
-
-	async function refreshImageHistory() {
-		const gameId = historyGameId;
-		const request = ++agentHistoryRequest;
-		const turnIds = JSON.parse(visibleAgentTurnKey) as string[];
-		if (!gameId || !turnIds.length) return;
-		const value = await getBackendAgentHistory(gameId, turnIds);
-		if (request === agentHistoryRequest && gameId === historyGameId) agentHistory = value;
-	}
-
 	const isAdventure = $derived(story.storyMode === 'adventure');
 	const visibleEntries = $derived(story.entries);
 	const historyGameId = $derived(story.currentStory?.serverStoryId ?? '');
+	let illustrationTarget = $state<{ gameId: string; entryId: string; text: string; fromGallery: boolean } | null>(null);
+	let illustrations = $state.raw<DreaminaIllustration[]>([]);
+	const pictureEntries = $derived(JSON.stringify(visibleEntries.filter(entry => entry.type === 'narration').map(entry => entry.id)));
+	const savedPictures = $derived.by(() => {
+		const result = new Map<string, DreaminaIllustration>();
+		for (const row of illustrations) if (row.asset && !result.has(row.entryId)) result.set(row.entryId, row);
+		return result;
+	});
+	let pictureRequest = 0;
+	$effect(() => {
+		const id = historyGameId;
+		illustrationTarget = null;
+		illustrations = [];
+		if (!id) return;
+	});
+	$effect(() => {
+		const gameId = historyGameId;
+		const ids = JSON.parse(pictureEntries) as string[];
+		const request = ++pictureRequest;
+		if (!gameId || !ids.length) return;
+		void (async () => {
+			const rows: DreaminaIllustration[] = [];
+			for (let end = ids.length; end > 0; end -= 120) {
+				rows.push(...await illustrationHistory(gameId, ids.slice(Math.max(0, end - 120), end)));
+				if (request !== pictureRequest || gameId !== historyGameId) return;
+			}
+			illustrations = rows;
+		})().catch(() => { /* Images must never delay or block reading the passage. */ });
+	});
+	const pendingPictures = $derived.by(() => {
+		const pending = new Map<string, DreaminaIllustration>();
+		const seen = new Set<string>();
+		for (const picture of illustrations) {
+			if (seen.has(picture.entryId)) continue;
+			seen.add(picture.entryId);
+			if (['running','draft','checking'].includes(picture.state)) pending.set(picture.entryId, picture);
+		}
+		return pending;
+	});
+	$effect(() => {
+		// Once the sheet closes, observe active requests only. Never repeat a submission.
+		const gameId = historyGameId;
+		const active = Array.from(pendingPictures.values()).filter(row => !row.message && row.entryId !== illustrationTarget?.entryId);
+		if (!gameId || !active.length) return;
+		let stopped = false;
+		let timer: ReturnType<typeof setTimeout>;
+		const check = async () => {
+			if (!document.hidden) {
+				const updates = await Promise.all(active.slice(0, 5).map(async row => {
+					try { return await requestIllustration(gameId, 'check', { id: row.id }); }
+					catch { return row; }
+				}));
+				if (stopped || gameId !== historyGameId) return;
+				const changed = updates.filter((row, i) => active[i].state !== row.state || active[i].message !== row.message);
+				if (changed.length) {
+					illustrations = illustrations.map(row => changed.find(update => update.id === row.id) ?? row);
+					return;
+				}
+			}
+			if (!stopped) timer = setTimeout(check, 5000);
+		};
+		timer = setTimeout(check, 5000);
+		return () => { stopped = true; clearTimeout(timer); };
+	});
+	function openIllustration() {
+		illustrateEntry(visibleEntries.findLast(entry => entry.type === 'narration'));
+	}
+	function illustrateEntry(current?: StoryEntry, fromGallery = false) {
+		if (!historyGameId || !current) {
+			storyActionError = 'Save a narrated passage before opening the illustration tool.';
+			return;
+		}
+		illustrationTarget = { gameId: historyGameId, entryId: current.id, text: current.content, fromGallery };
+	}
+	function closeIllustration() {
+		// Capture the return destination before Svelte invalidates the sheet's target.
+		const current = illustrationTarget;
+		illustrationTarget = null;
+		if (current?.fromGallery && current.gameId === historyGameId) storyUi.openWorld('gm', 'art');
+	}
+	function receivePicture(picture: DreaminaIllustration) {
+		if (illustrationTarget?.gameId !== historyGameId) return;
+		pictureRequest++;
+		illustrations = [picture, ...illustrations.filter(other => other.id !== picture.id)];
+	}
 	const agentNarrationEntries = $derived(agentHistoryNarrationEntries(story.entries));
 	const visibleAgentTurnKey = $derived(JSON.stringify([...agentNarrationEntries.keys()]));
 	$effect(() => {
@@ -372,6 +403,15 @@
 	/** The phone tab bar sits under the composer; without it the composer takes the safe-area padding. */
 	/** Focus mode is for reading: it applies on the Story tab only. */
 	const focusActive = $derived(storyUi.focusMode && workspaceTab === 'play');
+	const roomForJournal = new MediaQuery('(min-width: 1160px)');
+	const journalVisible = $derived(roomForJournal.current && !settings.uiSettings.journalCollapsed
+		&& !focusActive && !storyUi.assistantOpen && workspaceTab === 'play');
+
+	function toggleJournal() {
+		settings.uiSettings.journalCollapsed = !settings.uiSettings.journalCollapsed;
+		void settings.saveUISettings();
+	}
+
 	const tabBarShowing = $derived(media.phone && !focusActive && !storyUi.chromeTucked);
 	const detailsDirty = $derived(headerDraft !== (story.currentStory?.headerPrompt ?? '') || titleDraft !== (story.currentStory?.title ?? '') || descriptionDraft !== (story.currentStory?.description ?? ''));
 	const deleteNotice = $derived(story.currentStory?.serverStoryId
@@ -518,76 +558,35 @@
 	function handleTurnStart() {
 		activeTurnStoryId = story.currentStory?.id ?? '';
 		turnStartMark = { lastEntryId: story.entries.at(-1)?.id ?? null };
-		enrichmentRequestId += 1;
-		imageRequestId += 1;
 		suggestionRequestId += 1;
 		suggestions = [];
 		suggestionsLoading = false;
 		turnStarting = true;
 		story.beginGmActivity();
-		// Don't clear sceneImageUrl here — leave the previous scene visible
-		// until the new image actually arrives (or image gen is disabled,
-		// in which case the user keeps their last scene). The user has an
-		// explicit dismiss button (×) on the image card if they want to clear.
 		scrollToBottom('auto');
 	}
 
 	async function handleTurnEnd(fullText: string) {
 		const originStoryId = activeTurnStoryId;
-		const requestId = enrichmentRequestId;
 		turnStarting = false;
 		story.clearGmActivity();
 		if (fullText.trim()) void scrollToTurnStart();
 		else scrollToBottom('auto');
 		if (!fullText.trim() || !originStoryId || story.currentStory?.id !== originStoryId) return;
-		const isCurrentRequest = () => requestId === enrichmentRequestId && story.currentStory?.id === originStoryId;
-
-		// The server already saved the turn. Here we run only optional UI enrichment in parallel.
-		const errors: string[] = [];
-		const jobs: Promise<void>[] = [];
-
-		const imageMode = settings.uiSettings.imageGenerationMode ?? story.currentStory?.settings?.imageGenerationMode;
-		if (imageMode && imageMode !== 'none') {
-			const currentImageRequestId = ++imageRequestId;
-			jobs.push(
-				(async () => {
-					try {
-						const narration = story.entries.filter(entry => entry.type === 'narration').at(-1);
-						if (!narration) return;
-						await generateServerSceneImage(`automatic-scene-${narrationTurnId(narration)}`);
-						if (isCurrentRequest() && currentImageRequestId === imageRequestId) await refreshImageHistory();
-					} catch (e) {
-						errors.push(`ImageGen: ${e}`);
-					}
-				})()
-			);
-		}
-
+		// Artwork is always a separate, explicitly approved request.
 		const suggestionsConfig = settings.getServiceConfig('suggestions');
 		if (isAdventure && !settings.uiSettings.disableSuggestions && suggestionsConfig.enabled) {
 			const requestId = ++suggestionRequestId;
 			suggestionsLoading = true;
-			jobs.push(
-				(async () => {
-					try {
-						const result = await ai.suggestions.suggest(story.entries, story.protagonist, story.storyMode, story.pov);
-						if (requestId === suggestionRequestId) suggestions = result.suggestions.slice(0, 3);
-					} catch (error) {
-						console.warn('[StoryView] Suggestions unavailable:', error);
-					} finally {
-						if (requestId === suggestionRequestId) suggestionsLoading = false;
-					}
-				})()
-			);
+			try {
+				const result = await ai.suggestions.suggest(story.entries, story.protagonist, story.storyMode, story.pov);
+				if (requestId === suggestionRequestId) suggestions = result.suggestions.slice(0, 3);
+			} catch (error) {
+				console.warn('[StoryView] Suggestions unavailable:', error);
+			} finally {
+				if (requestId === suggestionRequestId) suggestionsLoading = false;
+			}
 		}
-
-		await Promise.allSettled(jobs);
-
-		if (errors.length > 0 && isCurrentRequest()) {
-			enrichmentErrors = errors;
-		}
-
-		scrollToBottom('auto');
 	}
 
 	function handleTurnClear() {
@@ -617,7 +616,7 @@
 		return false;
 	}
 
-	function selectWorkspaceTab(tab: 'play' | 'lore' | 'chapters' | 'map') {
+	function selectWorkspaceTab(tab: StoryTab) {
 		if (tab !== workspaceTab && !canLeaveLore()) return;
 		app.selectStoryTab(tab);
 	}
@@ -717,10 +716,24 @@
 	});
 </script>
 
+{#if illustrationTarget && illustrationTarget.gameId === historyGameId}
+	{@const target = illustrationTarget}
+	{@const prior = illustrations.find(row => row.entryId === target.entryId)}
+	{#await import('./IllustrationSheet.svelte')}
+		<Splash inline title="Opening illustration" />
+	{:then illustration}
+		<illustration.default storyId={target.gameId} entryId={target.entryId} passage={target.text}
+			initial={prior && !['complete','failed'].includes(prior.state) ? prior : undefined}
+			onUpdate={receivePicture} onClose={closeIllustration} />
+	{:catch}
+		<Notice tone="danger">Could not open the illustration tool. Refresh this story.</Notice>
+	{/await}
+{/if}
+
 <svelte:head><title>{story.currentStory?.title ?? 'Story'} · MythEngine</title></svelte:head>
 
 <div class="story-view flex h-full min-h-0 flex-col bg-[var(--bg-reader)]" class:focus-mode={focusActive} class:assistant-visible={storyUi.assistantOpen && canAssist}>
-	<a class="reader-skip" href="#story-reading-area">Skip to story</a>
+	{#if workspaceTab === 'play'}<a class="reader-skip" href="#story-reading-area">Skip to story</a>{/if}
 	{#if focusActive}
 		<div class="exit-focus reveal-host">
 			<IconButton class="reveal" label="Exit focus" icon={Minimize2} variant="solid" bind:element={exitFocusButton} onclick={toggleFocusMode} />
@@ -746,8 +759,11 @@
 				</div>
 			</div>
 			<div class="story-tools">
+				{#if workspaceTab === 'play' && !journalVisible && !story.loading && story.currentStory?.serverStoryId}
+					<div class="header-clock"><WorldClockChip time={worldTime} location={currentLocation?.name ?? null} /></div>
+				{/if}
 				{#if !media.phone}
-					<IconButton label={loadingImage ? 'Generating scene image…' : 'Generate scene image'} icon={Image} disabled={loadingImage || story.entries.length === 0} onclick={() => void generateSceneImage()} />
+					<IconButton label="Illustrate this passage" icon={Image} disabled={!newestNarrationId || !historyGameId} onclick={openIllustration} />
 					{#if wide.current}
 						<Button variant="ghost" icon={Compass} aria-label="Open World" aria-expanded={storyUi.worldOpen} onclick={() => storyUi.openWorld()}>World</Button>
 					{:else}
@@ -761,10 +777,13 @@
 						<Button variant="ghost" icon={Sparkles} aria-label="Open Assistant" aria-expanded={storyUi.assistantOpen} onclick={() => storyUi.toggleAssistant()}>Assistant</Button>
 					{/if}
 				{/if}
+				{#if workspaceTab === 'play' && roomForJournal.current && !storyUi.assistantOpen}
+					<IconButton icon={PanelRight} expanded={journalVisible} label={journalVisible ? 'Collapse scene journal' : 'Expand scene journal'} onclick={toggleJournal} />
+				{/if}
 				<Menu label="Story actions">
 					{#snippet trigger({ props })}<IconButton label="Open story actions" icon={EllipsisVertical} bind:element={actionsTrigger} {...props} />{/snippet}
 					<MenuItem label="Story details…" icon={PenLine} onselect={openHeaderEditor} />
-					<MenuItem label="Scene image" icon={Image} hint={loadingImage ? 'Generating…' : undefined} disabled={loadingImage || story.entries.length === 0} onselect={() => void generateSceneImage()} />
+					<MenuItem label="Illustrate this passage" icon={Image} disabled={!newestNarrationId || !historyGameId} onselect={openIllustration} />
 					<MenuItem label="Focus mode" icon={Focus} checked={storyUi.focusMode} onselect={toggleFocusMode} />
 					{#if media.phone}<MenuItem label="Settings" icon={Settings} onselect={() => app.openSettings()} />{/if}
 					<MenuSeparator />
@@ -791,17 +810,47 @@
 			{#if storyActionError}<Notice tone="danger" onDismiss={() => { storyActionError = ''; }}>{storyActionError}</Notice>{/if}
 		</div>
 	{/if}
-	{#if workspaceTab === 'chapters'}
-		<div class="min-h-0 flex-1 overflow-hidden"><StoryMemoryPanel storyId={story.currentStory?.id ?? null} /></div>
+	{#if workspaceTab === 'memory'}
+		{#await import('$lib/components/memory/MemoryGraph.svelte')}
+			<div class="reader-loading"><Loader2 size={22} class="animate-spin" aria-hidden="true" /> Loading memory</div>
+		{:then module}
+			<module.default />
+		{:catch}
+			<Notice tone="danger">The memory view could not load. Refresh to try again.</Notice>
+		{/await}
+	{:else if workspaceTab === 'chapters'}
+		<div class="min-h-0 flex-1 overflow-hidden">
+			{#await import('$lib/components/memory/StoryMemoryPanel.svelte')}
+				<div class="reader-loading" role="status"><Loader2 size={22} class="animate-spin" aria-hidden="true" /> Loading chapters</div>
+			{:then panel}
+				<panel.default storyId={story.currentStory?.id ?? null} />
+			{:catch}
+				<Notice tone="danger">Could not load chapters. Refresh to try again.</Notice>
+			{/await}
+		</div>
 	{:else if workspaceTab === 'lore'}
 		<div class="min-h-0 flex-1 overflow-hidden">
-			<WorldExplorer storyId={story.currentStory?.serverStoryId ?? story.currentStory?.id ?? null} title="Lore" onDirtyChange={updateLoreDirty} />
+			{#await import('$lib/components/database/WorldExplorer.svelte')}
+				<div class="reader-loading" role="status"><Loader2 size={22} class="animate-spin" aria-hidden="true" /> Loading Lore</div>
+			{:then panel}
+				<panel.default storyId={story.currentStory?.serverStoryId ?? story.currentStory?.id ?? null} shelfId={story.currentStory?.shelfId} title="Lore" onDirtyChange={updateLoreDirty} />
+			{:catch}
+				<Notice tone="danger">Could not load Lore. Refresh to try again.</Notice>
+			{/await}
 		</div>
 	{:else if workspaceTab === 'map'}
 		<div class="min-h-0 flex-1 overflow-hidden">
-			<MapFramework gameId={story.currentStory?.serverStoryId ?? null} onDirtyChange={updateLoreDirty} />
+			{#await import('$lib/components/map/MapFramework.svelte')}
+				<div class="reader-loading" role="status"><Loader2 size={22} class="animate-spin" aria-hidden="true" /> Loading map</div>
+			{:then panel}
+				<panel.default gameId={story.currentStory?.serverStoryId ?? null} onDirtyChange={updateLoreDirty} />
+			{:catch}
+				<Notice tone="danger">Could not load map. Refresh to try again.</Notice>
+			{/await}
 		</div>
 	{:else}
+	<div class="journal-spread">
+	<div class="journal-leaf">
 	<!-- Story entries -->
 	<div class="reader-frame">
 	<div id="story-reading-area" tabindex="-1" role="region" aria-label="Story transcript" bind:this={scrollContainer} onscroll={updateReaderPosition} class="reader-scroll">
@@ -809,6 +858,7 @@
 			<div class="reader-loading"><Loader2 size={24} class="animate-spin" aria-hidden="true" /><span class="sr-only">Loading the story</span></div>
 		{:else if story.entries.length === 0 && !turnStarting}
 			<div class="reader-opening">
+				<img src="/journal/haven.webp" class="opening-art" alt="" />
 				<h2 class="reader-opening-title">{story.currentStory?.title ?? 'Untitled story'}</h2>
 				{#if currentLocation}<p class="reader-opening-place">{currentLocation.name}</p>{/if}
 				{#if story.protagonist}<p class="reader-opening-lead"><strong>{story.protagonist.name}</strong>{openingDescription ? ` — ${openingDescription}` : ''}</p>{/if}
@@ -822,6 +872,12 @@
 			</div>
 		{:else}
 			<div class="reader-pages">
+				{#if !story.hasOlderEntries && !focusActive}
+					<div class="story-frontispiece">
+						<img src="/journal/haven.webp" alt="" loading="lazy" />
+						<span><CompassRose size={23} />{story.currentStory?.title}</span>
+					</div>
+				{/if}
 				{#if story.hasOlderEntries}
 					<!-- Auto-loads once the reader scrolls toward the top; the button is the fallback. -->
 					<div class="reader-older" use:sentinel={{ root: scrollContainer, rootMargin: '600px 0px 0px 0px', enabled: () => readerScrolledUp && olderRoom > 0 && !olderLoadInFlight && !story.loadingOlderEntries, onVisible: () => void loadOlderPassages() }}>
@@ -833,13 +889,15 @@
 				{#each visibleEntries as entry (entry.id)}
 					{#if entry.type === 'user_action'}
 						<div id={`story-entry-${entry.id}`} class="story-entry player-move reveal-host" tabindex="-1">
-							<p class="player-move-text"><span class="sr-only">Your move: </span>{entry.content.replace(/^>\s*/, '')}</p>
+							<p class="player-move-text"><span class="move-label"><PenLine size={13} aria-hidden="true" /> Your move</span>{entry.content.replace(/^>\s*/, '')}</p>
 							<MessageActions {entry} ondelete={handleDeleteEntry} ondeletefrom={handleDeleteFromEntry} />
 						</div>
 					{:else if entry.type === 'narration'}
 						{@const receipt = getGmTurnReceipt(entry)}
-						{@const contextReceipt = getTurnContextReceipt(entry)}
+						{@const contextReceipt = turnDetailsOpen[entry.id] ? getTurnContextReceipt(entry) : null}
 						{@const legacyImage = story.getImageForEntry(entry.id)}
+						{@const scene = savedPictures.get(entry.id)}
+						{@const pending = pendingPictures.get(entry.id)}
 						<div id={`story-entry-${entry.id}`} class="story-entry narration-passage reveal-host" tabindex="-1">
 							{#each historyCards.get(entry.id) ?? [] as card, index (index)}
 								{#if card.kind === 'roll'}
@@ -866,6 +924,15 @@
 								{/if}
 							{/each}
 							<div class="prose-mtherios" onerrorcapture={dropBrokenSpeakerPortrait}>{@html formatNarrative(entry.content, dialogueSpeakers, narrativeOptions)}</div>
+							{#if scene?.asset}
+								<SceneImage state="complete" src={scene.asset} alt="Dreamina illustration for this passage" label="Dreamina illustration" />
+								{#if scene.canvas}<a class="ui-link text-xs" href={scene.canvas} target="_blank" rel="noopener noreferrer">Open illustration in Dreamina</a>{/if}
+							{/if}
+							{#if pending}
+								<Button size="sm" variant="ghost" icon={Image} onclick={() => illustrateEntry(entry)}>
+									{pending.message ? 'Check illustration' : 'Preparing illustration…'}
+								</Button>
+							{/if}
 							{#if legacyImage}
 								<SceneImage
 									state={legacyImage.imageData ? 'complete' : legacyImage.status === 'failed' ? 'failed' : legacyImage.status === 'generating' ? 'generating' : 'queued'}
@@ -887,7 +954,7 @@
 										bind:open={() => turnDetailsOpen[entry.id] ?? false, (open) => { turnDetailsOpen[entry.id] = open; }}
 									/>
 								{:else}<span class="passage-footer-spacer"></span>{/if}
-								<MessageActions {entry} ondelete={handleDeleteEntry} ondeletefrom={handleDeleteFromEntry} onrewrite={entry.id === rewritableEntryId ? handleRewriteEntry : undefined} />
+								<MessageActions {entry} onillustrate={historyGameId ? illustrateEntry : undefined} ondelete={handleDeleteEntry} ondeletefrom={handleDeleteFromEntry} onrewrite={entry.id === rewritableEntryId ? handleRewriteEntry : undefined} />
 							</div>
 						</div>
 					{:else if entry.type === 'system'}
@@ -902,29 +969,12 @@
 					{/if}
 				{/each}
 
-				<!-- The ⋮ › Scene image and automatic images. Image and enrichment failures share the failed state. -->
-				{#if sceneImageUrl}
-					<SceneImage state="complete" src={sceneImageUrl} onregenerate={story.entries.length ? () => void generateSceneImage() : undefined} ondismiss={() => { sceneImageUrl = null; }} />
-				{:else if loadingImage}
-					<SceneImage state="generating" live />
-				{/if}
-				{#if imageError || enrichmentErrors.length}
-					{@const combinedImageError = imageError ?? enrichmentErrors.map(error => error.replace(/^ImageGen:\s*(?:Error:\s*)?/, '')).join(' ')}
-					<SceneImage
-						state="failed"
-						live
-						error={combinedImageError}
-						onopensettings={() => /disabled/i.test(combinedImageError) ? app.openSettings('agents') : app.openSettings('models', 'image')}
-						onretry={loadingImage || story.entries.length === 0 ? undefined : () => { imageError = null; enrichmentErrors = []; void generateSceneImage(); }}
-						ondismiss={() => { imageError = null; enrichmentErrors = []; }}
-					/>
-				{/if}
 				<!-- "In this scene": who is present, at the foot of the transcript. Focus mode keeps to the prose. -->
-				{#if !focusActive}<SceneCast />{/if}
+				{#if !focusActive && !journalVisible}<SceneCast />{/if}
 			</div>
 		{/if}
 	</div>
-	{#if !story.loading && story.currentStory?.serverStoryId}<WorldClockChip time={worldTime} location={currentLocation?.name ?? null} />{/if}
+
 	{#if showLatestButton && !story.loading && story.entries.length > 0}
 		<button type="button" class="latest-pill" onclick={() => scrollToBottom('smooth', true)} aria-label="Jump to latest story entry">
 			<ArrowDown size={14} aria-hidden="true" />Latest
@@ -958,11 +1008,17 @@
 			/>
 		</div>
 	</div>
+	</div>
+	{#if journalVisible}<JournalPanel {worldTime} />{/if}
+	</div>
 	{/if}
 </div>
 {#if storyUi.assistantOpen && story.currentStory?.serverStoryId && story.currentStory?.shelfId}<AssistantPanel authoringDirty={loreDirty} selectedStoryTitle={story.currentStory.title} projectId={story.currentStory.shelfId} gameId={story.currentStory.serverStoryId} onClose={() => { storyUi.assistantOpen = false; }} onOpenStoryEntry={openAssistantStorySource} onStoryChanged={() => story.refreshCampaignProjection()} />{/if}
 
-<WorldPanel />
+<WorldPanel {illustrations} onIllustrate={(entry) => {
+		storyUi.closeWorld();
+		illustrateEntry(entry, true);
+	}} />
 
 <Sheet open={headerEditorOpen} onClose={closeHeaderEditor} beforeClose={() => !headerSaving} title="Story details" side={media.phone ? 'bottom' : 'center'} size="md">
 	<div class="story-details">
@@ -1102,5 +1158,48 @@
 		.reader-scroll { scrollbar-gutter: auto; }
 		.reader-pages { padding-top: 24px; }
 		.reader-opening-title { font-size: var(--fs-22); }
+	}
+
+	.journal-spread, .journal-leaf { display: flex; min-height: 0; min-width: 0; flex: 1 1 auto; }
+	.journal-leaf { flex-direction: column; position: relative; }
+	.story-header { min-height: 74px; border-bottom: 1px solid var(--border-secondary); background: linear-gradient(115deg, var(--bg-secondary), var(--well) 65%); }
+	.story-title { font-weight: 600; font-size: 27px; }
+	.story-subline { font-size: var(--fs-13); }
+	.subline-location { color: var(--text-accent); }
+	.header-clock { position: relative; }
+	.header-clock :global(.clock-chip) { position: relative; max-width: none; inset: auto; }
+	.header-clock :global(.clock-summary) { justify-content: center; min-height: 36px; width: 36px; background: none; border-radius: var(--r-md); padding: 0; box-shadow: none; }
+	.header-clock :global(.clock-summary:hover) { background: var(--bg-tertiary); }
+	.header-clock :global(.clock-caret), .header-clock :global(.clock-text) { display: none; }
+	.header-clock :global(.clock-panel) { position: absolute; top: 100%; right: 0; }
+	.reader-frame { background: radial-gradient(ellipse at 50% 0, color-mix(in srgb, var(--text-accent) 2.5%, transparent), transparent 65%); }
+	.reader-pages { gap: 23px; padding-top: 30px; }
+	.story-frontispiece { position: relative; display: flex; align-items: end; isolation: isolate; border-radius: 12px; overflow: hidden; min-height: 185px; background: var(--cover-ink); }
+	.story-frontispiece img, .story-frontispiece::after { width: 100%; height: 100%; inset: 0; object-fit: cover; object-position: 72% center; position: absolute; z-index: -2; }
+	.story-frontispiece::after { content: ''; z-index: -1; background: linear-gradient(0deg, var(--cover-ink), transparent 76%); }
+	.story-frontispiece span { display: flex; align-items: center; gap: 12px; padding: 16px 24px; color: var(--cover-title); font: 600 30px/1.2 var(--font-display); }
+	.story-frontispiece span :global(svg) { color: var(--cover-gold); flex-shrink: 0; }
+	.opening-art { width: 100%; max-height: 26vh; min-height: 105px; object-fit: cover; object-position: 72% center; border-radius: 14px; margin-bottom: 18px; }
+	.reader-opening-title { font: 600 clamp(30px, 4vw, 50px)/1.1 var(--font-display); }
+	.player-move { position: relative; padding: 13px 12px 15px 18px; background: linear-gradient(105deg, color-mix(in srgb, var(--text-accent) 7%, transparent), var(--tint-1)); border-left: 2px solid var(--accent-line); border-radius: 0 10px 10px 0; }
+	.player-move-text { box-shadow: none; padding: 0; color: var(--text-secondary); font-size: var(--fs-16); line-height: 1.65; }
+	.move-label { display: flex; gap: 7px; align-items: center; color: var(--text-accent); margin-bottom: 5px; font-weight: var(--weight-medium); font-size: var(--fs-12); }
+	.passage-footer { align-items: center; }
+	.passage-footer-spacer { height: 1px; background: linear-gradient(90deg, var(--story-rule), transparent 92%); }
+	.focus-mode .reader-frame { background: var(--bg-reader); }
+	.focus-mode .player-move { background: transparent; padding-block: 3px; }
+	.focus-mode .move-label { display: none; }
+	@media (max-width: 639px) {
+		.story-header { min-height: 62px; padding-inline: 6px; }
+		.story-title { font-size: 21px; }
+		.story-subline { font-size: var(--fs-12); }
+		.story-tools { gap: 0; }
+		.header-clock :global(.clock-panel) { right: -74px; }
+		.header-clock :global(.clock-summary) { width: 32px; }
+		.story-frontispiece { min-height: 135px; }
+		.story-frontispiece span { font-size: 25px; padding: 14px; }
+		.reader-pages { padding-top: 18px; gap: 20px; }
+		.player-move { padding: 10px 8px 10px 14px; }
+		.player-move-text { font-size: var(--fs-14); }
 	}
 </style>

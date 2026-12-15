@@ -1,6 +1,6 @@
 <script lang="ts">
 	import { onMount } from 'svelte';
-	import { CloudUpload, Layers, Loader2, MoreHorizontal, Pencil, RotateCcw, Save, ScrollText, Trash2 } from 'lucide-svelte';
+	import { BookOpenText, Network, CloudUpload, Layers, Loader2, MoreHorizontal, Pencil, RotateCcw, Save, ScrollText, Trash2 } from 'lucide-svelte';
 	import {
 		getArcs,
 		getChapters,
@@ -18,6 +18,7 @@
 		revertToContextCheckpoint,
 	} from '$lib/services/serverStories';
 	import { story } from '$lib/stores/story.svelte';
+	import { app } from '$lib/stores/app.svelte';
 	import type { Arc, Chapter, Saga, Story, StoryThread } from '$lib/types';
 	import { Button, ConfirmButton, ConfirmMenuItem, Disclosure, EmptyState, Field, IconButton, Menu, MenuItem, Notice, Pill, SearchInput, Section, Segmented, Sheet, Switch, media } from '$lib/components/ui';
 
@@ -549,6 +550,13 @@
 {/snippet}
 
 <div class="memory-workspace h-full overflow-y-auto">
+	<header class="chronicle-cover">
+		<div>
+			<span><ScrollText size={16} aria-hidden="true" /> {selectedStory?.title ?? 'Story journal'}</span>
+			<h2>Chronicle</h2>
+			<p>{plural(chapters.length, 'chapter')} · {plural(arcs.length, 'arc')} · {plural(sagas.length, 'saga')} · {plural(openThreadCount, 'open thread')}</p>
+		</div>
+	</header>
 	<div class="memory-toolbar">
 		<div class="memory-column toolbar-inner">
 			<div class="toolbar-row">
@@ -562,13 +570,9 @@
 					<MenuItem label="Checkpoints & sync…" icon={CloudUpload} disabled={!selectedStory} onselect={() => checkpointsOpen = true} />
 				</Menu>
 			</div>
-			<p class="ui-meta">
-				<span>{plural(chapters.length, 'chapter')}</span>
-				<span>{plural(arcs.length, 'arc')}</span>
-				<span>{plural(sagas.length, 'saga')}</span>
-				<span>{plural(openThreadCount, 'open thread')}</span>
-				{#if uncoveredChapters.length && chapters.length}<span>{plural(uncoveredChapters.length, 'chapter')} not in an arc</span>{/if}
-			</p>
+			{#if uncoveredChapters.length && arcs.length}
+				<p class="ui-meta"><span>{plural(uncoveredChapters.length, 'chapter')} awaiting an arc</span></p>
+			{/if}
 			{#if !storyId && stories.length > 1}
 				<select class="ui-select" bind:value={selectedStoryId} aria-label="Story for chapters and arcs" onchange={handleStoryChange}>
 					{#each stories as storyOption}
@@ -622,6 +626,14 @@
 									{#each chapter.characters.slice(0, 5) as character, index (`c${index}`)}<Pill><span class="tag-text">{character}</span></Pill>{/each}
 									{#each chapter.locations.slice(0, 4) as location, index (`l${index}`)}<Pill><span class="tag-text">{location}</span></Pill>{/each}
 									{#each chapter.plotThreads.slice(0, 4) as thread, index (`t${index}`)}{@render openQuestion(thread)}{/each}
+								</div>
+							{/if}
+							{#if selectedStoryId && story.currentStory?.id === selectedStoryId}
+								<div class="chapter-links">
+									{#if chapter.startEntryId}
+										<Button variant="ghost" size="sm" icon={BookOpenText} onclick={() => selectedStoryId && app.openStorySource(selectedStoryId, chapter.startEntryId)}>Read in story</Button>
+									{/if}
+									<Button variant="ghost" size="sm" icon={Network} onclick={() => app.openRelatedMemory(chapter.title || chapter.summary)}>Related memories</Button>
 								</div>
 							{/if}
 						</article>
@@ -814,7 +826,19 @@
 
 <style>
 	.memory-workspace { background: var(--bg-primary); }
-	.memory-column { width: 100%; max-width: 48rem; margin: 0 auto; }
+	.memory-column { width: 100%; max-width: 54rem; margin: 0 auto; }
+	.chronicle-cover { max-width: 54rem; margin: clamp(16px, 3vw, 38px) auto 0; padding: 0 var(--gutter); }
+	.chronicle-cover > div { display: grid; gap: 7px; padding: clamp(20px, 3vw, 38px); background: linear-gradient(95deg, var(--cover-ink) 0%, color-mix(in srgb, var(--cover-ink) 85%, transparent) 34%, transparent 92%), url('/journal/scriptorium.webp') 50% 60% / cover; border: 1px solid var(--border-primary); border-radius: var(--r-lg); }
+	.chronicle-cover h2 { color: var(--cover-title); font: var(--weight-medium) clamp(2.5rem, 5vw, 4.25rem)/1.05 var(--font-display); letter-spacing: -0.025em; }
+	.chronicle-cover span { display: flex; align-items: center; gap: 8px; color: var(--cover-gold); font-size: var(--fs-13); overflow-wrap: anywhere; }
+	.chronicle-cover p { font-size: var(--fs-13); color: var(--cover-text); text-shadow: 0 1px 4px var(--cover-ink); }
+	.chapter-links { display: flex; flex-wrap: wrap; gap: 4px; margin: 6px 0 0 -9px; }
+	.memory-toolbar .memory-column { max-width: calc(54rem - 2 * var(--gutter)); }
+	@media (max-width: 600px) {
+		.chronicle-cover > div { background-position: 50% 50%, 69% 50%; padding: 18px; }
+		.chronicle-cover p { font-size: var(--fs-12); }
+		.chapter-links { gap: 0; }
+	}
 	.memory-toolbar { position: sticky; top: 0; z-index: var(--z-sticky); padding: var(--space-4) var(--gutter) var(--space-3); background: var(--bg-primary); }
 	.toolbar-inner { display: grid; gap: var(--space-2); }
 	.toolbar-row { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); }
@@ -822,17 +846,18 @@
 	.memory-content { display: grid; gap: var(--space-4); padding: var(--space-4) var(--gutter) var(--space-12); }
 	.memory-loading { display: inline-flex; align-items: center; gap: var(--space-2); color: var(--text-muted); font-size: var(--fs-13); }
 
-	.records { display: grid; gap: var(--space-8); }
-	.record { display: grid; gap: var(--space-2); min-width: 0; }
+	.records { display: grid; padding-left: 7px; }
+	.record { position: relative; display: grid; gap: var(--space-2); min-width: 0; border-left: 1px solid var(--border-primary); padding: 0 0 36px clamp(18px, 3vw, 34px); }
+	.record::before { content: ''; position: absolute; left: -5px; top: 10px; width: 9px; height: 9px; transform: rotate(45deg); background: var(--text-accent); box-shadow: 0 0 0 4px var(--bg-primary); }
 	.record-head { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); min-height: 30px; }
 	.record-head > .ui-meta { flex: 1 1 auto; }
 	.record-pills { display: flex; flex-wrap: wrap; gap: 6px; }
-	.record-title { color: var(--text-primary); font: var(--weight-medium) 1.25rem / var(--lh-tight) var(--font-display); letter-spacing: -0.01em; overflow-wrap: anywhere; }
+	.record-title { color: var(--text-primary); font: var(--weight-medium) clamp(1.6rem, 3.2vw, 2.25rem) / var(--lh-tight) var(--font-display); letter-spacing: -0.01em; overflow-wrap: anywhere; }
 	.record-text { color: var(--text-secondary); font-size: var(--fs-14); line-height: 1.7; overflow-wrap: anywhere; }
 	.record-block { display: grid; gap: var(--space-1); }
 	.consequence-label, .character-name { color: var(--text-primary); font-weight: var(--weight-medium); }
 
-	.summary { display: grid; gap: var(--space-2); color: var(--text-secondary); font-size: 0.9375rem; line-height: 1.7; overflow-wrap: anywhere; }
+	.summary { display: grid; gap: var(--space-2); color: var(--text-secondary); font: 1rem/1.7 var(--font-story); max-width: 66ch; overflow-wrap: anywhere; }
 	.summary.is-clamped { max-height: calc(6 * 1.7em); overflow: hidden; mask-image: linear-gradient(to bottom, var(--bg-primary) calc(100% - 1.7em), transparent); }
 	.summary-list { display: grid; gap: var(--space-1); padding-left: 1.1em; color: var(--text-secondary); font-size: 0.9375rem; line-height: 1.7; list-style: disc; }
 	.summary-toggle { justify-self: start; font-size: var(--fs-13); }

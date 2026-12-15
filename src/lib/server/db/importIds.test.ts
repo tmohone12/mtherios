@@ -2,6 +2,15 @@ import { describe, expect, it } from 'vitest';
 import { remapImportedRecordIds } from './importIds';
 
 describe('import record identities', () => {
+	it('retains the link from an actor claim to its witness when duplicating a world', () => {
+		const original = { story: { id: 'old' }, entities: [{ id: 'pilot', type: 'character' }],
+			entries: [{ id: 'first' }], memoryNodes: [{ id: 'knock', entityIds: ['pilot'], sourceEntryIds: ['first'],
+				metadata: { actorClaims: [{ knownBy: ['pilot'], text: 'The pilot heard a knock.' }] } }] };
+		const copy = remapImportedRecordIds(original);
+		expect(copy.entities[0].id).not.toBe('pilot');
+		expect(copy.memoryNodes[0].metadata.actorClaims[0]).toEqual({ knownBy: [copy.entities[0].id], text: 'The pilot heard a knock.' });
+		expect(copy.memoryNodes[0].sourceEntryIds).toEqual([copy.entries[0].id]);
+	});
 	it('remaps location containment, rule owners, local exceptions and revisions without changing lore text', () => {
 		const original = { story: { id: 'campaign', currentLocationId: 'room' },
 			entities: [{ id: 'city', type: 'location', state: { locationKind: 'city' } }, { id: 'room', type: 'location' }],

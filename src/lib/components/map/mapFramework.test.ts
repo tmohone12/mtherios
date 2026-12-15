@@ -1,7 +1,9 @@
 import { describe, expect, it } from 'vitest';
+import { readFileSync } from 'node:fs';
+import { saltLanternBundle } from '$lib/components/library/saltLantern';
 import { emptyLocationMap } from '$lib/contracts/locationMap';
 import type { Character, Location } from '$lib/types';
-import { loadAtlasPreset, matchStoryToAtlas, parseAtlasPreset, searchAtlasPlaces } from './atlasPresets';
+import { storyAtlasId, loadAtlasPreset, matchStoryToAtlas, parseAtlasPreset, searchAtlasPlaces } from './atlasPresets';
 import { buildMapRoster, characterPlaces, clampUnit, isObjectVisible, mapPlacesFor, peopleAt, regionCentroid, seedLocationPins, visibleLayerIds } from './mapFramework';
 
 const fixture = {
@@ -345,4 +347,19 @@ describe('characterPlaces', () => {
 		expect(places.get('ash')).toEqual({ locationId: null, name: null, note: 'Somewhere at sea' });
 		expect(places.get('old')).toEqual({ locationId: null, name: null, note: null });
 	});
+});
+
+it('connects the illustrated chart to actual sample locations and confines preset paths', () => {
+	const { story, entities } = saltLanternBundle.worldDatabase;
+	const id = storyAtlasId(story.metadata);
+	expect(storyAtlasId({ sample: 'salt-lantern' })).toBe(id);
+	expect(storyAtlasId({ atlasPreset: '../anything' })).toBe('asoiaf');
+	const preset = parseAtlasPreset(JSON.parse(readFileSync('static/journal/salt-coast/preset.json', 'utf8')), id);
+	expect(preset.backgroundUrl).toBe('/journal/salt-coast/harbor.webp');
+	const locations = entities.filter(item => item.type === 'location')
+		.map(item => ({ id: item.id, name: item.name, current: item.id === story.currentLocationId })) as Location[];
+	const matches = matchStoryToAtlas(preset, locations);
+	expect(matches).toHaveLength(locations.length);
+	expect(matches.every(place => place.matchedLocations.length === 1 && place.place.point)).toBe(true);
+	expect(matches.find(place => place.isCurrent)?.place.name).toBe('Lantern Quay');
 });
