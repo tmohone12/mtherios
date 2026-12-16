@@ -1,12 +1,15 @@
 import { DatabaseSync } from 'node:sqlite';
+import sharp from 'sharp';
 import { PgDialect } from 'drizzle-orm/pg-core';
 import type { SQL } from 'drizzle-orm';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { executeEngineCommand } from './command';
+import { DreaminaError, personalSpace } from './dreaminaCli';
 
 // Exercise real SQL claims and history without a running game or provider.
 const mocks = vi.hoisted(() => ({ db: vi.fn(), key: vi.fn(), save: vi.fn(), patch: vi.fn(), fetch: vi.fn() }));
 vi.mock('$lib/server/db/client', () => ({ getDb: mocks.db }));
+vi.mock('./dreaminaCli', async original => ({ ...await original<object>(), personalSpace: vi.fn() }));
 vi.mock('./llmEnvironment', async original => ({ ...await original<object>(), resolveApiKeyRef: mocks.key }));
 vi.mock('./imageAssets', async original => ({ ...await original<object>(), storeImageAsset: mocks.save, findImageAssetForJob: async () => null }));
 vi.mock('./worldRecords', async original => ({ ...await original<object>(), patchWorldRecord: mocks.patch }));
@@ -50,7 +53,7 @@ async function review(args: Record<string, unknown> = draft) {
 	expect(response, response.error ?? '').toMatchObject({ status: 'succeeded', result: { state: 'quoted', provider: args.provider, prompt, review: expect.any(String) } });
 	expect(JSON.stringify(response.result)).not.toMatch(/fixture-key|creditLimit|account_hash/);
 	expect(mocks.fetch).not.toHaveBeenCalled();
-	return { id, provider: args.provider, review: (response.result as { review: string }).review };
+	return { id: args.id, provider: args.provider, review: (response.result as { review: string }).review };
 }
 it('reports key presence only, from the fixed server refs', async () => {
 	mocks.key.mockImplementation((ref: string) => ref === 'env:OPENAI_API_KEY' ? 'fixture-key' : '');
@@ -58,6 +61,29 @@ it('reports key presence only, from the fixed server refs', async () => {
 	expect(response.result).toEqual({ openai: true, openrouter: false });
 	expect(mocks.key).toHaveBeenCalledWith('env:OPENROUTER_API_KEY');
 	expect(mocks.fetch).not.toHaveBeenCalled();
+});
+it.each(['scene', 'portrait', 'location'])('keeps an interrupted Dreamina %s separate from a fresh API approval after reload', async kind => {
+	const passage = kind === 'scene';
+	const target = passage ? { entryId: 'entry' } : { kind, entityId: 'hero' };
+	const history = passage ? { entryIds: ['entry'] } : target;
+	const previous = crypto.randomUUID();
+	db.prepare(`insert into dreamina_scenes(id,story_id,entry_id,entity_id,target_kind,account_hash,model,state,created_at)
+		values(?,'game',?,?,?,'legacy','seedream_5.0_flash','running','2020-01-01')`).run(previous, passage ? 'entry' : null, passage ? null : 'hero', kind);
+	const message = passage ? 'Dreamina CLI unavailable' : 'Reconnect your Dreamina account';
+	vi.mocked(personalSpace).mockRejectedValueOnce(new DreaminaError(message));
+	await command('resume', { id: previous });
+	await vi.waitFor(async () => expect(await command('history', history)).toMatchObject({ result: { pictures: [
+		{ id: previous, provider: 'dreamina', state: 'running', message },
+	] } }));
+	const approval = await review({ id, prompt, provider: 'openai', ...target });
+	expect(await command('history', history)).toMatchObject({ result: { pictures: [{ id, state: 'quoted', provider: 'openai' }] } });
+	expect((await command('generate', { ...approval, id: previous })).status).toBe('failed');
+	expect(mocks.fetch).not.toHaveBeenCalled();
+	await command('generate', approval);
+	await vi.waitFor(async () => expect(await command('check', { id })).toMatchObject({ result: { state: 'complete' } }));
+	expect(await command('check', { id: previous })).toMatchObject({ result: { state: 'running', message } });
+	expect(personalSpace).toHaveBeenCalledOnce();
+	expect(mocks.fetch).toHaveBeenCalledOnce();
 });
 it('does not reset the recovery clock or resubmit after a server interruption', async () => {
 	const approval = await review();
@@ -120,6 +146,25 @@ it('refuses a missing key and a stale target before spend', async () => {
 	version++;
 	expect(await command('generate', approval)).toMatchObject({ result: { state: 'failed' } });
 	expect(mocks.fetch).not.toHaveBeenCalled();
+});
+it.each(['png', 'jpeg', 'webp'] as const)('rejects header-only and cut-off %s without replacing art or resubmitting', async format => {
+	const bytes = await sharp(Buffer.from(png, 'base64')).toFormat(format).toBuffer();
+	const header = bytes.subarray(0, { png: 8, jpeg: 3, webp: 12 }[format]);
+	const hollow = Buffer.from(bytes).fill(0, header.length, bytes.length - 12);
+	for (const body of [header, bytes.subarray(0, -1), hollow, bytes]) {
+		mocks.fetch.mockClear();
+		const requestId = crypto.randomUUID();
+		const approval = await review({ id: requestId, prompt, provider: 'openrouter', kind: 'portrait', entityId: 'hero' });
+		mocks.fetch.mockResolvedValueOnce(Response.json({ data: [{ b64_json: body.toString('base64') }] }));
+		await command('generate', approval);
+		const state = body === bytes ? 'complete' : 'failed';
+		await vi.waitFor(async () => expect(await command('check', { id: requestId })).toMatchObject({ result: { state } }));
+		await command('resume', { id: requestId });
+		await command('generate', approval);
+		expect(mocks.fetch).toHaveBeenCalledOnce();
+		expect(mocks.save).toHaveBeenCalledTimes(body === bytes ? 1 : 0);
+		expect(mocks.patch).toHaveBeenCalledTimes(body === bytes ? 1 : 0);
+	}
 });
 it.each(['timeout','url','invalid','oversize'])('does not leak or retry after %s', async failure => {
 	const approval = await review();

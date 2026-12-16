@@ -12,3 +12,5 @@ Set the matching environment variable for the server process, or add the name an
 Choose **Illustrate** on a saved passage, or **Generate** in a character or location picture menu. Choose a provider and edit the prompt. For either API, **Review image** saves the review locally. **Approve & generate** sends the displayed prompt for one image. The provider bills the server account at its rates; there is no quoted price or cap. Edit the prompt to change providers or refresh a review after replacing a key.
 
 If the connection drops, reopen the same request and use **Check request**. This never submits again. After a server interruption a saved asset can still be attached, but an API response lost before storage cannot be recovered. Check provider billing before approving a new request. A newer character or place edit takes priority over a generated picture.
+
+If Dreamina is disconnected, you can choose a different provider on the interrupted request. Saving a separate review makes it the newest request in the journal. It does not cancel the original or undo a charge. Check the Dreamina canvas first if you want to recover that picture.

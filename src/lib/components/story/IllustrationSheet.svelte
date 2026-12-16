@@ -31,6 +31,7 @@
 	const subtitle = $derived(api ? `One image · ${api.name} · ${portrait ? api.portrait : api.landscape}`
 		: `One image · Dreamina · ${DREAMINA_IMAGE.name} · ${DREAMINA_IMAGE.resolution} · ${portrait ? '3:4' : DREAMINA_IMAGE.ratio}`);
 	const waiting = $derived(picture?.state === 'running' || picture?.state === 'checking' || picture?.state === 'draft');
+	const interrupted = $derived(provider === 'dreamina' && picture?.state === 'running' && !!(picture.message || issue));
 
 	async function submit(action: 'quote' | 'generate' | 'resume' | 'check') {
 		if (busy) return;
@@ -61,7 +62,10 @@
 
 <Sheet open {title} {subtitle} side={media.phone ? 'bottom' : 'center'} size="md" {onClose} beforeClose={() => !busy}>
 	<div class="scene-brief">
-		{#if !waiting && picture?.state !== 'quoted'}
+		{#if interrupted}
+			<Notice tone="warning">You may already have been charged. Check the Dreamina request below or choose another provider for a separate review. This won’t cancel the original request.</Notice>
+		{/if}
+		{#if interrupted || (!waiting && picture?.state !== 'quoted')}
 			<Field label="Image provider">
 				{#snippet children(f)}
 					<select class="ui-select" id={f.id} bind:value={provider} disabled={busy} onchange={() => { issue = ''; picture = undefined; }}>
