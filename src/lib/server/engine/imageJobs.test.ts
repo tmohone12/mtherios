@@ -26,7 +26,7 @@ test.each(['gm_chat', 'assistant_chat', 'manual_scene', 'character_portrait', 'l
     mocks.find.mockResolvedValue(null);
     await expect(processImageJob({ id: 'job_old', projectId: 'project_1', storyId: 'game_1', payload: {
       kind, prompt: 'A lighthouse', itemId: 'doc', expectedCoverRevision: 1,
-    } })).rejects.toMatchObject({ code: 'IMAGE_DISABLED', message: expect.stringContaining('Dreamina') });
+    } })).rejects.toMatchObject({ code: 'IMAGE_DISABLED', message: expect.stringContaining('image provider') });
     expect(mocks.execute).not.toHaveBeenCalled();
     expect(mocks.patch).not.toHaveBeenCalled();
     expect(mocks.select).not.toHaveBeenCalled();

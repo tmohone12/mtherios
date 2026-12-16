@@ -12,7 +12,7 @@ it.each(['image.scene.request', 'image.location.request', 'image.portrait.reques
 			args: { projectId: 'shelf', gameId: 'story', locationId: 'harbor', callId: 'call_1' },
 		}, { listStories: async () => [{ id: 'story' }] });
 		expect(response).toMatchObject({ status: 'failed', errorDetails: { code: 'IMAGE_DISABLED' } });
-		expect(response.error).toContain('Dreamina');
+		expect(response.error).toContain('image provider');
 		expect(getDb).not.toHaveBeenCalled();
 	},
 );

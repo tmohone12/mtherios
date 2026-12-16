@@ -119,7 +119,7 @@
 				jobMessage = result.applied ? 'Portrait ready.' : result.reason === 'character_changed' ? 'The character changed. The newer portrait was kept.' : '';
 			}
 		} catch (error) {
-			portraitError = error instanceof Error ? error.message : 'Could not open Dreamina.';
+			portraitError = error instanceof Error ? error.message : 'Could not open the illustration tool.';
 		}
 		setBusy('generating', false, id);
 	}

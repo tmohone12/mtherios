@@ -53,7 +53,7 @@
 		{#snippet trigger({ props })}
 			<Button variant={triggerVariant} size="sm" icon={ImagePlus} loading={busy} aria-label={changeLabel} title={triggerTitle} {...props}>{triggerText ?? (noun === 'portrait' ? 'Portrait' : 'Picture')}</Button>
 		{/snippet}
-		<MenuItem label="Generate {noun}" hint="Dreamina · review price" icon={Sparkles} disabled={blocked} onselect={ongenerate} />
+		<MenuItem label="Generate {noun}" hint="Choose provider and review" icon={Sparkles} disabled={blocked} onselect={ongenerate} />
 		<MenuItem label="Upload image" icon={Camera} hint="Up to 3 MB" disabled={blocked} onselect={() => fileInput?.click()} />
 		<MenuItem label="Paste image URL" icon={Link2} disabled={blocked} onselect={onopenurl} />
 		{#if hasPicture}

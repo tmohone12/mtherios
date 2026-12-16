@@ -4,7 +4,6 @@
 	import type { StoryEntry } from '$lib/types';
 	import type { DreaminaIllustration } from '$lib/contracts/dreamina';
 	import { Button, EmptyState, Pill } from '$lib/components/ui';
-	import DreaminaAccount from '../settings/DreaminaAccount.svelte';
 
 	let { illustrations, onIllustrate }: { illustrations: DreaminaIllustration[]; onIllustrate?: (entry: StoryEntry) => void } = $props();
 	const entries = $derived(story.entries.filter(entry => entry.type === 'narration').reverse());
@@ -21,10 +20,9 @@
 </script>
 
 <div class="art-desk">
-	<DreaminaAccount compact />
 	<header>
 		<h3>Scene illustrations</h3>
-		<p class="ui-hint">Choose a passage to edit the prompt and check its price. Only the text you approve goes to Dreamina.</p>
+		<p class="ui-hint">Choose a passage, edit the prompt and review one image with Dreamina, OpenAI or OpenRouter.</p>
 	</header>
 	<div class="scenes">
 		{#each entries.slice(0, limit) as entry (entry.id)}
@@ -48,7 +46,7 @@
 					<div>
 						<Button size="sm" icon={Paintbrush} disabled={!story.currentStory?.serverStoryId || !onIllustrate}
 							variant="secondary" onclick={() => onIllustrate?.(entry)}>
-							{state === 'quoted' ? 'Review price' : state && !['failed','complete'].includes(state) ? 'Check request' : row?.saved ? 'New version' : 'Illustrate'}
+							{state === 'quoted' ? 'Review request' : state && !['failed','complete'].includes(state) ? 'Check request' : row?.saved ? 'New version' : 'Illustrate'}
 						</Button>
 					</div>
 				</div>

@@ -217,7 +217,7 @@ const READ_RECEIPT_KEYS = new Set(['gmTool', 'worldSearch']);
 // Match the command exactly so an edit from another window still refreshes the story.
 const PROJECTION_READS = new Set([
 	'sync.pull', 'world.records', 'world.record.get', 'memory.retrieve', 'memory.graph',
-	'settings.dreamina.status', 'image.dreamina.history', 'image.dreamina.check',
+	'settings.images.status', 'settings.dreamina.status', 'image.dreamina.history', 'image.dreamina.check',
 	'campaign.transcriptPage', 'campaign.entriesAround', 'timeline.brief', 'jobs.status',
 ]);
 

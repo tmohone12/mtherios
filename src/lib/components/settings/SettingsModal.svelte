@@ -1,6 +1,7 @@
 <script lang="ts">
 	import { X, Cpu, RefreshCw, Wrench, Palette, ScrollText, ImageIcon, Brain, FileText } from 'lucide-svelte';
 	import DreaminaAccount from './DreaminaAccount.svelte';
+	import ImageKeys from './ImageKeys.svelte';
 	import SoftwareUpdates from './SoftwareUpdates.svelte';
 	import AgentSettingsPanel from './AgentSettingsPanel.svelte';
 	import ModelsPanel from './models/ModelsPanel.svelte';
@@ -227,7 +228,7 @@
 		{ id: 'agents', group: 'AI & tools', label: 'Agent tools', shortLabel: 'Tools', description: 'Choose how the GM and Assistant work, with separate project defaults and game overrides.', icon: Wrench },
 		{ id: 'prompts', group: 'Story experience', label: 'Prompts', shortLabel: 'Prompts', description: 'Shape the instructions behind your narrator and creative tools.', icon: FileText },
 		{ id: 'memory', group: 'Story experience', label: 'Memory', shortLabel: 'Memory', description: 'Give each scene the right balance of recent events and lasting history.', icon: Brain },
-		{ id: 'images', group: 'Story experience', label: 'Image generation', shortLabel: 'Images', description: 'Connect Dreamina and review each picture before it costs credits.', icon: ImageIcon },
+		{ id: 'images', group: 'Story experience', label: 'Image generation', shortLabel: 'Images', description: 'Set up image providers and review each picture before generating.', icon: ImageIcon },
 		{ id: 'interface', group: 'Story experience', label: 'Interface', shortLabel: 'Interface', description: 'How story text reads on this device.', icon: Palette },
 		{ id: 'inspector', group: 'Advanced', label: 'Inspector', shortLabel: 'Inspector', description: 'Suggestion and story-setup requests from this browser. They run on the server with the server\'s model; turn requests are on each turn\'s receipt.', icon: ScrollText },
 		{ id: 'updates', group: 'Advanced', label: 'Software updates', shortLabel: 'Updates', description: 'Compare your installed build with GitHub.', icon: RefreshCw },
@@ -484,12 +485,13 @@
 				{:else if activeTab === 'images'}
 				<div class="settings-stack">
 					<DreaminaAccount />
+					<ImageKeys />
 					<section class="models-section" aria-labelledby="dreamina-guide">
 						<div class="models-section-head">
 							<h4 id="dreamina-guide">Illustrate your journal</h4>
 							<p>Open a passage’s menu and choose Illustrate this passage. You can also browse recent scenes under World → GM view → Art.</p>
 						</div>
-						<p class="ui-hint">Review your prompt, get a price and approve one image. Dreamina never runs automatically after a turn.</p>
+						<p class="ui-hint">Choose a provider, review your prompt and approve one image. Images never run automatically after a turn.</p>
 						<p class="ui-hint">For character portraits, open Cast in GM view. For a place, open the location in Lore.</p>
 					</section>
 				</div>

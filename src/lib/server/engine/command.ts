@@ -684,7 +684,7 @@ export async function executeEngineCommand(
 			case 'image.portrait.status':
 			case 'image.location.request':
 				// Older, possibly offline clients must never bypass an explicit credit quote.
-				throw new MutationError('IMAGE_DISABLED', 'Reload the journal and review a Dreamina quote to create an illustration.');
+				throw new MutationError('IMAGE_DISABLED', 'Reload the journal and choose an image provider to create an illustration.');
 			case 'project.jobs.run':
 			case 'project.jobs.retry': {
 				if (request.storyId !== '__app__') throw new MutationError('SCOPE_DENIED', 'Project jobs require an explicit project scope.');
@@ -2740,6 +2740,11 @@ export async function executeEngineCommand(
 					},
 				});
 				return response;
+			}
+			case 'settings.images.status': {
+				if (request.storyId !== '__app__') throw new MutationError('SCOPE_DENIED', 'Image keys belong to this library.');
+				const { imageKeys } = await import('./imageProviders');
+				return { ...base, status: 'succeeded', result: imageKeys(), updatedAt: nowIso() } satisfies EngineCommandResponse;
 			}
 			case 'settings.dreamina.status': case 'settings.dreamina.login': case 'settings.dreamina.disconnect': {
 				if (request.storyId !== '__app__') throw new MutationError('SCOPE_DENIED', 'Dreamina connections belong to this library.');
