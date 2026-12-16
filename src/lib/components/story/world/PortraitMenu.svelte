@@ -7,7 +7,6 @@
 	 * The menu markup and the file checks are shared with location pictures (PictureMenu.svelte, pictureMenu.ts).
 	 */
 	import { onDestroy, untrack } from 'svelte';
-	import { buildCharacterPortraitPrompt } from '$lib/services/ai/image/portraitPrompt';
 	import EntityIllustrator from '../EntityIllustrator.svelte';
 	import { app } from '$lib/stores/app.svelte';
 	import { story } from '$lib/stores/story.svelte';
@@ -136,7 +135,7 @@
 </script>
 
 {#key gameId + ':' + characterId}
-	<EntityIllustrator bind:this={artist} storyId={gameId} name={character.name} brief={() => buildCharacterPortraitPrompt(character)} target={{ kind: 'portrait', entityId: characterId }}
+	<EntityIllustrator bind:this={artist} storyId={gameId} name={character.name} target={{ kind: 'portrait', entityId: characterId }}
 		onSaved={async () => { await story.refreshCampaignProjection(); }} />
 {/key}
 

@@ -29,6 +29,8 @@ it.each(['scene', 'portrait', 'location'] as const)('uses browser defaults only 
 	vi.stubGlobal('localStorage', { getItem: () => JSON.stringify({ provider: 'openrouter', model }) });
 	const target = kind === 'scene' ? undefined : { kind, entityId: props.entryId };
 	const body = render(IllustrationSheet, { props: { ...props, target } }).body;
+	expect(body).not.toContain('Painterly fantasy');
+	if (!target) expect(body).not.toContain(props.passage);
 	for (const label of ['Image model', model, 'FLUX.2 Max', 'OPENROUTER_API_KEY', 'Connections', 'Review image']) expect(body.includes(label), label).toBe(true);
 	const initial = { id: crypto.randomUUID(), entryId: props.entryId, kind, state: 'quoted' as const,
 		provider: 'openai' as const, model: 'gpt-image-2', prompt: 'saved prompt', review: 'a'.repeat(64) };

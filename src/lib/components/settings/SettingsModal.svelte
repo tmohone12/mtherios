@@ -3,6 +3,7 @@
 	import DreaminaAccount from './DreaminaAccount.svelte';
 	import ImageKeys from './ImageKeys.svelte';
 	import ImageDefaults from './ImageDefaults.svelte';
+	import ArtDirection from './ArtDirection.svelte';
 	import SoftwareUpdates from './SoftwareUpdates.svelte';
 	import AgentSettingsPanel from './AgentSettingsPanel.svelte';
 	import ModelsPanel from './models/ModelsPanel.svelte';
@@ -486,6 +487,9 @@
 				{:else if activeTab === 'images'}
 				<div class="settings-stack">
 					<ImageDefaults />
+					{#key story.currentStory?.serverStoryId}
+						<ArtDirection storyId={story.currentStory?.serverStoryId ?? ''} />
+					{/key}
 					<ImageKeys />
 					<DreaminaAccount />
 					<section class="models-section" aria-labelledby="dreamina-guide">

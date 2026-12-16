@@ -4,6 +4,8 @@ import { PgDialect } from 'drizzle-orm/pg-core';
 import type { SQL } from 'drizzle-orm';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { executeEngineCommand } from './command';
+import { ArtDraft } from '$lib/components/story/artDraft.svelte';
+import { illustrationHistory, requestIllustration } from '$lib/services/dreamina';
 import { DreaminaError, personalSpace } from './dreaminaCli';
 
 // Exercise real SQL claims and history without a running game or provider.
@@ -55,6 +57,43 @@ async function review(args: Record<string, unknown> = draft) {
 	expect(mocks.fetch).not.toHaveBeenCalled();
 	return { id: args.id, provider: args.provider, review: (response.result as { review: string }).review };
 }
+it('keeps interrupted edits off the saved quote and sends only the last approved model and text', async () => {
+	vi.stubGlobal('fetch', async (url: string, init: RequestInit) => {
+		if (url !== '/api/engine/command') return mocks.fetch(url, init);
+		return Response.json(await executeEngineCommand(JSON.parse(String(init.body)), { listStories: async () => [{ id: 'game' }] }));
+	});
+	const target = { entryId: 'entry' };
+	const history = async () => (await illustrationHistory('game', ['entry']))[0];
+	const quote = await requestIllustration('game', 'quote', draft);
+	const original = new ArtDraft('game', target);
+	original.history(quote);
+	await original.prefill();
+	original.edit('Tentative change');
+	original.close(true);
+	const other = new ArtDraft('game', { entryId: 'other' });
+	other.edit('Another target');
+	other.close();
+	const resumed = new ArtDraft('game', target);
+	resumed.history(await history());
+	expect(resumed.prompt).toBe(prompt);
+	await resumed.prefill();
+	expect(resumed.prompt).toBe('Tentative change');
+	resumed.close();
+	const fresh = new ArtDraft('game', target);
+	fresh.history(await history());
+	await fresh.prefill();
+	expect(fresh.prompt).toBe(prompt);
+	const model = 'gpt-image-1.5';
+	fresh.edit('Harbor at dusk, reflected in glass');
+	const last = await requestIllustration('game', 'quote', { ...draft, id: crypto.randomUUID(), model, prompt: fresh.prompt });
+	const approval = { id: last.id, provider: last.provider, review: last.review };
+	await expect(requestIllustration('game', 'generate', { ...approval, review: quote.review })).rejects.toThrow();
+	expect(mocks.fetch).not.toHaveBeenCalled();
+	await requestIllustration('game', 'generate', approval);
+	await vi.waitFor(async () => expect((await requestIllustration('game', 'check', { id: last.id })).state).toBe('complete'));
+	expect(mocks.fetch).toHaveBeenCalledOnce();
+	expect(JSON.parse(mocks.fetch.mock.calls[0][1].body)).toMatchObject({ model, prompt: fresh.prompt, n: 1 });
+});
 it('reports key presence only, from the fixed server refs', async () => {
 	mocks.key.mockImplementation((ref: string) => ref === 'env:OPENAI_API_KEY' ? 'fixture-key' : '');
 	const response = await executeEngineCommand({ storyId: '__app__', command: 'settings.images.status', clientCommandId: crypto.randomUUID(), args: {} });

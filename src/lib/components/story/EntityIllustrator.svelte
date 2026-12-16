@@ -5,8 +5,8 @@
 	import IllustrationSheet from './IllustrationSheet.svelte';
 
 	type Result = { applied?: boolean; reason?: string };
-	let { storyId, target, name, brief, onSaved }: {
-		storyId: string; target: DreaminaEntity; name: string; brief: () => string; onSaved: () => Promise<void>;
+	let { storyId, target, name, onSaved }: {
+		storyId: string; target: DreaminaEntity; name: string; onSaved: () => Promise<void>;
 	} = $props();
 	let visible = $state(false);
 	let opening = false;
@@ -60,6 +60,6 @@
 </script>
 
 {#if visible && owner === target.entityId}
-	<IllustrationSheet {storyId} {target} entryId={target.entityId} passage={name} {brief} {initial}
+	<IllustrationSheet {storyId} {target} entryId={target.entityId} passage={name} {initial}
 		onUpdate={picture => { result = picture; }} onClose={close} />
 {/if}
