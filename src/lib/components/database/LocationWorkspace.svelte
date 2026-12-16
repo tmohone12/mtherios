@@ -1,7 +1,6 @@
 <script lang="ts">
 	import { onMount, onDestroy } from 'svelte';
 	import { locationKindSchema, locationLoreSchema, locationPictureUrl, type LocationLore, type LocationLoreContext } from '$lib/contracts/locationLore';
-	import { buildLocationPicturePrompt } from '$lib/services/ai/image/locationPrompt';
 	import EntityIllustrator from '../story/EntityIllustrator.svelte';
 	import LocationMapEditor from './LocationMapEditor.svelte';
 	import LocationPicture from './LocationPicture.svelte';
@@ -46,20 +45,6 @@
 	$effect(() => onDirty(dirty));
 	onDestroy(() => { alive = false; onDirty(false); });
 	onMount(() => { void reload(); });
-
-	// Only the visibility-filtered scene context can supply the editable public art brief.
-	function placeBrief() {
-		if (!data) return '';
-		const { chain, facts } = data.context;
-		const site = chain.at(-1);
-		if (site?.id !== locationId) return data.location.name;
-		return buildLocationPicturePrompt({
-			name: site.name, description: site.description, kind: site.kind,
-			containedIn: chain.slice(0, -1).map(parent => parent.name),
-			lore: facts.map(fact => ({ title: fact.title, statement: fact.statement,
-				category: fact.lore.category, inherited: fact.inherited })),
-		});
-	}
 
 	async function reload(cursor?: string) {
 		const sequence = ++request;
@@ -132,7 +117,7 @@
 	{#if data}
 		{#key gameId + ':' + locationId}
 			<EntityIllustrator bind:this={artist} storyId={gameId} target={{ kind: 'location', entityId: locationId }}
-				name={data.location.name} brief={placeBrief} onSaved={() => reload()} />
+				name={data.location.name} onSaved={() => reload()} />
 		{/key}
 		<LocationPicture name={data.location.name} pictureUrl={data.pictureUrl ?? locationPictureUrl(data.location)} disabled={editing || loading}
 			onsave={savePicture} ongenerate={generatePicture} onbusy={(busy) => { pictureBusy = busy; }} />

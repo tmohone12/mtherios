@@ -30,7 +30,7 @@ import {
 } from '$lib/contracts/modelTasks';
 import { llmServiceSettingSchema, type LlmServiceSetting, type LlmServiceSettingPatch } from '$lib/contracts/engine';
 import type { TurnRequest } from '$lib/contracts/memory';
-import { supportsDecisionModel } from '$lib/contracts/decisionModels';
+import { isDecisionModel, supportsDecisionModel } from '$lib/contracts/decisionModels';
 import { catalogApiKeyRef, normalizeApiKeyRef } from '$lib/contracts/providerKeyRefs';
 import { PROVIDERS } from '$lib/services/ai/sdk/providers/config';
 import type { ProviderType } from '$lib/types';
@@ -211,6 +211,21 @@ function imageOnlyProblem(profile: ModelProfile, role: ModelRoleId): string | nu
 	if (role === 'image' || !isImageOnlyProviderType(profile.providerType)) return null;
 	const name = PROVIDERS[profile.providerType as ProviderType]?.name ?? profile.providerType;
 	return `${name} makes images only and cannot run ${MODEL_ROLES[role].label}.`;
+}
+
+/** Explicit selection only: reuse text compatibility and transport without inheriting a role or fallback. */
+export function imageDirectionModel(profile: ModelProfile) {
+	const provider = PROVIDERS[profile.providerType as ProviderType];
+	if (!provider?.capabilities.textGeneration || (profile.providerType === 'openai-compatible' && !profile.baseUrl?.trim())) return null;
+	if (isDecisionModel(profile.model) || profile.capabilities.image || !profile.model.trim() || /(?:^|[/:._-])(?:image|imagen|flux|dall-e|seedream|embed(?:ding)?s?|whisper|tts)(?:$|[/:._-])/i.test(profile.model)
+		|| profileUnavailableReason(profile, modelTaskDefinition('assistant')!)) return null;
+	return {
+		// Bind the disclosure to this saved route, including same-ID endpoint edits, without returning a URL.
+		label: `${profile.name} · ${contentsLabel(profile)}`,
+		binding: settingsRevision({ profiles: [profile], roles: [], overrides: [] }),
+		profile: providerProfile(profile, 'image.direction', resolveApiKeyRef(profile.apiKeyRef)),
+		generation: generationFor(profile, profile.generation),
+	};
 }
 
 /** Why a profile cannot run a task, or null when it can. */

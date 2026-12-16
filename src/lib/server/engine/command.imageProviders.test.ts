@@ -4,6 +4,8 @@ import { PgDialect } from 'drizzle-orm/pg-core';
 import type { SQL } from 'drizzle-orm';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { executeEngineCommand } from './command';
+import { ArtDraft } from '$lib/components/story/artDraft.svelte';
+import { illustrationHistory, requestIllustration } from '$lib/services/dreamina';
 import { DreaminaError, personalSpace } from './dreaminaCli';
 
 // Exercise real SQL claims and history without a running game or provider.
@@ -55,6 +57,43 @@ async function review(args: Record<string, unknown> = draft) {
 	expect(mocks.fetch).not.toHaveBeenCalled();
 	return { id: args.id, provider: args.provider, review: (response.result as { review: string }).review };
 }
+it('keeps interrupted edits off the saved quote and sends only the last approved model and text', async () => {
+	vi.stubGlobal('fetch', async (url: string, init: RequestInit) => {
+		if (url !== '/api/engine/command') return mocks.fetch(url, init);
+		return Response.json(await executeEngineCommand(JSON.parse(String(init.body)), { listStories: async () => [{ id: 'game' }] }));
+	});
+	const target = { entryId: 'entry' };
+	const history = async () => (await illustrationHistory('game', ['entry']))[0];
+	const quote = await requestIllustration('game', 'quote', draft);
+	const original = new ArtDraft('game', target);
+	original.history(quote);
+	await original.prefill();
+	original.edit('Tentative change');
+	original.close(true);
+	const other = new ArtDraft('game', { entryId: 'other' });
+	other.edit('Another target');
+	other.close();
+	const resumed = new ArtDraft('game', target);
+	resumed.history(await history());
+	expect(resumed.prompt).toBe(prompt);
+	await resumed.prefill();
+	expect(resumed.prompt).toBe('Tentative change');
+	resumed.close();
+	const fresh = new ArtDraft('game', target);
+	fresh.history(await history());
+	await fresh.prefill();
+	expect(fresh.prompt).toBe(prompt);
+	const model = 'gpt-image-1.5';
+	fresh.edit('Harbor at dusk, reflected in glass');
+	const last = await requestIllustration('game', 'quote', { ...draft, id: crypto.randomUUID(), model, prompt: fresh.prompt });
+	const approval = { id: last.id, provider: last.provider, review: last.review };
+	await expect(requestIllustration('game', 'generate', { ...approval, review: quote.review })).rejects.toThrow();
+	expect(mocks.fetch).not.toHaveBeenCalled();
+	await requestIllustration('game', 'generate', approval);
+	await vi.waitFor(async () => expect((await requestIllustration('game', 'check', { id: last.id })).state).toBe('complete'));
+	expect(mocks.fetch).toHaveBeenCalledOnce();
+	expect(JSON.parse(mocks.fetch.mock.calls[0][1].body)).toMatchObject({ model, prompt: fresh.prompt, n: 1 });
+});
 it('reports key presence only, from the fixed server refs', async () => {
 	mocks.key.mockImplementation((ref: string) => ref === 'env:OPENAI_API_KEY' ? 'fixture-key' : '');
 	const response = await executeEngineCommand({ storyId: '__app__', command: 'settings.images.status', clientCommandId: crypto.randomUUID(), args: {} });
@@ -98,6 +137,39 @@ it('keeps a fresh interrupted claim read-only, including its original submission
 	db.prepare("update dreamina_scenes set state='running', updated_at=?").run(started);
 	await command('resume', { id });
 	await vi.waitFor(() => expect(db.prepare('select updated_at,message from dreamina_scenes').get()).toEqual({ updated_at: started, message: expect.any(String) }));
+	expect(mocks.fetch).not.toHaveBeenCalled();
+});
+it.each([
+	['openai', 'gpt-image-2'], ['openai', 'gpt-image-1.5'],
+	['openrouter', 'google/gemini-3.1-flash-image'], ['openrouter', 'bytedance-seed/seedream-5-0-flash'],
+	['openrouter', 'openai/gpt-image-2.5-flare'], ['openrouter', 'black-forest-labs/flux.2-max'],
+])('persists and sends only the reviewed %s model %s', async (provider, model) => {
+	const target = provider === 'openai' ? { entryId: 'entry' } : { kind: 'portrait', entityId: 'hero' };
+	const history = provider === 'openai' ? { entryIds: ['entry'] } : target;
+	const approval = await review({ ...target, provider, model, prompt, id });
+	expect(await command('history', history)).toMatchObject({ result: { pictures: [{ ...approval, model, prompt }] } });
+	expect((await command('quote', { ...target, provider, prompt, id })).status).toBe('failed');
+	expect((await command('generate', { ...approval, model })).status).toBe('failed');
+	expect(mocks.fetch).not.toHaveBeenCalled();
+	await Promise.all([command('generate', approval), command('generate', approval)]);
+	await vi.waitFor(async () => expect(await command('history', history)).toMatchObject({ result: { pictures: [{ provider, model, state: 'complete' }] } }));
+	await command('resume', { id });
+	expect(mocks.fetch).toHaveBeenCalledOnce();
+	expect(JSON.parse(mocks.fetch.mock.calls[0][1].body)).toMatchObject({ model, prompt, n: 1 });
+	expect(mocks.save).toHaveBeenCalledWith(expect.objectContaining({ provider, model }));
+});
+it('rejects invalid selections and drift even to another supported model', async () => {
+	for (const selection of [{ model: 'gpt-4' }, { model: null }, { model: '' }, { model: 'black-forest-labs/flux.2-pro' },
+		{ provider: 'other' }, { provider: 'dreamina', model: 'gpt-image-2' }, { provider: 'openrouter', model: 'gpt-image-2' }]) {
+		expect((await command('quote', { ...draft, ...selection })).status).toBe('failed');
+	}
+	expect(personalSpace).not.toHaveBeenCalled();
+	const approval = await review({ ...draft, model: 'gpt-image-2' });
+	db.exec("update dreamina_scenes set model='gpt-image-1.5'");
+	expect((await command('generate', approval)).status).toBe('failed');
+	db.exec("update dreamina_scenes set model='gpt-4'");
+	const { result } = await command('check', { id });
+	expect((await command('generate', { ...approval, review: (result as { review: string }).review })).status).toBe('failed');
 	expect(mocks.fetch).not.toHaveBeenCalled();
 });
 it('does not accept a review after prompt or model drift', async () => {

@@ -2752,6 +2752,11 @@ export async function executeEngineCommand(
 				const result = await dreaminaSession.command(request.command, request.args);
 				return { ...base, status: 'succeeded', result, updatedAt: nowIso() } satisfies EngineCommandResponse;
 			}
+			case 'image.direction.get': case 'image.direction.save': case 'image.direction.draft': {
+				const { imageDirectionCommand } = await import('./imageDirection');
+				const result = await imageDirectionCommand(request.storyId, request.command, request.args);
+				return { ...base, status: 'succeeded', result, updatedAt: nowIso() } satisfies EngineCommandResponse;
+			}
 			case 'image.dreamina.quote': case 'image.dreamina.generate': case 'image.dreamina.check':
 			case 'image.dreamina.resume': case 'image.dreamina.history': {
 				if (request.storyId === '__app__') throw new MutationError('SCOPE_DENIED', 'Choose a story before illustrating it.');

@@ -259,7 +259,7 @@
 	const isAdventure = $derived(story.storyMode === 'adventure');
 	const visibleEntries = $derived(story.entries);
 	const historyGameId = $derived(story.currentStory?.serverStoryId ?? '');
-	let illustrationTarget = $state<{ gameId: string; entryId: string; text: string; fromGallery: boolean } | null>(null);
+	let illustrationTarget = $state<{ gameId: string; entryId: string; fromGallery: boolean } | null>(null);
 	let illustrations = $state.raw<DreaminaIllustration[]>([]);
 	const pictureEntries = $derived(JSON.stringify(visibleEntries.filter(entry => entry.type === 'narration').map(entry => entry.id)));
 	const savedPictures = $derived.by(() => {
@@ -331,7 +331,7 @@
 			storyActionError = 'Save a narrated passage before opening the illustration tool.';
 			return;
 		}
-		illustrationTarget = { gameId: historyGameId, entryId: current.id, text: current.content, fromGallery };
+		illustrationTarget = { gameId: historyGameId, entryId: current.id, fromGallery };
 	}
 	function closeIllustration() {
 		// Capture the return destination before Svelte invalidates the sheet's target.
@@ -722,9 +722,11 @@
 	{#await import('./IllustrationSheet.svelte')}
 		<Splash inline title="Opening illustration" />
 	{:then illustration}
-		<illustration.default storyId={target.gameId} entryId={target.entryId} passage={target.text}
-			initial={prior && prior.state !== 'complete' ? prior : undefined}
-			onUpdate={receivePicture} onClose={closeIllustration} />
+		{#key target}
+			<illustration.default storyId={target.gameId} entryId={target.entryId}
+				initial={prior && prior.state !== 'complete' ? prior : undefined}
+				onUpdate={receivePicture} onClose={closeIllustration} />
+		{/key}
 	{:catch}
 		<Notice tone="danger">Could not open the illustration tool. Refresh this story.</Notice>
 	{/await}

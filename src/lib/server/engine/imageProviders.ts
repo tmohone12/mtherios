@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { imageApis, type ApiProvider } from '$lib/contracts/dreamina';
+import { imageApis, supportsImageModel, type ApiProvider } from '$lib/contracts/dreamina';
 import { resolveApiKeyRef } from './llmEnvironment';
 import { imageMediaType } from './imageAssets';
 import { DreaminaError } from './dreaminaCli';
@@ -47,7 +47,8 @@ async function readImage(response: Response) {
 }
 
 /** Only the winner of the durable submission claim may call this. Never follow output URLs. */
-export async function generateImage({ provider, key }: ImageAccount, prompt: string, portrait: boolean) {
+export async function generateImage({ provider, key }: ImageAccount, model: string, prompt: string, portrait: boolean) {
+	if (!supportsImageModel(provider, model)) throw new DreaminaError('Unsupported image model for this provider.');
 	const config = imageApis[provider];
 	const size = portrait ? config.portrait : config.landscape;
 	const format = provider === 'openai' ? { size } : { aspect_ratio: size, response_format: 'b64_json' };
@@ -57,7 +58,7 @@ export async function generateImage({ provider, key }: ImageAccount, prompt: str
 		const response = await fetch(endpoints[provider], {
 			method: 'POST', redirect: 'error', signal: AbortSignal.timeout(180_000),
 			headers: { Authorization: `Bearer ${key}`, 'Content-Type': 'application/json' },
-			body: JSON.stringify({ model: config.model, prompt, n: 1, ...format }),
+			body: JSON.stringify({ model, prompt, n: 1, ...format }),
 		});
 		const bytes = await readImage(response);
 		const type = imageMediaType(bytes);
