@@ -2,7 +2,9 @@
 	import { untrack } from 'svelte';
 	import { ExternalLink, Paintbrush, RefreshCw } from 'lucide-svelte';
 	import { Button, Field, Notice, Sheet } from '$lib/components/ui';
-	import { DREAMINA_IMAGE, type DreaminaConnection, type DreaminaEntity, type DreaminaIllustration } from '$lib/contracts/dreamina';
+	import { DREAMINA_IMAGE, imageApis, type ImageProvider, type DreaminaConnection, type DreaminaEntity, type DreaminaIllustration } from '$lib/contracts/dreamina';
+	import ImageKeys from '../settings/ImageKeys.svelte';
+	import { media } from '$lib/components/ui/media.svelte';
 	import { requestIllustration } from '$lib/services/dreamina';
 	import DreaminaAccount from '../settings/DreaminaAccount.svelte';
 
@@ -22,13 +24,18 @@
 			: 'Painterly fantasy illustration, cinematic light, no lettering. ';
 		return initial?.prompt ?? (style + (brief?.() || passage).trim()).slice(0, 1800).trimEnd();
 	}));
-	const ready = $derived(connection?.state === 'connected');
+	let provider = $state<ImageProvider>(untrack(() => initial?.provider ?? 'dreamina'));
+	let configured = $state(false);
+	const api = $derived(provider === 'dreamina' ? null : imageApis[provider]);
+	const ready = $derived(api ? configured : connection?.state === 'connected');
+	const subtitle = $derived(api ? `One image · ${api.name} · ${portrait ? api.portrait : api.landscape}`
+		: `One image · Dreamina · ${DREAMINA_IMAGE.name} · ${DREAMINA_IMAGE.resolution} · ${portrait ? '3:4' : DREAMINA_IMAGE.ratio}`);
 	const waiting = $derived(picture?.state === 'running' || picture?.state === 'checking' || picture?.state === 'draft');
 
 	async function submit(action: 'quote' | 'generate' | 'resume' | 'check') {
 		if (busy) return;
-		const args = action === 'quote' ? { id: crypto.randomUUID(), prompt, ...(target ?? { entryId }) }
-			: action === 'generate' ? { id: picture!.id, creditLimit: picture!.creditLimit }
+		const args = action === 'quote' ? { id: crypto.randomUUID(), provider, prompt, ...(target ?? { entryId }) }
+			: action === 'generate' ? { id: picture!.id, provider, ...(api ? { review: picture!.review } : { creditLimit: picture!.creditLimit }) }
 			: { id: picture!.id };
 		busy = true;
 		issue = '';
@@ -37,7 +44,8 @@
 			onUpdate(picture);
 			if (picture.state === 'complete') onClose();
 		} catch {
-			issue = action === 'quote' ? 'The quote could not be verified. Review your account and canvas before retrying.'
+			issue = action === 'quote' ? 'Could not prepare the request. Check the selected account in Image generation settings.'
+				: api && action === 'generate' ? 'Approval was not confirmed. Check this request first. If still a draft, verify the server key and edit the prompt to start a new review.'
 				: 'The server did not confirm the result. Check the existing request before starting another.';
 		} finally {
 			busy = false;
@@ -51,23 +59,42 @@
 	});
 </script>
 
-<Sheet open {title} subtitle="One image · {DREAMINA_IMAGE.name} · {DREAMINA_IMAGE.resolution} · {portrait ? '3:4' : DREAMINA_IMAGE.ratio}"
-	side="center" size="md" {onClose} beforeClose={() => !busy}>
+<Sheet open {title} {subtitle} side={media.phone ? 'bottom' : 'center'} size="md" {onClose} beforeClose={() => !busy}>
 	<div class="scene-brief">
-		<DreaminaAccount compact bind:connection />
+		{#if !waiting && picture?.state !== 'quoted'}
+			<Field label="Image provider">
+				{#snippet children(f)}
+					<select class="ui-select" id={f.id} bind:value={provider} disabled={busy} onchange={() => { issue = ''; picture = undefined; }}>
+						<option value="dreamina">Dreamina</option>
+						<option value="openai">{imageApis.openai.name}</option>
+						<option value="openrouter">{imageApis.openrouter.name}</option>
+					</select>
+				{/snippet}
+			</Field>
+		{/if}
+		{#if provider === 'dreamina'}
+			<DreaminaAccount compact bind:connection />
+		{:else if !waiting}
+			<ImageKeys {provider} bind:configured />
+		{/if}
 		{#if target && !waiting}
 			<p class="ui-hint">This will set the {portrait ? 'portrait' : 'picture'} for {passage}. A newer edit always takes priority.</p>
 		{/if}
 		{#if picture?.state === 'quoted'}
 			<p class="prompt">{picture.prompt}</p>
 			<div class="quote">
-				<strong>Up to {picture.creditLimit} {picture.creditLimit === 1 ? 'credit' : 'credits'}</strong>
-				<p>This is the most Dreamina can charge your personal account for this picture. A changed draft or higher price needs a new review.</p>
+				{#if api}
+					<strong>{picture.model}</strong>
+					<p>One image from {api.name} will be billed to the server key’s account at provider rates. No price quote or spending cap is available.</p>
+				{:else}
+					<strong>Up to {picture.creditLimit} {picture.creditLimit === 1 ? 'credit' : 'credits'}</strong>
+					<p>This is the most Dreamina can charge your personal account for this picture. A changed draft or higher price needs a new review.</p>
+				{/if}
 			</div>
 		{:else if waiting}
 			<p role="status">{picture?.state === 'running' ? 'The illustration request is saved. You can close this window and check it again later.' : 'Checking the saved request…'}</p>
 		{:else}
-			<Field label="Image prompt" hint="Only this text goes to Dreamina. Getting a price saves a draft in a dedicated Dreamina canvas.">
+			<Field label="Image prompt" hint={api ? `${api.model} · Only this text is sent, and only after approval.` : 'Only this text goes to Dreamina. Getting a price saves a draft in a dedicated Dreamina canvas.'}>
 				{#snippet children(f)}
 					<textarea class="ui-input" id={f.id} aria-describedby={f.describedBy} rows="6" maxlength="1800" bind:value={prompt} disabled={busy}></textarea>
 				{/snippet}
@@ -87,13 +114,13 @@
 			<Button variant="secondary" icon={RefreshCw} loading={busy} onclick={() => void submit('resume')}>Check request</Button>
 		{:else}
 			<Button variant="ghost" disabled={busy} onclick={onClose}>Cancel</Button>
-			<Button variant="primary" icon={Paintbrush} disabled={!ready || prompt.trim().length < 8} loading={busy} onclick={() => void submit('quote')}>Get price</Button>
+			<Button variant="primary" icon={Paintbrush} disabled={!ready || prompt.trim().length < 8} loading={busy} onclick={() => void submit('quote')}>{api ? 'Review image' : 'Get price'}</Button>
 		{/if}
 	{/snippet}
 </Sheet>
 
 <style>
-	.scene-brief { display: grid; gap: 16px; font: 400 var(--fs-14)/1.6 var(--font-ui); color: var(--text-secondary); }
+	.scene-brief { display: grid; grid-template-columns: minmax(0, 1fr); overflow-wrap: anywhere; gap: 16px; font: 400 var(--fs-14)/1.6 var(--font-ui); color: var(--text-secondary); }
 	textarea { resize: vertical; min-height: 130px; max-height: 32svh; line-height: 1.55; }
 	.prompt { white-space: pre-wrap; overflow-wrap: anywhere; }
 	.quote { background: var(--bg-secondary); padding: 16px; border-radius: var(--r-lg); }

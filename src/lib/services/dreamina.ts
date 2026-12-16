@@ -1,6 +1,10 @@
 import { z } from 'zod';
-import { dreaminaConnection, dreaminaIllustration, type DreaminaEntity } from '$lib/contracts/dreamina';
+import { dreaminaConnection, dreaminaIllustration, imageKeyStatus, type DreaminaEntity } from '$lib/contracts/dreamina';
 import { postEngineCommand } from './backendMemory';
+
+export async function imageKeys() {
+	return imageKeyStatus.parse(await postEngineCommand('__app__', 'settings.images.status', {}));
+}
 
 export async function dreaminaAccount(action: 'status' | 'login' | 'disconnect') {
 	return dreaminaConnection.parse(await postEngineCommand('__app__', 'settings.dreamina.' + action,

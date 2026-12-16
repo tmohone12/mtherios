@@ -130,7 +130,7 @@
 		{:else if pictureUrl}
 			<p class="picture-empty">This picture could not be loaded. Replace it or clear it from the Picture menu.</p>
 		{:else}
-			<p class="picture-empty">No picture yet. Upload one, link to one, or create one with Dreamina.</p>
+			<p class="picture-empty">No picture yet. Upload one, link to one, or generate one.</p>
 		{/if}
 	</div>
 	<PictureMenu

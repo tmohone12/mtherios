@@ -723,7 +723,7 @@
 		<Splash inline title="Opening illustration" />
 	{:then illustration}
 		<illustration.default storyId={target.gameId} entryId={target.entryId} passage={target.text}
-			initial={prior && !['complete','failed'].includes(prior.state) ? prior : undefined}
+			initial={prior && prior.state !== 'complete' ? prior : undefined}
 			onUpdate={receivePicture} onClose={closeIllustration} />
 	{:catch}
 		<Notice tone="danger">Could not open the illustration tool. Refresh this story.</Notice>
@@ -925,7 +925,7 @@
 							{/each}
 							<div class="prose-mtherios" onerrorcapture={dropBrokenSpeakerPortrait}>{@html formatNarrative(entry.content, dialogueSpeakers, narrativeOptions)}</div>
 							{#if scene?.asset}
-								<SceneImage state="complete" src={scene.asset} alt="Dreamina illustration for this passage" label="Dreamina illustration" />
+								<SceneImage state="complete" src={scene.asset} alt="Illustration for this passage" label="Journal illustration" />
 								{#if scene.canvas}<a class="ui-link text-xs" href={scene.canvas} target="_blank" rel="noopener noreferrer">Open illustration in Dreamina</a>{/if}
 							{/if}
 							{#if pending}

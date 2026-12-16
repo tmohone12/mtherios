@@ -37,7 +37,7 @@ export async function processImageJob(job: { id: string; projectId: string; stor
   const isCover = payload.kind === 'automatic_cover' || payload.kind === 'explicit_cover';
   if (isCover && (!payload.itemId || payload.expectedCoverRevision === undefined)) throw new MutationError('INVALID_IMAGE', 'Cover jobs require a document and expected cover revision.');
   const asset = await findImageAssetForJob(scope, job.id);
-  if (!asset) throw new MutationError('IMAGE_DISABLED', 'This older request has no saved artwork. Review a new Dreamina quote in the journal.');
+  if (!asset) throw new MutationError('IMAGE_DISABLED', 'This older request has no saved artwork. Choose an image provider in the journal.');
   const isPortrait = payload.kind === 'character_portrait';
   const isLocationPicture = payload.kind === 'location_picture';
   let portraitAlreadyApplied = false;

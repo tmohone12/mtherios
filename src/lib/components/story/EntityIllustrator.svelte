@@ -31,7 +31,7 @@
 		opening = true;
 		const [last] = await illustrationHistory(storyId, target).finally(() => { opening = false; });
 		if (!mounted || owner !== target.entityId) return {};
-		result = initial = last && last.state !== 'complete' && last.state !== 'failed' ? last : undefined;
+		result = initial = last && last.state !== 'complete' ? last : undefined;
 		return new Promise(done => { resolve = done; visible = true; });
 	}
 

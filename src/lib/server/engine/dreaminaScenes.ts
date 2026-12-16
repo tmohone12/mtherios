@@ -1,12 +1,14 @@
 import { and, eq, inArray, sql } from 'drizzle-orm';
 import { createHash, randomUUID } from 'node:crypto';
-import { DREAMINA_IMAGE, dreaminaApproval, dreaminaHistory, dreaminaIllustration, dreaminaLookup, dreaminaQuote, type DreaminaIllustration } from '$lib/contracts/dreamina';
+import { DREAMINA_IMAGE, dreaminaApproval, dreaminaHistory, dreaminaIllustration, dreaminaLookup, dreaminaQuote,
+	imageApis, type DreaminaIllustration, type ImageProvider } from '$lib/contracts/dreamina';
 import { getDb } from '$lib/server/db/client';
 import { entities, storyEntries } from '$lib/server/db/schema';
 import { playerTranscriptCondition } from '$lib/server/memory/retrieval';
 import { asList, asObject, downloadIllustration, DreaminaError, dreaminaUrl, personalSpace, runDreamina, textValue, type Data, type RunCli } from './dreaminaCli';
 import { portraitAssetUrl } from './portraitAssetPortability';
 import { findImageAssetForJob, storeImageAsset } from './imageAssets';
+import { generateImage, imageAccount, type ImageAccount } from './imageProviders';
 
 type Scene = Data & {
 	id: string; story_id: string; shelf_id: string; entry_id: string; account_hash: string;
@@ -53,9 +55,22 @@ export async function confirmDreaminaPrice(row: Scene, run: RunCli = runDreamina
 	return token;
 }
 
+function providerOf(row: Scene): ImageProvider {
+	if (row.account_hash.startsWith('openai:')) return 'openai';
+	if (row.account_hash.startsWith('openrouter:')) return 'openrouter';
+	return 'dreamina';
+}
+
+function reviewOf(row: Scene) {
+	return createHash('sha256').update(JSON.stringify([row.id, row.story_id, row.entry_id, row.entity_id,
+		row.target_kind, row.target_version, row.account_hash, row.model, row.prompt, row.canvas_id])).digest('hex');
+}
+
 function present(row: Scene) {
+	const provider = providerOf(row);
 	const url = row.asset_id ? portraitAssetUrl(row.asset_id, { projectId: row.shelf_id, gameId: row.story_id }) : undefined;
 	return dreaminaIllustration.parse({
+		provider, model: row.model, review: provider !== 'dreamina' && row.state === 'quoted' ? reviewOf(row) : undefined,
 		id: row.id, state: row.state, entryId: row.entry_id ?? row.entity_id, kind: row.target_kind, asset: url,
 		creditLimit: row.credit_limit ?? undefined, prompt: row.state === 'quoted' ? row.prompt : undefined,
 		canvas: dreaminaUrl(row.canvas_url), message: row.message ?? (row.state === 'running' && !jobs.has(row.id) ? 'Check this saved request to resume progress.' : undefined),
@@ -109,20 +124,25 @@ async function prepare(storyId: string, input: unknown) {
 	const kind = target?.kind ?? 'scene';
 	const version = target ? await entityVersion(storyId, target.entityId, kind) : null;
 	if (entryId) await assertPassage(storyId, entryId);
-	const { digest } = await personalSpace();
+	const { provider } = request;
+	const api = provider !== 'dreamina';
+	const { digest } = api ? imageAccount(provider) : await personalSpace();
+	const modelId = api ? imageApis[provider].model : DREAMINA_IMAGE.model;
 	const db = getDb();
-	const [prior] = await db.execute(sql`select canvas_id,canvas_url from dreamina_scenes
+	const [prior] = api ? [] : await db.execute(sql`select canvas_id,canvas_url from dreamina_scenes
 		where story_id=${storyId} and account_hash=${digest} and canvas_url is not null order by created_at desc limit 1`);
 	const project = prior ? String(prior.canvas_id) : randomUUID();
 	const [claimed] = await db.execute(sql`insert into dreamina_scenes(id,story_id,entry_id,entity_id,target_kind,target_version,account_hash,prompt,model,canvas_id,canvas_url,state)
-		values(${id},${storyId},${entryId},${target?.entityId ?? null},${kind},${version},${digest},${prompt},${DREAMINA_IMAGE.model},${project},${prior?.canvas_url ?? null},'draft')
+		values(${id},${storyId},${entryId},${target?.entityId ?? null},${kind},${version},${digest},${prompt},${modelId},${project},${prior?.canvas_url ?? null},${api ? 'quoted' : 'draft'})
 		on conflict(id) do nothing returning id`);
 	if (!claimed) {
 		const earlier = await getScene(storyId, id);
-		permitted(earlier,digest);
+		if (earlier.account_hash !== digest || earlier.model !== modelId) throw new DreaminaError('Use a new request for a different account or model.');
 		if (earlier.prompt !== prompt || earlier.entry_id !== entryId || (earlier.entity_id ?? null) !== (target?.entityId ?? null) || earlier.target_kind !== kind) throw new DreaminaError('Use a new request for a different picture.');
 		return present(earlier);
 	}
+	// For APIs the required canvas UUID is only a local review nonce. No remote draft.
+	if (api) return present(await getScene(storyId,id));
 	try {
 		// A dedicated, unbound canvas avoids changing the person's current Dreamina workspace.
 		if (!prior) {
@@ -160,11 +180,24 @@ export function completedResource(operation: Data) {
 	return {};
 }
 
-async function finish(row: Scene) {
+async function finish(row: Scene, account?: ImageAccount) {
 	const scope = { projectId: row.shelf_id, gameId: row.story_id };
-	const originJobId = 'dreamina:' + row.id;
+	const provider = providerOf(row);
+	const originJobId = provider + ':' + row.id;
 	let asset = await findImageAssetForJob(scope, originJobId);
-	if (!asset) {
+	if (!asset && provider !== 'dreamina') {
+		// Check/resume have no account capability. A crash cannot replay a paid POST.
+		if (!account) {
+			if (Date.parse(String(row.updated_at)) < Date.now() - 300_000) {
+				await fail(row.id, 'No image was recovered. Check provider billing before starting another request.');
+				return;
+			}
+			throw new DreaminaError('No saved image yet. Check again in five minutes.');
+		}
+		const bytes = await generateImage(account, row.prompt, row.target_kind === 'portrait');
+		await getScene(row.story_id, row.id);
+		asset = await storeImageAsset({ ...scope, bytes, originJobId, visibility: 'public', provider, model: row.model });
+	} else if (!asset) {
 		permitted(row,(await personalSpace()).digest);
 		const result = await runDreamina(['operation','wait',row.id,'--project-id',row.canvas_id,'--timeout','4m'], 250000);
 		const resource = completedResource(result);
@@ -188,36 +221,50 @@ async function finish(row: Scene) {
 			try {
 				await patchWorldRecord(row.story_id, portrait ? 'characters' : 'locations', row.entity_id, {
 					updates: { state: { [key]: url } }, expectedVersion: row.target_version,
-					jsonMode: 'merge', reason: portrait ? 'Dreamina portrait' : 'Dreamina location picture',
-				}, { role: 'client', id: 'dreamina:' + row.id });
+					jsonMode: 'merge', reason: portrait ? 'Journal portrait' : 'Journal location picture',
+				}, { role: 'client', id: originJobId });
 			} catch (err) {
 				if (!(err instanceof MutationError) || err.code !== 'REVISION_CONFLICT') throw err;
-				message = 'This record changed. Its newer picture was kept. Open the canvas to view your generated image.';
+				message = 'This record changed. Its newer picture was kept.';
 			}
 		}
 	}
 	await getDb().execute(sql`update dreamina_scenes set asset_id=${asset.id},state='complete',message=${message},updated_at=now() where id=${row.id}`);
 }
 
-function watch(row: Scene) {
+function watch(row: Scene, account?: ImageAccount) {
 	if (jobs.has(row.id)) return;
-	const task = finish(row).catch(async err => {
+	const task = finish(row, account).catch(async err => {
+		if (account && err instanceof DreaminaError) return fail(row.id, err.message);
 		const message = safeMessage(err);
-		await getDb().execute(sql`update dreamina_scenes set message=${message},updated_at=now() where id=${row.id} and state='running'`);
+		// Keep the original submission time so repeated checks cannot extend recovery indefinitely.
+		await getDb().execute(sql`update dreamina_scenes set message=${message} where id=${row.id} and state='running'`);
 	}).catch(() => { /* The saved request can be checked without a second submission. */ }).finally(() => jobs.delete(row.id));
 	jobs.set(row.id, task);
 }
 
 async function generate(storyId: string, input: unknown) {
-	const { id, creditLimit } = dreaminaApproval.parse(input);
+	const approval = dreaminaApproval.parse(input);
+	const { id, provider } = approval;
 	const row = await getScene(storyId,id);
+	if (provider !== providerOf(row)) throw new DreaminaError('Review the selected image provider again.');
 	if (row.state !== 'quoted') return present(row);
-	if (row.credit_limit !== creditLimit || !row.node_id) throw new DreaminaError('Approve the displayed credit limit for this draft.');
 	if (row.entry_id) await assertPassage(storyId, row.entry_id);
 	if (row.entity_id && row.target_version !== await entityVersion(storyId, row.entity_id, row.target_kind!)) {
-		await getDb().execute(sql`update dreamina_scenes set state='failed',message='This record changed. Review a new price before generating.' where id=${id} and state='quoted'`);
+		await getDb().execute(sql`update dreamina_scenes set state='failed',message='This record changed. Review a new request before generating.' where id=${id} and state='quoted'`);
 		return present(await getScene(storyId, id));
 	}
+	if (approval.provider !== 'dreamina') {
+		const account = imageAccount(approval.provider);
+		if (row.account_hash !== account.digest || row.model !== imageApis[approval.provider].model || approval.review !== reviewOf(row)) {
+			throw new DreaminaError('The account, model or request changed. Review a new request.');
+		}
+		const [claimed] = await getDb().execute(sql`update dreamina_scenes set state='running',updated_at=now()
+			where id=${id} and story_id=${storyId} and state='quoted' and canvas_id=${row.canvas_id} returning id`);
+		if (claimed) watch(row, account);
+		return present(await getScene(storyId, id));
+	}
+	if (row.credit_limit !== approval.creditLimit || !row.node_id || row.model !== DREAMINA_IMAGE.model) throw new DreaminaError('Approve the displayed credit limit for this draft.');
 	permitted(row,(await personalSpace()).digest);
 	const [claim] = await getDb().execute(sql`update dreamina_scenes set state='checking',updated_at=now()
 		where id=${id} and state='quoted' returning id`);
