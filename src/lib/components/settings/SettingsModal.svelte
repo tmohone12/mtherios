@@ -2,6 +2,7 @@
 	import { X, Cpu, RefreshCw, Wrench, Palette, ScrollText, ImageIcon, Brain, FileText } from 'lucide-svelte';
 	import DreaminaAccount from './DreaminaAccount.svelte';
 	import ImageKeys from './ImageKeys.svelte';
+	import ImageDefaults from './ImageDefaults.svelte';
 	import SoftwareUpdates from './SoftwareUpdates.svelte';
 	import AgentSettingsPanel from './AgentSettingsPanel.svelte';
 	import ModelsPanel from './models/ModelsPanel.svelte';
@@ -484,8 +485,9 @@
 				<!-- ═══ TAB: IMAGE GENERATION ═══ -->
 				{:else if activeTab === 'images'}
 				<div class="settings-stack">
-					<DreaminaAccount />
+					<ImageDefaults />
 					<ImageKeys />
+					<DreaminaAccount />
 					<section class="models-section" aria-labelledby="dreamina-guide">
 						<div class="models-section-head">
 							<h4 id="dreamina-guide">Illustrate your journal</h4>

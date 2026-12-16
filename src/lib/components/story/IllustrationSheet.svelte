@@ -2,7 +2,9 @@
 	import { untrack } from 'svelte';
 	import { ExternalLink, Paintbrush, RefreshCw } from 'lucide-svelte';
 	import { Button, Field, Notice, Sheet } from '$lib/components/ui';
-	import { DREAMINA_IMAGE, imageApis, type ImageProvider, type DreaminaConnection, type DreaminaEntity, type DreaminaIllustration } from '$lib/contracts/dreamina';
+	import { DREAMINA_IMAGE, imageApis, imageModels, supportsImageModel, type ImageChoice, type DreaminaConnection, type DreaminaEntity, type DreaminaIllustration } from '$lib/contracts/dreamina';
+	import { imagePreference } from '$lib/stores/imagePreference';
+	import ImagePicker from '../settings/ImagePicker.svelte';
 	import ImageKeys from '../settings/ImageKeys.svelte';
 	import { media } from '$lib/components/ui/media.svelte';
 	import { requestIllustration } from '$lib/services/dreamina';
@@ -24,10 +26,24 @@
 			: 'Painterly fantasy illustration, cinematic light, no lettering. ';
 		return initial?.prompt ?? (style + (brief?.() || passage).trim()).slice(0, 1800).trimEnd();
 	}));
-	let provider = $state<ImageProvider>(untrack(() => initial?.provider ?? 'dreamina'));
+	let choice = $state.raw<ImageChoice>(untrack(() => {
+		if (!initial) return imagePreference();
+		const provider = initial.provider ?? 'dreamina';
+		return { provider, model: initial.model ?? imageModels[provider][0].model };
+	}));
+	const provider = $derived(choice.provider);
+	function changeChoice(next: ImageChoice) {
+		if (next.provider !== provider) {
+			configured = false;
+			connection = null;
+		}
+		choice = next;
+		issue = '';
+		picture = undefined;
+	}
 	let configured = $state(false);
 	const api = $derived(provider === 'dreamina' ? null : imageApis[provider]);
-	const ready = $derived(api ? configured : connection?.state === 'connected');
+	const ready = $derived(supportsImageModel(provider, choice.model) && (api ? configured : connection?.state === 'connected'));
 	const subtitle = $derived(api ? `One image · ${api.name} · ${portrait ? api.portrait : api.landscape}`
 		: `One image · Dreamina · ${DREAMINA_IMAGE.name} · ${DREAMINA_IMAGE.resolution} · ${portrait ? '3:4' : DREAMINA_IMAGE.ratio}`);
 	const waiting = $derived(picture?.state === 'running' || picture?.state === 'checking' || picture?.state === 'draft');
@@ -35,13 +51,14 @@
 
 	async function submit(action: 'quote' | 'generate' | 'resume' | 'check') {
 		if (busy) return;
-		const args = action === 'quote' ? { id: crypto.randomUUID(), provider, prompt, ...(target ?? { entryId }) }
+		const args = action === 'quote' ? { id: crypto.randomUUID(), ...choice, prompt, ...(target ?? { entryId }) }
 			: action === 'generate' ? { id: picture!.id, provider, ...(api ? { review: picture!.review } : { creditLimit: picture!.creditLimit }) }
 			: { id: picture!.id };
 		busy = true;
 		issue = '';
 		try {
 			picture = await requestIllustration(storyId, action, args);
+			if (picture.provider && picture.model) choice = { provider: picture.provider, model: picture.model };
 			onUpdate(picture);
 			if (picture.state === 'complete') onClose();
 		} catch {
@@ -66,15 +83,7 @@
 			<Notice tone="warning">You may already have been charged. Check the Dreamina request below or choose another provider for a separate review. This won’t cancel the original request.</Notice>
 		{/if}
 		{#if interrupted || (!waiting && picture?.state !== 'quoted')}
-			<Field label="Image provider">
-				{#snippet children(f)}
-					<select class="ui-select" id={f.id} bind:value={provider} disabled={busy} onchange={() => { issue = ''; picture = undefined; }}>
-						<option value="dreamina">Dreamina</option>
-						<option value="openai">{imageApis.openai.name}</option>
-						<option value="openrouter">{imageApis.openrouter.name}</option>
-					</select>
-				{/snippet}
-			</Field>
+			<ImagePicker {choice} disabled={busy} onchange={changeChoice} />
 		{/if}
 		{#if provider === 'dreamina'}
 			<DreaminaAccount compact bind:connection />
@@ -88,7 +97,7 @@
 			<p class="prompt">{picture.prompt}</p>
 			<div class="quote">
 				{#if api}
-					<strong>{picture.model}</strong>
+					<strong>{choice.model}</strong>
 					<p>One image from {api.name} will be billed to the server key’s account at provider rates. No price quote or spending cap is available.</p>
 				{:else}
 					<strong>Up to {picture.creditLimit} {picture.creditLimit === 1 ? 'credit' : 'credits'}</strong>
@@ -98,7 +107,7 @@
 		{:else if waiting}
 			<p role="status">{picture?.state === 'running' ? 'The illustration request is saved. You can close this window and check it again later.' : 'Checking the saved request…'}</p>
 		{:else}
-			<Field label="Image prompt" hint={api ? `${api.model} · Only this text is sent, and only after approval.` : 'Only this text goes to Dreamina. Getting a price saves a draft in a dedicated Dreamina canvas.'}>
+			<Field label="Image prompt" hint={api ? 'Only this text is sent, and only after approval.' : 'Only this text goes to Dreamina. Getting a price saves a draft in a dedicated Dreamina canvas.'}>
 				{#snippet children(f)}
 					<textarea class="ui-input" id={f.id} aria-describedby={f.describedBy} rows="6" maxlength="1800" bind:value={prompt} disabled={busy}></textarea>
 				{/snippet}

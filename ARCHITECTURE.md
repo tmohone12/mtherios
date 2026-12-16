@@ -363,6 +363,8 @@ The Library filters stories by shelf chips (All, each shelf, Trash). Chapters an
 
 ### UI layer
 
+Settings → Image generation saves a provider and model [in this browser](src/lib/stores/imagePreference.ts), not in the story or text model profiles. New illustrations can override both; resumed requests keep their saved selection. The [image contract](src/lib/contracts/dreamina.ts) lists supported models. OpenAI and OpenRouter use [server keys](src/lib/server/engine/imageProviders.ts) and bill at provider rates, without a price quote. Approval binds the stored model, account, prompt and target to one request. Only the first successful submission claim can send it; checking or resuming never repeats the API call.
+
 The illustrated journal combines a shelf, a reader with collapsible panels and an optional sample book, The Salt Lantern. [WorldPanel.svelte](src/lib/components/story/WorldPanel.svelte) opens the player or GM view. The GM view groups campaign evidence, cast, private notes, the Director and artwork. [IllustrationSheet.svelte](src/lib/components/story/IllustrationSheet.svelte) is the shared prompt, price and approval surface for scenes, portraits and locations. Personal authorization lives in Settings → Image generation.
 
 The browser UI follows the "Quiet Ink" contract. Its owners:

@@ -1,7 +1,7 @@
 import { and, eq, inArray, sql } from 'drizzle-orm';
 import { createHash, randomUUID } from 'node:crypto';
 import { DREAMINA_IMAGE, dreaminaApproval, dreaminaHistory, dreaminaIllustration, dreaminaLookup, dreaminaQuote,
-	imageApis, type DreaminaIllustration, type ImageProvider } from '$lib/contracts/dreamina';
+	imageModels, supportsImageModel, type DreaminaIllustration, type ImageProvider } from '$lib/contracts/dreamina';
 import { getDb } from '$lib/server/db/client';
 import { entities, storyEntries } from '$lib/server/db/schema';
 import { playerTranscriptCondition } from '$lib/server/memory/retrieval';
@@ -127,7 +127,7 @@ async function prepare(storyId: string, input: unknown) {
 	const { provider } = request;
 	const api = provider !== 'dreamina';
 	const { digest } = api ? imageAccount(provider) : await personalSpace();
-	const modelId = api ? imageApis[provider].model : DREAMINA_IMAGE.model;
+	const modelId = request.model ?? imageModels[provider][0].model;
 	const db = getDb();
 	const [prior] = api ? [] : await db.execute(sql`select canvas_id,canvas_url from dreamina_scenes
 		where story_id=${storyId} and account_hash=${digest} and canvas_url is not null order by created_at desc limit 1`);
@@ -194,7 +194,7 @@ async function finish(row: Scene, account?: ImageAccount) {
 			}
 			throw new DreaminaError('No saved image yet. Check again in five minutes.');
 		}
-		const bytes = await generateImage(account, row.prompt, row.target_kind === 'portrait');
+		const bytes = await generateImage(account, row.model, row.prompt, row.target_kind === 'portrait');
 		await getScene(row.story_id, row.id);
 		asset = await storeImageAsset({ ...scope, bytes, originJobId, visibility: 'public', provider, model: row.model });
 	} else if (!asset) {
@@ -256,11 +256,14 @@ async function generate(storyId: string, input: unknown) {
 	}
 	if (approval.provider !== 'dreamina') {
 		const account = imageAccount(approval.provider);
-		if (row.account_hash !== account.digest || row.model !== imageApis[approval.provider].model || approval.review !== reviewOf(row)) {
+		if (row.account_hash !== account.digest || !supportsImageModel(approval.provider, row.model) || approval.review !== reviewOf(row)) {
 			throw new DreaminaError('The account, model or request changed. Review a new request.');
 		}
 		const [claimed] = await getDb().execute(sql`update dreamina_scenes set state='running',updated_at=now()
-			where id=${id} and story_id=${storyId} and state='quoted' and canvas_id=${row.canvas_id} returning id`);
+			where id=${id} and story_id=${storyId} and state='quoted' and canvas_id=${row.canvas_id}
+			and account_hash=${row.account_hash} and model=${row.model} and prompt=${row.prompt}
+			and entry_id is not distinct from ${row.entry_id} and entity_id is not distinct from ${row.entity_id}
+			and target_kind=${row.target_kind} and target_version is not distinct from ${row.target_version} returning id`);
 		if (claimed) watch(row, account);
 		return present(await getScene(storyId, id));
 	}

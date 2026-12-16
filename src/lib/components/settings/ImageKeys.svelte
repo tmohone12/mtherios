@@ -12,10 +12,10 @@
 
 <section aria-label="Image API keys" class="keys">
 	{#each provider ? [provider] : providers as api}
-		<p><strong>{imageApis[api].name}</strong> · {imageApis[api].key} · {status === null ? 'Status unavailable' : !status ? 'Checking…' : status[api] ? 'Key configured' : 'Key missing'}</p>
+		<p><strong>{imageApis[api].name}</strong> · env:{imageApis[api].key} · {status === null ? 'Status unavailable' : !status ? 'Checking…' : status[api] ? 'Key configured' : 'Key missing'}</p>
 	{/each}
 	{#if !provider || !configured}
-		<p class="ui-hint">Set the matching environment variable on the server or add it under llmApiKeys in mythengine.config.json. Restart the server and reopen this panel. Key presence does not verify billing or model access.</p>
+		<p class="ui-hint">Missing a key? In Settings → Models → Connections, add the provider, set “Key name on server” to the matching env: reference above, save the API key and reopen this panel. A key doesn’t guarantee billing or model access.</p>
 	{/if}
 </section>
 
