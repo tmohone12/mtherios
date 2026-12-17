@@ -267,11 +267,11 @@
 	// message/history scans, local chapter/lore/NPC-memory limits, summarizer context) are gone;
 	// their stored values are left in saved settings and ignored.
 	const liveContextDials: MemoryDial[] = [
-		{ key: 'recentDialogueTurns', label: 'Recent dialogue', description: 'Keep up to this many complete player-and-GM turns from the current chapter. A scene checkpoint may shorten this to 10 turns; a 24,000-token safety cap prevents oversized requests.', min: 1, max: 40, step: 1, suffix: 'turns' },
+		{ key: 'recentDialogueTurns', label: 'Recent dialogue', description: 'Compact play keeps up to six recent exchanges from this chapter within about 3,400 dialogue tokens. A smaller setting here lowers the turn limit.', min: 1, max: 40, step: 1, suffix: 'turns' },
 	];
 
 	const retrievalDials: MemoryDial[] = [
-		{ key: 'backendMemoryTokenBudget', label: 'Memory packet', description: 'Target size for the source-linked memory the server retrieves for each turn.', min: 160, max: 2400, step: 20, suffix: 'tokens' },
+		{ key: 'backendMemoryTokenBudget', label: 'Memory packet', description: 'Compact play uses up to 900 tokens of source-linked memories. Choose a smaller budget to retrieve less.', min: 160, max: 2400, step: 20, suffix: 'tokens' },
 	];
 </script>
 
@@ -344,14 +344,14 @@
 					{/if}
 					<section class="models-section" aria-labelledby="memory-live-title">
 						<Switch class="setting-switch" label="Economy mode"
-							description="Send up to 6 recent turns, 680 memory tokens and 8,000 scene tokens. Keep smaller custom limits. Skip automatic memory embeddings and reserve wiki lookups for lore questions. Older details may be missed. Turn off to use the full limits below."
+							description="Skip automatic memory embeddings and limit wiki searches to lore questions. Use up to six recent turns, 680 memory tokens and 8,000 scene tokens. Smaller limits still apply."
 							bind:checked={() => settings.uiSettings.economyMode === true, (on) => { settings.uiSettings.economyMode = on; }}
 							onchange={() => { void saveInterface(() => settings.saveUISettings()); }} />
 						{#if interfaceError}<p role="alert" class="ui-error">{interfaceError}</p>{/if}
 						<div class="section-top">
 							<div class="models-section-head">
 								<h4 id="memory-live-title">Live context</h4>
-								<p>Separate allowances for scene memory and recent dialogue. The server checks the whole request and reserves room for the reply.</p>
+								<p>Compact play aims for at most 8,000 input tokens in the first GM request. The server also reserves room for the reply.</p>
 							</div>
 							<Pill>{settings.contextBudget === 0 ? 'Auto' : `${settings.contextBudget.toLocaleString()} tokens`}</Pill>
 						</div>
@@ -389,7 +389,7 @@
 								<span class="text-center">{formatTokenBudgetCompact(CONTEXT_BUDGET_STEPS[8])}</span>
 								<span class="text-right">{formatTokenBudgetCompact(CONTEXT_BUDGET_STEPS[CONTEXT_BUDGET_STEPS.length - 1])}</span>
 							</div>
-							<p class="ui-hint">All arc memories are always included, separately from this scene budget. 0 uses the available model capacity. Recent dialogue has its own allowance below; the whole request must fit the model's context window.</p>
+							<p class="ui-hint">Set 0 for automatic scene sizing. Compact play selects relevant chapters and arcs separately. See Memory → Last turn for the actual request size.</p>
 							{#if budgetError}<p role="alert" class="ui-error">{budgetError}</p>{/if}
 						</div>
 

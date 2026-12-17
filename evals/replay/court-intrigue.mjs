@@ -31,10 +31,16 @@ export function fixture(storyId, mutation = 'none', roll = false, kind = 'court-
 				? '[Harbor quay]\nIlan told Mara the delivery password: silver cranes cross at dawn. Mara repeated it and promised to remember.'
 				: '[Harbor quay]\nA clerk gave Mara a false report: The harbor hearing is on Godsday morning.',
 				metadata: corrected ? { superseded: true, supersededById: `${storyId}_hearing_correction` } : {} },
-			// The source predates both bounded recent-entry windows. Intervening scenes contain no answer.
-			...Array.from({ length: 240 }, (_, index) => ({ id: `${storyId}_intervening_${index}`, storyId, type: 'narration', position: index + 2,
-				content: `[${['Market', 'Courtyard', 'Archive'][index % 3]}]\nIlan finishes another routine errand. The courier remains away on her journey. Scene ${index + 1}.` })),
-			{ ...data.entries[0], position: 243 },
+			// Chapter windows advance on completed player/narrator pairs, never orphan narrations.
+			...Array.from({ length: 240 }, (_, index) => {
+				const parentId = `${storyId}_errand_${index}`;
+				return [
+					{ id: parentId, storyId, type: 'user_action', position: index * 2 + 2, content: 'I finish my errands.' },
+					{ id: `${storyId}_intervening_${index}`, storyId, parentId, type: 'narration', position: index * 2 + 3,
+						content: `[${['Market', 'Courtyard', 'Archive'][index % 3]}]\nIlan finishes another routine errand. The courier remains away on her journey. Scene ${index + 1}.` },
+				];
+			}).flat(),
+			{ ...data.entries[0], position: 483 },
 		];
 		if (returning) {
 			data.beliefs.push({ id: `${storyId}_delivery_belief`, storyId, believerEntityId: ids.mara, confidence: 1, visibility: 'player_known', sourceEntryIds: [oldEntryId],
@@ -43,7 +49,7 @@ export function fixture(storyId, mutation = 'none', roll = false, kind = 'court-
 		} else {
 			const correctedText = 'The harbor hearing is on Moonday afternoon.';
 			data.entities.find((row) => row.id === ids.mara).state.knownFacts = [correctedText];
-			data.entries.splice(-1, 0, { id: `${storyId}_corrected_scene`, storyId, type: 'narration', position: 242, content: `[Archive]\nThe magistrate corrected the clerk's report in Mara's presence. ${correctedText}` });
+			data.entries.splice(-1, 0, { id: `${storyId}_corrected_scene`, storyId, type: 'narration', position: 482, content: `[Archive]\nThe magistrate corrected the clerk's report in Mara's presence. ${correctedText}` });
 			data.memoryNodes.push(
 				{ id: `${storyId}_false_report`, storyId, type: 'episodic', title: 'Mara harbor hearing report', content: 'The harbor hearing is on Godsday morning.', sourceEntryIds: [oldEntryId], importance: 1, metadata: { superseded: true } },
 				{ id: `${storyId}_current_report`, storyId, type: 'canonical', title: 'Corrected harbor hearing date', content: correctedText, entityIds: [ids.mara], importance: 1, metadata: { isCorrection: true, supersedesEntryIds: [oldEntryId], supersedesMemoryNodeIds: [`${storyId}_false_report`] } },

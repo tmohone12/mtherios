@@ -23,8 +23,8 @@
 	const descriptions: Partial<Record<AgentSettingKey, string>> = {
 		assistantPiRuntime: 'Saves tool activity so a run can recover after a restart. Off uses the older Assistant runtime.',
 		gmLed: 'The GameMaster model runs the whole turn: it rolls its own dice, writes the passage and records what changed itself. No helper model decides the scene, the outcome or the state update. The same model writes the chapters, arcs and sagas of the story and how its characters changed in each chapter, with the Summaries and Character continuity models as backup. It looks records up only where "GM investigation" is on; each lookup or dice roll adds a request to the turn. Off: the older pipeline, where separate models set up the scene before narration and extract the changes after it.',
-		gmInvestigation: 'Let the GM look things up with tools before it narrates. Each lookup re-sends the whole turn prompt, so this costs many more tokens. Off: one narration request per turn, and the GM cannot ask for rolls or questions mid-turn.',
-		gmResearch: 'Allow research into available story and world sources.',
+		gmInvestigation: 'Allow the GM to look up missing details. Each follow-up can resend the turn and increase cost. GM-led turns can still use enabled dice and questions when this is off.',
+		gmResearch: 'With GM Investigation enabled, let the GM search story history and read original passages.',
 		gmAdaptiveResearch: 'Extra research for turns sent straight to the server (CLI and scripts). Turns from the story composer already plan their own research.',
 		gmNames: 'Let the GM use the name generator.',
 		gmPlayerRolls: 'Let the GM request a roll from you. GM dice remain available independently.',

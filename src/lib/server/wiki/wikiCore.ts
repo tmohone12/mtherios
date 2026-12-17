@@ -9,7 +9,7 @@ import {
 	wikiRuntimeEnv,
 	type MtheriosAppConfig,
 } from '$lib/server/app/config';
-import { markStoryVaultIndexed, resolveWikiTarget, withFreshStoryVault } from './storyVault';
+import { markStoryVaultIndexed, readStoryVaultManifest, resolveWikiTarget, withFreshStoryVault, withStoryVaultLock } from './storyVault';
 import { withWikiQueryEmbedding, wikiQueryEmbeddingConfig } from './wikiQueryEmbedding';
 import { runLocalWikiChild } from '../../../../scripts/wiki-core/lib/wikiEmbeddingChild.mjs';
 import { currentServerProviderHooks } from '$lib/server/turn/provider';
@@ -159,7 +159,7 @@ export async function searchWiki(input: WikiSearchInput): Promise<unknown> {
 	return runWithFreshStoryVault(target.storyId, config, () => runJsonScript('search.mjs', args, config));
 }
 
-export async function contextWiki(input: WikiContextInput): Promise<unknown> {
+export async function contextWiki(input: WikiContextInput, existingVersion?: number): Promise<unknown> {
 	if (!input.query?.trim()) throw new Error('Missing wiki context query.');
 	const config = getMtheriosAppConfig();
 	const target = resolveWikiTarget(input, config);
@@ -185,7 +185,17 @@ export async function contextWiki(input: WikiContextInput): Promise<unknown> {
 	if (input.provider) args.push('--provider', input.provider);
 	if (input.model) args.push('--model', input.model);
 
-	return runWithFreshStoryVault(target.storyId, config, () => runJsonScript('context.mjs', args, config));
+	const read = () => runJsonScript('context.mjs', args, config);
+	const storyId = target.storyId;
+	if (storyId && existingVersion !== undefined) {
+		// An automatic turn lookup must never initiate a full transcript export.
+		// Recheck after any in-flight writer releases the vault.
+		return withStoryVaultLock(storyId, async () => {
+			const manifest = await readStoryVaultManifest(storyId, config);
+			return manifest?.serverVersion === existingVersion ? read() : null;
+		});
+	}
+	return runWithFreshStoryVault(storyId, config, read);
 }
 
 export async function briefWiki(input: WikiBriefInput): Promise<unknown> {

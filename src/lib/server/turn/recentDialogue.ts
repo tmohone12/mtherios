@@ -25,7 +25,12 @@ function fitMessage(message: DialogueMessage, budget: number): DialogueMessage {
 }
 
 export function selectRecentDialogue(input: DialogueMessage[], requestedBudget = DEFAULT_RECENT_DIALOGUE_TOKENS, requestedTurns?: number): DialogueMessage[] {
-	const budget = normalizeRecentDialogueTokens(requestedBudget);
+	return selectDialogueWithinBudget(input, normalizeRecentDialogueTokens(requestedBudget), requestedTurns);
+}
+
+/** The planner has already applied user settings. Its remaining room can be
+ * smaller than the smallest selectable preference on a crowded turn. */
+export function selectDialogueWithinBudget(input: DialogueMessage[], budget: number, requestedTurns?: number): DialogueMessage[] {
 	const groups: DialogueMessage[][] = [];
 	for (const item of input) {
 		const message = { ...item, content: toWellFormedText(item.content).trim() };

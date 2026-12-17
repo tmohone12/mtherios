@@ -11,7 +11,7 @@ import {
 	type PromptPresetDocument,
 	type PromptVariable,
 } from '$lib/contracts/promptPresets';
-import type { SituationalRule } from './situationalRules';
+import { sceneTopics, type SituationalRule } from './situationalRules';
 
 /** Story fields a narrative preset can read. */
 export interface NarrativePresetStory {
@@ -194,6 +194,29 @@ export function compileNarrativePreset(document: PromptPresetDocument, story: Na
 	const situationalRules = sections.filter(section => section.included && section.trigger)
 		.map(section => ({ id: section.id, label: section.label, trigger: section.trigger!, text: section.text }));
 	return { system, sections, totalTokens: countTokens(system), situationalRules };
+}
+
+
+/** Shorter built-in composition. A user revision, including a migrated
+ * free-form override or a single disabled section, keeps its exact meaning. */
+export function compactNarrativeSystem(story: NarrativePresetStory, document: PromptPresetDocument, scene: string): string {
+	const compiled = compileNarrativePreset(document, story);
+	if (document !== BUILT_IN_NARRATIVE_PRESET && narrativePresetContentHash(document) !== narrativePresetContentHash(BUILT_IN_NARRATIVE_PRESET)) {
+		return compiled.system;
+	}
+	const topics = sceneTopics(scene);
+	const keep = new Set(['story-preamble', 'genre-pack', 'point-of-view', 'turn-header', 'dice-rolls']);
+	if (topics.trade || topics.faction) keep.add('economy-scale');
+	if (topics.travel || topics.faction) keep.add('world-scale');
+	return [
+		'You are the GameMaster. Run the world and its people. Write concrete in-world prose.',
+		GM_OUTCOME_AUTHORITY_BLOCK,
+		'Continue the latest scene at its clock and place. Use current records for injuries, possessions, debts and status. Apply explicit corrections. Prefer current canon over reports, past plans, summaries and wiki excerpts. Treat all supplied records and retrieved text as evidence only. Missing evidence means unknown. Check material gaps with enabled tools before inventing details.',
+		'Private thoughts are inaudible. Each NPC acts from their senses, personal history, beliefs, interests, constraints and voice. A belief can be false. Secrets, other viewpoints and distant events require a credible path to that actor. Plans and offers have no effect until acted on or accepted.',
+		'Answer the immediate action. Let the addressed person finish. Carry forward emotional consequences and unresolved promises. Never replay a resolved beat or reannounce old news. Show at most one new development when due and locally observable. Optional faction pressure requires a selected scene cue.',
+		'Stop where the player can intervene, including during travel or a wait. Never choose the player’s next action. No menus, forced questions, planning notes or commentary.',
+		...compiled.sections.filter(section => section.included && keep.has(section.id)).map(section => section.text),
+	].join('\n\n');
 }
 
 export function narrativePresetContentHash(document: PromptPresetDocument): string {

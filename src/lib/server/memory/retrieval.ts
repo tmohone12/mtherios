@@ -299,9 +299,10 @@ export function transcriptMemoryCandidates(
 	entries: TranscriptEntryRow[],
 	request: MemoryRetrieveRequest,
 	entityLookups: EntityLookup[],
+	linkedCorrection = false,
 ): MemoryNode[] {
 	const queryTokens = memoryQueryTokens(request.query);
-	if (queryTokens.length === 0) return [];
+	if (!linkedCorrection && queryTokens.length === 0) return [];
 	const sceneEntityIds = new Set(request.sceneEntityIds);
 	const namesByFirstWord = new Map<string, EntityLookup[]>();
 	for (const row of entityLookups) {
@@ -343,7 +344,7 @@ export function transcriptMemoryCandidates(
 			}
 		}
 		const entityIds = [...mentioned];
-		if (keywords.length === 0 && !entityIds.some((id) => sceneEntityIds.has(id))) return [];
+		if (!linkedCorrection && keywords.length === 0 && !entityIds.some((id) => sceneEntityIds.has(id))) return [];
 		return [{
 			id: `transcript_${entry.id}`,
 			storyId: entry.storyId,
@@ -370,6 +371,7 @@ export function transcriptMemoryCandidates(
 			updatedAt: entry.updatedAt,
 		}];
 	});
+	if (linkedCorrection) return candidates;
 	const lexicalMatches = candidates.filter((node) => node.keywords.length > 0);
 	return lexicalMatches.length > 0 ? lexicalMatches : candidates;
 }
@@ -403,14 +405,40 @@ export function playerTranscriptCondition(includeSecret = false) {
 	);
 }
 
+const TRANSCRIPT_RECALL_KEYS = [
+	'visibility', 'secrecy', 'superseded', 'supersededById', 'superseded_by_id', 'deleted', 'invalidated',
+	'status', 'validFromTurn', 'validToTurn', 'isCorrection', 'supersessionMarker', ...MEMORY_REVISION_KEYS, ...MEMORY_SUPERSESSION_KEYS,
+];
+
 function transcriptColumns() {
+	// Keep revision dependencies when stripping audit data. Without these the
+	// old passage and any summary derived from it can win the same search.
+	const keys = sql`array(select jsonb_array_elements_text(${JSON.stringify(TRANSCRIPT_RECALL_KEYS)}::jsonb))`;
 	return {
 		id: storyEntries.id, storyId: storyEntries.storyId, type: storyEntries.type,
 		content: storyEntries.content, position: storyEntries.position, parentId: storyEntries.parentId,
 		createdAt: storyEntries.createdAt, updatedAt: storyEntries.updatedAt,
-		metadata: sql<Record<string, unknown>>`jsonb_build_object('visibility', ${storyEntries.metadata}->'visibility',
-			'secrecy', ${storyEntries.metadata}->'secrecy')`,
+		metadata: sql<Record<string, unknown>>`case when ${storyEntries.metadata} ?| ${keys}
+			then coalesce((select jsonb_object_agg(k, ${storyEntries.metadata}->k) from unnest(${keys}) k
+				where ${storyEntries.metadata} ? k), '{}'::jsonb) else '{}'::jsonb end`,
 	};
+}
+
+// Same predicate as the partial indexes in 0063 and 0067. This check must
+// precede the more expensive link and topic checks in a long campaign.
+function revisionRow(metadata: SQLWrapper) {
+	const keys = [...MEMORY_SUPERSESSION_KEYS, ...MEMORY_REVISION_KEYS];
+	return sql`${metadata} ?| array[${sql.join(keys.map(key => sql`${key}`), sql`, `)}]::text[]`;
+}
+
+export async function transcriptRetractions(storyId: string, atTurn: number) {
+	const { metadata } = transcriptColumns();
+	const rows = await getDb().select({ metadata }).from(storyEntries).where(and(
+		eq(storyEntries.storyId, storyId), revisionRow(storyEntries.metadata), playerTranscriptCondition(true),
+	));
+	return rows.filter(({ metadata }) => isNarrativeTimelineEvent({ status: 'committed', metadata })
+		&& !['proposed', 'rejected', 'invalidated'].includes(String(metadata.status))
+		&& !(typeof metadata.validFromTurn === 'number' && metadata.validFromTurn > atTurn));
 }
 
 async function transcriptRecallRows(request: MemoryRetrieveRequest): Promise<TranscriptEntryRow[]> {
@@ -479,7 +507,19 @@ export async function visibleReceiptNodes(storyId: string, requested: string[]):
 	return ids.flatMap(id => byId.get(id) ?? []);
 }
 
-async function candidateNodes(request: MemoryRetrieveRequest): Promise<{ nodes: MemoryNode[]; request: MemoryRetrieveRequest; debug: string[] }> {
+/** Only active evidence that will actually fit the packet can avoid a
+ * semantic fallback. A high-score but unrelated recent node isn't a hit. */
+export function directEvidenceCovers(query: string, selected: MemoryNode[]): boolean {
+	const terms = memoryQueryTokens(query);
+	if (!terms.length) return true;
+	return selected.some(node => {
+		const anchor = normalizeLookup([node.title, node.summary || node.content, ...node.keywords].join(' '));
+		const present = new Set(anchor.split(' '));
+		return terms.filter(term => present.has(term)).length >= Math.min(terms.length, Math.max(2, Math.ceil(terms.length * 0.6)));
+	});
+}
+
+async function candidateNodes(request: MemoryRetrieveRequest, fallbackOnly: boolean, excludeThoughts: boolean): Promise<{ nodes: MemoryNode[]; request: MemoryRetrieveRequest; debug: string[] }> {
 	const db = getDb();
 	const hadQuery = Boolean(request.query.trim());
 	const searchRequest = { ...request, query: memoryQueryTokens(request.query).join(' '), rawQuery: request.query };
@@ -519,6 +559,8 @@ async function candidateNodes(request: MemoryRetrieveRequest): Promise<{ nodes: 
 	// The same title-weighted vector serves filtering and ranking, including a sequential scan on common words.
 	const lexicalDocument = sql`memory_search_vector`;
 
+	const vector = () => retrieveMemorySource('Vector memory', signal => vectorCandidateNodes(searchRequest, baseFilters, signal), debug, 1_200);
+	const canEmbed = Boolean(searchRequest.query && request.includeSemantic !== false);
 	const [broad, textMatches, vectorMatches, beliefRows, eventRows, transcriptRows, agreementRows, revisionRows, linkedRows] = await Promise.all([
 		retrieveMemorySource('Canonical memory', () => db
 		.select(recallColumns())
@@ -543,9 +585,7 @@ async function candidateNodes(request: MemoryRetrieveRequest): Promise<{ nodes: 
 			.limit(80)
 		: [], debug),
 
-		retrieveMemorySource('Vector memory', async signal => searchRequest.query && request.includeSemantic !== false
-		? await vectorCandidateNodes(searchRequest, baseFilters, signal)
-		: [], debug, 1_200),
+		canEmbed && !fallbackOnly ? vector() : [],
 
 		retrieveMemorySource('Character beliefs', async () => beliefIds.length > 0
 		? await db
@@ -647,21 +687,66 @@ async function candidateNodes(request: MemoryRetrieveRequest): Promise<{ nodes: 
 	// Corrections are dependencies, not optional search hits. Follow explicit links
 	// even when the correction has no query words or falls outside the broad cap.
 	// Never guess semantic equivalence or rewrite the underlying historical evidence.
-	const knownIds = new Set(rawNodes.map(node => node.id));
-	const initialCount = knownIds.size;
-	let frontier = rawNodes;
-	for (let round = 0; frontier.length; round++) {
-		if (round === 4) throw new Error('Memory correction chain exceeds the safe retrieval limit.');
-		const corrections = await db.select(recallColumns()).from(memoryNodes).where(and(
-			...baseFilters,
-			memoryCorrectionCondition(frontier),
-		)).orderBy(desc(memoryNodes.updatedAt), memoryNodes.id).limit(1001);
-		if (corrections.length > 1000) throw new Error('Too many linked memory corrections to resolve safely.');
-		frontier = corrections.filter(row => !knownIds.has(row.id)).map(toMemoryNode);
-		for (const node of frontier) knownIds.add(node.id);
-		rawNodes.push(...frontier);
+	const includeCorrections = async (initial: MemoryNode[]) => {
+		const knownIds = new Set(rawNodes.map(node => node.id));
+		const initialCount = knownIds.size;
+		let frontier = initial;
+		for (let round = 0; frontier.length; round++) {
+			if (round === 4) throw new Error('Memory correction chain exceeds the safe retrieval limit.');
+			const [corrections, passages] = await Promise.all([
+				db.select(recallColumns()).from(memoryNodes).where(and(...baseFilters, memoryCorrectionCondition(frontier)))
+					.orderBy(desc(memoryNodes.updatedAt), memoryNodes.id).limit(1001),
+				actor || (request.sourceTypes && !request.sourceTypes.includes('episodic')) ? [] :
+					db.select(transcriptColumns()).from(storyEntries).where(and(eq(storyEntries.storyId, request.storyId),
+						playerTranscriptCondition(request.includeSecret), memoryCorrectionCondition(frontier, storyEntries.metadata),
+					)).orderBy(desc(storyEntries.position), storyEntries.id).limit(1001),
+			]);
+			if (corrections.length + passages.length > 1000) throw new Error('Too many linked memory corrections to resolve safely.');
+			frontier = [...corrections.map(toMemoryNode), ...transcriptMemoryCandidates(passages, expandedRequest, entityLookups, true)]
+				.filter(node => !knownIds.has(node.id));
+			for (const node of frontier) knownIds.add(node.id);
+			rawNodes.push(...frontier);
+		}
+		if (knownIds.size > initialCount) debug.push(`Resolved ${knownIds.size - initialCount} linked memory revision(s) before ranking.`);
+	};
+	await includeCorrections(rawNodes);
+	// A personal question must not replay a silent thought through a derived
+	// memory or a vector hit. Check the sources in one story-scoped lookup.
+	const excludeUnspoken = async () => {
+		if (!excludeThoughts) return;
+		const refs = [...new Set(rawNodes.flatMap(row => row.sourceEntryIds))];
+		const thoughts = refs.length ? await db.select({ id: storyEntries.id }).from(storyEntries).where(and(
+			eq(storyEntries.storyId, request.storyId),
+			sql`${storyEntries.id} = any(array(select jsonb_array_elements_text(${JSON.stringify(refs)}::jsonb)))`,
+			sql`lower(coalesce(${storyEntries.metadata}->>'actionType', ${storyEntries.metadata}->>'action_type',
+				${storyEntries.metadata}#>>'{originalMetadata,actionType}', ${storyEntries.metadata}#>>'{originalMetadata,action_type}', '')) = 'think'`,
+		)) : [];
+		const hidden = new Set(thoughts.map(row => row.id));
+		const before = rawNodes.length;
+		for (let i = before - 1; i >= 0; i--) {
+			const node = rawNodes[i];
+			const meta = record(node.metadata);
+			const original = record(meta.originalMetadata);
+			if (String(meta.actionType ?? meta.action_type ?? original.actionType ?? original.action_type).toLowerCase() === 'think'
+				|| node.sourceEntryIds.some(id => hidden.has(id))) rawNodes.splice(i, 1);
+		}
+		if (before !== rawNodes.length) debug.push('Omitted unspoken thoughts and their derived memories from a direct question.');
+	};
+	await excludeUnspoken();
+	if (canEmbed && fallbackOnly && memoryEmbeddingConfig()) {
+		const direct = buildMemoryPacket(dedupeMemoryCandidates(rawNodes), expandedRequest, true);
+		if (directEvidenceCovers(request.query, direct.nodes)) {
+			debug.push('Lexical and linked evidence covers this question. Skipped query embedding.');
+		} else {
+			debug.push('Direct evidence incomplete. Tried semantic recall.');
+			const matches = await vector();
+			rawNodes.push(...matches);
+			if (matches.length) {
+				await includeCorrections(matches);
+				await excludeUnspoken();
+			}
+		}
 	}
-	if (knownIds.size > initialCount) debug.push(`Resolved ${knownIds.size - initialCount} linked memory revision(s) before ranking.`);
 	const generatedFactionIds = [...new Set(rawNodes.flatMap(generatedFactionIdsForMemory))];
 	const generatedFactionRows = generatedFactionIds.length > 0
 		? await db.select({ id: factions.id, metadata: factions.metadata })
@@ -686,24 +771,21 @@ async function candidateNodes(request: MemoryRetrieveRequest): Promise<{ nodes: 
 	return { nodes: dedupeMemoryCandidates(nodes), request: expandedRequest, debug };
 }
 
-export function memoryCorrectionCondition(nodes: MemoryNode[]) {
+export function memoryCorrectionCondition(nodes: MemoryNode[], metadata: SQLWrapper = memoryNodes.metadata) {
 	const ids = [...new Set(nodes.flatMap(node => [node.id, ...node.sourceEntryIds, ...node.sourceEventIds, ...node.sourcePatchIds]))];
 	const targets = sql`array(select jsonb_array_elements_text(${JSON.stringify(ids)}::jsonb))`;
-	const references = MEMORY_SUPERSESSION_KEYS.map(key => sql`(
-		${memoryNodes.metadata}->>${key} = any(${targets})
-		or (${memoryNodes.metadata}->${key}) ?| ${targets}
-	)`);
+	// jsonb ?| also matches a scalar JSON string. Bind the potentially large
+	// set of evidence ids just once, rather than once per possible key.
+	const references = sql`exists (select 1 from unnest(array[${sql.join(MEMORY_SUPERSESSION_KEYS.map(key => sql`${key}`), sql`, `)}]::text[]) as keys(name)
+		where (${metadata}->keys.name) ?| ${targets})`;
 	const topics = MEMORY_REVISION_KEYS.flatMap(key => {
 		const values = [...new Set(nodes.flatMap(node => {
 			const value = record(node.metadata)[key];
 			return typeof value === 'string' && value.trim() ? [value.trim()] : [];
 		}))];
-		return values.length ? [sql`btrim(${memoryNodes.metadata}->>${key}) in (${sql.join(values.map(value => sql`${value}`), sql`, `)})`] : [];
+		return values.length ? [sql`btrim(${metadata}->>${key}) in (${sql.join(values.map(value => sql`${value}`), sql`, `)})`] : [];
 	});
-	// Most records have no correction metadata. Avoid testing every ID against thirteen
-	// possible reference keys on each ordinary row. Include topic-only revisions too.
-	const keys = [...MEMORY_SUPERSESSION_KEYS, ...MEMORY_REVISION_KEYS];
-	return and(sql`${memoryNodes.metadata} ?| array[${sql.join(keys.map(key => sql`${key}`), sql`, `)}]::text[]`, or(...references, ...topics));
+	return and(revisionRow(metadata), or(references, ...topics));
 }
 
 async function vectorCandidateNodes(
@@ -778,14 +860,16 @@ export function actorScopedMemoryNodes(nodes: MemoryNode[], actorId: string | un
 	});
 }
 
-export async function retrieveMemoryPacket(input: unknown): Promise<RetrievedMemoryPacket> {
+export async function retrieveMemoryPacket(input: unknown, options: { compactTurn?: boolean; excludeThoughts?: boolean } = {}): Promise<RetrievedMemoryPacket> {
 	const request = memoryRetrieveRequestSchema.parse(input);
 	const [story] = await getDb().select({
 		currentTurn: stories.currentTurn,
 		currentLocationId: stories.currentLocationId,
 	}).from(stories).where(eq(stories.id, request.storyId)).limit(1);
 	const rankedRequest = withAuthoritativeStoryAnchor(request, story ?? null);
-	const key = JSON.stringify(rankedRequest);
+	const fallbackOnly = request.anchor !== 'actor' && options.compactTurn === true;
+	const excludeThoughts = options.excludeThoughts === true;
+	const key = JSON.stringify([rankedRequest, fallbackOnly, excludeThoughts]);
 	// A request/receipt belongs to one run; never share a paid in-flight embedding across run scopes.
 	const scope = currentServerProviderHooks();
 	let pending = scope ? scopedInFlightRetrievals.get(scope) : inFlightRetrievals;
@@ -794,7 +878,7 @@ export async function retrieveMemoryPacket(input: unknown): Promise<RetrievedMem
 	if (active) return active;
 
 	const task = (async () => {
-		const { nodes, request: expandedRequest, debug } = await candidateNodes(rankedRequest);
+		const { nodes, request: expandedRequest, debug } = await candidateNodes(rankedRequest, fallbackOnly, excludeThoughts);
 		// Resolve replacements before reducing a claim to its actor-visible fields.
 		// Otherwise the projection would discard the evidence of a retraction.
 		const scoped = request.anchor === 'actor'
@@ -802,7 +886,7 @@ export async function retrieveMemoryPacket(input: unknown): Promise<RetrievedMem
 				request.includeSecret || ['public', 'player_known'].includes(node.visibility)), rankedRequest.currentTurn)
 				.filter(node => !isUnsafeDurableMemory(node)), request.actorEntityId)
 			: nodes;
-		const packet = buildMemoryPacket(scoped, expandedRequest);
+		const packet = buildMemoryPacket(scoped, expandedRequest, fallbackOnly);
 		return retrievedMemoryPacketSchema.parse({
 			storyId: request.storyId,
 			query: request.query,

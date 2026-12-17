@@ -3,7 +3,14 @@ import { PgDialect } from 'drizzle-orm/pg-core';
 import { memoryRetrieveRequestSchema } from '$lib/contracts/memory';
 import type { MemoryNode } from '$lib/contracts/memory';
 import { buildMemoryPacket } from './ranking';
-import { recallNamePhrases, playerTranscriptCondition, dedupeMemoryCandidates, filterIneligibleGeneratedFactionMemories, memoryCorrectionCondition, transcriptMemoryCandidates, withAuthoritativeStoryAnchor } from './retrieval';
+import { directEvidenceCovers, recallNamePhrases, playerTranscriptCondition, dedupeMemoryCandidates, filterIneligibleGeneratedFactionMemories, memoryCorrectionCondition, transcriptMemoryCandidates, withAuthoritativeStoryAnchor } from './retrieval';
+
+it('only skips semantic fallback when one local source covers the question', () => {
+	const arrival = eventMemory({});
+	expect(directEvidenceCovers('ships reached Asshai', [arrival])).toBe(true);
+	expect(directEvidenceCovers('Asshai lost bell tower location', [arrival])).toBe(false);
+	expect(directEvidenceCovers('ships reached Asshai', [])).toBe(false);
+});
 
 function eventMemory(overrides: Partial<MemoryNode>): MemoryNode {
 	return {
