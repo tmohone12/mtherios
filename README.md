@@ -18,11 +18,15 @@ For development with rebuild on change: `npm run app:dev`.
 | `npm run app:status` | Reports the running app, its build and its services |
 | `npm run app:engine -- --help` | Engine commands from the terminal, the same ones the browser uses |
 | `npm test` | Unit tests |
+| `npm run eval:continuity` | Compare classic and compact GM requests offline |
+| `npm run eval:turns -- --gm-continuity` | Replay synthetic stories on disposable PostgreSQL in Docker |
 | `npm run check` | Svelte and TypeScript checks |
 | `npm run build` | Production build into `build/` |
 | `npm run backend:up`, `npm run backend:migrate` | Start the Docker services, apply migrations |
 
 ## Documentation
+
+[Keeping the Game Master in context](docs/guides/gm-continuity.md) explains recall, token receipts and server settings.
 
 - [AGENTS.md](AGENTS.md): how to work in this repository.
 - [ARCHITECTURE.md](ARCHITECTURE.md): how the system is built and which file owns what.

@@ -34,6 +34,8 @@ export const worldStateCharacterSchema = z.object({
 	party_role: z.string().nullable().optional(),
 	affinity_delta: z.number().int().min(-20).max(20).optional(),
 	affinity_reason: z.string().min(3).max(500).nullable().optional(),
+	// Compact GM evidence for lasting personal changes. Do not store as actor state.
+	evidence: z.string().trim().max(1200).nullable().optional(),
 	currentLocation: z.string().nullable().optional(),
 	current_location: z.string().nullable().optional(),
 	currentAction: z.string().nullable().optional(),

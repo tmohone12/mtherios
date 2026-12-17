@@ -47,6 +47,20 @@
 		return { history: sectionTokens('history'), total: backendReceipt.included.totalTokens ?? 0 };
 	});
 
+	const brief = $derived(backendReceipt?.budgets.continuity);
+	const firstInput = $derived(brief?.wire?.firstInput ?? brief?.estimated ?? 0);
+	const allocation = $derived.by(() => {
+		if (!brief) return [];
+		const content = [
+			{ label: 'GM instructions', tokens: brief.instructions },
+			{ label: 'Premise and character sheet', tokens: brief.reference },
+			{ label: 'History and world state', tokens: brief.history },
+			{ label: 'Recent dialogue', tokens: brief.dialogue },
+			{ label: 'Scene and recalled evidence', tokens: brief.scene },
+		];
+		return [...content, { label: brief.wire ? 'Action, tools and reply format' : 'Reserved for action and tools',
+			tokens: Math.max(0, firstInput - content.reduce((sum, item) => sum + item.tokens, 0)) }];
+	});
 	const recordedBudget = $derived(recordedDynamicContextBudget(backendReceipt));
 	const usagePercent = $derived(recordedBudget?.percent ?? 0);
 
@@ -64,28 +78,63 @@
 		<div class="models-section-head">
 			<h4 id="context-window-title">Last turn (recorded)</h4>
 		</div>
-		<Pill tone="accent" title="Scene and memory budget for the next turn, set above">Next turn: {formatBudget(nextBudget)}</Pill>
+		<Pill tone="accent" title="Scene and memory budget for the next turn, set above">Scene budget · {formatBudget(nextBudget)}</Pill>
 	</div>
 
 	{#if stats}
-		{#if backendReceipt?.budgets.recentDialogueTurnsMax !== undefined}
-			<p class="cw-text">Recorded recent dialogue: ~{stats.history.toLocaleString()} tokens, up to {backendReceipt.budgets.recentDialogueTurnsMax} turns. Next turn allows {dialogueTurns} turns{settings.uiSettings.economyMode ? ' in Economy mode' : ''}.</p>
-		{:else if backendReceipt?.budgets.recentDialogueTokensMax !== undefined}
-			<p class="cw-text">Recorded recent dialogue: ~{stats.history.toLocaleString()} / {backendReceipt.budgets.recentDialogueTokensMax.toLocaleString()} tokens. Next turn allows {dialogueTurns} turns{settings.uiSettings.economyMode ? ' in Economy mode' : ''}.</p>
-		{/if}
-		<p class="ui-hint">{backendReceipt?.selection ? 'Last recorded narration request · token counts estimated by the server' : 'Older receipt · the final request selection was not recorded'}</p>
-
-		{#if recordedBudget}
+		{#if brief}
 			<div class="cw-budget">
-				<Meter label="Recorded scene and memory (tokens)" value={recordedBudget.used} max={recordedBudget.max} tone="accent" />
-				<div class="cw-budget-line">
-					<span>~{recordedBudget.used.toLocaleString()} / {formatBudget(recordedBudget.max)} tokens</span>
-					<span class="cw-percent {usagePercent > 80 ? 'text-danger' : usagePercent > 50 ? 'text-brass' : 'text-success'}">{usagePercent.toFixed(1)}%</span>
+				<div class="cw-row">
+					<span class="cw-strong">{brief.wire ? 'First GM request' : 'Planned GM input'}</span>
+					<span class="cw-number">~{firstInput.toLocaleString()} tokens</span>
 				</div>
+				{#if firstInput <= brief.target}
+					<Meter label="Input target" value={firstInput} max={brief.target} tone="accent" />
+				{:else}
+					<p class="cw-text">About {(firstInput - brief.target).toLocaleString()} tokens above the {brief.target.toLocaleString()} target. Check pinned text, required state and tools in turn details.</p>
+				{/if}
 			</div>
-		{/if}
-		{#if backendReceipt}
-			<p class="cw-text">Recorded request total: ~{stats.total.toLocaleString()} tokens, including instructions, dialogue and action.{#if !recordedBudget} No scene budget was recorded for this request.{/if}</p>
+			<div class="cw-block cw-breakdown">
+				{#each allocation as row}
+					{#if row.tokens}
+						<div class="cw-row"><span class="text-fg-muted">{row.label}</span><span>~{row.tokens.toLocaleString()}</span></div>
+					{/if}
+				{/each}
+				<p class="ui-hint">Server estimates include up to {brief.turnLimit} recent turns. Short scenes can use less.</p>
+			</div>
+			{#if brief.wire}
+				<div class="cw-block cw-breakdown">
+					<div class="cw-row"><span class="cw-strong">GM input · {brief.wire.requests} {brief.wire.requests === 1 ? 'request' : 'requests'}</span>
+						<span>{brief.wire.providerInput == null ? '~' : ''}{(brief.wire.providerInput ?? brief.wire.totalInput).toLocaleString()}</span></div>
+					{#if brief.wire.cacheRead != null}
+						<div class="cw-row"><span class="text-fg-muted">Read from cache</span><span>{brief.wire.cacheRead.toLocaleString()}</span></div>
+					{/if}
+					{#if brief.wire.costUsd != null}
+						<div class="cw-row"><span class="text-fg-muted">Reported GM cost</span><span>${brief.wire.costUsd.toLocaleString('en-US', { maximumFractionDigits: 6 })}</span></div>
+					{/if}
+					<p class="ui-hint">Includes completed GM tool rounds. Separate services and background work are excluded.</p>
+				</div>
+			{/if}
+		{:else}
+			{#if backendReceipt?.budgets.recentDialogueTurnsMax !== undefined}
+				<p class="cw-text">Recorded recent dialogue: ~{stats.history.toLocaleString()} tokens, up to {backendReceipt.budgets.recentDialogueTurnsMax} turns. Next turn allows {dialogueTurns} turns{settings.uiSettings.economyMode ? ' in Economy mode' : ''}.</p>
+			{:else if backendReceipt?.budgets.recentDialogueTokensMax !== undefined}
+				<p class="cw-text">Recorded recent dialogue: ~{stats.history.toLocaleString()} / {backendReceipt.budgets.recentDialogueTokensMax.toLocaleString()} tokens. Next turn allows {dialogueTurns} turns{settings.uiSettings.economyMode ? ' in Economy mode' : ''}.</p>
+			{/if}
+			<p class="ui-hint">{backendReceipt?.selection ? 'Last recorded narration request · token counts estimated by the server' : 'Older receipt · the final request selection was not recorded'}</p>
+
+			{#if recordedBudget}
+				<div class="cw-budget">
+					<Meter label="Recorded scene and memory (tokens)" value={recordedBudget.used} max={recordedBudget.max} tone="accent" />
+					<div class="cw-budget-line">
+						<span>~{recordedBudget.used.toLocaleString()} / {formatBudget(recordedBudget.max)} tokens</span>
+						<span class="cw-percent {usagePercent > 80 ? 'text-danger' : usagePercent > 50 ? 'text-brass' : 'text-success'}">{usagePercent.toFixed(1)}%</span>
+					</div>
+				</div>
+			{/if}
+			{#if backendReceipt}
+				<p class="cw-text">Recorded request total: ~{stats.total.toLocaleString()} tokens, including instructions, dialogue and action.{#if !recordedBudget} No scene budget was recorded for this request.{/if}</p>
+			{/if}
 		{/if}
 
 		{#if activeRecall}
@@ -122,7 +171,7 @@
 			</div>
 		{/if}
 
-		{#if sections.length}
+		{#if !brief && sections.length}
 			<div class="cw-block cw-breakdown">
 				{#each sections as section}
 					<div class="cw-row">
@@ -148,13 +197,14 @@
 </section>
 
 <style>
-	.cw-top { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; }
+	.cw-number { color: var(--text-accent); font-variant-numeric: tabular-nums; }
+	.cw-top { display: flex; flex-wrap: wrap; align-items: flex-start; justify-content: space-between; gap: 12px; }
 	.cw-text { color: var(--text-secondary); font-size: var(--fs-13); line-height: var(--lh-ui); }
 	.cw-budget { display: grid; gap: 6px; }
 	.cw-budget-line { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; color: var(--text-muted); font-size: var(--fs-12); font-variant-numeric: tabular-nums; }
 	.cw-percent { font-weight: var(--weight-strong); }
 	.cw-block { display: grid; gap: 6px; padding-top: 12px; box-shadow: inset 0 1px 0 var(--border-secondary); font-size: var(--fs-13); }
-	.cw-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+	.cw-row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; }
 	.cw-strong { color: var(--text-primary); font-weight: var(--weight-medium); }
 	.cw-status { display: inline-block; color: var(--text-accent); }
 	.cw-status::first-letter { text-transform: uppercase; }

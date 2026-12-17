@@ -588,6 +588,7 @@ function sameTurnExcerpt(a: MemoryNode, b: MemoryNode) {
 export function buildMemoryPacket(
 	nodes: MemoryNode[],
 	request: MemoryRetrieveRequest,
+	evidenceLabels = false,
 ): { packet: string; nodes: MemoryNode[]; renderedItems: Array<{ id: string; text: string }>; tokenEstimate: number; retrievalDebug: string[]; retrievalTrace: MemoryRetrievalTraceItem[] } {
 	const queryTokens = memoryQueryTokens(request.query);
 	const visibleNodes = nodes.filter(node => node.storyId === request.storyId && (request.includeSecret || node.visibility === 'public' || node.visibility === 'player_known'));
@@ -681,11 +682,11 @@ export function buildMemoryPacket(
 					MEMORY_LINE_MIN_BODY_CHAR_LIMIT,
 					Math.min(MEMORY_LINE_BODY_CHAR_LIMIT, (remainingTokens * 4) - 180),
 				);
-				let line = renderMemoryLine(node, bodyCharLimit, queryTokens);
+				let line = renderMemoryLine(node, bodyCharLimit, queryTokens, evidenceLabels);
 				lineTokens = estimateTokens(line);
 				if (tokenEstimate + lineTokens > request.tokenBudget) {
 					const overflowChars = ((tokenEstimate + lineTokens) - request.tokenBudget) * 4;
-					line = renderMemoryLine(node, Math.max(80, bodyCharLimit - overflowChars - 40), queryTokens);
+					line = renderMemoryLine(node, Math.max(80, bodyCharLimit - overflowChars - 40), queryTokens, evidenceLabels);
 					lineTokens = estimateTokens(line);
 				}
 				if (tokenEstimate + lineTokens > request.tokenBudget) {
@@ -767,16 +768,24 @@ export function relevantMemoryExcerpt(value: string, queryTokens: string[], max:
 	let bestStart = 0;
 	let bestDistinct = -1;
 	let bestSpan = Number.POSITIVE_INFINITY;
+	// Both edges move monotonically. Long passages can repeat a name or
+	// keyword thousands of times without rescanning every hit per window.
+	let left = 0, right = 0;
+	const counts = new Map<string, number>();
 	for (const hit of hits) {
-		// Do not force an edge match to consume the whole remaining passage.
-		// A shorter tail window can contain the answer sentence without the
-		// repeated filler that preceded it.
 		const start = Math.max(0, hit.index - Math.floor(width / 3));
-		const windowHits = hits.filter((candidate) => candidate.index >= start && candidate.index < start + width);
-		const distinct = new Set(windowHits.map((candidate) => candidate.token)).size;
-		const span = windowHits.length > 1
-			? windowHits.at(-1)!.index - windowHits[0].index
-			: 0;
+		while (right < hits.length && hits[right].index < start + width) {
+			const key = hits[right++].token;
+			counts.set(key, (counts.get(key) ?? 0) + 1);
+		}
+		while (left < right && hits[left].index < start) {
+			const key = hits[left++].token;
+			const remaining = counts.get(key)! - 1;
+			if (remaining) counts.set(key, remaining);
+			else counts.delete(key);
+		}
+		const distinct = counts.size;
+		const span = hits[right - 1].index - hits[left].index;
 		// Prefer concentrated coverage of distinct query terms. This keeps a
 		// repeated filler phrase from displacing a compact answer sentence at
 		// the end of a long source passage.
@@ -811,7 +820,7 @@ function memoryBody(node: MemoryNode, queryTokens: string[] = []): string {
 	return raw;
 }
 
-export function renderMemoryLine(node: MemoryNode, maxBodyChars = MEMORY_LINE_BODY_CHAR_LIMIT, queryTokens: string[] = []): string {
+export function renderMemoryLine(node: MemoryNode, maxBodyChars = MEMORY_LINE_BODY_CHAR_LIMIT, queryTokens: string[] = [], evidenceLabels = false): string {
 	const refs = [
 		node.sourceEventIds.length ? `events:${node.sourceEventIds.slice(0, 4).join(',')}` : '',
 		node.sourceEntryIds.length ? `entries:${node.sourceEntryIds.slice(0, 4).join(',')}` : '',
@@ -825,5 +834,11 @@ export function renderMemoryLine(node: MemoryNode, maxBodyChars = MEMORY_LINE_BO
 		: node.type === 'npc_belief' ? `NPC belief; may be false; owner:${metadata.believerEntityId ?? node.entityIds[0] ?? 'unknown'}${historical ? '; historical' : ''}`
 		: `${historical ? 'historical evidence; ' : ''}${node.type.replace(/_/g, ' ')}`;
 	const body = relevantMemoryExcerpt(memoryBody(node, queryTokens), queryTokens, maxBodyChars);
-	return `- (${label}) ${node.title}: ${body}${source}`;
+	const qualifiers = evidenceLabels ? [
+		node.visibility === 'secret' ? 'GM SECRET' : '',
+		metadata.eventType === 'rumor' ? 'unverified report' : '',
+		metadata.status === 'scheduled' || metadata.status === 'due' ? 'pending, verify before treating as done' : '',
+		node.type === 'npc_belief' && typeof metadata.confidence === 'number' ? `confidence ${Math.round(metadata.confidence * 100)}%` : '',
+	] : [];
+	return `- (${[...qualifiers, label].filter(Boolean).join('; ')}) ${node.title}: ${body}${source}`;
 }

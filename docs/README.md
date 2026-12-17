@@ -14,6 +14,7 @@ The two documents an agent or contributor starts with are at the repository root
 
 ## Guides
 
+- [Keeping the Game Master in context](guides/gm-continuity.md) covers recall, request sizes, costs and server settings.
 - [chapter-summary-runner.md](guides/chapter-summary-runner.md): the reviewed chapter-only runner.
 - [character-update-workflow.md](guides/character-update-workflow.md): how character records are updated.
 - [character-projection-example.md](guides/character-projection-example.md): an example character card as the narrator sees it.

@@ -160,7 +160,8 @@ describe('durable production GM Pi owner with scripted transport', () => {
     expect(request.messages!.slice(0, 2)).toEqual(prepared.prompt.messages);
     expect(request.messages!.at(-1)).toMatchObject({ role: 'user', content: narrationPrompt(turn.playerText) });
     // One cached preparation serves the first request and the narration pass; nothing re-prepares in between.
-    expect(mocks.prepare.mock.calls.slice(1).map(([, options]) => options)).toEqual([{ cachePrepared: true }]);
+    expect(mocks.prepare.mock.calls.slice(1).map(([, options]) => options)).toEqual([{ cachePrepared: true, extraReserveTokens: expect.any(Number), extraOutputTokens: expect.any(Number) }]);
+    expect(mocks.prepare.mock.calls.at(-1)?.[1]?.extraReserveTokens).toBeGreaterThan(0);
   });
 
   it('completes a large-context dice turn by preserving narration capacity instead of requesting an extra draft', async () => {
@@ -983,6 +984,28 @@ describe('GM-led turns', () => {
     expect(update.warnings.join('\n')).toContain('part of it was invalid and left out');
     expect(update.warnings).toContain('GameMaster update: unknown field "mood_ring" was ignored.');
     expect(update.warnings).toContain('GameMaster update: effects[0] (condition_add): source.quote is not a verbatim span of the passage.');
+  });
+
+  it.each(['{"bad":', 'not JSON', 'null', '[]', '{"x":1],"y":2],"z":3}'])('keeps the extraction fallback for a closed unreadable block %s', async body => {
+    scripted(response(`${passage}\n<update_world>${body}</update_world>`));
+    const completed = await startAgentRun({ turn }, 'game');
+    expect(completed.status, String(completed.error)).toBe('completed');
+    expect(seen.options.gmWorldUpdate).toBeNull();
+    expect(completed.result).toMatchObject({ turn: { narration: passage } });
+  });
+
+  it('validates a whole compact update after removing a single stray bracket', async () => {
+    const prepared = await mocks.prepare();
+    mocks.prepare.mockResolvedValue({ ...prepared, prompt: { ...prepared.prompt, continuity: {} } });
+    const quote = 'Keeper Odo takes the Ring.';
+    const raw = withUpdate({ effects: [{ op: 'item_transfer', target: 'player', item: 'Ring', to: 'Keeper Odo',
+      quantity: 1, source: { quote } }], characters: [{ name: 'Keeper Odo', present: true }] });
+    scripted(response(raw.replace(passage, passage + ' ' + quote).replace('"name":"Keeper Odo",', '"name":"Keeper Odo"],')));
+    const completed = await startAgentRun({ turn }, 'game');
+    expect(completed.status, String(completed.error)).toBe('completed');
+    expect(seen.options.gmWorldUpdate.update.effects).toMatchObject([{ op: 'item_transfer', source: { quote } }]);
+    expect(seen.options.gmWorldUpdate.warnings.join(' ')).toContain('removed one unmatched');
+    expect(mocks.provider).toHaveBeenCalledTimes(1);
   });
 
   it('leaves a turn with no block, or an unreadable one, to the extraction net and still strips it', async () => {

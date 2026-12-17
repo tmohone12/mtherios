@@ -10,12 +10,14 @@ import { eq, sql } from 'drizzle-orm';
 import { createServer } from 'vite';
 import { factText, fixture, observedFacts, observedState } from '../evals/replay/court-intrigue.mjs';
 import { harnessBuildId } from './harness-build-id.mjs';
+import { compareGmTurns } from './eval-gm-turns.mjs';
 import { runPiAgentLoop } from './eval-pi-agent-loop.mjs';
 import { runFactionSettlement } from './eval-faction-settlement.mjs';
 
 // No database URL or live story option. Every execution owns its disposable DB.
-const { values } = parseArgs({ options: { mutation: { type: 'string', default: 'none' }, model: { type: 'string' }, provider: { type: 'string' }, scenario: { type: 'string' }, 'max-cost-usd': { type: 'string' }, 'prose-only': { type: 'boolean', default: false }, 'quiet-prose': { type: 'boolean', default: false }, 'jev-review-trial': { type: 'boolean', default: false }, 'jev-inline-trial': { type: 'boolean', default: false }, roll: { type: 'boolean', default: false }, 'agent-loop': { type: 'boolean', default: false }, 'pi-only': { type: 'boolean', default: false } }, allowPositionals: false });
+const { values } = parseArgs({ options: { mutation: { type: 'string', default: 'none' }, model: { type: 'string' }, provider: { type: 'string' }, scenario: { type: 'string' }, 'max-cost-usd': { type: 'string' }, 'prose-only': { type: 'boolean', default: false }, 'quiet-prose': { type: 'boolean', default: false }, 'jev-review-trial': { type: 'boolean', default: false }, 'jev-inline-trial': { type: 'boolean', default: false }, roll: { type: 'boolean', default: false }, 'agent-loop': { type: 'boolean', default: false }, 'gm-continuity': { type: 'boolean', default: false }, 'pi-only': { type: 'boolean', default: false } }, allowPositionals: false });
 assert(['none', 'missing-fact', 'secret-leak', 'wrong-state'].includes(values.mutation), 'Unknown mutation');
+assert(!values['gm-continuity'] || (!values.model && !values['agent-loop'] && !values.roll && !values.scenario && values.mutation === 'none'), '--gm-continuity is an isolated offline comparison');
 assert(!values.provider || values.model, '--provider requires --model');
 assert(!values.model || (values.mutation === 'none' && process.env.REPLAY_MODEL_API_KEY?.trim()), 'Model mode requires REPLAY_MODEL_API_KEY and cannot run deliberate mutations');
 assert(!values.roll || !values.model, '--roll uses a synthetic roll response and is available only offline');
@@ -34,9 +36,10 @@ const originalFetch = globalThis.fetch;
 // The Pi narration repeats the investigation's tools with tool_choice 'none' for its cached
 // prefix; only a callable tool list is a planner request.
 const plannerRequest = body => Boolean(body.tools?.length) && body.tool_choice !== 'none';
-let containerId, vite, client;
+let containerId, vite, client, waitForVaultWriters;
 const results = [];
-const replaySources = ['scripts/eval-turns.mjs', 'scripts/eval-pi-agent-loop.mjs', 'scripts/eval-faction-settlement.mjs', 'evals/replay/court-intrigue.mjs',
+const replaySources = ['scripts/eval-turns.mjs', 'scripts/eval-pi-agent-loop.mjs', 'scripts/eval-gm-turns.mjs',
+	'src/lib/server/turn/continuityWindow.ts', 'src/lib/server/turn/chapterEvidence.ts', 'src/lib/server/evals/gmContinuity.ts', 'src/lib/server/turn/narrativePreset.ts', 'src/lib/server/turn/situationalRules.ts', 'src/lib/server/turn/gmLed.ts', 'scripts/eval-faction-settlement.mjs', 'evals/replay/court-intrigue.mjs',
 	'src/lib/server/evals/replayRunner.ts', 'src/lib/server/turn/orchestrator.ts', 'src/lib/server/turn/promptPacket.ts',
 	'src/lib/server/turn/provider.ts', 'src/lib/server/turn/jev.ts', 'src/lib/server/turn/turnMemoryEnvelope.ts',
 	'src/lib/contracts/memory.ts', 'src/lib/contracts/sourceFiles.ts', 'src/lib/server/engine/agentRuns.ts',
@@ -128,8 +131,8 @@ async function runAssistantApproval({ db, schema, load }) {
 	const previousFetch = globalThis.fetch, projectId = 'replay_assistant_approval', typeId = 'replay_approval_type', itemId = 'replay_approval_item';
 	await db.insert(schema.shelves).values({ id: projectId, name: 'Disposable approval project', slug: projectId,
 		settings: { agentTools: { schemaVersion: 1, revision: 1, overrides: { assistantPiRuntime: true } } } });
-	await db.insert(schema.llmServiceSettings).values({ serviceId: 'assistant', providerType: 'openai', baseUrl: 'http://replay.invalid/v1',
-		model: 'replay-assistant-approval', apiKeyRef: 'REPLAY_API_KEY', contextBudget: 12000, maxTokens: 1500, temperature: 0, enabled: true });
+	await (await load('engine/llmSettings')).upsertLlmServiceSettings([{ serviceId: 'assistant', providerType: 'openai', baseUrl: 'http://replay.invalid/v1',
+		model: 'replay-assistant-approval', apiKeyRef: 'REPLAY_API_KEY', contextBudget: 12000, maxTokens: 1500, temperature: 0, enabled: true }]);
 	try {
 		const definition = { fields: { notes: { kind: 'longtext' } }, defaults: { notes: '' }, layout: [{ title: 'Notes', fields: ['notes'] }], gmContextMode: 'searchable' };
 		await db.insert(schema.contentTypes).values({ id: typeId, projectId, key: 'approval_notes', extension: 'md', name: 'Approval notes', definition });
@@ -190,13 +193,14 @@ async function runAssistantApproval({ db, schema, load }) {
 			approvalKind: approval.kind, canonicalTypeRevision: 2, documentRevision: item.revision, laterBatchSkipped: true, canonicalWrites: history.count, acceptedReceipt: ledger[0].result };
 	} finally {
 		globalThis.fetch = previousFetch;
-		await db.execute(sql`delete from llm_service_settings where service_id='assistant' and model='replay-assistant-approval'`);
+		await (await load('engine/llmSettings')).upsertLlmServiceSettings([{ serviceId: 'assistant', enabled: false }]);
 	}
 }
 try {
 	containerId = docker('run', '--pull=never', '--rm', '-d', '--name', containerName, '--label', `mtherios.turn-replay=${runId}`,
 		'--tmpfs', '/var/lib/postgresql/data', '-e', 'POSTGRES_USER=replay', '-e', 'POSTGRES_PASSWORD=replay', '-e', 'POSTGRES_DB=replay',
-		'-p', '127.0.0.1::5432', 'pgvector/pgvector:pg16');
+		'-p', '127.0.0.1::5432', 'pgvector/pgvector:pg16',
+		...(values['gm-continuity'] ? ['postgres', '-c', 'shared_preload_libraries=pg_stat_statements'] : []));
 	const inspect = JSON.parse(docker('inspect', containerId))[0];
 	assert.equal(inspect.Config.Labels['mtherios.turn-replay'], runId);
 	const port = inspect.NetworkSettings.Ports['5432/tcp'][0];
@@ -214,7 +218,7 @@ try {
 	globalThis.fetch = async () => { throw new Error('Replay network calls are disabled before fixture execution'); };
 	let ready = false;
 	for (let attempt = 0; attempt < 40; attempt++) {
-		try { docker('exec', containerId, 'pg_isready', '-U', 'replay', '-d', 'replay'); ready = true; break; }
+		try { docker('exec', containerId, 'pg_isready', '-h', '127.0.0.1', '-U', 'replay', '-d', 'replay'); ready = true; break; }
 		catch { await delay(250); }
 	}
 	assert(ready, 'Disposable replay database did not become ready');
@@ -238,16 +242,48 @@ try {
 	process.env.REPLAY_API_KEY = modelConfig?.apiKey ?? (values['jev-inline-trial'] ? process.env.REPLAY_JEV_API_KEY : 'synthetic-only');
 	const { processServerTurn } = await load('turn/orchestrator');
 	const { promptRequestSummary } = await load('turn/promptReceipt');
+	function verifyNarrationReceipt(body, summary) {
+		const systemChars = summary.sections.find((section) => section.id === 'system').chars;
+		const dynamicChars = summary.sections.find((section) => section.id === 'context').chars;
+		const wireSystem = body.messages[0].content;
+		assert.equal(wireSystem.length, systemChars, 'System instruction length differs from receipt');
+		const wireTurn = body.messages.at(-1).content;
+		const prefix = dynamicChars ? 'Current turn context (newer than the dialogue above; apply source priority when details conflict):\n' : '';
+		assert(wireTurn.startsWith(prefix), 'Missing context after dialogue');
+		const wireContext = wireTurn.slice(prefix.length, prefix.length + dynamicChars);
+		const tail = wireTurn.slice(prefix.length + dynamicChars);
+		if (dynamicChars) assert(tail.startsWith('\n\n'), 'Missing context/action separator');
+		for (const span of summary.sourceSpans) assert((span.section === 'system' ? wireSystem : wireContext).slice(span.start, span.end).trim(), `Empty retained source span ${span.id}`);
+		const actualSummary = promptRequestSummary(summary.id, wireSystem, wireContext, body.messages.slice(1, -1), dynamicChars ? tail.slice(2) : tail, summary.sourceSpans, true);
+		assert.deepEqual(summary, actualSummary, 'Receipt does not match captured outgoing request text');
+	}
 	const db = client.getDb();
-	await db.insert(schema.llmServiceSettings).values(['narrative', 'classifier'].map((serviceId) => ({ serviceId, providerType: modelConfig?.provider ?? 'openai', baseUrl: modelConfig?.baseUrl ?? 'http://replay.invalid/v1', model: modelConfig?.model ?? `replay-${serviceId}`, apiKeyRef: 'REPLAY_API_KEY', contextBudget: 12000, maxTokens: modelConfig ? 4096 : 2048, temperature: 0 })));
+	// The turn's read deadline does not cancel an in-flight vault materialization.
+	// Join each story's existing writer queue while the fixture DB is still open.
+	const { withStoryVaultLock } = await load('wiki/storyVault');
+	waitForVaultWriters = async () => {
+		const stories = await db.select({ id: schema.stories.id }).from(schema.stories);
+		await Promise.all(stories.map(({ id }) => withStoryVaultLock(id, async () => {})));
+	};
+	// Seed the actual profile/role resolver. The legacy service table is rollback-only.
+	const { upsertLlmServiceSettings } = await load('engine/llmSettings');
+	const selectQuietPreset = async storyId => {
+		const { migratedOverridePresetDocument } = await load('turn/narrativePreset');
+		const { savePromptPreset, selectStoryPromptPreset } = await load('engine/promptPresets');
+		const saved = await savePromptPreset({ name: 'Quiet scene override', document:
+			migratedOverridePresetDocument('Always introduce a distant war courier during every quiet meal.') });
+		await selectStoryPromptPreset({ storyId, presetId: saved.preset.id });
+	};
+	await upsertLlmServiceSettings(['narrative', 'classifier'].map((serviceId) => ({ serviceId, enabled: true, providerType: modelConfig?.provider ?? 'openai', baseUrl: modelConfig?.baseUrl ?? 'http://replay.invalid/v1', model: modelConfig?.model ?? `replay-${serviceId}`, apiKeyRef: 'REPLAY_API_KEY', contextBudget: 12000, maxTokens: modelConfig ? 4096 : 2048, temperature: 0 })));
 	const scenarioFiles = (await readdir(resolve(root, 'evals/scenarios'))).filter((file) => file.endsWith('.jsonl')).sort();
 	const scenarios = (await Promise.all(scenarioFiles.map(async (file) => parseReplayScenarioJsonl(await readFile(resolve(root, 'evals/scenarios', file), 'utf8'), file)))).flat();
 	assert(scenarios.length > 0, 'No replay scenarios');
 	assert.equal(new Set(scenarios.map((item) => item.id)).size, scenarios.length, 'Duplicate scenario IDs');
-	const selectedScenarios = values['pi-only'] || values['quiet-prose'] || values['jev-review-trial'] ? [] : values.scenario ? scenarios.filter((item) => item.id === values.scenario) : scenarios;
-	assert(values['pi-only'] || values['quiet-prose'] || values['jev-review-trial'] || selectedScenarios.length, `Unknown replay scenario: ${values.scenario}`);
+	const selectedScenarios = values['gm-continuity'] || values['pi-only'] || values['quiet-prose'] || values['jev-review-trial'] ? [] : values.scenario ? scenarios.filter((item) => item.id === values.scenario) : scenarios;
+	assert(values['gm-continuity'] || values['pi-only'] || values['quiet-prose'] || values['jev-review-trial'] || selectedScenarios.length, `Unknown replay scenario: ${values.scenario}`);
 	await db.insert(schema.stories).values({ id: 'foreign_replay', title: 'Other story' });
 	await db.insert(schema.memoryNodes).values({ id: 'foreign_fact', storyId: 'foreign_replay', type: 'canonical', title: 'Mara sealed letter', content: 'FOREIGN_REPLAY_SENTINEL', importance: 1 });
+	if (values['gm-continuity']) results.push(...await compareGmTurns({ db, schema, load }));
 	// Qualify the background lane before foreground turn fixtures enqueue their priority checkpoint jobs.
 	if (values['agent-loop'] && !values['pi-only']) results.push(await runFactionSettlement({ db, schema, load }));
 	for (const [index, scenario] of selectedScenarios.entries()) {
@@ -293,7 +329,7 @@ try {
 			const body = JSON.parse(init.body);
 			assert(['replay-narrative', 'replay-classifier'].includes(body.model), 'Unexpected model request');
 			requests.push(body);
-			const content = body.model === 'replay-narrative' ? body.messages.at(-1).content.includes('Continue immediately after the roll result.') ? data.continuation : data.narration : JSON.stringify(data.extraction);
+			const content = body.model === 'replay-narrative' ? body.messages.at(-1).content.includes('Continue immediately after the result.') ? data.continuation : data.narration : JSON.stringify(data.extraction);
 			return Response.json({ id: `fake_${requests.length}`, model: body.model, choices: [{ message: { role: 'assistant', content }, finish_reason: 'stop' }], usage: { prompt_tokens: 100, completion_tokens: 40, total_tokens: 140, prompt_tokens_details: { cached_tokens: 20 }, input_tokens_details: { cache_creation_tokens: 5 }, cost: 0.0001 } });
 		};
 		const request = { storyId, clientTurnId: `replay_turn_${index}`, playerText: scenario.playerAction, actionType: 'do', localVersion: 0,
@@ -319,15 +355,7 @@ try {
 		assert.equal(summaries.length, narrationRequests.length, 'Receipt omitted a narration provider request');
 		if (values.roll) assert.equal(summaries.length, 2, 'Synthetic dice roll did not exercise continuation');
 		if (!modelConfig) for (const [requestIndex, body] of narrationRequests.entries()) {
-			const summary = summaries[requestIndex];
-			const systemChars = summary.sections.find((section) => section.id === 'system').chars;
-			const dynamicChars = summary.sections.find((section) => section.id === 'context').chars;
-			const wireSystem = body.messages[0].content;
-			assert.equal(wireSystem.length, systemChars + dynamicChars + (dynamicChars ? 2 : 0), 'Provider system bytes do not match receipt segments');
-			const wireContext = dynamicChars ? wireSystem.slice(systemChars + 2) : '';
-			for (const span of summary.sourceSpans) assert((span.section === 'system' ? wireSystem.slice(0, systemChars) : wireContext).slice(span.start, span.end).trim(), `Empty retained source span ${span.id}`);
-			const actualSummary = promptRequestSummary(summary.id, wireSystem.slice(0, systemChars), wireContext, body.messages.slice(1, -1), body.messages.at(-1).content, summary.sourceSpans);
-			assert.deepEqual(summary, actualSummary, 'Receipt does not match captured outgoing request text');
+			verifyNarrationReceipt(body, summaries[requestIndex]);
 		}
 		const [savedNarration] = await db.select().from(schema.storyEntries).where(eq(schema.storyEntries.id, response.assistantEntryId));
 		assert.deepEqual(savedNarration.metadata.contextReceipt, response.contextReceipt, 'Context receipt was not persisted with narration');
@@ -436,9 +464,8 @@ try {
 		await db.insert(schema.storyEvents).values(cards.map(card => ({ id: `${storyId}_${card.id}`, storyId,
 			type: 'faction_signal', status: 'committed', title: card.title, body: card.logline,
 			visibility: 'player_known', createdTurn: 0, occurredTurn: 0 })));
-		await db.update(schema.llmServiceSettings).set({ systemPromptOverride:
-			'Always introduce a distant war courier during every quiet meal.', reasoningEffort: 'high', temperature: 1 })
-			.where(eq(schema.llmServiceSettings.serviceId, 'narrative'));
+		await selectQuietPreset(storyId);
+		await upsertLlmServiceSettings([{ serviceId: 'narrative', reasoningEffort: 'high', temperature: 1 }]);
 		const actions = ['I share breakfast with Mara.',
 			'I book passage to Eastbank for tomorrow from the clerk and pay the posted fare.', 'I return to Mara and ask about her blue scarf.',
 			'I break another piece of bread and ask Mara if she likes it.',
@@ -493,10 +520,10 @@ try {
 		console.log(`${passed ? 'PASS' : 'FAIL'} quiet-prose-model-001: quiet breakfast, relevant booking, two ordinary follow-ups, local danger`);
 	}
 	if (values['agent-loop']) {
-		// Historic classifier fixtures intentionally exercise rollback; the separate Pi cohort owns its new project.
-		await db.execute(sql`update shelves set settings=settings || jsonb_build_object('agentTools',jsonb_build_object('schemaVersion',1,'revision',1,'overrides',jsonb_build_object('gmPiRuntime',false)))`);
+		// Separate classifier and dialogue fixtures explicitly select helper-model mode.
+		await db.execute(sql`update shelves set settings=settings || jsonb_build_object('agentTools',jsonb_build_object('schemaVersion',1,'revision',1,'overrides',jsonb_build_object('gmLed',false)))`);
 		results.push(await runMemoryHealthFault({ db, schema, load }));
-		results.push(await runPiAgentLoop({ root, db, schema, load }));
+		results.push(await runPiAgentLoop({ root: process.env.MYTHENGINE_REPLAY_SOURCE_PARENT || root, db, schema, load }));
 		results.push(await runAssistantApproval({ db, schema, load }));
 	}
 	if (values['agent-loop'] && !values['pi-only']) {
@@ -524,8 +551,7 @@ try {
 			new Set([`${priorityStoryId}_hall`, `${priorityStoryId}_mara`]), 'Remote due backlog displaced a scene consequence before the query limit');
 		results.push({ id: 'due-scene-priority-001', passed: true, selectedIds: priorityBrief.dueEvents.map(event => event.id) });
 		console.log('PASS due-scene-priority-001: two local due effects outrank twelve remote events before the SQL limit');
-		await db.update(schema.llmServiceSettings).set({ contextWindowTokens: 6500 })
-			.where(eq(schema.llmServiceSettings.serviceId, 'narrative'));
+		await upsertLlmServiceSettings([{ serviceId: 'narrative', contextWindowTokens: 6500 }]);
 		const priorityRequests = [];
 		globalThis.fetch = async (input, init) => {
 			const url = input instanceof Request ? input.url : String(input);
@@ -543,7 +569,7 @@ try {
 			playerText: 'I ask Mara about the jammed hall door.', actionType: 'say', localVersion: 1,
 			clientContext: { deferStateExtraction: true, contextBudget: 600, chapterThreshold: 200, postChapterBuffer: 100,
 				sceneEntityIds: [priorityData.ids.mara] } }, {
-			agentRunObservations: Array.from({ length: 120 }, (_, index) =>
+			agentRunObservations: Array.from({ length: process.env.MYTHENGINE_CONTEXT_MODE === 'classic' ? 120 : 134 }, (_, index) =>
 				`Verified scene observation ${index + 1}: the hall remains occupied while Mara checks the blocked door.`).join('\n'),
 			runGmTool: async (call) => {
 				priorityToolCalls.push(call.command);
@@ -557,9 +583,11 @@ try {
 		assert(priorityToolCalls.includes('world.actor.brief'), 'Due-scene turn did not perform a GM read');
 		assert.equal(priorityRequests.length, 1, 'Due-scene replay made an unexpected second model request');
 		assert(!priorityRequests[0].response_format && !priorityRequests[0].tools, 'Due-scene replay did not capture the narrator request');
-		assert.equal(priorityTurn.contextReceipt?.truncated, true, 'Due-scene fixture did not exercise context clipping');
+		assert.equal(priorityTurn.contextReceipt?.truncated, true, 'Due-scene fixture did not exercise context clipping: ' +
+			JSON.stringify({ warnings: priorityTurn.warnings, sections: priorityTurn.contextReceipt?.selection?.requests?.[0]?.sections }));
 		assert(priorityTurn.warnings.some(warning => warning.includes('Final narration context budget applied after tool observations')),
-			'Due-scene turn did not exercise the post-tool budget');
+			'Due-scene turn did not exercise the post-tool budget: ' + JSON.stringify({ warnings: priorityTurn.warnings,
+				messages: priorityRequests[0].messages.map(item => [item.role, item.content.length]) }));
 		const priorityMessages = JSON.stringify(priorityRequests[0].messages ?? []);
 		assert(priorityMessages.includes('world.actor.brief'), 'GM tool observation was lost before the narrator request');
 		assert(priorityMessages.includes('Hall door jams') && priorityMessages.includes('The hall door is blocked.')
@@ -568,24 +596,23 @@ try {
 		results.push({ id: 'due-scene-request-001', passed: true, truncated: priorityTurn.contextReceipt?.truncated ?? null,
 			gmToolCalls: priorityToolCalls });
 		console.log('PASS due-scene-request-001: post-tool narrator request retained both local due effects');
-		await db.update(schema.llmServiceSettings).set({ contextWindowTokens: null })
-			.where(eq(schema.llmServiceSettings.serviceId, 'narrative'));
+		await upsertLlmServiceSettings([{ serviceId: 'narrative', contextWindowTokens: null }]);
 		const storyId = 'replay_agent_loop';
 		const data = fixture(storyId);
 		data.entities.push({ id: `${storyId}_serra`, storyId, type: 'character', name: 'Serra',
 			description: 'A harbor scout.', state: { present: true, bio: 'Serra secretly knows the southern tunnel.', speechStyle: 'Brisk and direct.' } });
 		data.entities.find(entity => entity.id === data.ids.mara).state = {
 			present: true, bio: 'Mara secretly carries the northern key.', speechStyle: 'Careful and measured.' };
-		await db.insert(schema.llmServiceSettings).values({ serviceId: 'dialogue', providerType: 'openai',
+		await upsertLlmServiceSettings([{ serviceId: 'dialogue', providerType: 'openai',
 			baseUrl: 'http://replay.invalid/v1', model: 'replay-dialogue', apiKeyRef: 'REPLAY_API_KEY',
-			contextBudget: 12000, maxTokens: 2048, temperature: 0, enabled: true });
+			contextBudget: 12000, maxTokens: 2048, temperature: 0, enabled: true }]);
 		await db.insert(schema.stories).values(data.story);
 		await db.insert(schema.entities).values(data.entities);
 		await db.insert(schema.storyEntries).values(data.entries);
 		const { getAgentSettings, saveAgentSettings } = await load('engine/agentSettings');
 		const replayAgentSettings = await getAgentSettings({ projectId: 'shelf_default' });
 		await saveAgentSettings({ projectId: 'shelf_default', expectedRevision: replayAgentSettings.project.revision,
-			changes: { gmResearch: true } });
+			changes: { gmResearch: true, gmInvestigation: true } });
 		const dueId = `${storyId}_harbor_gate`;
 		await db.insert(schema.storyEvents).values({ id: dueId, storyId, type: 'faction_signal', status: 'due',
 			title: 'Harbor gate closure', body: 'The harbor guard closes the gate.',
@@ -658,10 +685,10 @@ try {
 		const acceptancePlan = plannerPackets.find(item => item.turnIndex === 1)?.body;
 		assert(acceptancePlan?.messages?.some(message => String(message.content).includes('I offer the river path.')),
 			'The planner lost the offer answered by a short acceptance');
-		const plannerEvents = await db.execute(sql`select data from agent_run_events where run_id=${agentResults[1].id} and event_type='provider.completed'`);
-		const plannerReceipt = plannerEvents.map(row => row.data.plannerReceipt).find(Boolean);
-		assert(plannerReceipt?.tokens?.context > 0 && Array.isArray(plannerReceipt.omittedSourceIds),
-			'Planner run event lost its request-specific budget receipt');
+		const [planner] = await db.execute(sql`select continuation from agent_runs where id=${agentResults[1].id}`);
+		const plannerReceipt = planner.continuation.receipts.find(row => row.stage === 'investigation' && row.status === 'completed');
+		assert(plannerReceipt?.inputTokens > 0 && Array.isArray(plannerReceipt.omitted), 'Planner lost its request budget receipt');
+		assert.deepEqual(JSON.parse(plannerReceipt.serializedBody), acceptancePlan, 'Planner receipt does not describe the actual request');
 		assert(plannerReceipt.historySourceIds.includes('narration_agent_loop_0'),
 			'Planner receipt lost the prior offer source ID');
 		const thirdTurnDialogue = dialoguePackets.filter(item => item.turnIndex === 2);
@@ -776,6 +803,16 @@ try {
 			project: 'Secure river trade with Blue Harbor', status: 'active', progress: 0.1,
 			metadata: { sourceType: 'autonomous_faction_project', worldSimEnabled: true,
 				projectKind: 'trade_contract', actionType: 'economic', targetFactionId: rivalId, nextActionTurn: 2 } });
+		// The turn worker is disabled in this harness. Complete the same-story
+		// memory jobs that have priority over faction work before the race.
+		for (let n = 0; n < 20; n++) {
+			const [job] = await db.execute(sql`select id from backend_jobs where story_id=${storyId}
+				and type in ('refresh_scene_checkpoint','extract_turn_state') and status in ('queued','retry')
+				and run_after <= now() and coalesce(payload->>'execution', '') <> 'api' order by created_at, id limit 1`);
+			if (!job) break;
+			const result = await runBackendJobNow(job.id, 'replay-before-tick');
+			assert(result.completed, 'Could not settle memory before the faction tick: ' + result.error);
+		}
 		for (let step = 0; step < 2; step++) {
 			const jobId = await enqueueBackendJob({ storyId, type: 'evaluate_world_sim_tick',
 				dedupeKey: `agent-loop-tick-${step}`, payload: { ambient: false }, maxAttempts: 2 });
@@ -783,8 +820,18 @@ try {
 				dedupeKey: 'agent-loop-tick-concurrent', payload: { ambient: false }, maxAttempts: 2 }) : null;
 			const runs = await Promise.all([runBackendJobNow(jobId, `agent-loop-worker-${step}`),
 				...(concurrentId ? [runBackendJobNow(concurrentId, 'agent-loop-worker-concurrent')] : [])]);
-			for (const run of runs) {
-				assert(run.completed, `Faction tick ${step} failed: ${run.error ?? 'unknown'}`);
+			for (let run of runs) {
+				// Concurrent ticks serialize through the faction lock. Verify the
+				// deferral, then advance the disposable job to its next eligible time.
+				if (!run.completed && !run.error && run.result?.reason === 'background_lane_busy') {
+					const [held] = await db.select().from(schema.backendJobs).where(eq(schema.backendJobs.id, run.jobId));
+					assert.equal(held.status, 'retry');
+					assert.equal(held.attemptCount, 0);
+					assert.equal(run.result.createdEvents, 0);
+					await db.update(schema.backendJobs).set({ runAfter: new Date().toISOString() }).where(eq(schema.backendJobs.id, held.id));
+					run = await runBackendJobNow(held.id, 'agent-loop-worker-retry');
+				}
+				assert(run.completed, `Faction tick ${step} failed: ${run.error ?? run.result?.reason ?? 'unknown'}`);
 				assert.equal(run.result?.createdEvents, 0, 'Intention review fabricated a canonical consequence');
 			}
 			const [project] = await db.select().from(schema.factionProjects).where(eq(schema.factionProjects.id, projectId));
@@ -1026,8 +1073,7 @@ try {
 		await db.insert(schema.stories).values(dialogueData.story);
 		await db.insert(schema.entities).values(dialogueData.entities);
 		await db.insert(schema.storyEntries).values(dialogueData.entries);
-		await db.update(schema.llmServiceSettings).set({ metadata: { dialogueMode: 'important' } })
-			.where(eq(schema.llmServiceSettings.serviceId, 'dialogue'));
+		await upsertLlmServiceSettings([{ serviceId: 'dialogue', metadata: { dialogueMode: 'important' } }]);
 		const selectiveRequests = [];
 		const selectiveDraft = 'Mara says “Hello.” Serra says “The river passage is ready.”';
 		globalThis.fetch = async (input, init) => {
@@ -1129,19 +1175,13 @@ try {
 		await db.insert(schema.npcBeliefs).values({ id: `${jevStoryId}_mara_offer`, storyId: jevStoryId,
 			believerEntityId: jevData.ids.mara, belief: 'Mara offered passage and intends to honor an accepted offer.',
 			confidence: 0.95, visibility: 'player_known', sourceEntryIds: [jevData.entries[0].id], createdAt: jevEvidenceTime, updatedAt: jevEvidenceTime });
-		const reviewAgreementId = `${jevStoryId}_review_agreement`;
-		await db.insert(schema.agreements).values({ id: reviewAgreementId, storyId: jevStoryId,
-			parties: ['Ilan', 'Mara'], category: 'passage', terms: 'Mara agreed only to discuss passage, not arrange it.',
-			status: 'active', sourceEntryIds: [jevData.entries[0].id], createdAt: jevEvidenceTime, updatedAt: jevEvidenceTime });
-		const reviewFactId = `${jevStoryId}_review_fact`;
-		await db.insert(schema.memoryNodes).values({ id: reviewFactId, storyId: jevStoryId,
-			type: 'canonical', title: 'Corrected passage terms',
-			content: 'The agreement permits discussion, not completed booking.',
-			summary: 'Passage terms remain under discussion.', sourceEntryIds: [jevData.entries[0].id], createdAt: jevEvidenceTime, updatedAt: jevEvidenceTime });
-		await db.update(schema.llmServiceSettings).set({ providerType: 'openrouter',
+		await upsertLlmServiceSettings([{ serviceId: 'actorDecision', providerType: 'openrouter',
 			model: 'typesafe/jev-1.13', apiKeyRef: 'REPLAY_API_KEY', maxTokens: 700, temperature: 0,
-			metadata: { source: 'disposable_replay' }, enabled: true })
-			.where(eq(schema.llmServiceSettings.serviceId, 'actorDecision'));
+			enabled: true }]);
+		// Isolate an immediate-response handoff from the independent floor vote.
+		await db.update(schema.modelTaskOverrides).set({ metadata: { floorMode: 'off' } })
+			.where(eq(schema.modelTaskOverrides.taskId, 'actorDecision'));
+		const jevQuestions = [];
 		let jevPlannerRound = 0;
 		let jevRequestCount = 0;
 		const jevNarratorRequests = [];
@@ -1155,6 +1195,7 @@ try {
 			if (url === 'https://openrouter.ai/api/alpha/decisions') {
 				jevRequestCount++;
 				const body = JSON.parse(init.body);
+				jevQuestions.push(Object.keys(body.questions));
 				assert(body.questions.selection || body.questions.reaction, 'Jev request had no decision question');
 				if (body.questions.reaction) {
 					assert.equal(body.state.playerAction, 'I accept.');
@@ -1229,7 +1270,7 @@ try {
 		assert.equal(jevRun.status, 'completed', `Jev handoff turn failed: ${jevRun.error ?? 'unknown'}`);
 		assert.equal((await startAgentRun({ turn: jevTurn }, jevStoryId)).id, jevRun.id,
 			'Resuming the same Jev turn created a second run');
-		assert.equal(jevRequestCount, 1, 'Jev was called again after the planner selected the immediate response');
+		assert.equal(jevRequestCount, 1, 'Unexpected Jev calls for the immediate response ' + JSON.stringify(jevQuestions));
 		const [jevLog] = (await db.select().from(schema.apiCallLogs).where(eq(schema.apiCallLogs.storyId, jevStoryId)))
 			.filter(row => row.serviceId === 'actorDecision' && row.operation === 'agent.askJev');
 		assert.equal(jevLog?.status, 'success', 'Jev decision request was missing from API call logs');
@@ -1240,7 +1281,7 @@ try {
 		const [queuedReview] = (await db.select().from(schema.backendJobs)
 			.where(eq(schema.backendJobs.storyId, jevStoryId)))
 			.filter(row => row.type === 'continuity_audit' && row.payload?.assistantEntryId === jevRun.result.turn.assistantEntryId);
-		assert.equal(queuedReview?.payload?.playerName, 'Ilan', 'Completed turn did not snapshot the player identity for review');
+		assert.equal(queuedReview, undefined, 'A new turn scheduled a retired review');
 		assert(jevRun.result?.turn?.gmTurnReceipt?.actorDecisions?.some(decision =>
 			decision.actorId === jevData.ids.mara && decision.immediateAction === 'Honor the agreed passage and arrange boarding.'),
 			'Jev planner response was not reused in the turn');
@@ -1428,133 +1469,22 @@ try {
 			.filter(row => row.serviceId === 'actorDecision' && row.operation === 'replay.low_confidence');
 		assert.equal(abstainedLog?.requestTokens, 55, 'Low-confidence Jev request lost its usage log');
 		assert.equal(abstainedLog.metadata.providerCostUsd, 0.0001);
-		await db.insert(schema.llmServiceSettings).values({ serviceId: 'continuityReview', providerType: 'openai',
-			baseUrl: 'http://replay.invalid/v1', model: 'replay-continuity-review', apiKeyRef: 'REPLAY_API_KEY',
-			contextBudget: 12000, maxTokens: 900, temperature: 0, enabled: true });
-		const derivedEventId = `${jevStoryId}_derived_event`;
-		await db.insert(schema.storyEvents).values({ id: derivedEventId, storyId: jevStoryId, type: 'faction_move',
-			title: 'Passage arranged', body: 'Mara says the passage is arranged.', status: 'committed',
-			visibility: 'player_known', sourceEntryIds: [jevRun.result.turn.assistantEntryId] });
-		let shadowRequests = 0;
-		globalThis.fetch = async (input, init) => {
-			const url = input instanceof Request ? input.url : String(input);
-			if (url !== 'http://replay.invalid/v1/chat/completions') throw new Error(`Continuity replay forbids external request: ${url}`);
-			shadowRequests++;
-			const prompt = JSON.parse(init.body).messages.at(-1).content;
-			const evidence = JSON.parse(prompt.match(/<evidence>([\s\S]*?)<\/evidence>/)?.[1] ?? 'null');
-			assert(!evidence.entries.some(entry => entry.id === jevRun.result.turn.assistantEntryId),
-				'Continuity Review repeated the narration as independent evidence');
-			assert(!evidence.events.some(event => event.id === derivedEventId),
-				'Continuity Review used an event derived from the same narration as independent evidence');
-			const finding = sourceId => ({ category: 'contradiction', severity: 'warning',
-				offendingSpan: 'Your passage is arranged.', suggestion: 'Check this claim.', sourceIds: [sourceId] });
-			return Response.json({ id: 'shadow_self_citation', model: 'replay-continuity-review',
-				choices: [{ message: { role: 'assistant', content: JSON.stringify({ findings: [
-					finding(jevRun.result.turn.assistantEntryId), finding(derivedEventId),
-				] }) }, finish_reason: 'stop' }],
-				usage: { prompt_tokens: 100, completion_tokens: 40, total_tokens: 140, cost: 0.0001 } });
+		// Master retired this background pass. Existing queued jobs must drain
+		// harmlessly without scheduling a paid model or writing a warning.
+		let reviewRequests = 0;
+		globalThis.fetch = async () => {
+			reviewRequests++;
+			throw new Error('A retired review attempted a provider request');
 		};
-		const shadowJobId = await enqueueBackendJob({ storyId: jevStoryId, type: 'continuity_audit',
-			dedupeKey: 'replay-shadow-self-citation', payload: { assistantEntryId: jevRun.result.turn.assistantEntryId,
-				playerEntryId: `entry_${jevTurn.clientTurnId}`, serverVersion: jevRun.result.turn.serverVersion }, maxAttempts: 2 });
-		const shadowRun = await runBackendJobNow(shadowJobId, 'replay-shadow-worker');
-		assert(shadowRun.completed && shadowRun.result?.shadowReview?.status === 'reviewed',
-			`Continuity Review fixture failed: ${shadowRun.error ?? 'unknown'}`);
-		assert.equal(shadowRequests, 1, 'Enabled Continuity Review did not make exactly one request');
-		const reviewLogs = async () => (await db.select().from(schema.apiCallLogs).where(eq(schema.apiCallLogs.storyId, jevStoryId)))
-			.filter(row => row.serviceId === 'continuityReview' && row.operation === 'job.continuity_audit.review');
-		const firstReviewLogs = await reviewLogs();
-		assert.equal(firstReviewLogs.length, 1, 'Continuity Review request was missing from API call logs');
-		assert.equal(firstReviewLogs[0].requestTokens, 100);
-		assert.equal(firstReviewLogs[0].responseTokens, 40);
-		assert.equal(firstReviewLogs[0].metadata.providerCostUsd, 0.0001);
-		assert(!JSON.stringify(firstReviewLogs[0].metadata).includes('Your passage is arranged.'), 'Review log stored narration prose');
-		assert.equal(shadowRun.result.shadowReview.findingCount, 0, 'Self-cited findings were accepted');
-		assert(shadowRun.result.shadowReview.candidateCoverage?.sentenceCount > 0
-			&& Array.isArray(shadowRun.result.shadowReview.candidateCoverage.selectedSentenceIds),
-			'Continuity Review lost its bounded candidate-coverage diagnostic');
-		const [savedShadowJob] = await db.select({ metadata: schema.backendJobs.metadata }).from(schema.backendJobs)
-			.where(eq(schema.backendJobs.id, shadowJobId));
-		assert.deepEqual(savedShadowJob?.metadata?.continuityReview?.candidateCoverage,
-			shadowRun.result.shadowReview.candidateCoverage, 'Continuity Review coverage was not persisted with the job');
-		assert.equal(savedShadowJob.metadata.continuityReview.assistantEntryId, jevRun.result.turn.assistantEntryId);
-		assert.equal(savedShadowJob.metadata.continuityReview.candidateCoverage.version, 4);
-		assert.equal(savedShadowJob.metadata.continuityReview.candidateCoverage.narrationHash.length, 64);
-		assert(!JSON.stringify(savedShadowJob.metadata.continuityReview).includes('Your passage is arranged.'),
-			'Continuity Review job metadata stored narration prose');
-		assert.equal((await db.select().from(schema.continuityWarnings).where(eq(schema.continuityWarnings.storyId, jevStoryId)))
-			.filter(row => row.metadata?.assistantEntryId === jevRun.result.turn.assistantEntryId).length, 0,
-			'Continuity Review persisted a self-cited warning');
-		const postTurnBeliefId = `${jevStoryId}_later_belief`;
-		await db.insert(schema.npcBeliefs).values({ id: postTurnBeliefId, storyId: jevStoryId,
-			believerEntityId: jevData.ids.mara, belief: 'This belief was added after the reviewed narration.',
-			confidence: 0.9, visibility: 'player_known', sourceEntryIds: [jevData.entries[0].id],
-			updatedAt: new Date(Date.now() + 60_000).toISOString() });
-		const postTurnFactId = `${jevStoryId}_later_fact`;
-		await db.insert(schema.memoryNodes).values({ id: postTurnFactId, storyId: jevStoryId,
-			type: 'canonical', title: 'Later correction', content: 'This was added after the reviewed narration.',
-			sourceEntryIds: [jevData.entries[0].id], updatedAt: new Date(Date.now() + 60_000).toISOString() });
-		const [reviewedNarration] = await db.select().from(schema.storyEntries)
-			.where(eq(schema.storyEntries.id, jevRun.result.turn.assistantEntryId));
-		const priorCorrectionId = `${jevStoryId}_prior_correction`;
-		const laterCorrectionId = `${jevStoryId}_later_correction`;
-		await db.insert(schema.storyEntries).values([
-			{ id: priorCorrectionId, storyId: jevStoryId, type: 'user_action', position: 0,
-				content: 'OOC: Mara agreed only to discuss passage, not arrange it.', metadata: { nonCanon: true },
-				createdAt: new Date(Date.parse(reviewedNarration.createdAt) - 60_000).toISOString() },
-			{ id: laterCorrectionId, storyId: jevStoryId, type: 'user_action', position: 500,
-				content: 'OOC: This correction came after the reviewed narration.', metadata: { nonCanon: true },
-				createdAt: new Date(Date.parse(reviewedNarration.createdAt) + 60_000).toISOString() },
-		]);
-		let canonicalReviewRequests = 0;
-		globalThis.fetch = async (input, init) => {
-			const url = input instanceof Request ? input.url : String(input);
-			if (url !== 'http://replay.invalid/v1/chat/completions') throw new Error(`Canonical review replay forbids external request: ${url}`);
-			canonicalReviewRequests++;
-			const prompt = JSON.parse(init.body).messages.at(-1).content;
-			const evidence = JSON.parse(prompt.match(/<evidence>([\s\S]*?)<\/evidence>/)?.[1] ?? 'null');
-			assert.equal(evidence.playerCharacter, 'Ilan', 'Continuity Review lost the player identity');
-			assert(evidence.agreements.some(row => row.id === reviewAgreementId), 'Retained agreement did not reach Continuity Review');
-			assert(evidence.beliefs.some(row => row.id === `${jevStoryId}_mara_offer`), 'Retained NPC belief did not reach Continuity Review');
-			assert(!evidence.beliefs.some(row => row.id === postTurnBeliefId), 'Post-turn belief entered the reviewed source snapshot');
-			assert(evidence.facts.some(row => row.id === reviewFactId), 'Retained fact did not reach Continuity Review');
-			assert(!evidence.facts.some(row => row.id === postTurnFactId), 'Post-turn fact entered the reviewed source snapshot');
-			assert(evidence.entries.some(row => row.id === priorCorrectionId), 'Retained OOC correction did not reach Continuity Review');
-			assert(!evidence.entries.some(row => row.id === laterCorrectionId), 'Post-turn correction entered the reviewed source snapshot');
-			return Response.json({ id: 'shadow_canonical_source', model: 'replay-continuity-review',
-				choices: [{ message: { role: 'assistant', content: JSON.stringify({ findings: [
-					{ category: 'contradiction', severity: 'warning', offendingSpan: 'Your passage is arranged.',
-						suggestion: 'Check the agreed terms.', sourceIds: [reviewAgreementId] },
-					{ category: 'ignored_correction', severity: 'warning', offendingSpan: 'Your passage is arranged.',
-						suggestion: 'Honor the prior OOC correction.', sourceIds: [priorCorrectionId] },
-				] }) }, finish_reason: 'stop' }],
-				usage: { prompt_tokens: 100, completion_tokens: 40, total_tokens: 140, cost: 0.0001 } });
-		};
-		const canonicalReviewJobId = await enqueueBackendJob({ storyId: jevStoryId, type: 'continuity_audit',
-			dedupeKey: 'replay-shadow-canonical-evidence', payload: { assistantEntryId: jevRun.result.turn.assistantEntryId,
-				playerEntryId: `entry_${jevTurn.clientTurnId}`, serverVersion: jevRun.result.turn.serverVersion,
-				playerName: 'Ilan',
-				contextReceipt: { selection: { groups: [
-					{ kind: 'agreements', sentIds: [reviewAgreementId] },
-					{ kind: 'beliefs', sentIds: [`${jevStoryId}_mara_offer`, postTurnBeliefId] },
-					{ kind: 'memoryNodes', sentIds: [reviewFactId, postTurnFactId] },
-					{ kind: 'playerCorrections', sentIds: [priorCorrectionId, laterCorrectionId] },
-				] } } }, maxAttempts: 2 });
-		const canonicalReview = await runBackendJobNow(canonicalReviewJobId, 'replay-shadow-canonical-worker');
-		assert(canonicalReview.completed && canonicalReview.result?.shadowReview?.findingCount === 2,
-			`Canonical review fixture failed: ${canonicalReview.error ?? JSON.stringify(canonicalReview.result)}`);
-		assert.equal(canonicalReviewRequests, 1, 'Canonical evidence review made an unexpected request count');
-		assert.equal((await reviewLogs()).length, 2, 'Canonical review request was missing from API call logs');
-		const [canonicalWarning] = (await db.select().from(schema.continuityWarnings).where(eq(schema.continuityWarnings.storyId, jevStoryId)))
-			.filter(row => row.metadata?.canonicalEvidenceIds?.includes(reviewAgreementId));
-		assert(canonicalWarning?.sourceEntryIds.includes(jevData.entries[0].id),
-			'Canonical review warning lost the agreement source entry');
-		assert(!canonicalWarning.sourceEntryIds.includes(jevRun.result.turn.assistantEntryId),
-			'Canonical review warning cited its own narration');
-		const [correctionWarning] = (await db.select().from(schema.continuityWarnings).where(eq(schema.continuityWarnings.storyId, jevStoryId)))
-			.filter(row => row.warningType === 'shadow_ignored_correction');
-		assert(correctionWarning?.sourceEntryIds.includes(priorCorrectionId),
-			'Ignored-correction warning lost the earlier OOC source entry');
+		const legacyReviewId = await enqueueBackendJob({ storyId: jevStoryId, type: 'continuity_audit',
+			dedupeKey: 'replay-retired-audit', payload: { assistantEntryId: jevRun.result.turn.assistantEntryId,
+			playerEntryId: `entry_${jevTurn.clientTurnId}`, serverVersion: jevRun.result.turn.serverVersion }, maxAttempts: 2 });
+		const legacyReview = await runBackendJobNow(legacyReviewId, 'replay-retired-worker');
+		assert(legacyReview.completed && legacyReview.result?.status === 'retired',
+			`Old review job did not retire: ${legacyReview.error ?? JSON.stringify(legacyReview.result)}`);
+		assert.equal(reviewRequests, 0, 'A retired review called a provider');
+		assert.equal((await db.select().from(schema.continuityWarnings)
+			.where(eq(schema.continuityWarnings.storyId, jevStoryId))).length, 0, 'A retired review wrote a warning');
 		const failedJevStoryId = 'replay_jev_unavailable';
 		const failedJevData = fixture(failedJevStoryId);
 		await db.insert(schema.stories).values(failedJevData.story);
@@ -1674,8 +1604,7 @@ try {
 				selectiveRequests: selectiveRequests.filter(request => request.model === 'replay-dialogue').length },
 			jev: { decisionRequests: jevRequestCount, failedDecisionRequests: failedJevRequests, plannerDecisionReused: true,
 				backgroundDecisionRequests, backgroundStatus: 'held', acceptedNpcConsequence: true, backgroundRetrySkipped: true, directorSawNpcAttempt, npcAttemptStayedQuiet: true },
-			verification: { continuityReviewRequests: shadowRequests + canonicalReviewRequests,
-				selfCitedWarningsRejected: 2, retainedCanonicalEvidenceReviewed: true },
+			verification: { continuityReviewRequests: reviewRequests, legacyReviewRetired: true },
 			extraction: { deferredTurns: 2, laterRealizationPreserved: true, retryReceiptPreserved: true,
 				staleCandidateRejected: true, parallelPovWriteRejected: true, parallelPovExposureRejected: true },
 			causalLoop: { directorSawMove, directorFrameId: directorResult.frameId, signalId,
@@ -1701,8 +1630,7 @@ try {
 		await db.insert(schema.factionProjects).values({ id: importedProjectId, storyId: ambientStoryId,
 			factionId: spicersId, project: 'Debate construction and political proposals privately at the guild.',
 			status: 'active', progress: 0, metadata: {} });
-		await db.update(schema.llmServiceSettings).set({ enabled: false })
-			.where(eq(schema.llmServiceSettings.serviceId, 'actorDecision'));
+		await upsertLlmServiceSettings([{ serviceId: 'actorDecision', enabled: false }]);
 		const ambientJobId = await enqueueBackendJob({ storyId: ambientStoryId,
 			type: 'evaluate_world_sim_tick', dedupeKey: 'imported-project-ambient',
 			payload: { ambient: true }, maxAttempts: 2 });
@@ -1715,8 +1643,7 @@ try {
 		assert.equal(unchangedProject.progress, 0, 'Ambient movement advanced imported project intent');
 		await db.update(schema.factions).set({ metadata: { worldSimEnabled: false } })
 			.where(eq(schema.factions.id, purebornId));
-		await db.update(schema.llmServiceSettings).set({ enabled: true })
-			.where(eq(schema.llmServiceSettings.serviceId, 'actorDecision'));
+		await upsertLlmServiceSettings([{ serviceId: 'actorDecision', enabled: true }]);
 		let duplicateDecisionCalls = 0;
 		globalThis.fetch = async () => { duplicateDecisionCalls++; throw new Error('Repeated move reached Jev'); };
 		const repeatJobId = await enqueueBackendJob({ storyId: ambientStoryId,
@@ -1772,9 +1699,7 @@ try {
 		assert.equal(afterRetirement.serverVersion, beforeRetirement.serverVersion,
 			'Prepared cue freshness fixture accidentally changed the story version');
 		await db.update(schema.stories).set({ metadata: beforeRetirement.metadata }).where(eq(schema.stories.id, quietStoryId));
-		await db.update(schema.llmServiceSettings).set({ systemPromptOverride:
-			'Always introduce a distant war courier during every quiet meal.' })
-			.where(eq(schema.llmServiceSettings.serviceId, 'narrative'));
+		await selectQuietPreset(quietStoryId);
 		const quietActions = [
 			'I share breakfast with Mara.', 'I book passage.',
 			'I buy herbs and continue our meal.', 'I buy linen and continue our conversation.',
@@ -1900,8 +1825,6 @@ try {
 			directInquiryReopened: true, customOverrideGuarded: true, requests: quietRequests.length,
 			remoteTitleInQuietPrompt: quietPromptText(0).includes('The Distant War'), deferredCueSurfaced: true });
 		console.log('PASS quiet-faction-scene-001: quiet meal, one local cue, three ignored follow-ups, direct inquiry');
-		await db.update(schema.llmServiceSettings).set({ systemPromptOverride: null })
-			.where(eq(schema.llmServiceSettings.serviceId, 'narrative'));
 		const checkpointStoryId = 'replay_checkpoint_refresh';
 		const checkpointData = fixture(checkpointStoryId);
 		checkpointData.story.currentTurn = 25;
@@ -1917,8 +1840,7 @@ try {
 		await db.insert(schema.stories).values(checkpointData.story);
 		await db.insert(schema.entities).values(checkpointData.entities);
 		await db.insert(schema.storyEntries).values(checkpointData.entries);
-		await db.update(schema.llmServiceSettings).set({ contextWindowTokens: 9000 })
-			.where(eq(schema.llmServiceSettings.serviceId, 'narrative'));
+		await upsertLlmServiceSettings([{ serviceId: 'narrative', contextWindowTokens: 9000 }]);
 		const { refreshSceneCheckpoint } = await load('memory/sceneCheckpoint');
 		const firstCheckpoint = await refreshSceneCheckpoint(checkpointStoryId);
 		assert.equal(firstCheckpoint.refreshed, true, 'Initial scene checkpoint did not build');
@@ -1966,16 +1888,17 @@ try {
 		};
 		const { executeEngineCommand } = await load('engine/command');
 		const directToolCalls = [];
+		const runCheckpointTool = async (call) => {
+			directToolCalls.push(call.command);
+			const response = await executeEngineCommand({ storyId: checkpointStoryId, command: call.command,
+				clientCommandId: `checkpoint:${call.id}`, args: normalizeGmToolArgs(call) });
+			if (response.status !== 'succeeded') throw new Error(response.error ?? `${call.command} failed`);
+			return response.result;
+		};
 		const checkpointResponse = await processServerTurn(checkpointTurn, {
-			agentRunObservations: Array.from({ length: 200 }, (_, index) =>
+			agentRunObservations: Array.from({ length: 226 }, (_, index) =>
 				`Verified ledger observation ${index + 1}: harbor access and route permissions remain subject to the current scene.`).join('\n'),
-			runGmTool: async (call) => {
-				directToolCalls.push(call.command);
-				const response = await executeEngineCommand({ storyId: checkpointStoryId, command: call.command,
-					clientCommandId: `checkpoint:${call.id}`, args: normalizeGmToolArgs(call) });
-				if (response.status !== 'succeeded') throw new Error(response.error ?? `${call.command} failed`);
-				return response.result;
-			},
+			runGmTool: runCheckpointTool,
 		});
 		assert(directToolCalls.includes('campaign.entriesAround'),
 			`Direct turn did not expand historical transcript evidence: ${directToolCalls.join(', ')}`);
@@ -1992,14 +1915,8 @@ try {
 			'Saved context receipt did not identify the refreshed checkpoint');
 		const checkpointNarration = checkpointRequests.find(request => !request.response_format);
 		const checkpointSummary = checkpointResponse.contextReceipt?.selection?.requests?.[0];
-		const checkpointSystemChars = checkpointSummary.sections.find(section => section.id === 'system').chars;
-		const checkpointDynamicChars = checkpointSummary.sections.find(section => section.id === 'context').chars;
-		const checkpointWireSystem = checkpointNarration.messages[0].content;
-		const checkpointWireContext = checkpointWireSystem.slice(checkpointSystemChars + 2);
-		assert.equal(checkpointWireContext.length, checkpointDynamicChars, 'Final context receipt differs from provider payload');
 		assert(checkpointSummary.sourceSpans.length > 0, 'Observation-heavy request retained no source spans');
-		for (const span of checkpointSummary.sourceSpans) assert((span.section === 'system' ? checkpointWireSystem.slice(0, checkpointSystemChars) : checkpointWireContext).slice(span.start, span.end).trim(),
-			`Observation-heavy request has an empty source span: ${span.id}`);
+		verifyNarrationReceipt(checkpointNarration, checkpointSummary);
 		const { countTokens } = await vite.ssrLoadModule('/src/lib/utils/tokens.ts');
 		assert(countTokens(checkpointNarration.messages.map(message => String(message.content)).join('\n\n'))
 			+ 2048 + 512 <= 9000, 'Final serialized request exceeded the configured model capacity');
@@ -2020,6 +1937,12 @@ try {
 			'Recovered run duplicated the narration on a second read');
 		assert.equal((await db.select().from(schema.storyEntries).where(eq(schema.storyEntries.id, recovered.result.turn.assistantEntryId))).length,
 			1, 'Recovered run persisted more than one narration');
+		// The 9k capacity above exercises final trim in isolation. The shared
+		// admission path also reserves the investigation and tool schemas.
+		await upsertLlmServiceSettings([{ serviceId: 'narrative', contextWindowTokens: null }]);
+		const checkpointSettings = await getAgentSettings({ projectId: afterCheckpointRefresh.shelfId, gameId: checkpointStoryId });
+		await saveAgentSettings({ projectId: afterCheckpointRefresh.shelfId, gameId: checkpointStoryId,
+			expectedRevision: checkpointSettings.game?.revision ?? 0, changes: { gmLed: false } });
 		const { executeTurnSubmitCommand } = await load('engine/turnFacade');
 		const directCommandTurn = await executeTurnSubmitCommand({ ...checkpointTurn,
 			clientTurnId: 'checkpoint_direct_command_2', playerText: 'Who promised the new route would stay open earlier?', localVersion: 2 });
@@ -2044,7 +1967,7 @@ try {
 		assert(directWorldTurn.gmTurnReceipt?.tools?.some((tool) => tool.command === 'world.search' && tool.ok),
 			'Direct engine turn did not search named canonical lore');
 		assert(directWorldTurn.gmTurnReceipt?.tools?.some((tool) => tool.command === 'world.record.get' && tool.ok),
-			'Direct engine turn did not read the exact canonical search result');
+			`Direct engine turn did not read the exact canonical search result: ${JSON.stringify(directWorldTurn.gmTurnReceipt?.tools)}`);
 		assert(JSON.stringify(checkpointRequests.filter((request) => !request.response_format).at(-1)?.messages ?? []).includes('world.record.get'),
 			'Direct canonical detail was omitted from the outgoing narrator request');
 		const [rawCampaignPage] = await db.execute(sql`select path from campaign_files where story_id=${checkpointStoryId} and kind='raw_turn' order by path limit 1`);
@@ -2073,27 +1996,25 @@ try {
 				retrievals: directWikiTurn.contextReceipt?.selection?.retrievals })}`);
 		assert(JSON.stringify(checkpointRequests.filter((request) => !request.response_format).at(-1)?.messages ?? []).includes(saltRitePage.path),
 			'Direct wiki page evidence was omitted from the outgoing narrator request');
-		await db.update(schema.llmServiceSettings).set({ enabled: false })
-			.where(eq(schema.llmServiceSettings.serviceId, 'actorDecision'));
+		await upsertLlmServiceSettings([{ serviceId: 'actorDecision', enabled: false }]);
 		const requestsBeforeNpcLore = checkpointRequests.length;
 		const directNpcLoreTurn = await executeTurnSubmitCommand({ ...checkpointTurn,
 			clientTurnId: 'checkpoint_direct_npc_lore_61',
 			playerText: 'I ask Mara about the lore of the Salt Rite and offer a deal.', localVersion: 61 });
-		await db.update(schema.llmServiceSettings).set({ enabled: true })
-			.where(eq(schema.llmServiceSettings.serviceId, 'actorDecision'));
+		await upsertLlmServiceSettings([{ serviceId: 'actorDecision', enabled: true }]);
 		assert(directNpcLoreTurn.gmTurnReceipt?.tools?.some(tool => tool.command === 'world.actor.brief' && tool.ok),
 			'Direct NPC lore turn lost the actor brief');
 		assert(directNpcLoreTurn.gmTurnReceipt?.tools?.some(tool => tool.command === 'wiki.page' && tool.ok),
-			'Direct NPC lore turn lost the named page behind the social read');
+			`Direct NPC lore turn lost the named page behind the social read: ${JSON.stringify(directNpcLoreTurn.gmTurnReceipt?.tools)}`);
 		const npcLoreRequests = checkpointRequests.slice(requestsBeforeNpcLore);
 		assert(npcLoreRequests.some(request => !request.response_format && JSON.stringify(request.messages).includes(saltRitePage.path)),
 			`Direct NPC lore page was omitted from the outgoing request: ${JSON.stringify({
 				models: npcLoreRequests.map(request => request.model),
 				tools: directNpcLoreTurn.gmTurnReceipt?.tools?.map(tool => ({ command: tool.command, ok: tool.ok, sourceIds: tool.sourceIds })),
 				truncated: directNpcLoreTurn.contextReceipt?.truncated })}`);
-		await db.insert(schema.llmServiceSettings).values({ serviceId: 'activeRecall', providerType: 'openai',
+		await upsertLlmServiceSettings([{ serviceId: 'activeRecall', providerType: 'openai',
 			baseUrl: 'http://replay.invalid/v1', model: 'replay-active-recall', apiKeyRef: 'REPLAY_API_KEY',
-			contextBudget: 12000, maxTokens: 900, temperature: 0.1, enabled: true });
+			contextBudget: 12000, maxTokens: 900, temperature: 0.1, enabled: true }]);
 		const inheritedResearch = await getAgentSettings({ projectId: afterCheckpointRefresh.shelfId, gameId: checkpointStoryId });
 		assert.equal(inheritedResearch.sources.gmAdaptiveResearch, 'legacy', 'Retired Active Recall preference was not inherited');
 		const requestsBeforeOpening = checkpointRequests.length;
@@ -2107,8 +2028,11 @@ try {
 		assert(!openingRequests.some(request => request.messages.some(message => String(message.content).includes('bounded, read-only recall planner'))),
 			'Opening research made a redundant adaptive planner request');
 		const requestsBeforeResearch = checkpointRequests.length;
-		const adaptiveTurn = await executeTurnSubmitCommand({ ...checkpointTurn,
-			clientTurnId: 'checkpoint_adaptive_research_7', playerText: 'What can I discover about an unrecorded salt rite?', localVersion: 7 });
+		// Only the direct orchestrator still owns the legacy adaptive planner.
+		// Pi has already investigated on the command and streaming paths.
+		const adaptiveTurn = await processServerTurn({ ...checkpointTurn,
+			clientTurnId: 'checkpoint_adaptive_research_7', playerText: 'What can I discover about an unrecorded salt rite?', localVersion: 7 },
+			{ runGmTool: runCheckpointTool });
 		const adaptiveRequests = checkpointRequests.slice(requestsBeforeResearch);
 		assert(adaptiveRequests.some(request => request.messages.some(message => String(message.content).includes('bounded, read-only recall planner'))),
 			`Open-ended direct GM research did not call the bounded planner: ${JSON.stringify({ receipt: adaptiveTurn.gmTurnReceipt?.activeRecall, tools: adaptiveTurn.gmTurnReceipt?.tools?.map(tool => tool.command), requests: adaptiveRequests.map(request => request.model) })}`);
@@ -2120,8 +2044,9 @@ try {
 		await saveAgentSettings({ projectId: afterCheckpointRefresh.shelfId,
 			expectedRevision: inheritedResearch.project.revision, changes: { gmAdaptiveResearch: false } });
 		const requestsBeforeDisabled = checkpointRequests.length;
-		await executeTurnSubmitCommand({ ...checkpointTurn,
-			clientTurnId: 'checkpoint_adaptive_disabled_8', playerText: 'What can I discover about an unrecorded salt rite?', localVersion: 8 });
+		await processServerTurn({ ...checkpointTurn,
+			clientTurnId: 'checkpoint_adaptive_disabled_8', playerText: 'What can I discover about an unrecorded salt rite?', localVersion: 8 },
+			{ runGmTool: runCheckpointTool });
 		assert(!checkpointRequests.slice(requestsBeforeDisabled).some(request => request.messages.some(message => String(message.content).includes('bounded, read-only recall planner'))),
 			'Explicitly disabled GM research still called the planner');
 		const requestsBeforeExactRead = checkpointRequests.length;
@@ -2345,8 +2270,10 @@ try {
 	console.log(`Report: ${reportPath}`);
 	if (results.some((result) => !result.passed)) process.exitCode = 1;
 } finally {
-	globalThis.fetch = originalFetch;
-	try { await client?.closeDb(); } finally {
+	try {
+		try { await waitForVaultWriters?.(); } finally { await client?.closeDb(); }
+	} finally {
+		globalThis.fetch = originalFetch;
 		try { await vite?.close(); } finally {
 			if (containerId) {
 				const target = JSON.parse(docker('inspect', containerId))[0];
@@ -2355,7 +2282,7 @@ try {
 				docker('stop', '--time', '2', containerId);
 			}
 			assert(scratch.startsWith(`${resolve(tmpdir())}${sep}`) && basename(scratch).startsWith('mtherios-turn-replay-'));
-			await rm(scratch, { recursive: true, force: true });
+			await rm(scratch, { recursive: true, force: true, maxRetries: 8, retryDelay: 150 });
 			console.log('Disposable replay database/config/data/vault removed.');
 		}
 	}

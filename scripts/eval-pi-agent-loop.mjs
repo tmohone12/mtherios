@@ -16,10 +16,11 @@ export async function runPiAgentLoop({ root, db, schema, load }) {
   try {
     const projectId = 'replay_pi_project', storyId = 'replay_pi_agent';
     await db.insert(schema.shelves).values({ id: projectId, name: 'Disposable Pi project', slug: projectId,
-      settings: { agentTools: { schemaVersion: 1, revision: 1, overrides: { gmPiRuntime: true } } } });
-    await db.insert(schema.llmServiceSettings).values({ serviceId: 'activeRecall', providerType: 'openai',
+      settings: { agentTools: { schemaVersion: 1, revision: 1, overrides: { gmPiRuntime: true, gmLed: false, gmInvestigation: true, gmResearch: true } } } });
+    const { upsertLlmServiceSettings } = await load('engine/llmSettings');
+    await upsertLlmServiceSettings([{ serviceId: 'activeRecall', providerType: 'openai',
       baseUrl: 'http://replay.invalid/v1', model: 'replay-pi-forbidden-active-recall', apiKeyRef: 'REPLAY_API_KEY',
-      contextBudget: 12000, maxTokens: 900, temperature: 0, enabled: true });
+      contextBudget: 12000, maxTokens: 900, temperature: 0, enabled: true }]);
     installedLegacyRecall = true;
     const { getAgentSettings } = await load('engine/agentSettings');
     const piSettings = await getAgentSettings({ projectId });
@@ -149,7 +150,7 @@ export async function runPiAgentLoop({ root, db, schema, load }) {
       legacyActiveRecallRequests: 0, sourceHash: mountedReceipt.sha256, sourceRange: [mountedReceipt.startLine, mountedReceipt.endLine] };
   } finally {
     globalThis.fetch = previousFetch;
-    if (installedLegacyRecall) await db.execute(sql`delete from llm_service_settings where service_id='activeRecall' and model='replay-pi-forbidden-active-recall'`);
+    if (installedLegacyRecall) await (await load('engine/llmSettings')).upsertLlmServiceSettings([{ serviceId: 'activeRecall', enabled: false }]);
     const checked = resolve(sourceRoot);
     assert(checked.startsWith(`${resolve(root)}${sep}`) && basename(checked).startsWith('pi-replay-sources-'), 'Refusing cleanup outside the owned fixture folder');
     await rm(checked, { recursive: true, force: true });

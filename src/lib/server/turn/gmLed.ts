@@ -15,6 +15,7 @@ import { quoteInSource } from '$lib/contracts/gameplayEffects';
 import { worldStateUpdateSchema, type WorldStateUpdate } from '$lib/services/ai/tools/schemas';
 import type { ServerGenerationMessage } from './provider';
 import { GM_NPC_NAME_INSTRUCTION } from './gmNpcNames';
+import { sceneTopics } from './situationalRules';
 
 export const GM_UPDATE_TAG = 'update_world';
 /** Output kept for the update block on top of the narrator's own limit. */
@@ -73,6 +74,33 @@ export function splitGmWorldUpdate(reply: string): GmWorldUpdateBlock {
 	const body = (close ? rest.slice(0, close.index) : rest).replace(/^\s*`{3,}\w*\s*/, '').replace(/\s*`{3,}\s*$/, '').trim();
 	const after = close ? rest.slice(close.index + close[0].length).replace(/^\s*`{3,}\s*/, '').trim() : '';
 	return { narration: [before, after].filter(Boolean).join('\n\n'), body, status: close ? 'declared' : 'incomplete' };
+}
+
+/** Some small models end a scalar field with a stray ] before the next
+ * object key. Only drop a single unmatched token outside strings. Never
+ * synthesize a value or close a truncated document. The result must pass
+ * JSON.parse and the same update and evidence checks as every other reply. */
+export function recoverGmUpdateObject(body: string): Record<string, unknown> | null {
+	if (!body.startsWith('{') || !body.endsWith('}')) return null;
+	const stack: string[] = [];
+	let quoted = false;
+	let extra = -1;
+	for (let i = 0; i < body.length; i++) {
+		const c = body[i];
+		if (quoted && c === '\\') { i++; continue; }
+		if (c === '"') { quoted = !quoted; continue; }
+		if (quoted) continue;
+		if (c === '{' || c === '[') stack.push(c);
+		else if (c === ']' && stack.at(-1) === '{') {
+			if (extra !== -1 || !/^\s*,\s*"/.test(body.slice(i + 1))) return null;
+			extra = i;
+		} else if (c === ']' || c === '}') {
+			if (stack.pop() !== (c === ']' ? '[' : '{')) return null;
+		}
+	}
+	if (extra < 0 || quoted || stack.length) return null;
+	try { return JSON.parse(body.slice(0, extra) + body.slice(extra + 1)); }
+	catch { return null; }
 }
 
 const THREAD_ACTIONS: Record<string, string> = { open: 'open', new: 'open', create: 'open', advance: 'advance', update: 'advance', hold: 'advance',
@@ -187,6 +215,30 @@ export function readGmWorldUpdateArgs(raw: unknown): GmWorldUpdateArgs {
 	};
 }
 
+/** Past beliefs, goals and promises in the brief are not evidence that they
+ * changed now. Skip unsupported fields individually so a genuine delivery,
+ * departure or other consequence in the same reply can still commit. */
+export function checkCompactEvidence(update: WorldStateUpdate, passage: string) {
+	const warnings: string[] = [];
+	const characters = update.characters.map((change, index) => {
+		const lasting = change.relationship?.trim() || change.affinity_delta || change.goals.length || change.developments?.length;
+		if (!lasting || quoteInSource(change.evidence ?? '', passage) || quoteInSource(change.affinity_reason ?? '', passage)) return change;
+		warnings.push(`GameMaster update: characters[${index}] lasting changes skipped. Include evidence quoting this passage for relationship, affinity, goals or developments.`);
+		return { ...change, relationship: null, affinity_delta: undefined, affinity_reason: undefined, goals: [], developments: undefined };
+	});
+	const relationships = update.relationships.filter((change, index) => {
+		if (quoteInSource(change.evidence ?? '', passage)) return true;
+		warnings.push(`GameMaster update: relationships[${index}] skipped. A changed bond requires evidence quoting this passage.`);
+		return false;
+	});
+	const agreements = update.agreements.filter((change, index) => {
+		if (change.action === 'create' || quoteInSource(change.reason ?? '', passage)) return true;
+		warnings.push(`GameMaster update: agreements[${index}] (${change.action}) skipped. The reason must quote this passage.`);
+		return false;
+	});
+	return { update: warnings.length ? { ...update, agreements, characters, relationships } : update, warnings };
+}
+
 /**
  * Quotes the update gives that are not in the passage. The turn refuses these when it applies the update;
  * naming them here puts the loss on the turn's record instead of leaving it silent.
@@ -253,7 +305,51 @@ export function renderGmLedDueEvents(candidates: ReadonlyArray<{ id: string; tit
  * How the GameMaster is told to run a turn, for the tools this turn offers it. It is the same text every
  * turn (for one set of tools), so it sits in the cached part of the request.
  */
-export function gmLedInstruction(options: { tools: readonly string[]; playerCheckDecided?: boolean; npcReactionsDecided?: boolean; npcNaming?: boolean }): string {
+
+/** Use the same field shapes as the full contract. Exact quotes and operation
+ * gates remain mandatory even when a type of change was unexpected. */
+function compactUpdateContract(scene: string) {
+	const topics = sceneTopics(scene);
+	// Describe the write only when a handoff is plausible. The validator still
+	// requires an event in this passage and a quote, even for a player request.
+	const handoff = /\b(?:hand(?:ed|ing)?|hands over|pass(?:es|ing|ed)?|giv(?:e|es|ing)|gave|deliver\w*|transfer\w*|offer\w*|entrust\w*|surrender\w*|sell\w*|buy\w*|trade\w*)\b/i.test(scene);
+	const guide: Record<string, string> = {
+		time_delta: 'Elapsed time string, e.g. "20 minutes".',
+		characters: 'Use exact names. New significant people require full name in prose and description. status only deceased or departed (permanent). present at end. affinity_delta -20..20 needs affinity_reason. Only lasting developments.',
+		locations: 'New places need description. Mark current only after moving.',
+		items: 'New objects only. Ownership or quantity requires effects.',
+		effects: 'target = name or player. resource_delta(resource,delta), resource_set(resource,value or toMax), condition_add/update/remove(condition,severity,detail), item_acquire/consume(item,quantity), item_transfer(item,to,quantity), item_equip/unequip(item). Require source.quote. Exclude threats, misses, plans.',
+		relationships: 'Changed bonds only. type member-of, leader-of, allied-with, enemy-of, located-in, part-of, knows-about, owns, serves or related-to. strength -100..100.',
+		timeline_events: 'committed for past, scheduled with time or delay for future. visibility public/player_known/secret. actor_claims [{kind:learned|witnessed|shared,known_by:[names],evidence,text}] only with quoted evidence naming knowers. Copy their knowledge from that quote.',
+		agreements: 'Accepted terms only. create or give existing id with update/break/fulfill/expire/annul/supersede.',
+		factions: 'Only changes. Never guess totals. New groups need description and a member, place or goal.',
+		lorebook_entries: 'New concept or event. Put secrets in hidden_info.',
+		campaign_state: 'Durable facts only. current/milestone/open_thread. Statement ≤240 chars. Replace by exact key plus existing entry id.',
+		threads: 'open up to two lasting questions. advance/resolve/abandon by exact title. Quote closure. significance minor/moderate/major/critical.',
+		faction_standing: 'delta ±1 for changed treatment.',
+		dueEventFeedback: 'Only realized or signalled events.',
+	};
+	return GM_WORLD_UPDATE_FIELDS.map(([name, full]) => {
+		const detailed = (name === 'effects' && (topics.combat || topics.trade))
+			|| ((name === 'factions' || name === 'agreements') && topics.faction)
+			|| (name === 'locations' && topics.travel)
+			|| (name === 'characters' && topics.introduction)
+			|| (name === 'timeline_events' && topics.investigation);
+		const shape = full.match(/^(\[\{.*?\}\]) /)?.[1] ?? '';
+		const description = detailed || !guide[name] ? full : [shape, guide[name]].filter(Boolean).join(' ');
+		const transfer = name === 'effects' && handoff
+			? ' If an item actually changes hands, record it once in effects: [{"op":"item_transfer","target":"giver","item":"exact item name","to":"recipient","quantity":1,"source":{"quote":"exact words of transfer"}}]. Replace placeholders. A refused offer changes nothing.'
+			: '';
+		const proof = name === 'agreements'
+			? ' To change an existing agreement, include reason quoting the exact sentence showing the change. A reminder alone changes nothing.'
+			: name === 'characters'
+				? ' Changes to relationship with player, affinity, goals or developments require an extra evidence field quoting the sentence showing that change. Omit unchanged fields.'
+				: name === 'relationships' ? ' Include evidence quoting the changed bond.' : '';
+		return '- ' + name + ': ' + description + transfer + proof;
+	}).join('\n');
+}
+
+export function gmLedInstruction(options: { tools: readonly string[]; playerCheckDecided?: boolean; npcReactionsDecided?: boolean; npcNaming?: boolean; compactScene?: string }): string {
 	const lookups = [
 		options.tools.includes('search') ? 'search finds records by words' : '',
 		options.tools.includes('recall') ? 'recall reads one record, an earlier passage or a lore page in full' : '',
@@ -264,6 +360,17 @@ export function gmLedInstruction(options: { tools: readonly string[]; playerChec
 		options.tools.includes('gmRollDice') ? 'gmRollDice for the world and its people' : '',
 		options.tools.includes('askPlayerToRoll') ? 'askPlayerToRoll for the player character\'s own attempt' : '',
 	].filter(Boolean);
+	if (options.compactScene !== undefined) return [
+		'Run this turn yourself. Use exact names. Give new people distinct, original names only when needed.',
+		options.npcNaming ? GM_NPC_NAME_INSTRUCTION : '',
+		lookups.length ? `For a material gap only, ${lookups.join(', ')}. Use results as GM evidence only.` : '',
+		options.tools.includes('recall') ? 'For exact words, recall with {command:"memory.retrieve",args:{query}} then {command:"campaign.entriesAround",args:{position,radius:2}} from a hit. Never guess a missing quote.' : '',
+		dice.length ? `For real uncertainty roll first (${dice.join(', ')}). Honor the result. Never roll twice.` : '',
+		options.playerCheckDecided ? 'Follow <action_check> exactly. With none the player attempt is routine. Do not roll for it.' : '',
+		options.npcReactionsDecided ? 'Follow <scene_floor> and <npc_reactions> for who speaks, reacts or remains silent, how and in whose voice.' : '',
+		'Write the passage. Keep secrets private. Then end with exactly one hidden <update_world>{}</update_world> JSON object. Include only changes established in this passage. Copy quote, evidence and evidenceSpan verbatim from the passage. All fields optional.',
+		compactUpdateContract(options.compactScene),
+	].filter(Boolean).join('\n');
 	return [
 		'You are the GameMaster and you run this whole turn yourself. No other model decides, checks or records anything for you.',
 		'The context you are given is the open pages of your lore book: the people in the scene, the place, the live threads and the canon so far.',
@@ -303,6 +410,17 @@ export const GM_LED_PASSAGE_INSTRUCTION = 'The passage is GM narration prose for
 /** Applied to both places the line can sit: the single-string prompt and the turn's dynamic context (split requests). */
 export function gmLedTurnContext(prompt: string): string {
 	return prompt.replace(NARRATION_ONLY_INSTRUCTION, GM_LED_PASSAGE_INSTRUCTION);
+}
+
+/** Keep the grounding and no-op case next to the action, after long dialogue. */
+export const COMPACT_GM_TURN_REMINDER = [
+	'Begin with the scene header. Continue from the last line without repeating it or speaking for the player.',
+	'When asked to recall or confirm facts, give a brief, direct answer in the speaker’s voice, then stop. Use only what that person knows. Admit gaps. Never invent past events, evidence, motives or quotes. Keep kinship and belongings with the named person. Never duplicate an item. A mention, offer or refusal alone cannot transfer it.',
+	'End with exactly one <update_world> JSON block for lasting changes that happened now. Omit invented IDs. For pure recall or no change, end with the empty block <update_world>{}</update_world>.',
+].join(' ');
+
+export function compactGmTurnReminder(handoffHint?: string, questionHint?: string): string {
+	return [questionHint, COMPACT_GM_TURN_REMINDER, handoffHint].filter(Boolean).join('\n');
 }
 
 /** Closes each turn's own message, so the block is asked for where the model is about to write. */

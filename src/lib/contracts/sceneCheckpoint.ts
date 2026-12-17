@@ -40,6 +40,12 @@ const sceneCheckpointCommitmentSchema = z.object({
 /** Deterministic, bounded pointers into canonical rows; never a second obligation ledger. */
 export const sceneCheckpointProjectionSchema = z.object({
 	compilerVersion: z.literal('scene-projection-v1'),
+	/** Optional for previous saves. Never duplicate mutable health, quantities or owners here. */
+	handoff: z.object({
+		sourceEntryId: z.string().min(1), turn: z.number().int().nonnegative(),
+		clock: z.string().max(120), spot: z.string().max(160), weather: z.string().max(120),
+		changedEntityIds: z.array(z.string().min(1)).max(32),
+	}).strict().optional(),
 	participants: z.array(sceneCheckpointParticipantSchema).max(32),
 	completedBeats: z.array(sceneCheckpointBeatSchema).max(24),
 	unresolvedActions: z.array(sceneCheckpointActionSchema).max(24),
@@ -68,6 +74,7 @@ export const sceneCheckpointSchema = z.object({
 	createdAt: z.string(),
 }).strict().refine(value => value.sourceStart <= value.sourceEnd
 	&& new Set(value.sourceEntryIds).size === value.sourceEntryIds.length
+	&& (!value.projection?.handoff || value.sourceEntryIds.at(-1) === value.projection.handoff.sourceEntryId)
 	&& value.notes.every(note => value.sourceEntryIds.includes(note.sourceEntryId)
 		&& note.position >= value.sourceStart && note.position <= value.sourceEnd), 'Invalid source coverage');
 

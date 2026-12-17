@@ -20,6 +20,8 @@ services:
       QDRANT_URL: http://vectors:6333
       MYTHENGINE_WIKI_AUTO_INDEX: "false"
       MYTHENGINE_LOCAL_EMBEDDINGS: "false"
+      MYTHENGINE_CONTEXT_MODE: ${MYTHENGINE_CONTEXT_MODE:-compact}
+      MTHERIOS_TURN_INPUT_TOKEN_CAP: ${MTHERIOS_TURN_INPUT_TOKEN_CAP:-}
       MYTHENGINE_GITHUB_TOKEN: ${MYTHENGINE_GITHUB_TOKEN:-}
       BODY_SIZE_LIMIT: 64M
     volumes: ["library:/app/data", "account:/home/node"]

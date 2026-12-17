@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { and, desc, eq, gte, inArray, lte, sql } from 'drizzle-orm';
 import { SCENE_CHECKPOINT_ENTRY_LIMIT, sceneCheckpointSchema, type SceneCheckpoint, type SceneCheckpointNote, type SceneCheckpointProjection } from '$lib/contracts/sceneCheckpoint';
 import { getDb } from '$lib/server/db/client';
-import { agreements, backendJobs, facts, npcBeliefs, stories, storyEntries, storyEvents, storyThreads } from '$lib/server/db/schema';
+import { agreements, backendJobs, entities, facts, npcBeliefs, stories, storyEntries, storyEvents, storyThreads } from '$lib/server/db/schema';
 import { isNarrativeCommandInput, isNarrativeControlInput } from '$lib/services/ai/context/controlInput';
 import { parseParallelPovCommand } from '$lib/services/ai/context/parallelPov';
 import { isNarrativeTimelineEvent, storyEventNarrativeCanonCondition } from '$lib/server/events/timeline';
@@ -139,7 +139,7 @@ export function buildSceneProjection(input: SceneProjectionInput): SceneCheckpoi
 
 	const relevantAgreements = input.agreements.filter(agreement => (agreement.status === 'active' || agreement.status === 'contested')
 		&& (sourceOverlap(agreement.sourceEntryIds, sourceIds) || sourceOverlap(agreement.sourceEventIds, eventIds)));
-	const relevantThreads = input.threads.filter(thread => thread.status !== 'closed' && thread.status !== 'abandoned'
+	const relevantThreads = input.threads.filter(thread => !['closed', 'abandoned', 'resolved'].includes(thread.status)
 		&& (sourceOverlap(thread.sourceEntryIds, sourceIds) || sourceOverlap(thread.sourceEventIds, eventIds)));
 
 	return {
@@ -212,6 +212,37 @@ export function extractSceneNotes(entries: Entry[]): SceneCheckpointNote[] {
 	return ranked.sort((a, b) => a.position - b.position);
 }
 
+
+/** Reuse only an identical, complete source prefix. If the old notes had to
+ * be sampled, rebuild from the primary transcript instead of sampling samples. */
+export function advanceSceneNotes(input: {
+	previous: SceneCheckpoint | null;
+	story: Story;
+	scene: string;
+	entries: Entry[];
+	hashThrough: (end: number) => string;
+}): { notes: SceneCheckpointNote[]; reused: number } {
+	const { previous, scene, entries, story } = input;
+	const first = entries[0], last = entries.at(-1);
+	const rebuild = () => ({ notes: extractSceneNotes(entries), reused: 0 });
+	if (!previous || !first || !last || previous.notes.length >= 128 || previous.sourceStart !== first.position
+		|| previous.storyId !== story.id || previous.locationId !== story.currentLocationId
+		|| previous.scene !== scene || previous.branchId !== last.branchId || previous.sourceEnd > last.position
+		|| previous.sourceHash !== input.hashThrough(previous.sourceEnd)) return rebuild();
+	const prefix = entries.filter(entry => entry.position <= previous.sourceEnd);
+	if (prefix.length !== previous.sourceEntryIds.length || prefix.some((entry, index) => entry.id !== previous.sourceEntryIds[index])) return rebuild();
+	const byId = new Map(prefix.map(entry => [entry.id, entry]));
+	if (previous.notes.some(note => {
+		const source = byId.get(note.sourceEntryId);
+		return !source || source.type !== 'narration' || source.position !== note.position || !source.content.includes(note.text);
+	})) return rebuild();
+	const tail = entries.slice(prefix.length);
+	// Every narration contributes at most four excerpts. Don't reuse a prefix
+	// if the combined set might need the deterministic sampling pass.
+	if (previous.notes.length + tail.filter(entry => entry.type === 'narration').length * 4 > 128) return rebuild();
+	return { notes: [...previous.notes, ...extractSceneNotes(tail)], reused: previous.notes.length };
+}
+
 function sourceWhere(storyId: string, start: number, end: number) {
 	return and(eq(storyEntries.storyId, storyId), gte(storyEntries.position, start), lte(storyEntries.position, end), inArray(storyEntries.type, ['user_action', 'narration']));
 }
@@ -259,7 +290,11 @@ export async function refreshSceneCheckpoint(storyId: string): Promise<Record<st
 			return { refreshed: false, reason: 'no_primary_scene' };
 		}
 		// Sign the very same snapshot used for extraction, including excluded control/POV rows.
-		const hash = createHash('md5').update(rows.filter(row => row.position >= first.position && row.position <= last.position).map(row => row.signature).join('')).digest('hex');
+		const hashThrough = (end: number) => createHash('md5').update(rows
+			.filter(row => row.position >= first.position && row.position <= end).map(row => row.signature).join('')).digest('hex');
+		const hash = hashThrough(last.position);
+		const parsed = sceneCheckpointSchema.safeParse(story.metadata?.sceneCheckpoint);
+		const { notes, reused } = advanceSceneNotes({ previous: parsed.success ? parsed.data : null, story, scene, entries, hashThrough });
 		const sourceEntryIds = entries.map(entry => entry.id);
 		const eventRows = await tx.select().from(storyEvents).where(and(
 			eq(storyEvents.storyId, storyId),
@@ -267,17 +302,18 @@ export async function refreshSceneCheckpoint(storyId: string): Promise<Record<st
 			inArray(storyEvents.visibility, ['public', 'player_known']),
 			jsonArrayOverlaps(storyEvents.sourceEntryIds, sourceEntryIds),
 			storyEventNarrativeCanonCondition(),
-		)).orderBy(storyEvents.createdTurn, storyEvents.id).limit(96);
+		)).orderBy(desc(storyEvents.createdTurn), desc(storyEvents.id)).limit(96);
 		const sourceEventIds = eventRows.map(event => event.id);
-		const [agreementRows, threadRows, factRows, beliefRows] = await Promise.all([
+		const [agreementRows, threadRows, factRows, beliefRows, changedRows] = await Promise.all([
 			tx.select().from(agreements).where(and(
 				eq(agreements.storyId, storyId),
 				inArray(agreements.status, ['active', 'contested']),
+				sql`${agreements.secrecy} <> 'secret'`,
 				sql`(${jsonArrayOverlaps(agreements.sourceEntryIds, sourceEntryIds)} or ${jsonArrayOverlaps(agreements.sourceEventIds, sourceEventIds)})`,
 			)).orderBy(agreements.id).limit(64),
 			tx.select().from(storyThreads).where(and(
 				eq(storyThreads.storyId, storyId),
-				sql`${storyThreads.status} not in ('closed', 'abandoned')`,
+				sql`${storyThreads.status} not in ('closed', 'abandoned', 'resolved')`,
 				sql`(${jsonArrayOverlaps(storyThreads.sourceEntryIds, sourceEntryIds)} or ${jsonArrayOverlaps(storyThreads.sourceEventIds, sourceEventIds)})`,
 			)).orderBy(storyThreads.id).limit(64),
 			tx.select().from(facts).where(and(
@@ -291,6 +327,12 @@ export async function refreshSceneCheckpoint(storyId: string): Promise<Record<st
 				inArray(npcBeliefs.visibility, ['public', 'player_known']),
 				sql`(${jsonArrayOverlaps(npcBeliefs.sourceEntryIds, sourceEntryIds)} or ${jsonArrayOverlaps(npcBeliefs.sourceEventIds, sourceEventIds)})`,
 			)).orderBy(npcBeliefs.id).limit(96),
+			// References only. Read mutable item ownership and health from current records at turn time.
+			tx.select({ id: entities.id }).from(entities).where(and(
+				eq(entities.storyId, storyId), eq(entities.status, 'active'),
+				inArray(entities.type, ['item', 'character', 'location']), inArray(entities.visibility, ['public', 'player_known']),
+				jsonArrayOverlaps(entities.sourceEntryIds, sourceEntryIds),
+			)).orderBy(desc(entities.updatedAt), entities.id).limit(32),
 		]);
 		const projection = buildSceneProjection({
 			sourceEntries: entries,
@@ -300,15 +342,24 @@ export async function refreshSceneCheckpoint(storyId: string): Promise<Record<st
 			facts: factRows,
 			beliefs: beliefRows,
 		});
+		const header = last.content.trimStart().split(/\r?\n/u, 1)[0].match(/^\[(.*)\]\s*$/u)?.[1] ?? '';
+		projection.handoff = {
+			sourceEntryId: last.id,
+			turn: story.currentTurn,
+			clock: concise(story.currentWorldTime ?? '', 120),
+			spot: concise(story.currentLocationSpot ?? '', 160),
+			weather: concise(header.split('|').find(part => /weather|°|🌤|🌧|☀|⛈|☁/iu.test(part)) ?? '', 120),
+			changedEntityIds: changedRows.map(row => row.id),
+		};
 		const checkpoint = sceneCheckpointSchema.parse({
 			version: 1, id: `scene_${storyId}_${hash}`, storyId, locationId: story.currentLocationId,
 			scene, branchId: last.branchId, pov: 'primary', sourceStart: first.position, sourceEnd: last.position,
 			sourceEntryIds, sourceHash: hash,
-			notes: extractSceneNotes(entries), projection, createdAt: new Date().toISOString(),
+			notes, projection, createdAt: new Date().toISOString(),
 		});
 		await tx.update(stories).set({ metadata: sql`jsonb_set(${stories.metadata}, '{sceneCheckpoint}', ${JSON.stringify(checkpoint)}::jsonb)` }).where(eq(stories.id, storyId));
 		await coalesceQueuedSceneCheckpoints(tx, storyId, startedAt);
-		return { refreshed: true, checkpointId: checkpoint.id, sourceCount: entries.length, noteCount: checkpoint.notes.length };
+		return { refreshed: true, checkpointId: checkpoint.id, sourceCount: entries.length, noteCount: checkpoint.notes.length, reusedNotes: reused };
 	});
 }
 

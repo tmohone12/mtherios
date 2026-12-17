@@ -1,6 +1,7 @@
 import { decisionModeFrom, generateJevReaction, isJevModel, requestSceneFloorDecision, verifyJevTurnMemory } from './jev';
 import { createTurnMemoryStream, mergeTurnMemoryUpdates, parseTurnMemoryEnvelope, TURN_MEMORY_INSTRUCTION, type TurnMemoryEnvelope } from './turnMemoryEnvelope';
 import { openTurnUndoScope } from './turnUndo';
+import { continuityTarget, DEFAULT_RECALL_TOKENS, directedQuestion, type WindowReceipt } from './continuityWindow';
 import { defaultCharsPerToken, turnInputTokenCap, type TurnInputCapReport } from './inputCap';
 import { EXTRACTION_SHAPE_INSTRUCTION, repairExtractionAliases } from './extractionShape';
 import { narratorCharsPerToken } from '$lib/server/engine/apiCallLogs';
@@ -24,7 +25,7 @@ import { worldStateUpdateSchema } from '$lib/services/ai/tools/schemas';
 import { removeMisplacedMechanics, summarizeGameplayEffect, type GameplayEffectSummary } from '$lib/contracts/gameplayEffects';
 import { buildFloorCandidates, floorAdherence, floorModeFrom, floorQuestions, floorResponseSchema, interpretFloorAnswers, interpretReactions, reactionQuestions, renderFloorNote, renderReactionNote, selectFloorCast, type SceneFloor } from './sceneFloor';
 import { applySecretLeakOutcome, evaluateSecretLeaks, isDirectQuestion, loadLeakableSecrets, renderSecretSurfacingNote, type SecretLeakEvaluation } from './secretLeaks';
-import { guessAddressee } from './gmLed';
+import { checkCompactEvidence, guessAddressee } from './gmLed';
 import { DEFAULT_BACKEND_MEMORY_TOKEN_BUDGET, normalizeRecentDialogueTokens, normalizeRecentDialogueTurns, RECENT_DIALOGUE_SAFETY_TOKENS } from '$lib/services/memorySettings';
 import { applyEconomyLimits } from '$lib/contracts/economy';
 import { FIXED_CHAPTER_SETTINGS } from '$lib/services/chapterCadence';
@@ -77,14 +78,15 @@ import {
 import { buildEngineCacheDebug, buildTurnDebugSnapshot, type EngineCacheDebug } from './debugSnapshot';
 import { createTimingRecorder, type TimingEntry, type TimingRecorder } from '$lib/server/performance/timing';
 import type { TurnContext } from './context';
-import { ensureFreshStoryVault, resolveWikiTarget } from '$lib/server/wiki/storyVault';
+import { loadChapterEvidence } from './chapterEvidence';
+import { ensureFreshStoryVault, readStoryVaultManifest, resolveWikiTarget } from '$lib/server/wiki/storyVault';
 import { getMtheriosAppConfig } from '$lib/server/app/config';
 import { getActorDecisionView } from '$lib/server/engine/gmTools';
 import { countTokens, truncateToTokenBudget } from '$lib/utils/tokens';
 import { encodeDiceMarker, parseCheckMarker, parseRollMarker, rollCheck, type RollCheckResult } from '$lib/utils/dice';
 import { checkActorRecord, resolveNarrationCheck, type CheckActor } from './decisionCheck';
 import { actionCheckQuestions, actionCheckSceneRecords, interpretActionCheck, renderActionCheckNote, withActionCheckMarker, type ActionCheck } from './actionCheck';
-import { interpretSituationalRules, renderSituationalRulesBlock, selectSituationalRules, situationalRuleQuestions, situationalRulesReceipt, type SituationalRule } from './situationalRules';
+import { localRuleIds, interpretSituationalRules, renderSituationalRulesBlock, selectSituationalRules, situationalRuleQuestions, situationalRulesReceipt, type SituationalRule } from './situationalRules';
 import { resolveDecisionService, type DecisionService } from './decisionService';
 import { resolveAbilityCheckNotation } from '$lib/utils/playerSheet';
 import { applyNarrativePromptOverride } from '$lib/services/ai/context/gmAuthority';
@@ -514,8 +516,10 @@ function stripJsonSchemaMeta(schema: Record<string, unknown>): Record<string, un
 function classifierUpdateSchema(): Record<string, unknown> {
 	const schema = stripJsonSchemaMeta(z.toJSONSchema(worldStateUpdateSchema) as Record<string, unknown>);
 	const characters = (schema.properties as Record<string, { items?: { properties?: Record<string, unknown>; required?: string[] } }> | undefined)?.characters?.items;
-	if (characters?.properties) delete characters.properties.developments;
-	if (characters?.required) characters.required = characters.required.filter(key => key !== 'developments');
+	for (const key of ['developments', 'evidence']) {
+		if (characters?.properties) delete characters.properties[key];
+		if (characters?.required) characters.required = characters.required.filter(name => name !== key);
+	}
 	// Who left a faction and what it lost are the GameMaster's to write as well (gmLed.ts `factions`).
 	const lore = (schema.properties as Record<string, { items?: { properties?: Record<string, unknown>; required?: string[] } }> | undefined)?.lorebook_entries?.items;
 	for (const key of ['members_left', 'territory_lost']) {
@@ -1286,6 +1290,8 @@ export interface ProcessServerTurnOptions {
 	 * scene floor, an action check or an actor's response, rewrites dialogue or repairs the header.
 	 */
 	gmLed?: boolean;
+	/** Read after narration, including tool rounds and separately dispatched prose. */
+	readGmInput?: () => WindowReceipt['wire'];
 	/** What the GameMaster recorded in the update block of a GM-led reply; it replaces the Classifier's extraction. */
 	gmWorldUpdate?: GmWorldUpdate | null;
 	onNarrationChunk?: (chunk: string) => void | Promise<void>;
@@ -2313,6 +2319,7 @@ interface ServerWikiContext {
 	semanticError?: string | null;
 	sourcePaths: string[];
 	cacheHit?: boolean;
+	vaultUnavailable?: boolean;
 }
 
 type WikiContextLoader = () => Promise<unknown>;
@@ -2323,6 +2330,9 @@ interface LoadServerWikiContextCacheOptions {
 	loadContext?: WikiContextLoader;
 	sourceHash?: WikiContextSourceHasher;
 	refreshVault?: () => Promise<unknown>;
+	/** Use a matching existing story vault only, including on cache hits. */
+	existingVersion?: number;
+	exact?: boolean;
 	inspection?: boolean;
 	maxChars?: number;
 }
@@ -2355,6 +2365,7 @@ function coalesceActiveRead<T>(inFlight: Map<string, Promise<T>>, key: string, l
 }
 
 function turnContextReadKey(input: {
+	compact: boolean;
 	storyId: string;
 	presentNpcIds: string[];
 	sceneEntityIds: string[];
@@ -2372,8 +2383,8 @@ function timelineBriefReadKey(input: {
 	return stableJson(input);
 }
 
-function wikiContextReadKey(storyId: string, query: string, inspection: boolean, maxChars: number): string {
-	return stableJson({ storyId, query, inspection, maxChars });
+function wikiContextReadKey(storyId: string, query: string, inspection: boolean, maxChars: number, existingVersion?: number): string {
+	return stableJson({ storyId, query, inspection, maxChars, existingVersion });
 }
 
 function emptyRetrievedMemoryPacket(storyId: string, query: string): RetrievedMemoryPacket {
@@ -2603,6 +2614,7 @@ export interface TurnContextReceipt {
 		wikiCharsMax: number;
 		/** What the input cap measured and left out of this request (inputCap.ts). */
 		inputCap?: TurnInputCapReport;
+		continuity?: WindowReceipt;
 	};
 }
 
@@ -3121,6 +3133,7 @@ export function buildTurnContextReceipt(input: {
 			memoryTokensMax: clampCount(budgets.memoryTokensMax),
 			wikiCharsUsed: clampCount(budgets.wikiCharsUsed),
 			wikiCharsMax: clampCount(budgets.wikiCharsMax),
+			...(budgets.continuity ? { continuity: budgets.continuity } : {}),
 			...(budgets.inputCap ? { inputCap: budgets.inputCap } : {}),
 		},
 	};
@@ -3348,13 +3361,13 @@ function parseWikiContextCachePayload(value: string): ServerWikiContext | null {
 	}
 }
 
-function wikiContextCacheKey(storyId: string, query: string, maxChars = WIKI_CONTEXT_MAX_CHARS): string {
+function wikiContextCacheKey(storyId: string, query: string, maxChars = WIKI_CONTEXT_MAX_CHARS, exact = false): string {
 	return buildEngineCacheKey({
 		storyId,
 		kind: 'wiki_context_pack',
 		parts: [
 			'turn-prepare',
-			'lore-seeds-v1',
+			exact ? 'lore-seeds-exact-v1' : 'lore-seeds-v1',
 			query,
 			WIKI_CONTEXT_LIMIT,
 			1,
@@ -3458,10 +3471,15 @@ export async function loadServerWikiContextWithCache(
 	query: string,
 	options: LoadServerWikiContextCacheOptions = {},
 ): Promise<ServerWikiContext> {
+	const existingVersion = options.existingVersion;
+	if (existingVersion !== undefined && (await readStoryVaultManifest(storyId))?.serverVersion !== existingVersion) {
+		return { ...emptyServerWikiContext(), vaultUnavailable: true };
+	}
 	const maxChars = options.maxChars ?? WIKI_CONTEXT_MAX_CHARS;
-	const cacheKey = wikiContextCacheKey(storyId, query, maxChars);
+	const cacheKey = wikiContextCacheKey(storyId, query, maxChars, options.exact);
 	const repository = options.repository;
 	const loadContext = options.loadContext ?? (() => contextWiki({
+		exact: options.exact,
 		storyId,
 		query,
 		seedLayer: 'wiki',
@@ -3470,9 +3488,9 @@ export async function loadServerWikiContextWithCache(
 		pageLimit: WIKI_CONTEXT_PAGE_LIMIT,
 		pageChars: WIKI_CONTEXT_PAGE_CHARS,
 		maxChars,
-	}));
+	}, existingVersion));
 	const sourceHash = options.sourceHash ?? ((sourcePaths: string[]) => hashWikiContextSourceFiles(storyId, sourcePaths));
-	const refreshVault = options.inspection
+	const refreshVault = options.inspection || existingVersion !== undefined
 		? null
 		: options.refreshVault ?? (!options.sourceHash ? () => ensureFreshStoryVault(storyId) : null);
 
@@ -3501,7 +3519,9 @@ export async function loadServerWikiContextWithCache(
 	}
 	await refreshVault?.();
 
-	const context = extractServerWikiContext(await loadContext());
+	const loaded = await loadContext();
+	if (existingVersion !== undefined && loaded === null) return { ...emptyServerWikiContext(), vaultUnavailable: true };
+	const context = extractServerWikiContext(loaded);
 	if (options.inspection) return context;
 	const dependencyHashes = context.sourcePaths.length > 0
 		? await sourceHash(context.sourcePaths)
@@ -3528,10 +3548,6 @@ export async function loadServerWikiContextWithCache(
 		},
 	}, repository);
 	return context;
-}
-
-async function loadServerWikiContext(storyId: string, query: string, inspection = false, maxChars = WIKI_CONTEXT_MAX_CHARS): Promise<ServerWikiContext> {
-	return loadServerWikiContextWithCache(storyId, query, { inspection, maxChars });
 }
 
 export function isCompletePersistedTurnPair(
@@ -3688,11 +3704,22 @@ export function effectiveTurnRequest(input: unknown): TurnRequest {
 	return request;
 }
 
+/** A cutaway may revisit learned claims. Its actor and location come from
+ * the resolved scene, never from a tool argument or the browser cast. */
+export function viewpointRecallScope(ctx: Pick<TurnContext, 'sceneActorId' | 'sceneLocationId'>) {
+	const actor = ctx.sceneActorId;
+	if (!actor) return undefined;
+	return { anchor: 'actor' as const, actorEntityId: actor, presentNpcIds: [actor], sceneEntityIds: [actor],
+		locationId: ctx.sceneLocationId ?? null, includeSecret: false, includeSemantic: false };
+}
+
 export async function prepareServerTurnContext(
 	input: unknown,
 	options: {
 		recorder?: TimingRecorder;
 		cachePrepared?: boolean;
+		extraReserveTokens?: number;
+		extraOutputTokens?: number;
 		consumePrepared?: boolean;
 		inspection?: boolean;
 	} = {},
@@ -3727,23 +3754,36 @@ export async function prepareServerTurnContext(
 	const narrativeService = await recorder.time('turn.service_config.narrative', {}, () => resolveServiceGeneration('narrative'));
 	const narrativeProfile = requireResolvedServiceProfile('narrative', narrativeService);
 	const narrativeGeneration = narrativeService.generation;
-	const memoryTokenBudget = clampInt(request.clientContext?.memoryTokenBudget, 160, 2400, DEFAULT_BACKEND_MEMORY_TOKEN_BUDGET);
+	const modelCapacityTokens = getProviderCapabilities(narrativeProfile, narrativeGeneration.model).maxContextTokens;
+	const target = oocMode ? undefined : continuityTarget(process.env, narrationContextBudget({
+		capacityTokens: modelCapacityTokens, maxTokens: (narrativeGeneration.maxTokens ?? 4096) + (options.extraOutputTokens ?? 0),
+		fixedTokens: 0,
+	}));
+	const memoryTokenBudget = Math.min(target ? DEFAULT_RECALL_TOKENS : 2400,
+		clampInt(request.clientContext?.memoryTokenBudget, 160, 2400, DEFAULT_BACKEND_MEMORY_TOKEN_BUDGET));
+	// Context search operates on the whole GM vault. Never supply its private notes to a parallel scene.
+	const prefetchLore = !(target && parallelPov) && shouldPrefetchWikiContext(request, target ? { retrievedNodeCount: 0 } : undefined);
+	const wikiLimit = prefetchLore ? target ? 2_000 : wikiContextMaxChars(request) : 0;
+	const wikiBudget = target ? 1_500 : WIKI_CONTEXT_BUDGET_MS;
+	const useSemanticRecall = !request.clientContext?.economyMode && (!target || prefetchLore
+		|| MEMORY_LOOKBACK_PATTERN.test(request.playerText) || STORY_OPENING_LOOKBACK_PATTERN.test(request.playerText));
 	const memorySettings = {
 		...FIXED_CHAPTER_SETTINGS,
 	};
 
+	const actorRecall = Boolean(target && parallelPov);
 	const retrievalRequest = {
 		storyId: request.storyId,
 		query: request.playerText,
 		includeSecret: !parallelPov,
-		sceneEntityIds: request.clientContext?.sceneEntityIds ?? [],
-		presentNpcIds: request.clientContext?.presentNpcIds ?? [],
-		locationId: request.clientContext?.locationId ?? null,
-		threadIds: request.clientContext?.threadIds ?? [],
-		currentFactionId: request.clientContext?.currentFactionId ?? null,
+		sceneEntityIds: actorRecall ? [] : request.clientContext?.sceneEntityIds ?? [],
+		presentNpcIds: actorRecall ? [] : request.clientContext?.presentNpcIds ?? [],
+		locationId: actorRecall ? null : request.clientContext?.locationId ?? null,
+		threadIds: actorRecall ? [] : request.clientContext?.threadIds ?? [],
+		currentFactionId: actorRecall ? null : request.clientContext?.currentFactionId ?? null,
 		tokenBudget: memoryTokenBudget,
-		...(request.clientContext?.economyMode ? { includeSemantic: false } : {}),
-		// The canon timeline already sends each saga, unrolled arc and unrolled chapter once.
+		...(!useSemanticRecall ? { includeSemantic: false } : {}),
+		// History is selected separately from recall in both modes.
 		excludeHistorySummaries: true,
 	};
 	const turnContextPromise = recorder.time('turn.context_load', {
@@ -3752,12 +3792,13 @@ export async function prepareServerTurnContext(
 		}, () => coalesceActiveRead(
 			inFlightTurnContexts,
 			turnContextReadKey({
+				compact: Boolean(target),
 				storyId: request.storyId,
 				presentNpcIds: request.clientContext?.presentNpcIds ?? [],
 				sceneEntityIds: retrievalRequest.sceneEntityIds,
 				actionText: request.playerText,
 			}),
-			() => loadTurnContext(request.storyId, request.clientContext?.presentNpcIds ?? [], retrievalRequest.sceneEntityIds, request.playerText),
+			() => loadTurnContext(request.storyId, request.clientContext?.presentNpcIds ?? [], retrievalRequest.sceneEntityIds, request.playerText, Boolean(target)),
 		));
 	const [retrievalResult, ctx, gmBriefResult, wikiContextResult] = await recorder.time('turn.context_assembly', {
 		parallel: true,
@@ -3774,11 +3815,20 @@ export async function prepareServerTurnContext(
 			budgetMs: MEMORY_RETRIEVAL_BUDGET_MS,
 		}, async () => {
 			try {
-				const query = /\b(?:that one|this one|remember|research (?:that|this|it)|how (?:they|we) met)\b/i.test(request.playerText)
+				// A player-visible source may still contain private details the POV actor
+				// never learned. Project claims before ranking or serializing the packet.
+				const pov = actorRecall ? await turnContextPromise : null;
+				const scope = pov ? viewpointRecallScope(pov) : undefined;
+				if (pov && !scope) return { ok: true as const, budgetExceeded: false,
+					value: emptyRetrievedMemoryPacket(request.storyId, request.playerText) };
+				const query = !pov && /\b(?:that one|this one|remember|research (?:that|this|it)|how (?:they|we) met)\b/i.test(request.playerText)
 					? buildMemoryRetrievalQuery(request.playerText, (await turnContextPromise).recentControlEntries ?? [])
 					: request.playerText;
 				const result = await withBudgetStatus(
-					() => retrieveMemoryPacket({ ...retrievalRequest, query }),
+					() => retrieveMemoryPacket({ ...retrievalRequest, ...scope, query }, {
+				compactTurn: Boolean(target),
+				excludeThoughts: Boolean(target && !parallelPov && directedQuestion(request.playerText, request.actionType)),
+			}),
 					MEMORY_RETRIEVAL_BUDGET_MS,
 					emptyRetrievedMemoryPacket(request.storyId, request.playerText),
 				);
@@ -3827,23 +3877,27 @@ export async function prepareServerTurnContext(
 				return { ok: false as const, error, value: emptyGmTimelineBrief(request.storyId), budgetExceeded: false };
 			}
 		}),
-		!shouldPrefetchWikiContext(request) ? Promise.resolve({
+		!prefetchLore ? Promise.resolve({
 			ok: true as const,
 			value: emptyServerWikiContext(),
 			budgetExceeded: false,
 		}) : recorder.time('turn.wiki_context', {
-			budgetMs: WIKI_CONTEXT_BUDGET_MS,
-			maxChars: wikiContextMaxChars(request),
+			budgetMs: wikiBudget,
+			maxChars: wikiLimit,
 		}, async () => {
 			try {
-				const wikiQuery = buildAutomaticWikiQuery(await turnContextPromise, request.playerText);
+				const scene = await turnContextPromise;
+				const existingVersion = target ? scene.story.serverVersion : undefined;
+				const wikiQuery = buildAutomaticWikiQuery(scene, request.playerText);
 				const result = await withBudgetStatus(
 					() => coalesceActiveRead(
 						inFlightWikiContexts,
-						wikiContextReadKey(request.storyId, wikiQuery, Boolean(options.inspection), wikiContextMaxChars(request)),
-						() => loadServerWikiContext(request.storyId, wikiQuery, options.inspection, wikiContextMaxChars(request)),
+						wikiContextReadKey(request.storyId, wikiQuery, Boolean(options.inspection), wikiLimit, existingVersion),
+						() => loadServerWikiContextWithCache(request.storyId, wikiQuery, {
+							inspection: options.inspection, maxChars: wikiLimit, exact: Boolean(target), existingVersion,
+						}),
 					),
-					WIKI_CONTEXT_BUDGET_MS,
+					wikiBudget,
 					emptyServerWikiContext(),
 				);
 				return { ok: true as const, ...result };
@@ -3884,8 +3938,12 @@ export async function prepareServerTurnContext(
 		contextSkipped.push({ source: 'timeline', reason: 'unavailable' });
 		warnings.push(`GM timeline brief unavailable: ${error instanceof Error ? error.message : String(error)}`);
 	}
+	const archive = target && ctx.chapterFocus && !parallelPov
+		? await recorder.time('turn.chapter_evidence', {}, () => loadChapterEvidence(ctx, retrieved))
+		: {};
 	const ctxWithTimeline: TurnContext & { gmBrief: NonNullable<TurnContext['gmBrief']> } = {
 		...ctx,
+		...archive,
 		events: parallelPov ? ctx.events.filter(event => event.visibility === 'public' || event.visibility === 'player_known') : ctx.events,
 		gmBrief,
 		gameplayNotice,
@@ -3893,9 +3951,10 @@ export async function prepareServerTurnContext(
 	if (gameplayNotice) warnings.push(gameplayNotice);
 	const wikiContext: ServerWikiContext = wikiContextResult.value;
 	if (wikiContextResult.ok) {
+		if (wikiContext.vaultUnavailable) contextSkipped.push({ source: 'wiki_context', reason: 'unavailable' });
 		if (wikiContextResult.budgetExceeded) {
 			contextSkipped.push({ source: 'wiki_context', reason: 'budget_exceeded' });
-			warnings.push(`Wiki context skipped after ${WIKI_CONTEXT_BUDGET_MS}ms budget.`);
+			warnings.push(`Wiki context skipped after ${wikiBudget}ms budget.`);
 		}
 	} else {
 		const error = wikiContextResult.error;
@@ -3908,7 +3967,7 @@ export async function prepareServerTurnContext(
 	const contextCounts = turnContextCounts(ctxWithTimeline);
 	// The cap is in the provider's own tokens, so it is converted with what this model's recent narrator calls
 	// measured. A lookup that fails falls back to the model family's usual ratio.
-	const inputCapTokens = oocMode ? 0 : turnInputTokenCap(process.env, narrativeGeneration.model);
+	const inputCapTokens = oocMode || target ? 0 : turnInputTokenCap(process.env, narrativeGeneration.model);
 	const inputCapCharsPerToken = inputCapTokens > 0
 		? await narratorCharsPerToken(narrativeGeneration.model ?? null).catch(() => null) ?? defaultCharsPerToken(narrativeGeneration.model) : 0;
 	const prompt = recorder.timeSync('turn.prompt_assembly', {
@@ -3920,17 +3979,26 @@ export async function prepareServerTurnContext(
 		sceneEntityIds: request.clientContext?.sceneEntityIds ?? [],
 		presentNpcIds: request.clientContext?.presentNpcIds ?? [],
 		wikiContextMarkdown: wikiContext?.markdown ?? null,
-		appendOnlyDialogue: true,
+		appendOnlyDialogue: !target,
+		continuityTarget: target,
+		extraReserveTokens: options.extraReserveTokens,
 		authoredContext: oocMode ? undefined : authoredContext,
 		recentDialogueTokens: request.clientContext?.recentDialogueTokens,
 		recentDialogueTurns: request.clientContext?.recentDialogueTurns,
 		playerAction: request.playerText,
+		playerActionType: request.actionType,
 		suppressStrategicPressure: oocMode || playerRequestsPlotRetirement(request.playerText),
 		narrativePreset,
 		// Reference pages already in the dialogue window are not sent again (contextCarry.ts).
-		...(!oocMode && contextCarryEnabled() ? { contextCarry: (entryId: string) => readContextCarry(request.storyId, entryId) } : {}),
+		...(!oocMode && !target && contextCarryEnabled() ? { contextCarry: (entryId: string) => readContextCarry(request.storyId, entryId) } : {}),
 		...(inputCapTokens > 0 ? { inputCap: { capTokens: inputCapTokens, charsPerToken: inputCapCharsPerToken, reservedChars: TURN_INPUT_CAP_RESERVED_CHARS } } : {}),
 	}));
+	if (prompt.continuity) {
+		const window = prompt.continuity;
+		recorder.record('turn.continuity', 0, { ...window });
+		for (const source of window.held) contextSkipped.push({ source, reason: 'compact_input_budget' });
+		if (window.overTarget) warnings.push(`Preserving required GM context takes an estimated ${window.overTarget} tokens above the ${window.target}-token target.`);
+	}
 	if (prompt.inputCap?.dialogueExchangesDropped || prompt.inputCap?.contextBlocksDropped.length || prompt.inputCap?.overCapChars) {
 		const cap = prompt.inputCap;
 		if (cap.dialogueExchangesDropped) contextSkipped.push({ source: 'recent_dialogue', reason: 'input_cap' });
@@ -3953,13 +4021,9 @@ export async function prepareServerTurnContext(
 	const narrativePrompt = oocMode
 		? `OOC request:\n${request.playerText}\n\nAdvisory current anchor: story=${ctxWithTimeline.story.title}; turn=${gmBrief.currentTurn}; time=${gmBrief.currentWorldTime ?? 'unknown'}; location=${currentLocation}. The player correction wins when it says this anchor is stale.${oocResearchMode ? `\n\nSearch query: ${retrieved.query}\nSource-linked story memory:\n${(retrieved.renderedItems ?? []).slice(0, 4).map(item => `[${item.id}] ${item.text.slice(0, 1500)}`).join('\n') || 'No matching memory was retrieved.'}` : ''}`
 		: [`${modeDirective ? `${modeDirective}\n\n` : ''}${playerInputLabel(request)}:\n${request.playerText}`, rewriteFeedbackNote(request)].filter(Boolean).join('\n\n');
-	const narrativeCapabilities = getProviderCapabilities(narrativeProfile, narrativeGeneration.model);
 	const contextAfterDialogue = !oocMode;
-	const modelCapacityTokens = narrativeCapabilities.maxContextTokens;
 	const requestedContextBudget = request.clientContext?.contextBudget;
-	// Complete arc history is mandatory GM context. Keep it in the stable prefix
-	// regardless of the scene budget; model capacity checks must fail explicitly
-	// rather than falling back to a clipped history in the dynamic prompt.
+	// Selected history is atomic. Never silently clip the reference or player state to meet a model limit.
 	const stableContextSent = !oocMode ? prompt.stableContext : '';
 	const narrativeSystem = stableContextSent
 		? `${narrativeInstructions}\n\n<context_data>\n${stableContextSent}\n</context_data>` : narrativeInstructions;
@@ -3996,6 +4060,7 @@ export async function prepareServerTurnContext(
 		framingReserveTokens: 512,
 	});
 	if (!oocMode && dynamicContextBudget.maxDynamicContextTokens < 64 && narrativeContextSource.trim()) {
+		if (target) throw new Error(`Required GM context does not fit this model's ${modelCapacityTokens}-token capacity after reserving output and framing. Review pinned text or use a larger context window.`);
 		throw new Error(`Narrative request including complete arc history cannot fit the effective model capacity (${modelCapacityTokens} tokens) after reserving ${narrativeGeneration.maxTokens ?? 4096} output tokens and provider framing. Reduce recent dialogue or use a model with a larger context window; arc history will not be silently omitted.`);
 	}
 	if (!oocMode && dynamicContextBudget.clamped) {
@@ -4050,7 +4115,7 @@ export async function prepareServerTurnContext(
 		promptCacheKeyHash: hashText(narrativePromptCacheKey),
 	});
 	let promptCacheStats: { hitCount: number; missCount: number; segments: RecordEngineCacheSegmentResult[] } | null = null;
-	const continuityChapters = chaptersForPromptContinuity(ctxWithTimeline.chapters, ctxWithTimeline.arcs);
+	const continuityChapters = target ? [] : chaptersForPromptContinuity(ctxWithTimeline.chapters, ctxWithTimeline.arcs);
 	try {
 		if (options.inspection) {
 			// Preview is a read-only inspection: do not create or touch cache rows.
@@ -4077,7 +4142,15 @@ export async function prepareServerTurnContext(
 						systemPromptOverride: narrativeService.systemPromptOverride ?? null,
 					})],
 				},
-				{
+				target ? {
+					kind: 'campaign_continuity',
+					cacheKey: buildEngineCacheKey({ storyId: request.storyId, kind: 'campaign_continuity', parts: ['selected-history-v1'] }),
+					value: prompt.stableTimelineContext.slice(prompt.stableReferenceContext.length),
+					dependencyHashes: timelineRecords.map(record => engineCacheDependencyHash({
+						id: record.id, text: prompt.stableContext.slice(record.start, record.end),
+					})),
+					metadata: { selected: timelineRecords.length },
+				} : {
 					kind: 'campaign_continuity',
 					cacheKey: buildEngineCacheKey({
 						storyId: request.storyId,
@@ -4152,6 +4225,7 @@ export async function prepareServerTurnContext(
 			chapters: ctxWithTimeline.chapters.length, arcs: ctxWithTimeline.arcs.length, sagas: ctxWithTimeline.sagas.length,
 			factionSheets: ctxWithTimeline.factions.length, beliefs: ctxWithTimeline.beliefs.length,
 			agreements: ctxWithTimeline.agreements.length, threads: ctxWithTimeline.threads.length,
+			...(target ? { relationships: ctxWithTimeline.relationships?.length ?? 0 } : {}),
 			wikiBlocks: wikiContext?.markdown.trim() ? 1 : 0,
 			locationPlaces: ctxWithTimeline.locationLore?.chain.length ?? 0,
 			locationLore: ctxWithTimeline.locationLore?.facts.length ?? 0,
@@ -4193,7 +4267,7 @@ export async function prepareServerTurnContext(
 		timelineEventCount: sent('timelineEvents'),
 		chapterCount: sent('chapters'),
 		arcCount: sent('arcs'),
-		chaptersSuppressedByArcs: Math.max(0, ctxWithTimeline.chapters.length - continuityChapters.length),
+		chaptersSuppressedByArcs: target ? 0 : Math.max(0, ctxWithTimeline.chapters.length - continuityChapters.length),
 		promptChars: selection.sections.reduce((sum, section) => sum + section.chars, 0),
 		promptTokens: selection.sections.reduce((sum, section) => sum + section.tokens, 0),
 		// These loaded ledger records are available for inspection, but have no
@@ -4217,14 +4291,15 @@ export async function prepareServerTurnContext(
 		})),
 		budgets: {
 			dynamicContextTokensMax: oocMode ? 0 : dynamicContextBudget.maxDynamicContextTokens,
-			recentDialogueTokensMax: oocMode ? 0 : request.clientContext?.recentDialogueTurns !== undefined || request.clientContext?.recentDialogueTokens === undefined
+			recentDialogueTokensMax: oocMode ? 0 : prompt.continuity ? prompt.continuity.dialogueLimit : request.clientContext?.recentDialogueTurns !== undefined || request.clientContext?.recentDialogueTokens === undefined
 				? RECENT_DIALOGUE_SAFETY_TOKENS : normalizeRecentDialogueTokens(request.clientContext.recentDialogueTokens),
-			recentDialogueTurnsMax: oocMode ? 0 : request.clientContext?.recentDialogueTurns !== undefined || request.clientContext?.recentDialogueTokens === undefined
+			recentDialogueTurnsMax: oocMode ? 0 : prompt.continuity ? prompt.continuity.turnLimit : request.clientContext?.recentDialogueTurns !== undefined || request.clientContext?.recentDialogueTokens === undefined
 				? normalizeRecentDialogueTurns(request.clientContext?.recentDialogueTurns) : undefined,
 			memoryTokensUsed: retainedBlockUsage(narrativeContextSource, retrieved.packet, oocMode ? [] : retainedRanges).tokens,
 			memoryTokensMax: memoryTokenBudget,
 			wikiCharsUsed: retainedBlockUsage(narrativeContextSource, wikiContext?.markdown ?? '', oocMode ? [] : retainedRanges).chars,
-			wikiCharsMax: wikiContextMaxChars(request),
+			wikiCharsMax: wikiLimit,
+			...(prompt.continuity ? { continuity: prompt.continuity } : {}),
 			...(prompt.inputCap && !oocMode ? { inputCap: prompt.inputCap } : {}),
 		},
 	});
@@ -4492,11 +4567,13 @@ export async function decideNarrationSpecialists(input: {
 		: await recorder.time('turn.scene_floor', {}, () => decideTurnSceneFloor({ request, cast: prompt.sceneCast, ctx: ctxWithTimeline,
 			location: ctxWithTimeline.entities.find(entity => entity.id === ctxWithTimeline.story.currentLocationId)?.name ?? null,
 			signal: options.signal, warnings, player: actionCheckPlayerForTurn(ctxWithTimeline), rules: allSituationalRules }));
-	// An out-of-character turn is not narration, so it takes none; a turn with no decision takes them all.
+	// Reuse existing decisions. Compact GM runs can select simple triggers even without a Decisions provider.
+	const chosenRules = floorDecision.ruleIds ?? (prompt.compactScene !== undefined
+		? localRuleIds(allSituationalRules, prompt.compactScene) : null);
 	const situationalRules = prior ? prior.situationalRules ?? allSituationalRules
-		: oocMode ? [] : selectSituationalRules(allSituationalRules, floorDecision.ruleIds ?? null);
+		: oocMode ? [] : selectSituationalRules(allSituationalRules, chosenRules);
 	const situationalReceipt = prior ? prior.situationalRulesReceipt ?? null
-		: oocMode ? null : situationalRulesReceipt(allSituationalRules, situationalRules, floorDecision.ruleIds !== undefined);
+		: oocMode ? null : situationalRulesReceipt(allSituationalRules, situationalRules, chosenRules !== null);
 	const sceneFloor = floorDecision.floor;
 	const floorGuides = sceneFloor?.mode === 'on' && sceneFloor.status === 'decided';
 	// Secrets with leak conditions (turn/secretLeaks.ts): checked against this scene, applied after the narration is saved.
@@ -4559,7 +4636,9 @@ export async function decideNarrationSpecialists(input: {
 			.find((position): position is number => typeof position === 'number' && Number.isInteger(position) && position >= 0);
 		const { getAgentSettings } = await import('$lib/server/engine/agentSettings');
 		const researchSettings = await getAgentSettings({ projectId: ctxWithTimeline.story.shelfId, gameId: request.storyId });
-		const deterministicGmCalls = buildDeterministicGmToolCalls({
+		// All automatic lookups here are GM-wide. Compact cutaways already
+		// have a scoped briefing and may only request more from that actor.
+		const deterministicGmCalls = parallelPov && prepared.prompt.continuity ? [] : buildDeterministicGmToolCalls({
 			request,
 			entities: ctxWithTimeline.entities,
 			worldNames: ctxWithTimeline.factions.map((faction) => faction.name),
@@ -4579,6 +4658,9 @@ export async function decideNarrationSpecialists(input: {
 			retrievedNodeCount: retrieved.nodes.length,
 			contextSkipped: contextReceipt.skipped,
 		});
+		// Pi owns adaptive planning, but a search result can still point at a
+		// specific record. Follow that reference once without a model call.
+		const directRead = !parallelPov && researchSettings.effective.gmResearch && deterministicGmCalls.length > 0;
 		const adaptiveRequested = recallRequested && researchSettings.effective.gmAdaptiveResearch;
 		if (recallRequested && !adaptiveRequested) {
 			activeRecall = { status: 'disabled', reason: 'Adaptive GM research is off in Agent tool preferences.', model: null, searchedSourceIds: [], omissions: [] };
@@ -4590,14 +4672,14 @@ export async function decideNarrationSpecialists(input: {
 					runTool: options.runGmTool,
 					onActivity: options.onGmActivity,
 					initialCalls: deterministicGmCalls,
-					maxRounds: recallService?.profile ? 2 : recallRequested ? 1 : 0,
-					maxCalls: recallService?.profile ? 4 : recallRequested ? 3 : GM_EXPLORATION_MAX_CALLS,
+					maxRounds: recallService?.profile ? 2 : (recallRequested || directRead) ? 1 : 0,
+					maxCalls: recallService?.profile ? 4 : (recallRequested || directRead) ? 3 : GM_EXPLORATION_MAX_CALLS,
 					maxObservationChars: recallService?.profile ? GM_EXPLORATION_TOTAL_CHAR_LIMIT : recallRequested ? 16_000 : 12_000,
 					signal: options.signal,
 					choose: async (round, observations, callsRemaining) => {
 						const preciseSources = preciseGmReadSourceIds(observations);
 						if (preciseSources.length) {
-							if (recallRequested) activeRecall = { status: 'succeeded', reason: 'A specific source was read without another planner request.',
+							if (recallRequested || directRead) activeRecall = { status: 'succeeded', reason: 'A specific source was read without another planner request.',
 								model: null, searchedSourceIds: preciseSources, omissions: [] };
 							return { readyToNarrate: true, calls: [] };
 						}
@@ -4662,7 +4744,7 @@ export async function decideNarrationSpecialists(input: {
 					},
 				});
 				const preciseSources = preciseGmReadSourceIds(gmToolObservations);
-				if (recallRequested && preciseSources.length && activeRecall.status === 'disabled') activeRecall = {
+				if ((recallRequested || directRead) && preciseSources.length && ['disabled', 'not_requested'].includes(activeRecall.status)) activeRecall = {
 					status: 'succeeded', reason: 'A specific source was read without another planner request.',
 					model: null, searchedSourceIds: preciseSources, omissions: [],
 				};
@@ -4837,6 +4919,7 @@ export async function processServerTurn(input: unknown, options: ProcessServerTu
 		const fixedTokens = countTokens([narrativeSystem, ...prompt.messages.map(message => message.content), effectiveNarrativePrompt].join('\n\n'));
 		const finalDynamicBudget = narrationContextBudget({ capacityTokens: modelCapacityTokens, maxTokens: narrativeGeneration.maxTokens,
 			fixedTokens, toolTokens: narrationToolTokens });
+		if (finalDynamicBudget === 0) throw new Error('Final narration has no remaining context capacity for required scene evidence.');
 		if (countTokens(narrativeSystemDynamic) > finalDynamicBudget) {
 			let finalRetainedRanges: RetainedRange[] = [];
 			const revised = applyPromptContextBudget(narrativeContextSource, finalDynamicBudget,
@@ -4846,6 +4929,7 @@ export async function processServerTurn(input: unknown, options: ProcessServerTu
 			const omitted = narrativeContextRecords.filter(record => (['campaignState', 'playerCorrections', 'requiredPlayer', 'requiredScene', 'requiredActors', 'requiredBeliefs', 'contentPinned', 'contentPartial'].includes(record.kind) || requiredDueRecords.includes(record))
 				&& !finalRetainedRanges.some(range => range.start <= record.start && range.end >= record.end));
 			if (omitted.length) throw new Error(`Final narration request cannot fit required scene evidence and tool observations in this model context. Omitted: ${omitted.map(record => `${record.kind}:${record.id}`).join(', ')}`);
+			contextReceipt.truncated ||= revised.truncated;
 			narrativeSystemDynamic = revised.value;
 			finalRetainedMappings = revised.mappings;
 			narrativeDebugPrompt = `${narrativeSystemDynamic}\n\n${narrativePrompt}`;
@@ -5033,6 +5117,7 @@ export async function processServerTurn(input: unknown, options: ProcessServerTu
 					narrativeContextRecords.filter(record => ['timelineEvents', 'playerCorrections', 'requiredPlayer', 'requiredScene', 'requiredActors', 'requiredBeliefs', 'contentPinned', 'contentPartial'].includes(record.kind)),
 					[...narrativeContextRecords.filter(record => ['playerCorrections', 'requiredPlayer', 'requiredScene', 'requiredActors', 'requiredBeliefs', 'contentPinned', 'contentPartial'].includes(record.kind)), ...requiredDueRecords]) : null;
 			if (continuationRebudget) {
+				contextReceipt.truncated ||= continuationRebudget.truncated;
 				const omitted = narrativeContextRecords.filter(record => (['playerCorrections', 'requiredPlayer', 'requiredScene', 'requiredActors', 'requiredBeliefs', 'contentPinned', 'contentPartial'].includes(record.kind) || requiredDueRecords.includes(record))
 					&& !continuationRebudget.mappings.some(mapping => mapping.sourceStart <= record.start && mapping.sourceEnd >= record.end));
 				if (omitted.length) throw new Error(`Roll continuation cannot fit required scene evidence: ${omitted.map(record => `${record.kind}:${record.id}`).join(', ')}`);
@@ -5329,6 +5414,10 @@ export async function processServerTurn(input: unknown, options: ProcessServerTu
 	});
 	narration = sceneHeader.narration;
 	const sceneHeaderReceipt = sceneHeader.receipt;
+	const gmInput = options.readGmInput?.();
+	if (gmInput && contextReceipt.budgets.continuity) {
+		contextReceipt.budgets.continuity = { ...contextReceipt.budgets.continuity, wire: gmInput };
+	}
 	if (sceneHeader.warning) warnings.push(sceneHeader.warning);
 	const dueIds = !oocMode && !parallelPov ? gmBrief.dueEvents.slice(0, 16).map(event => event.id) : [];
 	const dueRows = dueIds.length ? await db.select({
@@ -5351,7 +5440,14 @@ export async function processServerTurn(input: unknown, options: ProcessServerTu
 	}
 	// A GM-led turn's own update is the state change. A turn the GameMaster recorded nothing for, or one whose
 	// passage ran on past a check after the update was written, keeps the Classifier's extraction as its net.
-	const gmWorldUpdate = gmLed && !rollContinued ? options.gmWorldUpdate ?? null : null;
+	let gmWorldUpdate = gmLed && !rollContinued ? options.gmWorldUpdate ?? null : null;
+	if (gmWorldUpdate && prompt.continuity) {
+		const checked = checkCompactEvidence(gmWorldUpdate.update, narration);
+		if (checked.warnings.length) gmWorldUpdate = {
+			...gmWorldUpdate, update: checked.update, operationCount: turnUpdateOperationCount(checked.update),
+			warnings: [...gmWorldUpdate.warnings, ...checked.warnings],
+		};
+	}
 	if (gmLed && !gmWorldUpdate && options.gmWorldUpdate) warnings.push('The GameMaster wrote its update before a check continued the passage; state extraction covers the whole turn instead.');
 	if (gmLed && options.gmWorldUpdate?.summaries.length) narratorChanges = { status: 'declared', changes: options.gmWorldUpdate.summaries.slice(0, 12) };
 	let stateExtractionMode: 'deferred' | 'sync' | 'none' = gmWorldUpdate ? 'sync' : !oocMode && !classifierExplicitlyDisabled
@@ -5386,7 +5482,7 @@ export async function processServerTurn(input: unknown, options: ProcessServerTu
 		...(sceneHeaderReceipt ? { sceneHeader: sceneHeaderReceipt } : {}),
 		stateExtraction: { mode: stateExtractionMode, ...(gmLed ? { source: gmWorldUpdate ? 'gm_update' : 'classifier' } : {}) },
 		...(gmLed ? { gmLed: { updateDeclared: Boolean(options.gmWorldUpdate), operations: gmWorldUpdate?.operationCount ?? 0,
-			used: Boolean(gmWorldUpdate), lost: options.gmWorldUpdate?.warnings.slice(0, 12) ?? [] } } : {}),
+			used: Boolean(gmWorldUpdate), lost: (gmWorldUpdate ?? options.gmWorldUpdate)?.warnings.slice(0, 12) ?? [] } } : {}),
 		...(narratorChanges ? { narratorChanges } : {}),
 		...(factionCueReceipt ? { factionCueReceipt } : {}),
 		...(dueEventCandidates.length ? { dueEventCandidates, dueEventSourceFingerprint: turnStateSourceFingerprint(request.playerText, narration) } : {}),
@@ -5513,7 +5609,6 @@ export async function processServerTurn(input: unknown, options: ProcessServerTu
 		: stateExtractionMode === 'deferred'
 			? 'queued'
 			: 'running';
-	const stateExtractionResponseSchema = buildStateExtractionResponseSchema();
 	const classifierResponseFormat = classifierProfile
 		? getProviderCapabilities(classifierProfile, classifierGeneration.model).structuredOutputs
 			? 'json_schema'
@@ -5542,6 +5637,7 @@ export async function processServerTurn(input: unknown, options: ProcessServerTu
 		}
 	}
 	if (classifierProfile && stateExtractionMode === 'sync' && !inlineMemoryAccepted && !gmWorldUpdate) {
+		const stateExtractionResponseSchema = buildStateExtractionResponseSchema();
 		const classifierCharacters = await loadCanonicalCharacters(request.storyId);
 		const classifierAgreements = await loadClassifierAgreements(request.storyId, `${request.playerText}\n${narration}`);
 		const classifierLocations = await loadClassifierLocations(request.storyId);

@@ -38,6 +38,19 @@ const request: MemoryRetrieveRequest = {
 };
 
 describe('backend memory ranking', () => {
+	it('labels GM-private reports, scheduled events and uncertain beliefs in the actual packet', () => {
+		const sources = [
+			node({ visibility: 'secret', metadata: { eventType: 'rumor', status: 'scheduled' } }),
+			node({ id: 'belief', type: 'npc_belief', entityIds: ['npc_arlan'], content: 'Arlan believes the gate opens tonight.', metadata: { confidence: 0.42 } }),
+		];
+		const gm = buildMemoryPacket(sources, { ...request, includeSecret: true, tokenBudget: 1200 }, true);
+		expect(gm.packet).toContain('GM SECRET');
+		expect(gm.packet).toContain('unverified report');
+		expect(gm.packet).toContain('pending, verify');
+		expect(gm.packet).toContain('confidence 42%');
+		expect(buildMemoryPacket(sources, request, true).packet).not.toContain('GM SECRET');
+	});
+
 	it('selects by relevance but renders dated evidence chronologically', () => {
 		const result = buildMemoryPacket([
 			node({ id: 'later', content: 'Arlan broke the gate promise.', importance: 0.99, metadata: { occurredTurn: 20 } }),

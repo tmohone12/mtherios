@@ -1014,6 +1014,29 @@ export const turnContextReceiptSchema = z.object({
 		memoryTokensMax: z.number().int().nonnegative().default(0),
 		wikiCharsUsed: z.number().int().nonnegative().default(0),
 		wikiCharsMax: z.number().int().nonnegative().default(0),
+		// Estimated first GM request. Wire counts, including retries and reads, live on the request receipts.
+		continuity: z.object({
+			target: z.number().int().nonnegative(),
+			instructions: z.number().int().nonnegative(),
+			reference: z.number().int().nonnegative(),
+			history: z.number().int().nonnegative(),
+			dialogue: z.number().int().nonnegative(),
+			dialogueLimit: z.number().int().nonnegative(),
+			turnLimit: z.number().int().nonnegative(),
+			scene: z.number().int().nonnegative(),
+			reserved: z.number().int().nonnegative(),
+			estimated: z.number().int().nonnegative(),
+			overTarget: z.number().int().nonnegative(),
+			held: z.array(z.string()),
+			wire: z.object({
+				requests: z.number().int().positive(),
+				firstInput: z.number().int().nonnegative(),
+				totalInput: z.number().int().nonnegative(),
+				providerInput: z.number().int().nonnegative().optional(),
+				cacheRead: z.number().int().nonnegative().optional(),
+				costUsd: z.number().nonnegative().optional(),
+			}).optional(),
+		}).optional(),
 		// What the input cap measured and left out of the narrator request (server/turn/inputCap.ts).
 		inputCap: z.object({
 			capTokens: z.number().int().nonnegative(),

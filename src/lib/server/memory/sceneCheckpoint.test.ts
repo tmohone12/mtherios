@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { sceneCheckpointSchema, type SceneCheckpoint } from '$lib/contracts/sceneCheckpoint';
-import { buildSceneProjection, extractSceneNotes, sceneCheckpointSources, selectSceneCheckpointNotes } from './sceneCheckpoint';
+import { advanceSceneNotes, buildSceneProjection, extractSceneNotes, sceneCheckpointSources, selectSceneCheckpointNotes } from './sceneCheckpoint';
 import { buildServerTurnPrompt } from '$lib/server/turn/promptPacket';
 import { emptyRetrievedMemoryPacket } from '$lib/server/turn/promptHarness';
 import { buildContextSelection } from '$lib/server/turn/promptReceipt';
@@ -25,6 +25,22 @@ function context(memory?: SceneCheckpoint): TurnContext {
 }
 
 describe('source-linked scene continuity', () => {
+	it('reuses verified verbatim notes, then rebuilds on edits or branch changes', () => {
+		const first = entry(1, 'The courier promised to return by dawn.');
+		const second = entry(2, 'The green pennant falls into the water.');
+		const previous = checkpoint([first]);
+		const input = { previous, story: { id: previous.storyId, currentLocationId: null, metadata: {} },
+			scene: '', entries: [first, second], hashThrough: () => previous.sourceHash };
+		const next = advanceSceneNotes(input);
+		expect(next.reused).toBe(1);
+		expect(next.notes).toEqual(extractSceneNotes(input.entries));
+		const edit = advanceSceneNotes({ ...input, hashThrough: () => 'b'.repeat(32), entries: [entry(1, 'The courier refused to return.'), second] });
+		expect(edit.reused).toBe(0);
+		expect(JSON.stringify(edit.notes)).not.toContain('by dawn');
+		expect(advanceSceneNotes({ ...input, entries: [first, { ...second, branchId: 'different' }] }).reused).toBe(0);
+		expect(advanceSceneNotes({ ...input, previous: { ...previous, notes: [{ ...previous.notes[0], text: 'fabricated' }] } }).reused).toBe(0);
+	});
+
 	it('retains a promise in the middle of a passage after 150 turns without inventing its current status', () => {
 		const entries = Array.from({ length: 300 }, (_, i) => entry(i, `The lamps flicker beside window ${i}. The rain continues to fall.`));
 		entries[3].content = `${'The courtyard is silent. '.repeat(20)}Mara agreed to return the silver bell before dawn. ${'The fire burns steadily. '.repeat(20)}`;

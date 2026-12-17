@@ -47,6 +47,7 @@
 		"bench:generation": "node scripts/bench-generation.mjs",
 		"bench:memory": "node scripts/bench-memory.mjs",
 		"eval:turns": "node scripts/eval-turns.mjs",
+		"eval:continuity": "node scripts/eval-continuity.mjs",
 		"qualify:campaign": "node scripts/test-campaign-persistence.mjs",
 		"test": "vitest run",
 		"test:watch": "vitest",
