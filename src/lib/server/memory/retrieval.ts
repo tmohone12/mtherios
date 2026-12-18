@@ -410,10 +410,10 @@ const TRANSCRIPT_RECALL_KEYS = [
 	'status', 'validFromTurn', 'validToTurn', 'isCorrection', 'supersessionMarker', ...MEMORY_REVISION_KEYS, ...MEMORY_SUPERSESSION_KEYS,
 ];
 
-function transcriptColumns() {
+function transcriptColumns(extraKeys: string[] = []) {
 	// Keep revision dependencies when stripping audit data. Without these the
 	// old passage and any summary derived from it can win the same search.
-	const keys = sql`array(select jsonb_array_elements_text(${JSON.stringify(TRANSCRIPT_RECALL_KEYS)}::jsonb))`;
+	const keys = sql`array(select jsonb_array_elements_text(${JSON.stringify([...TRANSCRIPT_RECALL_KEYS, ...extraKeys])}::jsonb))`;
 	return {
 		id: storyEntries.id, storyId: storyEntries.storyId, type: storyEntries.type,
 		content: storyEntries.content, position: storyEntries.position, parentId: storyEntries.parentId,
@@ -432,11 +432,11 @@ function revisionRow(metadata: SQLWrapper) {
 }
 
 export async function transcriptRetractions(storyId: string, atTurn: number) {
-	const { metadata } = transcriptColumns();
-	const rows = await getDb().select({ metadata }).from(storyEntries).where(and(
+	const { metadata } = transcriptColumns(['retracted', 'retired', 'branchId', 'branch_id', 'actionType', 'action_type', 'supersededBy', 'superseded_by']);
+	const rows = await getDb().select({ branchId: storyEntries.branchId, metadata }).from(storyEntries).where(and(
 		eq(storyEntries.storyId, storyId), revisionRow(storyEntries.metadata), playerTranscriptCondition(true),
 	));
-	return rows.filter(({ metadata }) => isNarrativeTimelineEvent({ status: 'committed', metadata })
+	return rows.filter(({ branchId, metadata }) => !branchId && isNarrativeTimelineEvent({ status: 'committed', metadata })
 		&& !['proposed', 'rejected', 'invalidated'].includes(String(metadata.status))
 		&& !(typeof metadata.validFromTurn === 'number' && metadata.validFromTurn > atTurn));
 }

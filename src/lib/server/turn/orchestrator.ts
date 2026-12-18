@@ -91,7 +91,7 @@ import { resolveDecisionService, type DecisionService } from './decisionService'
 import { resolveAbilityCheckNotation } from '$lib/utils/playerSheet';
 import { applyNarrativePromptOverride } from '$lib/services/ai/context/gmAuthority';
 import { sliceWellFormedText, toWellFormedText } from './wellFormedText';
-import { applyNpcDialogue, buildNpcDialoguePrompt, npcDialogueSpans, selectNpcDialogueSpans, validatedNpcDialogueLines } from './dialoguePass';
+import { applyNpcDialogue, buildNpcDialogueRequest, npcDialogueSpans, selectNpcDialogueSpans, validatedNpcDialogueLines } from './dialoguePass';
 import { loadAuthoredGmContext, type AuthoredGmContext } from './authoredContext';
 import { buildContextSelection, promptPayloadSections, promptRequestSummary, requestSourceSpansFromMappings, retainedBlockUsage, type RetainedMapping, type RetainedRange } from './promptReceipt';
 import type { ContextSelection } from '$lib/contracts/memory';
@@ -3755,10 +3755,13 @@ export async function prepareServerTurnContext(
 	const narrativeProfile = requireResolvedServiceProfile('narrative', narrativeService);
 	const narrativeGeneration = narrativeService.generation;
 	const modelCapacityTokens = getProviderCapabilities(narrativeProfile, narrativeGeneration.model).maxContextTokens;
-	const target = oocMode ? undefined : continuityTarget(process.env, narrationContextBudget({
+	const modelInputRoom = narrationContextBudget({
 		capacityTokens: modelCapacityTokens, maxTokens: (narrativeGeneration.maxTokens ?? 4096) + (options.extraOutputTokens ?? 0),
 		fixedTokens: 0,
-	}));
+	});
+	const target = oocMode ? undefined : continuityTarget(process.env, modelInputRoom);
+	const continuityInputRoom = target ? Math.min(modelInputRoom,
+		turnInputTokenCap(process.env, narrativeGeneration.model) || modelInputRoom) : undefined;
 	const memoryTokenBudget = Math.min(target ? DEFAULT_RECALL_TOKENS : 2400,
 		clampInt(request.clientContext?.memoryTokenBudget, 160, 2400, DEFAULT_BACKEND_MEMORY_TOKEN_BUDGET));
 	// Context search operates on the whole GM vault. Never supply its private notes to a parallel scene.
@@ -3981,6 +3984,7 @@ export async function prepareServerTurnContext(
 		wikiContextMarkdown: wikiContext?.markdown ?? null,
 		appendOnlyDialogue: !target,
 		continuityTarget: target,
+		continuityInputRoom,
 		extraReserveTokens: options.extraReserveTokens,
 		authoredContext: oocMode ? undefined : authoredContext,
 		recentDialogueTokens: request.clientContext?.recentDialogueTokens,
@@ -4794,6 +4798,15 @@ export function renderNarrationSpecialistContext(specialists: NarrationSpecialis
 }
 
 
+export function turnDialogueSelection(narration: string, cards: ReturnType<typeof buildServerTurnPrompt>['dialogueActorCards'],
+	options: Parameters<typeof selectNpcDialogueSpans>[1]) {
+	// Without a cast the standalone extractor returns raw quotations. The turn editor
+	// can only rewrite speech attributed to an eligible NPC.
+	const allSpans = cards.length ? npcDialogueSpans(narration, options.playerAction, cards).filter(span => span.speakerId) : [];
+	const spans = selectNpcDialogueSpans(allSpans, options);
+	return { spans, skipStatus: spans.length ? null : allSpans.length ? 'skipped_routine_exchange' : 'skipped_no_quoted_speech' } as const;
+}
+
 export async function processServerTurn(input: unknown, options: ProcessServerTurnOptions = {}): Promise<TurnResponse> {
 	const turnStartedAt = monotonicNow();
 	const request = effectiveTurnRequest(input);
@@ -5247,14 +5260,12 @@ export async function processServerTurn(input: unknown, options: ProcessServerTu
 	}
 	if (dialogueEnabled && narrationTruncated) dialoguePass = { status: 'skipped_incomplete_draft', model: null, lineCount: 0, draftHash: hashText(narration) };
 	if (dialogueEnabled && !narrationTruncated) {
-		const dialogueActors = prompt.dialogueActorCards.map(({ id, name }) => ({ id, name }));
-		const allSpans = npcDialogueSpans(narration, request.playerText, dialogueActors);
-		const spans = selectNpcDialogueSpans(allSpans, {
+		const { spans, skipStatus } = turnDialogueSelection(narration, prompt.dialogueActorCards, {
 			mode: dialogueService?.setting?.metadata?.dialogueMode === 'important' ? 'important' : 'all',
 			playerAction: request.playerText,
 			consequentialActorIds: new Set([...actorDecisions.filter(decision => decision.status === 'proposed').map(decision => decision.actorId), ...floorSpeakerIds]),
 		});
-		if (spans.length) {
+		if (skipStatus === null) {
 			const draft = narration;
 			const system = `${dialogueService?.systemPromptOverride ? `Dialogue style guidance:\n${dialogueService.systemPromptOverride}\n\n` : ''}You revise only the NPC spoken lines in a GameMaster scene draft. The GameMaster owns scene facts, outcomes, timing, NPC intent, and the player's actions. Use the supplied world context, actor knowledge, prior dialogue, player action, and GM tool observations to keep each voice and commitment consistent. GM-only context is reference, not something every NPC knows; do not reveal private facts through a speaker who has not learned them. Make speech natural and convey brief delivery through wording, pauses, and punctuation. Preserve each line's meaning, speaker, promises, questions, names, and facts. Do not add events or player speech. Return exactly one JSON object: {"lines":[{"index":0,"text":"replacement speech without quotation marks"}]}. Return one line for each numbered utterance in order; preserve a trailing comma when the draft line has one.`;
 			const speakerGroups = new Map<string, typeof spans>();
@@ -5272,7 +5283,7 @@ export async function processServerTurn(input: unknown, options: ProcessServerTu
 					const localSpans = group.map((span, index) => ({ ...span, index }));
 					const speakerId = group[0]?.speakerId ?? null;
 					const speakerDecision = actorDecisions.find(decision => decision.actorId === speakerId && (decision.status === 'proposed' || Boolean(decision.psychology?.judgment)));
-					const dialoguePrompt = buildNpcDialoguePrompt({ draft, spans: localSpans, playerAction: request.playerText,
+					const { prompt: dialoguePrompt, sources } = buildNpcDialogueRequest({ draft, spans: localSpans, playerAction: request.playerText,
 						context: prompt.prompt, contextRecords: prompt.contextRecords,
 						actorCards: prompt.dialogueActorCards,
 						messages: prompt.messages, gmToolObservations: '',
@@ -5285,27 +5296,7 @@ export async function processServerTurn(input: unknown, options: ProcessServerTu
 								id: speakerDecision.selectedMemoryId, text: speakerDecision.selectedMemoryText,
 							} : null,
 						} : null });
-					const speakerName = group[0]?.speakerName ?? '';
-					const speakerRecords = [
-						...prompt.contextRecords.filter(record => record.kind === 'requiredScene').slice(0, 1),
-						...prompt.contextRecords.filter(record => record.kind === 'beliefs' && speakerName
-							&& prompt.prompt.slice(record.start, record.end).startsWith(`- ${speakerName}`)).slice(0, 4),
-					];
-					const speakerCard = prompt.dialogueActorCards.find(card => card.id === speakerId);
-					const sourceIds = [...speakerRecords.map(record => `${record.kind}:${record.id}`),
-						...(speakerCard ? [`requiredActors:${speakerCard.id}`] : [])];
-					const partialSourceIds = speakerRecords.filter(record =>
-						prompt.prompt.slice(record.start, record.end).length > (record.kind === 'requiredScene' ? 1_600
-							: 260)).map(record => `${record.kind}:${record.id}`);
-					if (speakerCard && speakerCard.text.length > 2_200) partialSourceIds.push(`requiredActors:${speakerCard.id}`);
-					const omittedSourceIds = [
-						...prompt.contextRecords.filter(record => ['requiredScene', 'beliefs'].includes(record.kind)
-							&& !sourceIds.includes(`${record.kind}:${record.id}`)).map(record => `${record.kind}:${record.id}`),
-						...prompt.dialogueActorCards.filter(card => !sourceIds.includes(`requiredActors:${card.id}`))
-							.map(card => `requiredActors:${card.id}`),
-					];
-					dialogueRequestReceipts.push({ speakerId, sourceIds: [...new Set(sourceIds)],
-						partialSourceIds: [...new Set(partialSourceIds)], omittedSourceIds: [...new Set(omittedSourceIds)],
+					dialogueRequestReceipts.push({ speakerId, ...sources,
 						contextHash: hashText(dialoguePrompt), requestTokens: countTokens(system) + countTokens(dialoguePrompt),
 						requestChars: system.length + dialoguePrompt.length, utteranceCount: group.length });
 					const generated = await generateServerTextWithMetrics({
@@ -5364,7 +5355,7 @@ export async function processServerTurn(input: unknown, options: ProcessServerTu
 					warnings.push(`NPC Dialogue logging was unavailable: ${logError instanceof Error ? logError.message : String(logError)}`);
 				}
 			}
-		} else dialoguePass = { status: allSpans.length ? 'skipped_routine_exchange' : 'skipped_no_quoted_speech', model: null, lineCount: 0, draftHash: hashText(narration) };
+		} else dialoguePass = { status: skipStatus, model: null, lineCount: 0, draftHash: hashText(narration) };
 	}
 	if (dialogueEnabled) await options.onNarrationChunk?.(narration);
 	// A disconnected stream must not turn a completed provider response into a

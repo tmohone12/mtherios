@@ -1,4 +1,5 @@
 import { CHECK_TIER_LABELS, ODDS_MARKER_PATTERN, type CheckTier } from '$lib/utils/dice';
+import { npcDialogueSpans } from './dialoguePass';
 import { renderTimeSkipNotice } from './timeSkip';
 import {projectAdjudicationBrief} from '$lib/server/factions/projectLifecycle';
 import { factionResourceAvailability, intentionBrief } from '$lib/server/factions/intentions';
@@ -15,7 +16,8 @@ import type { TurnContext } from './context';
 import type { GmTimelineBrief, GmTimelineBriefEvent, RetrievedMemoryPacket } from '$lib/contracts/memory';
 import { summarizeMtheriosMemoryForContext } from '$lib/services/ai/context/mtheriosSummaryFormat';
 import { appliedStrategicFrameForStory, buildStrategicNarratorBlock, normalizeStrategicFrameActivations, selectStrategicSceneCue } from '$lib/services/ai/context/strategicFramePromptCard';
-import { latestNarrationForPov, renderParallelPovDirective } from '$lib/services/ai/context/parallelPov';
+import { projectPovProfile } from './povEvidence';
+import { isParallelPovEntry, latestNarrationForPov, renderParallelPovDirective } from '$lib/services/ai/context/parallelPov';
 import { isNarrativeCommandInput, isNarrativeControlInput } from '$lib/services/ai/context/controlInput';
 import { containsSceneActorMention } from '$lib/services/ai/context/sceneActorMention';
 import { isPlotBrainFrameFresh, PLOT_BRAIN_STALE_AFTER_TURNS } from '$lib/server/plotBrain/lifecycle';
@@ -29,7 +31,7 @@ import { characterAliases, characterStateView, selectRelevantCharacters, type Ch
 import { sceneEvidenceExcerpt } from '$lib/utils/sceneEvidence';
 import { currentSceneRun, detectSceneCast, distinctiveNameParts, namePartUsedAsName, type SceneCast } from './sceneCast';
 import { selectLiveThreads } from './liveThreads';
-import { selectDialogueWithinBudget, selectRecentDialogue, type DialogueMessage } from './recentDialogue';
+import { selectDialogueWithinBudget, selectRecentDialogue, type DialogueBudget, type DialogueMessage } from './recentDialogue';
 import { capDialogue, contextBlocksToDrop, dialogueBudgetChars, type DroppableContextBlock, type TurnInputCapOptions, type TurnInputCapReport } from './inputCap';
 import { selectSceneCheckpointNotes } from '$lib/server/memory/sceneCheckpoint';
 import { MAX_RECENT_DIALOGUE_TOKENS, normalizeRecentDialogueTokens, normalizeRecentDialogueTurns, RECENT_DIALOGUE_SAFETY_TOKENS } from '$lib/services/memorySettings';
@@ -39,7 +41,7 @@ import type { SceneCheckpointSelection } from '$lib/contracts/sceneCheckpoint';
 import type { DueEventCandidate } from '$lib/server/events/dueEventFeedback';
 import { BUILT_IN_NARRATIVE_PRESET, compactNarrativeSystem, compileNarrativePreset } from './narrativePreset';
 import { localRuleIds, renderSituationalRulesBlock, selectSituationalRules, type SituationalRule } from './situationalRules';
-import { chooseCampaignFacts, directedQuestion, excerpt, excludedHistory, heldPages, MAX_DIALOGUE_TOKENS, sceneBonds, sceneEvidence, sceneHistory, sceneRank, viewpointEntries, type WindowReceipt } from './continuityWindow';
+import { chooseCampaignFacts, directedQuestion, excerpt, excludedHistory, heldPages, MAX_DIALOGUE_TOKENS, ORDINARY_INPUT_TOKENS, sceneBonds, sceneEvidence, sceneHistory, sceneRank, viewpointEntries, type WindowReceipt } from './continuityWindow';
 import { renderNarratorChangesForExtraction } from './narratorChanges';
 import { EXTRACTION_SHAPE_INSTRUCTION } from './extractionShape';
 import { gmLedInstruction, NARRATION_ONLY_INSTRUCTION } from './gmLed';
@@ -49,6 +51,8 @@ import type { PromptPresetDocument, PromptPresetUse } from '$lib/contracts/promp
 export interface ServerTurnPromptOptions {
 	/** First request target. Omit for classic chapter-window rendering. */
 	continuityTarget?: number;
+	/** Model input room after output reservation, limited by any explicit input cap. */
+	continuityInputRoom?: number;
 	/** Additional reserve for the actual tool schemas and mode-specific instructions. */
 	extraReserveTokens?: number;
 	authoredContext?: import('./authoredContext').AuthoredGmContext;
@@ -135,11 +139,11 @@ export interface ServerTurnPromptPacket {
 	contextCarry?: ContextCarryRecord;
 	messages: Array<{ role: 'user' | 'assistant'; content: string }>;
 	compiledPrompt: CompiledPrompt;
-	contextRecords: Array<{ kind: string; id: string; start: number; end: number }>;
+	contextRecords: Array<{ kind: string; id: string; start: number; end: number; believerEntityId?: string }>;
 	stableContextRecords: Array<{ kind: string; id: string; start: number; end: number }>;
 	dynamicContextRecords: Array<{ kind: string; id: string; start: number; end: number }>;
 	requiredDueEventIds: string[];
-	dialogueActorCards: Array<{ id: string; name: string; text: string }>;
+	dialogueActorCards: Array<{ id: string; name: string; text: string; requiresLiveChannel?: boolean }>;
 	/** Characters (not the player) the context places in this scene, carded ones first; the floor's candidates. */
 	sceneCast: Array<{ id: string; name: string }>;
 	dialogueSourceIds: string[];
@@ -738,7 +742,7 @@ function templateHasSlot(template: string, slot: string): boolean {
 }
 
 function renderCharacterBlocks(ctx: TurnContext, characters: TurnContext['entities'], excludeEntityId?: string | null, currentAction = '',
-	card: { tier?: CharacterCardTier; view?: CharacterCardView; presentIds?: ReadonlySet<string> } = {}): string {
+	card: { tier?: CharacterCardTier; view?: CharacterCardView; presence?: boolean } = {}): string {
 	const factionById = new Map(ctx.factions.map((faction) => [faction.id, faction.name]));
 	const recallQueryTokens = queryTokens(currentAction);
 	const lines = characters
@@ -747,11 +751,11 @@ function renderCharacterBlocks(ctx: TurnContext, characters: TurnContext['entiti
 		.slice(0, CHARACTER_BLOCK_LIMIT)
 		.map((entity) => {
 			const recordedState = asRecord(entity.state);
-			// The card states what this turn knows: a place id reads as its name, and a member of the scene's cast is
-			// present whatever an older record says (a card that called them "not currently visible" contradicted the scene).
+			// Project this turn's physical presence on a copy; remote voice does not imply arrival.
 			const recordedPlace = typeof recordedState.currentLocation === 'string' ? recordedState.currentLocation.trim() : '';
 			const placeName = ctx.entities.find(place => place.type === 'location' && place.id === recordedPlace)?.name;
-			const state: Record<string, unknown> = { ...recordedState, ...(placeName ? { currentLocation: placeName } : {}), ...(card.presentIds?.has(entity.id) ? { isPresent: true } : {}) };
+			const state: Record<string, unknown> = { ...recordedState, ...(placeName ? { currentLocation: placeName } : {}),
+				...(card.presence === undefined ? {} : { isPresent: card.presence, present: card.presence }) };
 			const metadata = metadataWithOriginal(entity);
 			const memberships = ctx.factionMemberships
 				.filter((membership) => membership.entityId === entity.id && membership.status !== 'archived')
@@ -883,7 +887,10 @@ function queryMentionsCharacter(
 	distinctiveParts?: ReadonlyMap<string, string[]>,
 ): boolean {
 	if (lookupMentionsEntity(text, entity)) return true;
-	const parts = distinctiveParts?.get(entity.id);
+	return mentionsDistinctivePart(text, distinctiveParts?.get(entity.id));
+}
+
+function mentionsDistinctivePart(text: string, parts?: string[]): boolean {
 	if (!parts?.length) return false;
 	const haystack = ` ${normalizeLookup(text)} `;
 	const casualCase = !/\p{Lu}/u.test(text.slice(1));
@@ -1066,6 +1073,51 @@ function uniqueEntities(entities: TurnContext['entities']): TurnContext['entitie
 		seen.add(entity.id);
 		return true;
 	});
+}
+
+/** Main scene only. Retrieval names can rank history, not grant a speaker slot or access to beliefs. */
+function compactSpeakerFocus(characters: TurnContext['entities'], scene: TurnContext['entities'], cast: SceneCast,
+	action: string, speech: ReturnType<typeof npcDialogueSpans>, parts: ReadonlyMap<string, string[]>, exclusive: boolean, playerId?: string) {
+	const speakers = new Set(speech.map(span => span.speakerId));
+	const last = speech.at(-1)?.speakerId;
+	// Score names locally: another address cue ends a topic, as does a sentence
+	// boundary. A final comma-delimited name can itself be the addressee.
+	const segments = action.split(/[.!?;\r\n]+|(?=\b(?:ask|tell|address|about|regarding|concerning)\b)/iu);
+	const topics = segments.filter(segment => /^(?:about|regarding|concerning)\b/iu.test(segment));
+	const tails = new Set(topics.filter(segment => segment.includes(',')).map(segment => normalizeLookup(segment.slice(segment.lastIndexOf(',') + 1))));
+	const address = segments.filter(segment => !/^(?:about|regarding|concerning)\b/iu.test(segment)).join(' ');
+	// Resolve names before either cast limit. A shared alias is not a choice of addressee.
+	const owners = new Map<string, Set<string>>();
+	const words = ` ${normalizeLookup(address)} `;
+	const shortNames = new Set((action.match(/\b[A-Z][a-z]{2}\b/g) ?? []).map(normalizeLookup));
+	for (const match of address.matchAll(/\b(?:ask|tell|address)\s+([a-z]{3})\b/gi)) shortNames.add(normalizeLookup(match[1]));
+	const contentWords = new Set(queryTokens(action));
+	for (const actor of characters) {
+		for (const name of [actor.name, ...characterAliases(actor), ...asStringArray(metadataWithOriginal(actor).aliases)]) {
+			const key = normalizeLookup(name);
+			const shortName = shortNames.has(key) && contentWords.has(key)
+				&& !/^(?:her|him|his|she|you|our|its|can|may|did|was|are|why|how|say|sir|but|not)$/.test(key);
+			if ((key.length >= 4 || shortName) && (words.includes(` ${key} `) || tails.has(key))) {
+				owners.set(key, (owners.get(key) ?? new Set()).add(actor.id));
+			}
+		}
+	}
+	const named = new Set([...owners.values()].filter(ids => ids.size === 1).flatMap(ids => [...ids]));
+	for (const actor of characters) {
+		if (mentionsDistinctivePart(address, parts.get(actor.id)?.filter(part => !owners.has(part)))) named.add(actor.id);
+	}
+	// The prose need not repeat the place header for a recorded participant to answer.
+	const recorded = exclusive ? [] : characters.filter(actor => named.has(actor.id) && characterPresence(asRecord(actor.state)) === true);
+	// Only the scene and recorded candidates imply physical presence. Independently
+	// verified participants can also speak without being added to the room.
+	const local = [...scene, ...recorded].filter(actor => !cast.elsewhere.has(actor.id));
+	const eligible = uniqueEntities([...local, ...characters.filter(actor => speakers.has(actor.id))])
+		.filter(actor => actor.type === 'character' && actor.id !== playerId);
+	const addressed = eligible.filter(actor => named.has(actor.id));
+	// An attributed line protects its speaker in a crowd. It does not resolve a pronoun or grant knowledge.
+	const ordered = uniqueEntities([...addressed, ...eligible.filter(actor => actor.id === last), ...eligible]).slice(0, CHARACTER_BLOCK_LIMIT);
+	const continuing = topics.length && !addressed.length && ordered[0]?.id === last ? last : undefined;
+	return { addressed: addressed.slice(0, CHARACTER_BLOCK_LIMIT), ordered, continuing };
 }
 
 function selectCharacterBlockEntities(input: {
@@ -1257,7 +1309,7 @@ export function unchapteredDialogueEntries(ctx: Pick<TurnContext, 'recentEntries
 	return ctx.recentEntries.filter(entry => entry.position > boundary || bridgeIds.has(entry.id));
 }
 
-function renderEntries(ctx: TurnContext, currentEntryId: string, budget: number, turns?: number, appendOnly = false,
+function renderEntries(ctx: TurnContext, currentEntryId: string, budget: DialogueBudget, turns?: number, appendOnly = false,
 	carry?: (entryId: string) => ContextCarryRecord | undefined): DialogueMessage[] {
 	const messages: DialogueMessage[] = [];
 	for (const entry of unchapteredDialogueEntries({ recentEntries: narratorHistoryEntries(ctx), chapters: ctx.chapters, plannedChapterEnd: ctx.plannedChapterEnd })) {
@@ -1648,11 +1700,14 @@ export function buildServerTurnPrompt(
 	currentEntryId: string,
 	options: ServerTurnPromptOptions = {},
 ): ServerTurnPromptPacket {
-	const target = options.continuityTarget;
+	let inputRoom = options.continuityInputRoom;
+	if (options.inputCap) inputRoom = Math.min(inputRoom ?? options.inputCap.capTokens, options.inputCap.capTokens);
+	const target = options.continuityTarget && Math.max(1, Math.min(options.continuityTarget, inputRoom ?? options.continuityTarget));
 	const cutaway = Boolean(target && ctx.scenePov);
 	const question = Boolean(target && !cutaway && directedQuestion(options.playerAction ?? '', options.playerActionType));
 	if (target) {
 		const history = viewpointEntries(ctx);
+		const otherPov = new Set(cutaway ? ctx.recentEntries.filter(row => isParallelPovEntry(row) && !history.includes(row)).map(row => row.id) : []);
 		ctx = { ...ctx, recentEntries: !question ? history : history.filter(entry => {
 			const meta = entryMetadata(entry);
 			const original = asRecord(meta.originalMetadata);
@@ -1665,9 +1720,18 @@ export function buildServerTurnPrompt(
 			// A matching name or topic in the player's ledger is not an
 			// audience grant. Personal recollections come from scoped claims.
 			// Public events can still change what happens at the actor's location.
-			const published = (row: { visibility: string }) => row.visibility === 'public';
+			// Do not reintroduce an excluded handoff or superseded account via a second event projection.
+			const retired = new Set(ctx.retractedSourceIds);
+			const withheld = new Set(ctx.events.filter(row => row.type === 'correction' || retired.has(row.id)
+				|| row.sourceEntryIds?.some(id => otherPov.has(id) || retired.has(id))).map(row => row.id));
+			const published = (row: { visibility: string; id?: string; eventIds?: string[] }) => row.visibility === 'public'
+				&& !(row.id && withheld.has(row.id)) && !row.eventIds?.some(id => withheld.has(id));
 			const brief = ctx.gmBrief;
 			const actor = ctx.entities.find(row => row.id === ctx.sceneActorId);
+			if (actor) {
+				const projected = projectPovProfile(actor, ctx.entities, ctx.povReferences);
+				if (projected.warning) ctx = { ...ctx, entities: projected.entities, povEvidence: [projected.warning, ...ctx.povEvidence ?? []] };
+			}
 			const parties = new Set(actor ? [actor.id, actor.name, ...characterAliases(actor)].map(normalizeLookup).filter(Boolean) : []);
 			ctx = { ...ctx, chapters: [], arcs: [], sagas: [], recentControlEntries: [], sceneCheckpoint: null,
 				events: ctx.events.filter(published), threads: [], relationships: [],
@@ -1794,7 +1858,9 @@ export function buildServerTurnPrompt(
 			: asStringArray(event.npcEntityIds).some(id => sceneEntityIds.has(id));
 	}).map(event => event.id);
 	const narratorCtx = { ...ctx, gmBrief: narratorBrief };
-	const presentEntities = activeEntities
+	const requiresLiveChannel = (actor: TurnContext['entities'][number]) =>
+		characterPresence(asRecord(actor.state)) === false || sceneCast.elsewhere.has(actor.id);
+	const sceneCandidates = activeEntities
 		.map((entity, index) => {
 			const state = entity.state as Record<string, unknown> | null;
 			const matchesScene = entityMatchesScene(entity, sceneText, locationNames);
@@ -1807,20 +1873,22 @@ export function buildServerTurnPrompt(
 			const isSceneEntity = sceneEntityIds.has(entity.id);
 			// A stale present flag does not outweigh a record that places the character somewhere else.
 			const recordedElsewhere = entity.type === 'character' && sceneCast.elsewhere.has(entity.id) && !isNamedInScene;
+			// Remote speech never establishes physical presence.
+			const absent = target && !cutaway && entity.type === 'character' && !isProtagonist && requiresLiveChannel(entity);
 			const isPresent = (!cutaway || isSceneEntity || isNamedInScene) && !excludedByExclusiveScene && !recordedElsewhere && characterPresence(state ?? {}) === true && (isProtagonist || isSceneEntity || matchesScene);
 			const isCurrent = !cutaway && state?.current === true && matchesScene;
 			const rank = isCurrentLocation ? 0 : isNamedInScene ? 1 : isSceneEntity ? 2 : isProtagonist ? 3 : isPresent ? 4 : isPartyMember ? 5 : isCurrent ? 6 : 7;
 			return {
 				entity,
 				index,
-				isIncluded: !excludedByExclusiveScene && (isCurrentLocation || isSceneEntity || isProtagonist || isPresent || isPartyMember || isCurrent),
+				isIncluded: !absent && !excludedByExclusiveScene && (isCurrentLocation || isSceneEntity || isProtagonist || isPresent || isPartyMember || isCurrent),
 				rank,
 			};
 		})
 		.filter((item) => item.isIncluded)
 		.sort((a, b) => (a.rank - b.rank) || (a.index - b.index))
-		.slice(0, PRESENT_ENTITY_LIMIT)
 		.map((item) => item.entity);
+	const presentEntities = sceneCandidates.slice(0, PRESENT_ENTITY_LIMIT);
 	const presentEntityIds = new Set(presentEntities.map((entity) => entity.id));
 	const entityNameById = new Map(activeEntities.map((entity) => [entity.id, entity.name]));
 	const relevantFactions = selectRelevantFactions(ctx, retrieved, presentEntityIds, {
@@ -1940,8 +2008,16 @@ export function buildServerTurnPrompt(
 		return capture('factionSheets', faction.id, compact(`- ${faction.name}: ${details.join('; ')}`, FACTION_CARD_CHAR_LIMIT));
 	});
 
-	const distinctiveCharacterParts = distinctiveNameParts(activeEntities.filter((entity) => entity.type === 'character'));
-	const characterBlockEntities = selectCharacterBlockEntities({
+	const characters = activeEntities.filter(entity => entity.type === 'character');
+	const distinctiveCharacterParts = distinctiveNameParts(characters);
+	const latest = (sceneRun.narrations[0]?.content ?? '').slice(-SCENE_CAST_TEXT_CHARS);
+	const speech = target && !cutaway && !ctx.timeSkip ? npcDialogueSpans(latest, '', characters.map(actor => ({
+		id: actor.id, name: actor.name, requiresLiveChannel: requiresLiveChannel(actor),
+	}))) : [];
+	const focus = target && !cutaway ? compactSpeakerFocus(characters, sceneCandidates, sceneCast,
+		options.playerAction ?? '', speech,
+		distinctiveCharacterParts, exclusiveScene, protagonist?.id) : null;
+	const characterBlockEntities = focus?.ordered ?? selectCharacterBlockEntities({
 		activeEntities,
 		presentEntities,
 		retrieved,
@@ -1949,10 +2025,10 @@ export function buildServerTurnPrompt(
 		excludeEntityId: protagonist?.id,
 		distinctiveParts: distinctiveCharacterParts,
 	});
-	const addressedActors = characterBlockEntities.filter(entity => queryMentionsCharacter(retrieved.query, entity, distinctiveCharacterParts));
-	const actorSceneIds = new Set([...sceneEntityIds, ...addressedActors.map(entity => entity.id)]);
+	const addressedActors = focus?.addressed ?? characterBlockEntities.filter(entity => queryMentionsCharacter(retrieved.query, entity, distinctiveCharacterParts));
+	const actorSceneIds = focus ? sceneEntityIds : new Set([...sceneEntityIds, ...addressedActors.map(entity => entity.id)]);
 	const selectedBeliefs = selectPresentNpcBeliefs(ctx,
-		uniqueEntities([...addressedActors, ...presentEntities, ...characterBlockEntities]), protagonist?.id, actorSceneIds, retrieved.query);
+		focus?.ordered ?? uniqueEntities([...addressedActors, ...presentEntities, ...characterBlockEntities]), protagonist?.id, actorSceneIds, retrieved.query);
 
 	// Only threads that touch this scene are sent (liveThreads.ts); a quiet scene is not handed remote plots.
 	const candidateThreads = (options.suppressStrategicPressure ? [] : ctx.threads).filter((thread) => !dormantThreadIds.has(thread.id));
@@ -2001,27 +2077,31 @@ export function buildServerTurnPrompt(
 
 	const portrayalMode = presentEntities.length > 6 ? 'compact' : 'rich';
 	// Bring a directly addressed person into the four available slots even in a crowd.
-	const orderedCharacters = target && addressedActors.length
+	const orderedCharacters = target && !focus && addressedActors.length
 		? uniqueEntities([...addressedActors, ...characterBlockEntities]) : characterBlockEntities;
 	const cardEntities = orderedCharacters
 		.filter(entity => isUsableEntity(entity) && entity.type === 'character' && entity.id !== protagonist?.id)
 		.slice(0, CHARACTER_BLOCK_LIMIT);
 	const actionText = ` ${normalizeLookup(options.playerAction ?? '')} `;
 	const actorNameTokens = cardEntities.map(entity => normalizeLookup(entity.name).split(' ').filter(token => token.length >= 4));
-	const addressedIds = new Set(cardEntities.filter((entity, index) => lookupMentionsEntity(options.playerAction ?? '', entity)
-		|| actorNameTokens[index].some(token => actionText.includes(` ${token} `)
-			&& actorNameTokens.filter(tokens => tokens.includes(token)).length === 1)).map(entity => entity.id));
+	const addressedIds = focus ? new Set(focus.addressed.map(actor => actor.id))
+		: new Set(cardEntities.filter((entity, index) => lookupMentionsEntity(options.playerAction ?? '', entity)
+			|| actorNameTokens[index].some(token => actionText.includes(` ${token} `)
+				&& actorNameTokens.filter(tokens => tokens.includes(token)).length === 1)).map(entity => entity.id));
 	// The addressed character gets the largest card so its personality and voice survive budgeting.
 	// For an ensemble the scene tier retains each voice and current aims without
 	// spending the entire request on four full biographies.
 	const ensemble = target && (addressedIds.size > 2 || (addressedIds.size > 1 && (options.extraReserveTokens ?? 0) > 1000));
 	const cardTier = (entityId: string): CharacterCardTier => addressedIds.has(entityId) && !ensemble ? 'addressed' : 'scene';
+	const cardPresence = (actor: TurnContext['entities'][number]) =>
+		focus && requiresLiveChannel(actor) ? false : sceneEntityIds.has(actor.id) ? true : undefined;
 	// Speaker cards are the character's own knowledge; GM-only timeline links stay in the narrator view.
 	const dialogueActorCards = cardEntities.map(entity => ({ id: entity.id, name: entity.name,
-		text: renderCharacterBlocks(narratorCtx, [entity], protagonist?.id, retrieved.query, { tier: cardTier(entity.id), view: 'actor', presentIds: sceneEntityIds }) }));
+		...(focus && requiresLiveChannel(entity) ? { requiresLiveChannel: true } : {}),
+		text: renderCharacterBlocks(narratorCtx, [entity], protagonist?.id, retrieved.query, { tier: cardTier(entity.id), view: 'actor', presence: cardPresence(entity) }) }));
 	const narratorCardText = new Map(cardEntities.map(entity => [entity.id,
-		renderCharacterBlocks(narratorCtx, [entity], protagonist?.id, retrieved.query, { tier: cardTier(entity.id), view: 'narrator', presentIds: sceneEntityIds })]));
-	const actionActors = dialogueActorCards.filter(actor => addressedIds.has(actor.id));
+		renderCharacterBlocks(narratorCtx, [entity], protagonist?.id, retrieved.query, { tier: cardTier(entity.id), view: 'narrator', presence: cardPresence(entity) })]));
+	const actionActors = dialogueActorCards.filter(actor => addressedIds.has(actor.id) || actor.id === focus?.continuing);
 	const narratorActorIds = new Set((actionActors.length ? actionActors : dialogueActorCards).map(actor => actor.id));
 	const cardedEntityIds = new Set(orderedCharacters.slice(0, CHARACTER_BLOCK_LIMIT).map(entity => entity.id));
 	const entityLines = presentEntities.filter((entity) => entity.id !== protagonist?.id).map((entity) =>
@@ -2101,7 +2181,8 @@ export function buildServerTurnPrompt(
 		: buildServerNarrativeSystemPrompt(ctx.story, options.narrativePreset);
 	const situationalRules = buildServerSituationalRules(ctx.story, options.narrativePreset);
 
-	const parallelWriteCommand = renderParallelWriteCommand(retrieved.query);
+	const parallelWriteCommand = [renderParallelWriteCommand(retrieved.query), ...(cutaway && ctx.povEvidence?.length
+		? ['GM only, not actor knowledge. Leave conflicting reports unresolved.', ...ctx.povEvidence] : [])].filter(Boolean).join('\n');
 	const recentCorrections = (ctx.recentControlEntries ?? [])
 		.filter(isPlayerCorrectionEntry).slice(-6)
 		.map(entry => capture('playerCorrections', entry.id,
@@ -2145,7 +2226,8 @@ export function buildServerTurnPrompt(
 	].join('\n') : '';
 	const useTurnLimit = options.recentDialogueTurns !== undefined || options.recentDialogueTokens === undefined;
 	const configuredDialogueTurns = useTurnLimit ? normalizeRecentDialogueTurns(options.recentDialogueTurns) : undefined;
-	const configuredDialogueTokens = useTurnLimit ? RECENT_DIALOGUE_SAFETY_TOKENS : normalizeRecentDialogueTokens(options.recentDialogueTokens);
+	const configuredDialogueTokens = useTurnLimit && (!target || options.recentDialogueTokens === undefined)
+		? RECENT_DIALOGUE_SAFETY_TOKENS : normalizeRecentDialogueTokens(options.recentDialogueTokens);
 	// Leave space for the player's request, GM protocol, tool definitions, framing
 	// and the tagged sections. Spend less on dialogue when the cast is dense.
 	const questionHint = question && protagonist && options.playerAction
@@ -2156,21 +2238,29 @@ export function buildServerTurnPrompt(
 		gmLedInstruction({ tools: ['gmRollDice', 'askPlayerToRoll'], compactScene }),
 		renderSituationalRulesBlock(selectSituationalRules(situationalRules, localRuleIds(situationalRules, compactScene))),
 	].join('\n\n')) + 850 + (handoffHint ? countTokens(handoffHint) : 0) + (questionHint ? countTokens(questionHint) : 0) + (options.extraReserveTokens ?? 0) : 0;
+	const timeSkipNoticeDraft = ctx.timeSkip ? renderTimeSkipNotice(ctx.timeSkip, ctx.events) : '';
+	// The time-skip notice is mandatory evidence: reserve its room before dialogue borrows any.
 	const mandatory = target ? countTokens([
 		system, premise, authoredReference, playerCharacter.identity, playerCharacter.current, canonTimeline,
 		worldState, campaignStateStable, campaignStateRecent, parallelWriteCommand, ...recentCorrections,
 		dueTimelineBrief, strategicPlotPressure, ...characterBlocks, ...agencyLines, ...beliefLines, ...agreementLines, ties,
-		retrievedMemory, pendingChapterNotice,
+		retrievedMemory, pendingChapterNotice, timeSkipNoticeDraft,
 	].filter(Boolean).join('\n\n')) : 0;
-	// Leave a bridge to the last exchange even when a large cast and tool
-	// definitions consume most of the request. renderEntries preserves both ends.
-	const compactDialogueTokens = target
-		? Math.min(MAX_DIALOGUE_TOKENS, configuredDialogueTokens, Math.max(384, target - reserved - mandatory - 560))
-		: useTurnLimit ? RECENT_DIALOGUE_SAFETY_TOKENS : Math.min(configuredDialogueTokens, 8_000);
 	const turnLimit = target ? Math.min(configuredDialogueTurns ?? 6, 6)
 		: configuredDialogueTurns === undefined ? undefined : Math.min(configuredDialogueTurns, 10);
+	// Leave room for scene labels and handoff. Only complete exchanges can borrow
+	// beyond the ordinary target, up to six ~400-token pairs, never past model room.
+	const fixedTokens = reserved + mandatory + 560;
+	const ordinary = target
+		? Math.min(MAX_DIALOGUE_TOKENS, configuredDialogueTokens, Math.max(384, target - fixedTokens))
+		: useTurnLimit ? RECENT_DIALOGUE_SAFETY_TOKENS : Math.min(configuredDialogueTokens, 8_000);
+	const available = inputRoom === undefined ? MAX_DIALOGUE_TOKENS : inputRoom - fixedTokens;
+	const whole = target === ORDINARY_INPUT_TOKENS
+		? Math.max(ordinary, Math.min(2_400, configuredDialogueTokens, available)) : ordinary;
 	const compactMessages = target || (!options.appendOnlyDialogue && ctx.sceneCheckpoint?.notes.length)
-		? renderEntries(ctx, currentEntryId, compactDialogueTokens, turnLimit) : [];
+		? renderEntries(ctx, currentEntryId, { whole, partial: ordinary }, turnLimit) : [];
+	const compactDialogueTokens = compactMessages.some(message => message.partial) ? ordinary : whole;
+
 	const compactFirstPosition = ctx.recentEntries.find(entry => entry.id === compactMessages[0]?.sourceId)?.position;
 	const checkpointCoversOlderDialogue = compactFirstPosition != null
 		&& (ctx.sceneCheckpoint?.sourceEnd ?? -1) >= compactFirstPosition - 1
@@ -2198,9 +2288,9 @@ export function buildServerTurnPrompt(
 		? capDialogue(windowMessages, dialogueBudgetChars(capRoomChars)) : { messages: windowMessages, exchangesDropped: 0 };
 	const renderedMessages = cappedDialogue.messages;
 	const sceneAlreadyInDialogue = latestSceneEntry && renderedMessages.some(message =>
-		message.sourceId === latestSceneEntry.id && message.role === 'assistant' && !message.partial);
+		message.sourceId === latestSceneEntry.id && message.role === 'assistant' && (!message.partial || Boolean(target && message.content)));
 	// After a World Chronicle time skip the latest narration is the scene before the gap, not the scene to continue.
-	const timeSkipNotice = ctx.timeSkip ? renderTimeSkipNotice(ctx.timeSkip, ctx.events, capture) : '';
+	const timeSkipNotice = ctx.timeSkip ? capture('requiredScene', `timeskip:${ctx.timeSkip.changeId}`, timeSkipNoticeDraft) : '';
 	const sceneHandoff = ctx.timeSkip
 		? `Scene before the time skip (it has ended; do not resume it):\n${sceneAlreadyInDialogue ? 'the latest narrator message in recent dialogue.' : latestNarrationExcerpt(ctx) || compact(currentScene, 900)}`
 		: sceneAlreadyInDialogue
@@ -2367,7 +2457,10 @@ export function buildServerTurnPrompt(
 			return [{ kind, id, start, end: start + text.length }];
 		});
 	};
-	const contextRecords = recordsIn(prompt);
+	// Keep ownership on the internal record only. A rendered label is not an identity.
+	const beliefOwners = new Map(selectedBeliefs.map(row => [row.id, row.believerEntityId]));
+	const contextRecords = recordsIn(prompt).map(record => record.kind === 'beliefs'
+		? { ...record, believerEntityId: beliefOwners.get(record.id) } : record);
 	const stableContextRecords = recordsIn(stableContext);
 	const dynamicContextRecords = recordsIn(dynamicPrompt);
 	const compiledPrompt = compilePromptSections([

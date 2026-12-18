@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { RetrievedMemoryPacket } from '$lib/contracts/memory';
+import { capture, coast, compact } from '../evals/gmContinuity';
 import type { TurnContext } from './context';
 import { buildServerTurnPrompt } from './promptPacket';
 import { normalizeCharacterCard, renderCharacterCard } from './characterContext';
@@ -38,6 +39,141 @@ function scene(): TurnContext {
 }
 
 describe('character contract in turn context', () => {
+	it.each([true, false])('keeps long signals distinct on the wire (with personality: %s)', async withPersonality => {
+		const profiles = [
+			{ personality: 'A wary broker who never takes a smiling stranger at their word.', goal: 'Do not sell the pier, even if the council offers to clear the debt.' },
+			{ personality: 'A gregarious host who draws even the quietest guest into conversation.', goal: 'Sell the pier before winter, but only if the crew can stay employed.' },
+		];
+		for (const index of [0, 1]) {
+			const ctx = scene();
+			for (const [i, id] of ['npc_maera', 'npc_corlys'].entries()) {
+				const profile = profiles[i ? 1 - index : index];
+				ctx.entities.find(row => row.id === id)!.state = { present: true, goal: profile.goal,
+					personality: withPersonality ? `${profile.personality} Keeps track of the tides.` : '' };
+			}
+			const { text, packet } = await capture(ctx, { ...compact, presentNpcIds: ['npc_maera', 'npc_corlys'] }, 'I ask Maera Belaerys about the pier.');
+			const expected = withPersonality ? profiles[index].personality : profiles[index].goal;
+			const speaker = packet.dialogueActorCards.find(card => card.id === 'npc_maera')!.text;
+			const cue = speaker.split('\n').find(line => line.startsWith('[Play]:'))!;
+			expect(cue).toContain(expected);
+			expect(cue).not.toContain('Keeps track');
+			expect(text).toContain(cue);
+		}
+	});
+
+	it('points back to an indivisible long condition rather than asserting a partial goal', () => {
+		const goal = 'Do not sell the pier to the council or its agents under any circumstances unless the crew has secured permanent berths.';
+		const card = normalizeCharacterCard({ entity: character('m', 'Mara', { goal }) });
+		const { text } = renderCharacterCard(card, { tier: 'addressed', view: 'actor' });
+		expect(text).toContain(`[Goals]: ${goal}`);
+		expect(text).toContain('[Play]: See full Goals starting “Do not sell the pier…”');
+	});
+
+	it('reserves the entire omission note on a nearly full addressed card', () => {
+		const card = normalizeCharacterCard({ entity: { id: 'm', name: 'Mara', state: {
+			personality: 'p'.repeat(1200), speechStyle: 's'.repeat(900), goal: 'g'.repeat(500),
+			developments: ['d'.repeat(357)], bio: 'b'.repeat(900), appearance: 'a'.repeat(500),
+			currentAction: 'c'.repeat(120), dialogueExamples: ['One for the tide.'],
+		} }, affiliations: ['f'.repeat(300)] });
+		const result = renderCharacterCard(card, { tier: 'addressed', view: 'actor' });
+		expect(result.text.length).toBeLessThanOrEqual(4200);
+		expect(result.includedSections).toEqual(expect.arrayContaining(['Personality', 'Voice', 'Goals', 'Developments', 'Current state', 'Dialogue examples']));
+		expect(result.text).toContain('One for the tide.');
+		expect(result.text).toContain(`[Omitted for context budget: ${result.omittedSections.join(', ')}]`);
+	});
+
+	it('keeps short authored samples as style only, ahead of biography under pressure', async () => {
+		const ctx = scene();
+		const state = { present: true, speechStyle: 'Counts in couplets.', dialogueExamples: [
+			'Long monologue '.repeat(100), 'Two for the tide.', 'Three for the sea.', 'Four for the shore.', 'Fifth sample.',
+		] };
+		ctx.entities.find(row => row.id === 'npc_maera')!.state = state;
+		const { text, packet } = await capture(ctx, { ...compact, presentNpcIds: ['npc_maera'] }, 'I ask Maera Belaerys about the ledger.');
+		for (const body of [text, packet.dialogueActorCards.find(card => card.id === 'npc_maera')!.text]) {
+			expect(body).toContain('style only, not events');
+			expect(body).toContain('Two for the tide.');
+			expect(body).toContain('Four for the shore.');
+			expect(body).not.toMatch(/Fifth sample|Long monologue/);
+		}
+		const card = normalizeCharacterCard({ entity: character('m', 'Maera', { ...state,
+			personality: 'Patient. '.repeat(150), bio: 'Old biography. '.repeat(80), developments: ['New work. '.repeat(100)],
+			goals: ['New goal. '.repeat(60)], knownFacts: ['Known. '.repeat(50), 'Observed. '.repeat(50)],
+			eventMemory: { saw: ['Witnessed. '.repeat(32)], did: ['Worked. '.repeat(42)] },
+		}) });
+		const dense = renderCharacterCard(card, { tier: 'addressed', view: 'actor' });
+		expect(dense.text.slice(0, 2200)).toContain('Two for the tide.');
+		expect(dense.includedSections).toContain('Remembered continuity');
+		expect(dense.omittedSections).toContain('Biography');
+		expect(dense.text.length).toBeLessThanOrEqual(4200);
+	});
+
+	it('follows the evidence, not the name, in a crowded request with the same action', async () => {
+		const voices = [
+			{ personality: 'Blunt', pressures: ['A debt falls due'] },
+			{ personality: 'Deferential', speechStyle: 'Soft questions', mannerisms: ['Pauses before names'] },
+		];
+		for (const index of [0, 1]) {
+			const ctx = coast();
+			for (const entry of ctx.recentEntries) {
+				if (entry.type === 'narration') entry.content = `Ledger ${entry.position}. ` + ' copper'.repeat(330);
+			}
+			const mara = ctx.entities.find(row => row.id === 'mara')!;
+			mara.state = { ...mara.state, ...voices[index] };
+			const others = ['Silas', 'Denna', 'Toma', 'Rhea', 'Quill'];
+			for (const name of others) ctx.entities.push({ ...mara, id: name, name, description: name,
+				state: { present: true, ...(name === 'Silas' ? voices[1 - index] : {}) } });
+			const { text, packet } = await capture(ctx, { ...compact, recentDialogueTurns: 6, presentNpcIds: [...others, 'mara'] }, 'I ask Mara what she wants.');
+			const speaker = packet.dialogueActorCards.find(card => card.id === 'mara')!.text;
+			for (const body of [speaker, text]) {
+				expect(body).toContain(`[Personality]: ${voices[index].personality}`);
+				expect(body).toContain(index ? '[Voice]: Soft questions | mannerisms: Pauses before names' : '[Play]: Blunt');
+			}
+			expect(speaker).not.toContain(voices[1 - index].personality);
+			expect(speaker).not.toContain(index ? '[Play]' : 'Soft questions');
+			const dialogue = JSON.parse(text).messages.filter((m: { role: string }) => ['user', 'assistant'].includes(m.role));
+			expect(dialogue.slice(0, -1)).toEqual(ctx.recentEntries.slice(-12).map(row => ({
+				role: row.type === 'narration' ? 'assistant' : 'user', content: row.content,
+			})));
+		}
+	});
+
+	it.each([
+		{ fields: { emotionalState: 'Relieved', currentAction: 'Pouring tea' }, cue: 'Relieved' },
+		{ fields: { currentDisposition: 'Guarded' }, cue: 'Guarded' },
+		{ fields: { relationship: 'Estranged friend' }, cue: 'Estranged friend' },
+		{ fields: { pressures: ['Rent due'] }, cue: 'Rent due' },
+		{ fields: { goals: ['Keep the lease'] }, cue: 'Keep the lease' },
+		{ fields: { currentAction: 'Sorting coins', rank: 'Captain', appearance: 'Stern brow' }, cue: '' },
+		{ fields: {}, cue: '' },
+	])('uses only personal signals for a sparse card: $fields', async ({ fields, cue }) => {
+		const ctx = scene();
+		ctx.entities.find(row => row.id === 'npc_maera')!.state = { present: true, ...fields };
+		const { text, packet } = await capture(ctx, { ...compact, presentNpcIds: ['npc_maera'] }, 'I sit beside Maera Belaerys.');
+		const speaker = packet.dialogueActorCards.find(card => card.id === 'npc_maera')!.text;
+		for (const body of [speaker, text]) {
+			if (cue) expect(body).toContain(`[Play]: ${cue}`);
+			else expect(body).not.toContain('[Play]');
+		}
+		expect(speaker).not.toMatch(/poison|\[Voice\]/);
+	});
+
+	it.each(['Maera Belaerys', 'The Weaver'])('sends legacy speech style for %s without sharing private evidence', async name => {
+		const ctx = scene();
+		const state = { present: true, aliases: ['The Weaver'], speech_style: 'Counts in couplets.', dialogueExamples: ['Two for the tide.'] };
+		ctx.entities.find(row => row.id === 'npc_maera')!.state = state;
+		ctx.recentEntries[0].metadata = { actionType: 'think' };
+		ctx.recentEntries[0].content = 'PRIVATE_DOUBT';
+		const result = await capture(ctx, { ...compact, presentNpcIds: ['npc_maera', 'npc_corlys'] }, `I ask ${name} about the ledger.`);
+		const speaker = result.packet.dialogueActorCards.find(card => card.id === 'npc_maera')!.text;
+		expect(result.text).toContain('[secret narrator-only] linked: The magistrate plans to poison');
+		expect(speaker).not.toMatch(/PRIVATE_DOUBT|poison|Gruff/);
+		for (const text of [result.text, speaker]) {
+			expect(text).toContain('[Voice]: Counts in couplets.');
+			expect(text).toContain('Two for the tide.');
+		}
+		expect(normalizeCharacterCard({ entity: character('m', name, state) }).provenance['voice.guidance']).toBe('state.speech_style');
+	});
+
 	it("keeps the addressed character's full personality and voice through context assembly", () => {
 		const action = 'I ask Maera Belaerys what she wants for the ledger.';
 		const prompt = buildServerTurnPrompt(scene(), packet(action), 'entry_current', { playerAction: action, presentNpcIds: ['npc_maera', 'npc_corlys'] });

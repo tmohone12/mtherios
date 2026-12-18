@@ -2,7 +2,7 @@ import type { CampaignStateFact } from '$lib/contracts/campaignState';
 import type { RetrievedMemoryPacket, TurnContextReceipt } from '$lib/contracts/memory';
 import type { SceneCheckpointNote, SceneCheckpointSelection } from '$lib/contracts/sceneCheckpoint';
 import { extractSceneNotes, sceneCheckpointSources } from '$lib/server/memory/sceneCheckpoint';
-import { isParallelPovEntry, latestNarrationForPov } from '$lib/services/ai/context/parallelPov';
+import { isParallelPovEntry, latestNarrationForPov, isOpenParallelPov } from '$lib/services/ai/context/parallelPov';
 import { countTokens } from '$lib/utils/tokens';
 import { isNarrativeTimelineEvent } from '$lib/server/events/timeline';
 import { characterAliases } from '$lib/utils/characterState';
@@ -192,9 +192,27 @@ export function supersededSourceIds(rows: readonly { metadata?: unknown }[]) {
 	return replaced;
 }
 
+// Effectiveness is independent of disclosure: a private revision may veto an
+// obsolete source, while a scheduled or off-branch revision cannot do so.
+export function effectiveHistoryFlags(meta: Record<string, unknown>, turn: number): boolean {
+	return !meta.retracted && !meta.retired && !meta.branchId && !meta.branch_id
+		&& (!meta.status || ['active', 'committed', 'accepted'].includes(String(meta.status)))
+		&& ![meta.actionType, meta.action_type].some(value => String(value).toLowerCase() === 'think')
+		&& !(Number(meta.validFromTurn) > turn) && (meta.validToTurn == null || Number(meta.validToTurn) > turn)
+		&& isNarrativeTimelineEvent({ status: 'committed', metadata: meta })
+		&& (!meta.originalMetadata || effectiveHistoryFlags(meta.originalMetadata as Record<string, unknown>, turn));
+}
+
+type HistoryEvent = Pick<TurnContext['events'][number], 'type' | 'status' | 'createdTurn' | 'occurredTurn' | 'metadata'>;
+export function effectiveHistoryEvent(event: HistoryEvent, turn: number) {
+	return event.status === 'committed' && !(event.createdTurn > turn || (event.occurredTurn ?? 0) > turn)
+		&& isNarrativeTimelineEvent(event) && effectiveHistoryFlags(event.metadata ?? {}, turn);
+}
+
 export function historyRetractions(ctx: TurnContext, packet?: RetrievedMemoryPacket) {
 	const replaced = supersededSourceIds([
-		...ctx.events.filter(event => event.type === 'correction' && isNarrativeTimelineEvent(event)),
+		...ctx.events.filter(event => event.type === 'correction' && effectiveHistoryEvent(event, ctx.story.currentTurn)
+			&& !ctx.retractedSourceIds?.includes(event.id)),
 		...(packet?.nodes ?? []).filter(node => node.storyId === ctx.story.id && node.type !== 'npc_belief'),
 	]);
 	for (const id of ctx.retractedSourceIds ?? []) replaced.add(id);
@@ -310,6 +328,7 @@ export function chooseCheckpointNotes(notes: SceneCheckpointNote[], rank: Rank) 
 export function viewpointEntries(ctx: TurnContext) {
 	const entries = ctx.recentEntries;
 	if (ctx.scenePov) {
+		if (isOpenParallelPov(ctx.scenePov) && !ctx.scenePov.direction?.startsWith('continue the latest parallel POV')) return [];
 		const previous = latestNarrationForPov(entries, ctx.scenePov);
 		return previous ? [previous] : [];
 	}

@@ -28,9 +28,13 @@ export function selectRecentDialogue(input: DialogueMessage[], requestedBudget =
 	return selectDialogueWithinBudget(input, normalizeRecentDialogueTokens(requestedBudget), requestedTurns);
 }
 
+/** Extra room for complete exchanges must not inflate an oversized excerpt. */
+export type DialogueBudget = number | { whole: number; partial: number };
+
 /** The planner has already applied user settings. Its remaining room can be
  * smaller than the smallest selectable preference on a crowded turn. */
-export function selectDialogueWithinBudget(input: DialogueMessage[], budget: number, requestedTurns?: number): DialogueMessage[] {
+export function selectDialogueWithinBudget(input: DialogueMessage[], allowance: DialogueBudget, requestedTurns?: number): DialogueMessage[] {
+	const whole = typeof allowance === 'number' ? allowance : allowance.whole;
 	const groups: DialogueMessage[][] = [];
 	for (const item of input) {
 		const message = { ...item, content: toWellFormedText(item.content).trim() };
@@ -45,8 +49,9 @@ export function selectDialogueWithinBudget(input: DialogueMessage[], budget: num
 		const group = eligible[i];
 		const tokens = group.map(message => countTokens(message.content));
 		const total = tokens.reduce((sum, count) => sum + count, 0);
-		if (used + total > budget) {
+		if (used + total > whole) {
 			if (!selected.length) {
+				const budget = typeof allowance === 'number' ? allowance : Math.min(whole, allowance.partial);
 				// Protect short input and private-thought labels before sharing the rest.
 				const minimum = Math.min(64, Math.floor(budget / group.length));
 				const allowances = tokens.map(count => Math.min(count, minimum));
