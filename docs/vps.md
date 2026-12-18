@@ -2,9 +2,19 @@
 
 Use your existing deployment panel and HTTPS routing. MythEngine has no remote server controls. The only update action is a read-only comparison against [tmohone12/mtherios](https://github.com/tmohone12/mtherios).
 
+## Switch an existing library to master
+
+Open **Settings → Software updates** and record the installed commit and the branch used for comparison. Check the source branch in your hosting panel separately. The panel chooses which code to build. The update check only compares commits.
+
+1. Let active turns finish and back up the database and library volumes.
+2. Edit the existing deployment. Keep the same Compose project name, volumes, credentials and hostname.
+3. Select `master` as the source branch. Remove any old `MYTHENGINE_UPDATE_BRANCH` override or set it to `master`. Pass the commit being built as `MYTHENGINE_GIT_COMMIT`.
+4. Rebuild and recreate the app service. A restart alone keeps the previous image. Startup applies pending database migrations.
+5. Verify the installed commit against the deployment log and confirm the update check shows `master`. If your library appears empty, verify the project name and volume mounts before importing anything.
+
 ## Deploy one library
 
-Choose the Git branch `codex/journal-private-vps` in your panel. Point Docker Compose to [deploy/vps/compose.yaml](../deploy/vps/compose.yaml) in the checkout. Build from the repository root. Use a unique Compose project name for each person, e.g. `journal-iris`. A project owns a separate PostgreSQL database, Qdrant storage, data volume, account volume and server process. Give each project a different hostname, port and password. Use a trusted host operator and keep each project's volumes and environment private.
+Choose the Git branch `master` in your panel. Point Docker Compose to [deploy/vps/compose.yaml](../deploy/vps/compose.yaml) in the checkout. Build from the repository root. Use a unique Compose project name for each person, e.g. `journal-iris`. A project owns a separate PostgreSQL database, Qdrant storage, data volume, account volume and server process. Give each project a different hostname, port and password. Use a trusted host operator and keep each project's volumes and environment private.
 
 | Panel variable | Set it to |
 | --- | --- |
@@ -12,7 +22,7 @@ Choose the Git branch `codex/journal-private-vps` in your panel. Point Docker Co
 | `MYTHENGINE_PORT` | An unused loopback port for this library, e.g. `5174` |
 | `DB_PASSWORD` | A unique random URL-safe secret, at least 32 characters. Keep it stable across redeploys. |
 | `MYTHENGINE_GIT_COMMIT` | The 40-character commit SHA your panel is building. With a checkout use `git rev-parse HEAD`. |
-| `MYTHENGINE_UPDATE_BRANCH` | Defaults to `codex/journal-private-vps`. Set this to the branch you deploy. |
+| `MYTHENGINE_UPDATE_BRANCH` | Defaults to `master`. Set this to the branch you deploy. |
 | `MYTHENGINE_GITHUB_TOKEN` | Optional server-side secret. For private GitHub reads use a fine-grained token for this repository with [Contents read access](https://docs.github.com/en/rest/commits/commits#get-a-commit). |
 
 Provide secrets through the panel at runtime. Keep them out of Git, URLs, browser storage and build arguments. The app also accepts `MYTHENGINE_GITHUB_TOKEN_FILE` when the host mounts a secret file and passes that variable into the app container. A Git checkout credential on the host is separate from the running container.

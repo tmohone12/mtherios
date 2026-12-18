@@ -6,7 +6,7 @@ services:
       dockerfile: deploy/vps/Dockerfile
       args:
         REVISION: ${MYTHENGINE_GIT_COMMIT:-local}
-        UPDATE_BRANCH: ${MYTHENGINE_UPDATE_BRANCH:-codex/journal-private-vps}
+        UPDATE_BRANCH: ${MYTHENGINE_UPDATE_BRANCH:-master}
     init: true
     restart: unless-stopped
     read_only: true
