@@ -154,7 +154,7 @@ export function normalizeCharacterCard(input: CharacterCardInput): CharacterCard
 			goals: list(provenance, 'personality.goals', [['state.goals', state.goals], ['metadata.goals', metadata.goals], ['state.goal', state.goal], ['metadata.goal', metadata.goal]]),
 		},
 		voice: {
-			guidance: pick(provenance, 'voice.guidance', [['state.speechStyle', state.speechStyle], ['state.voice', state.voice], ['metadata.speechStyle', metadata.speechStyle], ['metadata.voice', metadata.voice]]),
+			guidance: pick(provenance, 'voice.guidance', [['state.speechStyle', state.speechStyle], ['state.speech_style', state.speech_style], ['state.voice', state.voice], ['metadata.speechStyle', metadata.speechStyle], ['metadata.speech_style', metadata.speech_style], ['metadata.voice', metadata.voice]]),
 			mannerisms: list(provenance, 'voice.mannerisms', [['state.mannerisms', state.mannerisms], ['metadata.mannerisms', metadata.mannerisms]]),
 			examples: list(provenance, 'voice.examples', [['state.dialogueExamples', state.dialogueExamples], ['state.exampleDialogue', state.exampleDialogue], ['metadata.dialogueExamples', metadata.dialogueExamples], ['metadata.exampleDialogue', metadata.exampleDialogue]]),
 		},
@@ -184,7 +184,7 @@ interface TierLimits { budget: number; budgetWithContinuity: number; appearance:
 /** Scene limits match the card budget used before the contract; the addressed character gets room to be portrayed. */
 const TIERS: Record<CharacterCardTier, TierLimits> = {
 	scene: { budget: 1400, budgetWithContinuity: 1800, appearance: 140, personality: 260, biography: 280, goals: 180, keyHistoryItem: 95, affiliations: 100, voice: 200, continuityLines: 5, continuityLine: 220, examples: 0 },
-	addressed: { budget: 4200, budgetWithContinuity: 4200, appearance: 500, personality: 1200, biography: 900, goals: 500, keyHistoryItem: 160, affiliations: 300, voice: 900, continuityLines: 8, continuityLine: 320, examples: 900 },
+	addressed: { budget: 4200, budgetWithContinuity: 4200, appearance: 500, personality: 1200, biography: 900, goals: 500, keyHistoryItem: 160, affiliations: 300, voice: 900, continuityLines: 8, continuityLine: 320, examples: 180 },
 };
 
 /** The newest items (at most `count`) that fit in `cap` characters, kept in story order. */
@@ -204,6 +204,36 @@ function capped(text: string, cap: number): string {
 	const cut = text.slice(0, cap);
 	const sentence = Math.max(cut.lastIndexOf('. '), cut.lastIndexOf('; '));
 	return `${(sentence > cap * 0.6 ? cut.slice(0, sentence + 1) : cut).trimEnd()}…`;
+}
+
+// Acting options, not a new speech style. Use only signals already shown on this
+// card; never infer temperament from blocking, appearance, memories or GM links.
+function playCue(personality: string, goals: string[], scene: string[]): string {
+	const signal = (label: string) => scene.find(line => line.startsWith(`${label}: `))?.slice(label.length + 2);
+	const anchor = (value: string, label: string) => {
+		const text = whitespace(value);
+		if (text.length <= 60) return text;
+		const first = text.split(/(?<=[.!?])\s+/, 1)[0];
+		if (first.length <= 95) return first;
+		// A fragment may lose a negation or condition. Quote only as a locator,
+		// never as a standalone trait, want or instruction.
+		const opening = text.split(' ', 5).join(' ').slice(0, 48);
+		return `See full ${label} starting “${opening}…”`;
+	};
+	const pressure = signal('pressure');
+	if (personality) {
+		const beat = goals.length ? 'how would they press the point or let it lie?'
+			: pressure ? 'let the pressure color what they say or sidestep.' : 'shape how they answer, disagree or stay quiet.';
+		return `${anchor(personality, 'Personality')} — ${beat}`;
+	}
+	if (goals.length) return `${anchor(goals[0], 'Goals')} — let the want guide the reply without naming it.`;
+	const mood = signal('emotional state');
+	if (mood) return `${anchor(mood, 'Mood')} — let it affect pace or silence.`;
+	const stance = signal('disposition');
+	if (stance) return `${anchor(stance, 'Disposition')} — how much would they volunteer?`;
+	if (pressure) return `${anchor(pressure, 'Pressure')} — what might they leave unsaid?`;
+	const bond = signal('relationship');
+	return bond ? `${anchor(bond, 'Relationship')} — let familiarity or distance shape the wording.` : '';
 }
 
 export interface RenderedCharacterCard {
@@ -243,11 +273,18 @@ export function renderCharacterCard(card: CharacterCardV1, options: { tier: Char
 	const goals = [...drives, ...aims];
 	const appearance = [card.identity.appearance, card.identity.presentation ? `Current presentation: ${card.identity.presentation}` : ''].filter(Boolean).join('; ');
 	const biography = unique([card.identity.description, card.identity.biography]).join('; ');
+	// Keep one complete sample before biography. Extra samples use only spare room.
+	const samples = limits.examples ? unique(card.voice.examples.map(whitespace))
+		.filter(line => line.length <= limits.examples).slice(0, 3) : [];
+	const examples = { id: 'Dialogue examples', priority: 5.5,
+		text: samples.length ? `[Dialogue examples — style only, not events]:\n- ${samples[0]}` : '' };
 	type Section = { id: string; text: string; priority: number; required?: boolean };
 	const sections: Section[] = [
 		{ id: 'Appearance', priority: 7, text: appearance ? `[Appearance]: ${capped(appearance, limits.appearance)}` : '' },
 		// Required for portrayal; "." marks a personality that has not been recorded.
 		{ id: 'Personality', priority: 1, required: true, text: `[Personality]: ${personality ? capped(personality, limits.personality) : '.'}` },
+		{ id: 'Voice', priority: 2, required: true, text: voice ? `[Voice]: ${capped(voice, limits.voice)}` : '' },
+		examples,
 		{ id: 'Biography', priority: 6, text: biography ? `[bio]: ${capped(biography, limits.biography)}` : '' },
 		// Newest developments first when the budget is short; they are what the story changed.
 		{ id: 'Developments', priority: 5, text: card.identity.developments.length
@@ -255,9 +292,7 @@ export function renderCharacterCard(card: CharacterCardV1, options: { tier: Char
 		{ id: 'Goals', priority: 5, text: goals.length ? `[Goals]: ${capped(goals.join('; '), limits.goals)}` : '' },
 		{ id: 'Current state', priority: 4, text: card.scene.length ? `[Key History]: ${card.scene.map(line => capped(line, limits.keyHistoryItem)).join('; ')}` : '' },
 		{ id: 'Affiliations', priority: 8, text: card.affiliations.length ? `[Affiliations]: ${capped(card.affiliations.join('; '), limits.affiliations)}` : '' },
-		{ id: 'Voice', priority: 2, required: true, text: voice ? `[Voice]: ${capped(voice, limits.voice)}` : '' },
 		{ id: 'Remembered continuity', priority: 3, text: continuity.length ? `[Remembered continuity]:\n${continuity.map(line => `- ${line}`).join('\n')}` : '' },
-		{ id: 'Dialogue examples', priority: 9, text: limits.examples && card.voice.examples.length ? `[Dialogue examples]:\n${card.voice.examples.map(line => `- ${capped(line, 300)}`).join('\n')}` : '' },
 	];
 	const header = `Character ${card.entityId} / ${card.name}`;
 	const budget = continuity.length ? limits.budgetWithContinuity : limits.budget;
@@ -265,11 +300,33 @@ export function renderCharacterCard(card: CharacterCardV1, options: { tier: Char
 	const omitted: string[] = [];
 	const noteLength = (names: string[]) => names.length ? `\n[Omitted for context budget: ${names.join(', ')}]`.length : 0;
 	let used = header.length;
-	for (const section of [...sections].filter(section => section.text).sort((left, right) => left.priority - right.priority)) {
-		const remainingLater = sections.filter(other => other.text && !other.required && other.priority > section.priority).map(other => other.id);
-		if (section.required || used + section.text.length + 1 + noteLength([...omitted, ...remainingLater.slice(0, 1)]) <= budget) {
+	const ranked = sections.filter(section => section.text).sort((left, right) => left.priority - right.priority);
+	let remaining = ranked.reduce((sum, section) => sum + section.text.length + 1, 0);
+	for (const [index, section] of ranked.entries()) {
+		// If the whole tail fits, no new note is needed. Otherwise reserve every
+		// later omission, including sections tied at the current priority.
+		const allFit = used + remaining + noteLength(omitted) <= budget;
+		remaining -= section.text.length + 1;
+		const later = ranked.slice(index + 1).map(other => other.id);
+		if (section.required || allFit || used + section.text.length + 1 + noteLength([...omitted, ...later]) <= budget) {
 			kept.add(section.id); used += section.text.length + 1;
-		} else if (section.text) omitted.push(section.id);
+		} else omitted.push(section.id);
+	}
+	// Spend only spare room, never displacing established state for a suggestion.
+	if (kept.has(examples.id)) {
+		for (const sample of samples.slice(1)) {
+			const line = `\n- ${sample}`;
+			if (used + line.length + noteLength(omitted) > budget) break;
+			examples.text += line;
+			used += line.length;
+		}
+	} else if (!card.voice.guidance) {
+		const cue = playCue(personality, kept.has('Goals') ? goals : [], kept.has('Current state') ? card.scene : []);
+		const text = `[Play]: ${cue}`;
+		if (cue && used + text.length + 1 + noteLength(omitted) <= budget) {
+			sections.push({ id: 'Play', text, priority: 10 });
+			kept.add('Play');
+		}
 	}
 	const body = sections.filter(section => kept.has(section.id)).map(section => section.text);
 	return {

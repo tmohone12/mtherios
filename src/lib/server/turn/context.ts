@@ -10,6 +10,7 @@ import type { LocationLoreContext } from '$lib/contracts/locationLore';
 import { isOpenParallelPov, isParallelPovEntry, latestNarrationForPov, parseParallelPovCommand, type ParallelPovRequest } from '$lib/services/ai/context/parallelPov';
 import { isNarrativeCommandInput, isNarrativeControlInput } from '$lib/services/ai/context/controlInput';
 import { loadHistoryRetractions, RECENT_CHAPTERS } from './chapterEvidence';
+import { loadPovEvidence, loadPovReferences } from './povEvidence';
 import { plannedChapterWindowEnd } from '$lib/services/chapterCadence';
 import { containsSceneActorMention } from '$lib/services/ai/context/sceneActorMention';
 import { characterAliases, selectRelevantCharacters } from '$lib/utils/characterState';
@@ -78,6 +79,8 @@ export interface TurnContext {
 	/** Compact loads hydrate historical candidates after current-scene recall. */
 	chapterFocus?: string[];
 	retractedSourceIds?: string[];
+	povEvidence?: string[];
+	povReferences?: Array<{ id: string; name: string }>;
 	earlierChapters?: Array<{ id: string; number: number; excluded: boolean }>;
 	arcs: Array<typeof arcs.$inferSelect>;
 	sagas: Array<typeof sagas.$inferSelect>;
@@ -408,6 +411,8 @@ export async function loadTurnContext(storyId: string, presentNpcIds: string[] =
 		.where(and(eq(entities.storyId, storyId), inArray(entities.id, missingLinks),
 			eq(entities.status, 'active'), inArray(entities.visibility, ['public', 'player_known']),
 			sql`${entities.metadata}->>'mergedInto' is null`)) : [];
+	const povReferences = crowded && sceneActorId
+		? await loadPovReferences(storyId, canonicalEntities.find(row => row.id === sceneActorId)!) : [];
 	return {
 		story,
 		recentEntries,
@@ -417,7 +422,8 @@ export async function loadTurnContext(storyId: string, presentNpcIds: string[] =
 		sceneLocationId,
 		locationLore,
 		sceneCheckpoint: sceneCheckpoint?.sourceEntryIds.some(id => retired.has(id)) ? null : sceneCheckpoint,
-		...(compact ? { sceneActorId, relationships: relationshipRows, linkedNames, chapterFocus: focusIds, retractedSourceIds } : {}),
+		...(compact ? { sceneActorId, relationships: relationshipRows, linkedNames, chapterFocus: focusIds, retractedSourceIds,
+			povReferences, povEvidence: sceneActorId ? await loadPovEvidence(story, canonicalEntities, sceneActorId, retired, recentEntriesDesc, eventRows, povReferences) : [] } : {}),
 		entities: canonicalEntities,
 		factions: factionRows,
 		factionMemberships: factionMembershipRows,

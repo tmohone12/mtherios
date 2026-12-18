@@ -2,11 +2,10 @@ import { and, asc, eq, inArray, lt, sql } from 'drizzle-orm';
 import type { RetrievedMemoryPacket } from '$lib/contracts/memory';
 import { getDb } from '$lib/server/db/client';
 import { chapters, storyEvents } from '$lib/server/db/schema';
-import { isNarrativeTimelineEvent } from '$lib/server/events/timeline';
 import { memoryQueryTokens } from '$lib/server/memory/ranking';
 import { transcriptRetractions } from '$lib/server/memory/retrieval';
 import type { TurnContext } from './context';
-import { currentBond, excludedHistory, historyRetractions, supersededSourceIds } from './continuityWindow';
+import { currentBond, effectiveHistoryEvent, effectiveHistoryFlags, excludedHistory, historyRetractions, supersededSourceIds } from './continuityWindow';
 
 // The latest chapters carry the actual dialogue boundary. Older ones are
 // candidates for recall only. Do not send every source id or summary to Node.
@@ -18,14 +17,41 @@ const stringArray = (values: readonly string[]) => sql`array(select jsonb_array_
 // An old correction cannot expire just because its original no longer fits.
 export async function loadHistoryRetractions(storyId: string, atTurn: number) {
 	const [events, transcripts] = await Promise.all([
-		getDb().select({ type: storyEvents.type, status: storyEvents.status, metadata: storyEvents.metadata,
+		getDb().select({ id: storyEvents.id, createdTurn: storyEvents.createdTurn, occurredTurn: storyEvents.occurredTurn,
+			sourcePatchIds: storyEvents.sourcePatchIds, type: storyEvents.type, status: storyEvents.status, metadata: storyEvents.metadata,
 			sourceEntryIds: storyEvents.sourceEntryIds }).from(storyEvents)
 			.where(and(eq(storyEvents.storyId, storyId), eq(storyEvents.type, 'correction'))),
 		transcriptRetractions(storyId, atTurn),
 	]);
-	const accepted = events.filter(isNarrativeTimelineEvent);
-	const retired = supersededSourceIds([...accepted, ...transcripts]);
-	for (const row of accepted) for (const id of row.sourceEntryIds) retired.add(id);
+	const accepted = events.filter(event => effectiveHistoryEvent(event, atTurn))
+		.sort((a, b) => b.createdTurn - a.createdTurn);
+	const retired = supersededSourceIds(transcripts.filter(row => effectiveHistoryFlags(row.metadata, atTurn)));
+	// Compare peers only against newer turns. Conflicts silence both replacements
+	// but never cancel either one's veto over the original sources.
+	for (let i = 0; i < accepted.length;) {
+		const turn = accepted[i].createdTurn;
+		const pending = new Set<string>();
+		const owners = new Map<string, string>();
+		while (i < accepted.length && accepted[i].createdTurn === turn) {
+			const row = accepted[i++];
+			if (retired.has(row.id) || row.sourcePatchIds?.some(id => retired.has(id))
+				|| row.sourceEntryIds.some(id => retired.has(id))) {
+				pending.add(row.id);
+				continue;
+			}
+			for (const id of row.sourceEntryIds) {
+				const prior = owners.get(id);
+				if (prior && prior !== row.id) {
+					pending.add(prior);
+					pending.add(row.id);
+				}
+				owners.set(id, row.id);
+				pending.add(id);
+			}
+			for (const id of supersededSourceIds([row])) pending.add(id);
+		}
+		for (const id of pending) retired.add(id);
+	}
 	return [...retired];
 }
 

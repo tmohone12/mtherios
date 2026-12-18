@@ -5,6 +5,91 @@ import { continuityTarget, excerpt } from './continuityWindow';
 import { action, capture, classic, coast, compact, council, recall } from '../evals/gmContinuity';
 
 describe('long campaign continuity', () => {
+	it.each([
+		{ name: 'dense', dense: true, room: 32000, pairs: 6 },
+		{ name: 'sparse', dense: false, room: 32000, pairs: 6 },
+		{ name: 'limited model', dense: true, room: 10000, pairs: 1 },
+		{ name: 'smaller cap', dense: false, room: 32000, cap: 5400, pairs: 4 },
+		{ name: 'explicit input cap', dense: true, room: 32000, pairs: 1, cap: 10000 },
+		{ name: 'turn preference', dense: true, room: 32000, pairs: 2, turns: 2 },
+		{ name: 'token preference', dense: true, room: 32000, pairs: 1, tokens: 512 },
+	])('keeps consecutive full exchanges on the wire: $name', async ({ dense, room, pairs, cap, turns, tokens }) => {
+		const ctx = coast();
+		const entries = ctx.recentEntries.slice(-12);
+		for (const [i, row] of entries.entries()) {
+			if (row.type === 'narration') row.content = `Reply ${i}: ` + ' copper'.repeat(330) + ` Who holds key ${i}?`;
+		}
+		const result = await capture(ctx, { ...compact, continuityInputRoom: room,
+			recentDialogueTurns: turns ?? 6, recentDialogueTokens: tokens,
+			inputCap: cap ? { capTokens: cap, charsPerToken: 4, reservedChars: 0 } : undefined,
+			wikiContextMarkdown: 'Optional history. '.repeat(500),
+			...(dense ? { extraReserveTokens: 1000, authoredContext: { fingerprint: 'dense', records: [
+				{ id: 'rule', mode: 'pinned' as const, title: 'Rules', text: 'Pinned' + ' rule'.repeat(4800), tokens: 4801 },
+			] } } : {}),
+		});
+		const { messages } = JSON.parse(result.text);
+		const dialogue = messages.filter((m: { role: string }) => ['user', 'assistant'].includes(m.role));
+		expect(dialogue.pop().content).toContain(action);
+		expect(dialogue).toHaveLength(pairs * 2);
+		const kept = entries.slice(-pairs * 2);
+		expect(dialogue).toEqual(kept.map(row => ({ role: row.type === 'narration' ? 'assistant' : 'user', content: row.content })));
+		const receipt = result.packet.continuity!;
+		expect(receipt.dialogue).toBe(kept.reduce((sum, row) => sum + countTokens(row.content), 0));
+		expect(receipt.target).toBe(Math.min(8000, cap ?? room));
+		expect(receipt.overTarget).toBe(Math.max(0, receipt.estimated - receipt.target));
+		expect(result.tokens).toBeLessThanOrEqual(cap ?? room);
+		expect(receipt.estimated).toBeLessThanOrEqual(cap ?? room);
+		if (dense) expect(receipt.held).toContain('wiki');
+		else expect(result.tokens).toBeLessThanOrEqual(8000);
+	});
+
+	it('keeps a mandatory time-skip notice inside the input budget when dense context borrows dialogue room', async () => {
+		const ctx = coast();
+		const entries = ctx.recentEntries.slice(-12);
+		for (const [i, row] of entries.entries()) {
+			if (row.type === 'narration') row.content = `Reply ${i}: ` + ' copper'.repeat(330) + ` Who holds key ${i}?`;
+		}
+		ctx.timeSkip = { changeId: 'change_1', jobId: 'job_7', span: 'week', days: 7, appliedMinutes: 7 * 1440,
+			beforeLabel: 'Fifth Moon 24, 305 AC', afterLabel: 'Sixth Moon 1, 305 AC',
+			reason: 'World Chronicle: one week.', createdAt: '2026-12-01T00:00:00.000Z' };
+		ctx.events = Array.from({ length: 5 }, (_, i) => ({
+			id: `happening_${i}`, storyId: ctx.story.id, type: 'world_happening', status: 'committed', visibility: 'public',
+			title: `Happening ${i}`, body: ' copper'.repeat(220), worldTime: 'Fifth Moon 27, 305 AC',
+			metadata: { chronicleJobId: 'job_7' },
+		})) as unknown as typeof ctx.events;
+		const denseAuthoredContext = { fingerprint: 'dense', records: [
+			{ id: 'rule', mode: 'pinned' as const, title: 'Rules', text: 'Pinned' + ' rule'.repeat(4800), tokens: 4801 },
+		] };
+		const timeSkipOptions = { ...compact, recentDialogueTurns: 6, authoredContext: denseAuthoredContext };
+		const result = await capture(ctx, { ...timeSkipOptions, continuityInputRoom: 10300 });
+		const { messages } = JSON.parse(result.text);
+		const dialogue = messages.filter((m: { role: string }) => ['user', 'assistant'].includes(m.role));
+		expect(dialogue.pop().content).toContain(action);
+		expect(dialogue).toHaveLength(2);
+		const kept = entries.slice(-2);
+		expect(dialogue).toEqual(kept.map(row => ({ role: row.type === 'narration' ? 'assistant' : 'user', content: row.content })));
+		expect(result.text).toContain('Time skip: one week (7 days) passed off-screen');
+		expect(result.text).toContain('Happening 4');
+		expect(result.text).toContain('Pinned rule rule');
+		const receipt = result.packet.continuity!;
+		expect(result.tokens).toBeLessThanOrEqual(10300);
+		expect(receipt.estimated).toBeLessThanOrEqual(10300);
+		expect(receipt.overTarget).toBe(Math.max(0, receipt.estimated - receipt.target));
+		expect(receipt.overTarget).toBeGreaterThan(0);
+
+		const ample = await capture(ctx, { ...timeSkipOptions, continuityInputRoom: 32000 });
+		const ampleMessages = JSON.parse(ample.text).messages;
+		const ampleDialogue = ampleMessages.filter((m: { role: string }) => ['user', 'assistant'].includes(m.role));
+		expect(ampleDialogue.pop().content).toContain(action);
+		expect(ampleDialogue).toHaveLength(12);
+		expect(ampleDialogue).toEqual(entries.map(row => ({ role: row.type === 'narration' ? 'assistant' : 'user', content: row.content })));
+		expect(ample.text).toContain('Time skip: one week (7 days) passed off-screen');
+		expect(ample.text).toContain('Happening 4');
+		expect(ample.text).toContain('Pinned rule rule');
+		expect(ample.tokens).toBeLessThanOrEqual(32000);
+		expect(ample.packet.continuity!.estimated).toBeLessThanOrEqual(32000);
+	});
+
 	it('retains the live scene and retrieves a buried clue after 9,999 turns', async () => {
 		const baseline = await capture(coast(), classic);
 		expect(baseline.tokens).toBeGreaterThan(12000);
@@ -261,10 +346,11 @@ describe('long campaign continuity', () => {
 		ctx.recentEntries.at(-2)!.metadata = { actionType: 'think' };
 		ctx.recentEntries.at(-2)!.content = 'The key is mine. ' + 'A thought. '.repeat(1500) + 'I will keep quiet.';
 		ctx.recentEntries.at(-1)!.content = '[North Quay]\n' + 'The wind rose. '.repeat(1800) + 'Mara holds out her palm.';
-		const { packet, tokens } = await capture(ctx, { ...compact, recentDialogueTokens: 1100 }, 'I reconsider my decision in silence.');
+		const { packet, tokens, text } = await capture(ctx, { ...compact, recentDialogueTokens: 1100 }, 'I reconsider my decision in silence.');
 		expect(packet.messages[0].content).toMatch(/PRIVATE THOUGHT[\s\S]*mine[\s\S]*keep quiet/);
 		expect(packet.messages[1].content).toMatch(/North Quay[\s\S]*holds out her palm/);
 		expect(packet.dialoguePartialSourceIds).toEqual(['player_19', 'narration_19']);
+		expect(text.match(/Mara holds out her palm/g)).toHaveLength(1);
 		expect(tokens).toBeLessThanOrEqual(8000);
 	});
 

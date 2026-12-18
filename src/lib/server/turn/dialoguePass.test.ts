@@ -34,14 +34,14 @@ describe('NPC dialogue pass', () => {
 	});
 	it('sends bounded speech context without the full GM packet or private thoughts', () => {
 		const draft = 'At the gate, Mara says “Wait here.” The guard turns away.';
-		const spans = npcDialogueSpans(draft, 'I ask Mara to wait.');
+		const spans = npcDialogueSpans(draft, 'I ask Mara to wait.', [{ id: 'mara', name: 'Mara' }]);
 		const context = `CURRENT SCENE\nMara stands at the gate.\nACTORS\nMara speaks carefully.\n${'old chapter '.repeat(20_000)}`;
 		const actorStart = context.indexOf('Mara speaks carefully.');
 		const packet = JSON.parse(buildNpcDialoguePrompt({
 			draft, spans, playerAction: 'I ask Mara to wait.', context,
 			contextRecords: [
 				{ kind: 'requiredScene', start: 0, end: actorStart },
-				{ kind: 'requiredActors', start: actorStart, end: context.length },
+				{ kind: 'requiredActors', id: 'mara', start: actorStart, end: context.length },
 			],
 			messages: [
 				{ role: 'user', content: '[PRIVATE THOUGHT — narrator only] I distrust Mara.' },
@@ -84,12 +84,29 @@ describe('NPC dialogue pass', () => {
 			{ index: 0, text: 'Wait.' }, { index: 1, text: 'They have arrived.' },
 		] })).toBe('The captain says "Wait." The scout replies, “They have arrived.”');
 	});
+	it('accepts a following named attribution, not the lead-in of the next line', () => {
+		const actors = [{ id: 'rhea', name: 'Rhea' }, { id: 'orven', name: 'Orven', requiresLiveChannel: true }];
+		const draft = '“Who sent it?” Rhea asks. “Unknown.” Rhea says, “Look.”';
+		expect(npcDialogueSpans(draft, '', actors).map(row => row.text)).toEqual(['Who sent it?', 'Look.']);
+		expect(npcDialogueSpans('“Report,” Orven says over the radio.', '', actors)[0]?.speakerId).toBe('orven');
+		expect(npcDialogueSpans('“Report,” Orven says.', '', actors)).toEqual([]);
+	});
+
+	it('never distributes private beliefs or actor cards to an unattributed line', () => {
+		const draft = '“Return at once.”';
+		const context = '- Orven: PRIVATE_ORVEN';
+		const prompt = buildNpcDialoguePrompt({ draft, spans: npcDialogueSpans(draft, ''), playerAction: 'I wait.',
+			actorCards: [{ id: 'orven', name: 'Orven', text: 'VOICE_Orven' }], context,
+			contextRecords: [{ kind: 'beliefs', start: 0, end: context.length }], messages: [], gmToolObservations: '' });
+		expect(prompt).not.toMatch(/PRIVATE_ORVEN|VOICE_Orven/);
+	});
+
 	it('keeps each actor card and relevant personal beliefs when several speakers are present', () => {
 		const names = ['Mara', 'Ilyan', 'Serra', 'Tomas'];
 		const cards = names.map((name, index) => `Character npc_${index} / ${name}\n[Voice]: ${name} voice.\n[Goals]: ${name} goal.`);
 		const context = cards.join('\n') + '\n' + names.map(name => `- ${name}: remembers the sealed offer.`).join('\n');
 		let position = 0;
-		const records = cards.map((card, index) => {
+		const records: Parameters<typeof buildNpcDialoguePrompt>[0]['contextRecords'] = cards.map((card, index) => {
 			const start = position;
 			position += card.length + 1;
 			return { kind: 'requiredActors', id: `npc_${index}`, start, end: start + card.length };
@@ -97,10 +114,11 @@ describe('NPC dialogue pass', () => {
 		for (const name of names) {
 			const text = `- ${name}: remembers the sealed offer.`;
 			const start = context.indexOf(text);
-			records.push({ kind: 'beliefs', id: name, start, end: start + text.length });
+			records.push({ kind: 'beliefs', id: name, believerEntityId: `npc_${names.indexOf(name)}`, start, end: start + text.length });
 		}
 		const draft = names.map(name => `${name} says “I heard you.”`).join(' ');
-		const packet = JSON.parse(buildNpcDialoguePrompt({ draft, spans: npcDialogueSpans(draft, ''),
+		const cast = names.map((name, index) => ({ id: `npc_${index}`, name }));
+		const packet = JSON.parse(buildNpcDialoguePrompt({ draft, spans: npcDialogueSpans(draft, '', cast),
 			playerAction: 'I ask everyone.', context, contextRecords: records, messages: [], gmToolObservations: '' }));
 		for (const name of names) {
 			expect(packet.actorContext.join(' ')).toContain(`${name} voice`);
@@ -116,8 +134,8 @@ describe('NPC dialogue pass', () => {
 		const records = [
 			{ kind: 'requiredActors', id: 'mara', start: 0, end: first.length },
 			{ kind: 'requiredActors', id: 'serra', start: first.length + 1, end: first.length + 1 + second.length },
-			{ kind: 'beliefs', id: 'mara-belief', start: context.indexOf(beliefOne), end: context.indexOf(beliefOne) + beliefOne.length },
-			{ kind: 'beliefs', id: 'serra-belief', start: context.indexOf(beliefTwo), end: context.indexOf(beliefTwo) + beliefTwo.length },
+			{ kind: 'beliefs', id: 'mara-belief', believerEntityId: 'mara', start: context.indexOf(beliefOne), end: context.indexOf(beliefOne) + beliefOne.length },
+			{ kind: 'beliefs', id: 'serra-belief', believerEntityId: 'serra', start: context.indexOf(beliefTwo), end: context.indexOf(beliefTwo) + beliefTwo.length },
 		];
 		const draft = 'Mara says “Wait.” Serra says “Go.”';
 		const spans = npcDialogueSpans(draft, '', [{ id: 'mara', name: 'Mara' }, { id: 'serra', name: 'Serra' }]);

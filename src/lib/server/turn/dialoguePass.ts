@@ -14,36 +14,38 @@ export function selectNpcDialogueSpans(spans: DialogueSpan[], input: {
 }
 
 /** A speech editor only needs the nearby scene, present actors, and recent exchanges. */
-export function buildNpcDialoguePrompt(input: {
+export function buildNpcDialogueRequest(input: {
 	draft: string;
 	spans: DialogueSpan[];
 	playerAction: string;
 	context: string;
-	contextRecords: Array<{ kind: string; id?: string; start: number; end: number }>;
+	contextRecords: Array<{ kind: string; id?: string; start: number; end: number; believerEntityId?: string }>;
 	actorCards?: Array<{ id: string; name: string; text: string }>;
 	messages: Array<{ role: string; content: string }>;
 	gmToolObservations: string;
 	speakerDecision?: { psychology?: import('$lib/contracts/actorPsychology').ActorPsychology; immediateAction: string | null; sourceIds: string[]; selectedMemory?: { id: string; text: string } | null;
 		recentOffer?: { sourceEntryId: string; speech: string } } | null;
-}): string {
+}) {
 	const relevantSpeech = input.spans.map(span => input.draft.slice(Math.max(0, span.start - 140), Math.min(input.draft.length, span.end + 140))).join(' ');
-	const actors = (input.actorCards ?? input.contextRecords.filter(record => record.kind === 'requiredActors').map(record => {
+	const cards = input.actorCards ?? input.contextRecords.filter(record => record.kind === 'requiredActors').map(record => {
 		const text = input.context.slice(record.start, record.end);
 		const name = /^Character\s+\S+\s*\/\s*([^\n]+)/m.exec(text)?.[1]?.trim() ?? '';
 		return { id: record.id ?? '', name, text };
-	})).filter(actor => !input.spans.some(span => span.speakerId) || input.spans.some(span => span.speakerId === actor.id))
-		.sort((a, b) => Number(Boolean(b.name && relevantSpeech.includes(b.name))) - Number(Boolean(a.name && relevantSpeech.includes(a.name))));
+	});
+	const actors = cards.filter(actor => actor.id && input.spans.some(span => span.speakerId === actor.id))
+		.sort((a, b) => Number(Boolean(b.name && relevantSpeech.includes(b.name))) - Number(Boolean(a.name && relevantSpeech.includes(a.name))))
+		.slice(0, 8);
+	// Share one selection with the receipt. Never infer ownership from a display name.
+	const scene = input.contextRecords.filter(record => record.kind === 'requiredScene').slice(0, 1);
+	const beliefs = actors.flatMap(actor => input.contextRecords.filter(record =>
+		record.kind === 'beliefs' && record.believerEntityId === actor.id).slice(0, 4));
 	const actorContext = [
-		...input.contextRecords.filter(record => record.kind === 'requiredScene')
-			.slice(0, 1).map(record => `requiredScene: ${input.context.slice(record.start, record.end).slice(0, 1_600)}`),
-		...actors.slice(0, 8).map(actor => `requiredActors [${actor.id}]: ${actor.text.length <= 2_200
+		...scene.map(record => `requiredScene: ${input.context.slice(record.start, record.end).slice(0, 1_600)}`),
+		...actors.map(actor => `requiredActors [${actor.id}]: ${actor.text.length <= 2_200
 			? actor.text : `${actor.text.slice(0, 1_700)}\n[Actor card middle omitted]\n${actor.text.slice(-300)}`}`),
-		...actors.flatMap(actor => input.contextRecords.filter(record => record.kind === 'beliefs')
-			.map(record => input.context.slice(record.start, record.end))
-			.filter(text => actor.name && text.startsWith(`- ${actor.name}`))
-			.slice(0, 4).map(text => `beliefs [${actor.id}]: ${text.slice(0, 260)}`)),
+		...beliefs.map(record => `beliefs [${record.believerEntityId}]: ${input.context.slice(record.start, record.end).slice(0, 260)}`),
 	];
-	return JSON.stringify({
+	const prompt = JSON.stringify({
 		playerAction: input.playerAction.slice(0, 1_200),
 		actorContext,
 		gmToolObservations: input.gmToolObservations.slice(0, 2_500),
@@ -59,36 +61,74 @@ export function buildNpcDialoguePrompt(input: {
 			sceneExcerpt: input.draft.slice(Math.max(0, span.start - 180), Math.min(input.draft.length, span.end + 180)),
 		})),
 	});
+	const speakerRecords = [...scene, ...beliefs];
+	const sourceIds = [...speakerRecords.map(record => `${record.kind}:${record.id}`),
+		...actors.map(actor => `requiredActors:${actor.id}`)];
+	const partialSourceIds = speakerRecords.filter(record =>
+		record.end - record.start > (record.kind === 'requiredScene' ? 1_600 : 260))
+		.map(record => `${record.kind}:${record.id}`);
+	for (const actor of actors) if (actor.text.length > 2_200) partialSourceIds.push(`requiredActors:${actor.id}`);
+	const omittedSourceIds = [
+		...input.contextRecords.filter(record => ['requiredScene', 'beliefs'].includes(record.kind)
+			&& !sourceIds.includes(`${record.kind}:${record.id}`)).map(record => `${record.kind}:${record.id}`),
+		...cards.filter(card => !sourceIds.includes(`requiredActors:${card.id}`)).map(card => `requiredActors:${card.id}`),
+	];
+	return { prompt, sources: { sourceIds: [...new Set(sourceIds)], partialSourceIds: [...new Set(partialSourceIds)],
+		omittedSourceIds: [...new Set(omittedSourceIds)] } };
+}
+
+export function buildNpcDialoguePrompt(input: Parameters<typeof buildNpcDialogueRequest>[0]): string {
+	return buildNpcDialogueRequest(input).prompt;
+}
+
+type DialogueActor = { id: string; name: string; requiresLiveChannel?: boolean };
+
+// Require a named subject of the speech verb, not the nearest name before a quotation.
+// A channel must belong to this attribution, never to a previous sentence or the quote itself.
+const speechVerb = /\b(?:says?|said|asks?|asked|replies|reply|replied|answers?|answered|whispers?|murmurs?|shouts?|calls?|tells?|repeats?|repeated)\b/iu;
+const liveChannel = /\b(?:over|on|through|via) (?:the |a )?(?:radio|phone|telephone|intercom|comms|video call)\b/iu;
+
+function speechSubject(clause: string, actors: DialogueActor[], following = false): DialogueActor | undefined {
+	const channel = liveChannel.test(clause);
+	const attribution = clause.replace(liveChannel, '').trim();
+	const verb = speechVerb.exec(attribution);
+	if (!verb || !/^[\s,:—-]*$/u.test(attribution.slice(verb.index + verb[0].length))) return;
+	const subject = attribution.slice(0, verb.index).trimEnd().replace(/(?:,?\s+who|\s+\p{L}+ly)$/iu, '').trimEnd().toLowerCase();
+	const candidates = actors.filter(actor => {
+		if (!actor.name || !subject.endsWith(actor.name.toLowerCase())) return false;
+		const prefix = subject.slice(0, -actor.name.length);
+		if (/[\p{L}\p{N}]$/u.test(prefix) || /\b(?:from|by|of)\s+$/u.test(prefix)) return false;
+		if (actor.requiresLiveChannel && !channel) return false;
+		return (!following && !actor.requiresLiveChannel) || /^[\s,:]*$/u.test(prefix);
+	});
+	return candidates.length === 1 ? candidates[0] : undefined;
+}
+
+function attributedSpeaker(before: string, after: string, actors: DialogueActor[]): DialogueActor | undefined {
+	const lead = before.slice(-200).split(/[.!?;\n“”"]/u).at(-1) ?? '';
+	// Only a completed tag after the quote, not the introduction to the next quote.
+	const tag = /^[^.!?;\n“”"]+(?=[.!?;]|$)/u.exec(after)?.[0];
+	const direct = speechSubject(lead, actors) ?? (tag ? speechSubject(tag, actors, true) : undefined);
+	if (direct) return direct;
+	// Preserve the established action-paragraph convention for local actors only.
+	const paragraphs = before.split(/\n\s*\n/);
+	const previous = paragraphs.at(-2)?.trim() ?? '';
+	if (paragraphs.at(-1)?.trim() || /\b(?:reads?|quotes?|recites?|shows?|inscription|label|title)\b/i.test(previous)) return;
+	const candidates = actors.filter(actor => !actor.requiresLiveChannel && actor.name && previous.toLowerCase().startsWith(actor.name.toLowerCase()));
+	return candidates.length === 1 ? candidates[0] : undefined;
 }
 
 // Keep the GM's scene and turn mechanics byte-for-byte; the second model only fills quoted speech.
-export function npcDialogueSpans(draft: string, playerText: string, actors: Array<{ id: string; name: string }> = []): DialogueSpan[] {
+export function npcDialogueSpans(draft: string, playerText: string, actors: DialogueActor[] = []): DialogueSpan[] {
 	const spans: DialogueSpan[] = [];
 	const playerWords = playerText.toLowerCase();
 	for (const match of draft.matchAll(/“([^”\n]{1,1200})”|"([^"\n]{1,1200})"/g)) {
 		const speech = match[1] ?? match[2];
 		if (playerWords && playerWords.includes(speech.trim().toLowerCase())) continue;
-		let speaker: { id: string; name: string } | undefined;
-		if (actors.length) {
-			const before = draft.slice(Math.max(0, match.index - 900), match.index);
-			const after = draft.slice(match.index + match[0].length, match.index + match[0].length + 100);
-			const speechVerb = /\b(?:says?|said|asks?|asked|replies?|replied|answers?|answered|whispers?|murmurs?|shouts?|calls?|tells?|repeats?|repeated)\b/i;
-			const followingAttribution = /^\s*(?:,\s*)?(?:he|she|they)\s+(?:says?|said|asks?|asked|replies?|replied|answers?|answered|whispers?|murmurs?|shouts?|calls?|tells?|repeats?|repeated)\b/.test(after)
-				|| (!/[.!?]$/.test(speech) && /^\s*(?:,\s*)?[A-Z][a-z]+\s+(?:says?|said|asks?|asked|replies?|replied|answers?|answered|whispers?|murmurs?|shouts?|calls?|tells?|repeats?|repeated)\b/.test(after));
-			const paragraphs = before.split(/\n\s*\n/);
-			const previousParagraph = paragraphs.at(-2)?.trim() ?? '';
-			const paragraphActors = paragraphs.at(-1)?.trim() ? [] : actors.filter(actor => actor.name
-				&& previousParagraph.toLowerCase().startsWith(actor.name.toLowerCase())
-				&& !/\b(?:reads?|quotes?|recites?|shows?|inscription|label|title)\b/i.test(previousParagraph));
-			const paragraphActor = paragraphActors.length === 1 ? paragraphActors[0] : undefined;
-			const attributed = speechVerb.test(before.slice(-45)) || followingAttribution || Boolean(paragraphActor);
-			if (!attributed) continue;
-			const mentioned = actors.map(actor => ({ actor, position: actor.name ? before.toLowerCase().lastIndexOf(actor.name.toLowerCase()) : -1 }))
-				.filter(item => item.position >= 0 && before.length - item.position - item.actor.name.length <= 120)
-				.sort((a, b) => b.position - a.position);
-			if (!paragraphActor && (!mentioned.length || (mentioned[1] && mentioned[0].position === mentioned[1].position))) continue;
-			speaker = paragraphActor ?? mentioned[0].actor;
-		}
+		const before = draft.slice(Math.max(0, match.index - 900), match.index);
+		const after = draft.slice(match.index + match[0].length, match.index + match[0].length + 100);
+		const speaker = actors.length ? attributedSpeaker(before, after, actors) : undefined;
+		if (actors.length && !speaker) continue;
 		spans.push({ index: spans.length, start: match.index, end: match.index + match[0].length, text: speech,
 			quote: match[1] === undefined ? '"' : '“', ...(speaker ? { speakerId: speaker.id, speakerName: speaker.name } : {}) });
 	}
