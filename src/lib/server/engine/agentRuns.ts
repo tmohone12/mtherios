@@ -1218,7 +1218,8 @@ async function advancePiWithQueryReuse(runId: string, storyId: string, options: 
     const playerCheckDecided = gmLedShape && jevActionCheckActive(decisionService);
     const cutaway = Boolean(prepared.prompt.continuity && prepared.ctxWithTimeline.scenePov);
     const viewpoint = cutaway ? viewpointRecallScope(prepared.ctxWithTimeline) ?? null : undefined;
-    const enabled: ToolCall['tool'][] = cutaway
+    // OOC is a read-only answer, even when investigation is enabled for scene turns.
+    const enabled: ToolCall['tool'][] = prepared.oocMode ? [] : cutaway
       ? viewpoint && settings.effective.gmInvestigation && settings.effective.gmResearch && allowed.includes('recall')
         && !gmLedToolRefusals.has(providerFingerprint) ? ['recall'] : []
       : gmLedShape ? gmLedToolRefusals.has(providerFingerprint) ? []
@@ -1228,7 +1229,7 @@ async function advancePiWithQueryReuse(runId: string, storyId: string, options: 
     if (saved.providerFingerprint && saved.providerFingerprint !== providerFingerprint) throw new Error('The saved run provider/model changed. Restore its settings or cancel this run.');
     let projection: AgentRuntimeContextProjection | undefined;
     const prior = object((await scopedRun(runId, storyId)).continuation).state as AgentRuntimeState;
-    const instruction = cutaway ? [
+    const instruction = prepared.oocMode ? '' : cutaway ? [
       'Write only from the viewpoint character’s senses, beliefs and personal knowledge. Treat every missing detail as unknown.',
       viewpoint && enabled.includes('recall') ? 'Use recall only for a material gap in this person’s own memories.' : '',
       standingRules, povShape ? '' : POV_SHAPE_NOTE,
@@ -1251,7 +1252,7 @@ async function advancePiWithQueryReuse(runId: string, storyId: string, options: 
     const instructionInSystem = prior.messages.length > 0
       ? !prior.messages.some(message => message.role === 'user' && message.content.endsWith(instruction))
       : !instructionAtTail;
-    const investigationSystem = () => instructionInSystem ? `${prepared.narrativeSystem}\n${instruction}` : prepared.narrativeSystem;
+    const investigationSystem = () => instruction && instructionInSystem ? `${prepared.narrativeSystem}\n${instruction}` : prepared.narrativeSystem;
     const messages: ServerGenerationMessage[] = prior.messages.length ? prior.messages : [
       ...prepared.prompt.messages, { role: 'user', content: instructionAtTail ? `${investigationPrompt}\n\n${instruction}` : investigationPrompt },
     ];

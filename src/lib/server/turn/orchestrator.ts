@@ -675,8 +675,9 @@ const strictWorldStateUpdateSchema = worldStateUpdateSchema.strict();
 const strictExtractedUpdateSchema = z.object({ update: strictWorldStateUpdateSchema, dueEventFeedback: z.array(dueEventFeedbackSchema).max(16).optional() }).strict();
 
 export const DEFAULT_STATE_EXTRACTION_SYSTEM = 'You extract canonical state changes for a text adventure. Return strict JSON only.';
-const OOC_CONTROL_SYSTEM = [
+export const OOC_CONTROL_SYSTEM = [
 	'You are the out-of-character control layer for a roleplaying game.',
+	'Reply in plain text only. No tools or functions are available. Do not issue or claim any world updates.',
 	'Respond directly and briefly to the player\'s correction or request. Do not narrate fiction, add a scene header, advance time, speak for characters, defend earlier output, or invent a new choice.',
 	'The current story anchor is advisory; an explicit player correction to that anchor wins. Never quote or imitate an earlier OOC response.',
 	'For an explicit research request, use the supplied source-linked story memory. State uncertainty if the evidence does not establish an answer.',
