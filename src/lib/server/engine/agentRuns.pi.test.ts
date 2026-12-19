@@ -751,6 +751,28 @@ describe('GM-led turns', () => {
     });
   });
 
+  it.each([200, 400])('keeps secret guidance out of Pi receipts and accounting (HTTP %i)', async status => {
+    const leaks = await import('$lib/server/turn/secretLeaks');
+    const { secretNoteDigest } = await import('$lib/server/turn/secretWire');
+    const { generateServerTextWithMetrics } = await vi.importActual<typeof import('$lib/server/turn/provider')>('$lib/server/turn/provider');
+    const marker = 'Secret synthetic proof for Pi.';
+    const load = vi.spyOn(leaks, 'loadLeakableSecrets').mockResolvedValue([{ id: 'f', title: 'Proof', statement: marker,
+      status: 'active', visibility: 'secret', metadata: { secret: { leak: { conditions: [{ kind: 'location', locationId: 'bridge' }] } } } } as never]);
+    const fetcher = vi.fn(async (_url: string, _init: RequestInit) => status === 400 ? new Response(`Invalid: ${marker}`, { status })
+      : Response.json({ choices: [{ message: { content: withUpdate({}) }, finish_reason: 'stop' }] }));
+    vi.stubGlobal('fetch', fetcher);
+    mocks.provider.mockImplementationOnce(generateServerTextWithMetrics);
+    try {
+      const completed = await startAgentRun({ turn }, 'game');
+      expect(completed.status, String(completed.error)).toBe(status === 400 ? 'failed' : 'completed');
+      expect(fetcher).toHaveBeenCalledTimes(1);
+      expect(String(fetcher.mock.calls[0][1].body)).toContain(marker);
+      if (status === 200) expect(seen.generated.secretNoteHash).toBe(secretNoteDigest(seen.options.narrationSpecialists.secretSurfacingNote));
+      else expect(mocks.logs).toHaveBeenCalledWith(expect.objectContaining({ status: 'error' }), expect.anything());
+      expect(JSON.stringify([run?.continuation.receipts, events, mocks.logs.mock.calls, completed.error])).not.toContain(marker);
+    } finally { load.mockRestore(); vi.unstubAllGlobals(); }
+  });
+
   it('takes the passage and its update from one reply: one request, no helper pass, no narration request', async () => {
     scripted(response(withUpdate({ time_delta: '10 minutes', characters: [{ name: 'Keeper Odo', present: true, developments: ['Odo chose the strangers over his orders.'] }],
       dueEventFeedback: [{ id: 'event_sails', outcome: 'signal', evidenceSpan: 'the grey sails gathering there' }] })));

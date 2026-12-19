@@ -122,6 +122,14 @@ test('path isolation follows junctions and accepts nonexistent descendants', t =
 	assert.throws(() => assertLocalPath(path.join(context.cwd,'linked','new'),context.cwd), /isolation/);
 });
 
+test('the daemon forwards the exact GM verification opt-in, defaulting to shadow', t => {
+	const context = fixture(t);
+	for (const value of ['enforce', 'ENFORCE', undefined]) {
+		const options = resolveRuntimeOptions([], { ...context, env: { MYTHENGINE_GM_VERIFICATION: value } });
+		assert.equal(buildRuntimeEnv(options, {}).MYTHENGINE_GM_VERIFICATION, value === 'enforce' ? 'enforce' : 'shadow');
+	}
+});
+
 test('resolved env aliases agree and config diagnostics cannot disclose credentials', t => {
 	const context = fixture(t);
 	const config = resolveRuntimeOptions([], {...context,env:{MYTHENGINE_TURN_JOBS:'false',WIKI_EMBED_API_KEY:'private-key'}});

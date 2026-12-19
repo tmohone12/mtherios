@@ -8,6 +8,20 @@ export const sceneCheckpointNoteSchema = z.object({
 	text: z.string().min(1).max(420),
 }).strict();
 
+const exchangeLine = z.object({
+	sourceEntryId: z.string().min(1), position: z.number().int().nonnegative(),
+	text: z.string().min(1).max(320), speaker: z.string().min(1).max(80).optional(),
+	addressee: z.string().min(1).max(80).optional(),
+}).strict();
+
+// Scene, branch and primary viewpoint are inherited from the checkpoint.
+const exchangeSchema = z.object({
+	question: exchangeLine, response: exchangeLine.optional(), reaction: exchangeLine.optional(), resolution: exchangeLine.optional(),
+	status: z.enum(['answered', 'evaded', 'interrupted', 'unanswered', 'uncertain']),
+}).strict();
+export type SceneExchange = z.infer<typeof exchangeSchema>;
+const exchanges = z.array(exchangeSchema).max(24).optional();
+
 const sceneCheckpointParticipantSchema = z.object({
 	entityId: z.string().min(1),
 	roles: z.array(z.enum(['actor', 'target'])).min(1).max(2),
@@ -65,16 +79,21 @@ export const sceneCheckpointSchema = z.object({
 	scene: z.string().max(200),
 	branchId: z.string().nullable(),
 	pov: z.literal('primary'),
+	/** Last applied primary clock gap, even after its one-turn notice expires. */
+	sceneAfter: z.string().optional(),
 	sourceStart: z.number().int().nonnegative(),
 	sourceEnd: z.number().int().nonnegative(),
 	sourceEntryIds: z.array(z.string().min(1)).min(1).max(SCENE_CHECKPOINT_ENTRY_LIMIT),
 	sourceHash: z.string().regex(/^[a-f0-9]{32}$/),
 	notes: z.array(sceneCheckpointNoteSchema).max(128),
+	exchanges,
 	projection: sceneCheckpointProjectionSchema.optional(),
 	createdAt: z.string(),
 }).strict().refine(value => value.sourceStart <= value.sourceEnd
 	&& new Set(value.sourceEntryIds).size === value.sourceEntryIds.length
 	&& (!value.projection?.handoff || value.sourceEntryIds.at(-1) === value.projection.handoff.sourceEntryId)
+	&& (value.exchanges ?? []).every(item => [item.question, item.response, item.reaction, item.resolution].every(line => !line ||
+		(value.sourceEntryIds.includes(line.sourceEntryId) && line.position >= value.sourceStart && line.position <= value.sourceEnd)))
 	&& value.notes.every(note => value.sourceEntryIds.includes(note.sourceEntryId)
 		&& note.position >= value.sourceStart && note.position <= value.sourceEnd), 'Invalid source coverage');
 
@@ -85,6 +104,7 @@ export const sceneCheckpointSelectionSchema = z.object({
 	id: z.string(), scene: z.string(),
 	sourceStart: z.number().int(), sourceEnd: z.number().int(), sourceCount: z.number().int(),
 	notes: z.array(sceneCheckpointNoteSchema.extend({ id: z.string() })),
+	exchanges,
 	projection: sceneCheckpointProjectionSchema.optional(),
 });
 export type SceneCheckpointSelection = z.infer<typeof sceneCheckpointSelectionSchema>;

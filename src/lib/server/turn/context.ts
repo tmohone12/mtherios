@@ -87,6 +87,8 @@ export interface TurnContext {
 	gmBrief: GmTimelineBrief | null;
 	/** A World Chronicle clock advance no narration has followed yet (see timeSkip.ts); the narrator reopens after the gap. */
 	timeSkip?: PendingTimeSkip | null;
+	/** Durable boundary for primary dialogue, independent of the pending notice. */
+	sceneAfter?: string;
 	/** Set when an earlier turn's gameplay state is still pending or failed (see unsettledStateNotice). */
 	gameplayNotice?: string | null;
 }
@@ -259,7 +261,8 @@ export async function loadTurnContext(storyId: string, presentNpcIds: string[] =
 		db.select().from(sagas).where(eq(sagas.storyId, storyId)).orderBy(asc(sagas.number)),
 		db.select().from(entityAliases).where(eq(entityAliases.storyId, storyId)).limit(500),
 		db.select().from(worldTimeChanges).where(and(eq(worldTimeChanges.storyId, storyId), eq(worldTimeChanges.branch, 'primary'),
-			eq(worldTimeChanges.status, 'applied'), inArray(worldTimeChanges.proposer, [...TIME_SKIP_PROPOSERS]))).orderBy(desc(worldTimeChanges.createdAt)).limit(12),
+			eq(worldTimeChanges.status, 'applied'), sql`${worldTimeChanges.appliedMinutes} > 0`,
+			inArray(worldTimeChanges.proposer, [...TIME_SKIP_PROPOSERS]))).orderBy(desc(worldTimeChanges.createdAt)).limit(12),
 	]);
 
 	// The initial bounded read is only an optimization. It must not become a
@@ -305,8 +308,13 @@ export async function loadTurnContext(storyId: string, presentNpcIds: string[] =
 	const canonicalEntities = attachEntityAliases(compact ? mergedEntityRows.filter(row => row.status !== 'deleted') : mergedEntityRows, aliasRows);
 	const narrativeEntries = filterNarrativeContextEntries([...recentEntriesDesc].reverse());
 	const retired = new Set(retractedSourceIds);
-	const recentEntries = compact ? compactNarrativeEntries(narrativeEntries, recentEntriesDesc)
+	const sceneAfter = clockChangeRows[0]?.createdAt;
+	const primaryCutoff = compact && sceneAfter && !parseParallelPovCommand(actionText) ? Date.parse(sceneAfter) : undefined;
+	const eligibleEntries = compact ? compactNarrativeEntries(narrativeEntries, recentEntriesDesc)
 		.filter(row => !retired.has(row.id) && !(row.parentId && retired.has(row.parentId))) : narrativeEntries;
+	// A primary narration closes earlier gaps even when a newer skip excludes it from dialogue.
+	const recentEntries = primaryCutoff === undefined ? eligibleEntries
+		: eligibleEntries.filter(row => Date.parse(row.createdAt) > primaryCutoff);
 	// Plan the pending chapter windows from the raw rows the chapter job reads, before /pov filtering.
 	const lastChapterSourceIds = new Set(chapterRows.at(-1)?.sourceEntryIds ?? []);
 	const committedChapterEnd = recentEntriesDesc.reduce((end, entry) => lastChapterSourceIds.has(entry.id) ? Math.max(end, entry.position) : end,
@@ -421,7 +429,8 @@ export async function loadTurnContext(storyId: string, presentNpcIds: string[] =
 		scenePov,
 		sceneLocationId,
 		locationLore,
-		sceneCheckpoint: sceneCheckpoint?.sourceEntryIds.some(id => retired.has(id)) ? null : sceneCheckpoint,
+		sceneCheckpoint: sceneCheckpoint?.sceneAfter !== sceneAfter || sceneCheckpoint?.sourceEntryIds.some(id => retired.has(id))
+			? null : sceneCheckpoint,
 		...(compact ? { sceneActorId, relationships: relationshipRows, linkedNames, chapterFocus: focusIds, retractedSourceIds,
 			povReferences, povEvidence: sceneActorId ? await loadPovEvidence(story, canonicalEntities, sceneActorId, retired, recentEntriesDesc, eventRows, povReferences) : [] } : {}),
 		entities: canonicalEntities,
@@ -442,6 +451,7 @@ export async function loadTurnContext(storyId: string, presentNpcIds: string[] =
 		arcs: arcRows,
 		sagas: sagaRows,
 		gmBrief: null,
-		timeSkip: pendingTimeSkip(clockChangeRows, recentEntries),
+		sceneAfter,
+		timeSkip: pendingTimeSkip(clockChangeRows, eligibleEntries),
 	};
 }

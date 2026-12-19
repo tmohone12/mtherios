@@ -1,6 +1,7 @@
 import type { CampaignStateFact } from '$lib/contracts/campaignState';
 import type { RetrievedMemoryPacket, TurnContextReceipt } from '$lib/contracts/memory';
-import type { SceneCheckpointNote, SceneCheckpointSelection } from '$lib/contracts/sceneCheckpoint';
+import { extractSceneExchanges } from '$lib/server/memory/sceneExchanges';
+import type { SceneExchange, SceneCheckpointNote, SceneCheckpointSelection } from '$lib/contracts/sceneCheckpoint';
 import { extractSceneNotes, sceneCheckpointSources } from '$lib/server/memory/sceneCheckpoint';
 import { isParallelPovEntry, latestNarrationForPov, isOpenParallelPov } from '$lib/services/ai/context/parallelPov';
 import { countTokens } from '$lib/utils/tokens';
@@ -314,12 +315,31 @@ export function sceneHistory(ctx: TurnContext, rank: Rank, cite: Cite, normalize
 		...kept.sort((a, b) => a.end - b.end).map(item => item.text)].join('\n') : '';
 }
 
-export function chooseCheckpointNotes(notes: SceneCheckpointNote[], rank: Rank) {
+type ExchangeCapture = (kind: string, id: string, text: string) => string;
+function renderExchange(item: SceneExchange, before: number, shown = new Set<string>(), capture?: ExchangeCapture) {
+	const fields = ([['asked', item.question], ['reply', item.response], ['observed', item.reaction]] as const)
+		.flatMap(([label, part]) => {
+			if (!part || part.position >= before) return [];
+			const ref = `${label} [entry:${part.sourceEntryId}]`;
+			if (shown.has(part.sourceEntryId)) return [ref];
+			shown.add(part.sourceEntryId);
+			const text = `${ref} ${part.speaker ?? ''}${part.addressee ? ` to ${part.addressee}` : ''}: ${JSON.stringify(part.text)}`;
+			return [capture ? capture('sceneExchangeSources', part.sourceEntryId, text) : text];
+		});
+	return `- Earlier exchange (${item.status}): ${fields.join(' / ')}`;
+}
+
+export function renderExchanges(items: SceneExchange[], before: number, capture?: ExchangeCapture) {
+	const shown = new Set<string>();
+	return items.map(item => renderExchange(item, before, shown, capture));
+}
+
+export function chooseCheckpointNotes(notes: SceneCheckpointNote[], rank: Rank, budget = 350) {
 	const unique = new Map(notes.map(note => [note.text, note]));
 	const sorted = [...unique.values()].map(note => ({ note, score: rank(note.text, [note.sourceEntryId])
 		+ (note.kind === 'commitment' ? 4 : note.kind === 'last_beat' ? 2 : 0) }))
 		.sort((a, b) => b.score - a.score || b.note.position - a.note.position);
-	return fitRows(sorted, ({ note }) => `[entry:${note.sourceEntryId} position:${note.position}] ${JSON.stringify(note.text)}`, 350)
+	return fitRows(sorted, ({ note }) => `[entry:${note.sourceEntryId} position:${note.position}] ${JSON.stringify(note.text)}`, budget)
 		.map(item => item.note).sort((a, b) => a.position - b.position);
 }
 
@@ -339,18 +359,42 @@ export function viewpointEntries(ctx: TurnContext) {
 
 /** Keep a promise available even on a cold start or while the worker is
  * catching up. Use exact accepted sentences, never a generated paraphrase. */
-export function sceneEvidence(ctx: TurnContext, before: number, rank: Rank): SceneCheckpointSelection | undefined {
+export function sceneEvidence(ctx: TurnContext, before: number, rank: Rank, playerName?: string): SceneCheckpointSelection | undefined {
 	if (!before || ctx.scenePov || ctx.timeSkip) return undefined;
-	const saved = ctx.sceneCheckpoint;
+	const retired = historyRetractions(ctx);
+	const tail = sceneCheckpointSources(ctx.recentEntries.filter(row => !retired.has(row.id) && !(row.parentId && retired.has(row.parentId))));
+	if (tail.entries.at(-1)?.branchId) return undefined;
+	const checkpoint = ctx.sceneCheckpoint;
+	const saved = checkpoint && checkpoint.sceneAfter === ctx.sceneAfter && !checkpoint.branchId
+		&& checkpoint.storyId === ctx.story.id && checkpoint.scene === tail.scene
+		&& checkpoint.locationId === ctx.story.currentLocationId && tail.entries[0]?.position <= checkpoint.sourceEnd
+		&& !checkpoint.sourceEntryIds.some(id => retired.has(id)) ? checkpoint : null;
 	const cached = (saved?.notes ?? []).filter(note => note.position < before);
-	const tail = !saved || saved.sourceEnd < before - 1 ? sceneCheckpointSources(ctx.recentEntries) : null;
-	const pending = tail?.entries.filter(row => row.position < before && row.position > (saved?.sourceEnd ?? -1)) ?? [];
+	const pending = tail.entries.filter(row => row.position < before && row.position > (saved?.sourceEnd ?? -1));
 	const extra = extractSceneNotes(pending).filter(note => note.kind === 'commitment' || note.kind === 'question' || rank(note.text) > 0);
-	const selected = chooseCheckpointNotes([...cached, ...extra], rank);
-	if (!selected.length) return undefined;
+	// The checkpoint can cover three times the hydrated tail. Never replace
+	// its older exchanges with a partial replay while the worker catches up.
+	const all = saved?.exchanges && saved.sourceEnd === tail.entries.at(-1)?.position
+		? saved.exchanges : extractSceneExchanges(tail.entries, playerName, saved?.exchanges);
+	const covered = all.flatMap(item => [item.question, item.response, item.reaction]);
+	const render = (item: SceneExchange) => renderExchange(item, before);
+	const ranked = all.filter(item => item.status !== 'answered' && item.question.position < before).map(item => {
+		const parts = [item.question, item.response, item.reaction].filter(part => part !== undefined);
+		const score = rank(parts.map(part => `${part.speaker ?? ''} ${part.addressee ?? ''} ${part.text}`).join(' '),
+			parts.map(part => part.sourceEntryId));
+		return { item, score };
+	}).filter(row => row.score > 0).sort((a, b) => b.score - a.score || b.item.question.position - a.item.question.position);
+	const exchanges = fitRows(ranked.map(row => row.item), render, 350).slice(0, 3)
+		.sort((a, b) => a.question.position - b.question.position);
+	const remaining = 350 - exchanges.reduce((total, item) => total + countTokens(render(item)) + 1, 0);
+	const independent = [...cached, ...extra].filter(note => !covered.some(part => part && part.sourceEntryId === note.sourceEntryId
+		&& (note.text.includes(part.text) || part.text.includes(note.text))));
+	const selected = chooseCheckpointNotes(independent, rank, remaining);
+	if (!selected.length && !exchanges.length) return undefined;
 	const id = saved?.id ?? `evidence_${ctx.story.id}_${pending.at(-1)!.id}`;
 	return {
-		id, scene: saved?.scene ?? tail!.scene,
+		id, scene: saved?.scene ?? tail.scene,
+		...(exchanges.length ? { exchanges } : {}),
 		sourceStart: saved?.sourceStart ?? pending[0].position,
 		sourceEnd: pending.at(-1)?.position ?? saved!.sourceEnd,
 		sourceCount: (saved?.sourceEntryIds.length ?? 0) + pending.length,

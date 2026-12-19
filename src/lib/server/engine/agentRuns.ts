@@ -1278,7 +1278,9 @@ async function advancePiWithQueryReuse(runId: string, storyId: string, options: 
         inputTokens: request.inputTokens, reservedOutputTokens: request.reservedOutputTokens,
         requestHash: hash(request.serializedBody), requestBytes: Buffer.byteLength(request.serializedBody, 'utf8'),
         contextFingerprint: prepared.authoredContext.fingerprint,
-        serializedBody: request.serializedBody,
+        // Keep measured bytes/hash, never duplicate the private guidance in receipts or event streams.
+        ...(request.serializedBody.includes('<secrets_surfacing>') || (narrationSpecialists?.secretSurfacingNote && stage !== 'specialist')
+          ? { redacted: true } : { serializedBody: request.serializedBody }),
         sourceIds: [
           ...prepared.narrativeContextRecords.filter(record => (generation.systemDynamic ?? '').includes(prepared.narrativeContextSource.slice(record.start, record.end))).map(record => `${record.kind}:${record.id}`),
           ...prepared.prompt.stableContextRecords.filter(record => generation.system.includes(prepared.stableContextSent.slice(record.start, record.end))).map(record => `${record.kind}:${record.id}`),
@@ -1753,7 +1755,7 @@ async function completeTurn(run: Row, options: ProcessServerTurnOptions = {}) {
           let sentBody = '';
           const result = await withServerProviderHooks({ beforeRequest: async (_options, request) => { sentBody = request.serializedBody; return async () => {}; } },
             () => generateServerTextWithMetrics(generation));
-          if (process.env.MTHERIOS_KEEPALIVE_DEBUG === 'on' && process.env.MTHERIOS_DATA_ROOT && sentBody) {
+          if (process.env.MTHERIOS_KEEPALIVE_DEBUG === 'on' && process.env.MTHERIOS_DATA_ROOT && sentBody && !sentBody.includes('<secrets_surfacing>')) {
             await writeFile(path.join(process.env.MTHERIOS_DATA_ROOT, 'logs', `keepalive-${storyId.replace(/[^A-Za-z0-9_-]/g, '_')}-${Date.now()}.json`), sentBody).catch(() => {});
           }
           // The request did its work once it was answered; a call log that cannot be written does not end the series.

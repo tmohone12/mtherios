@@ -63,7 +63,10 @@ export function buildContextSelection(input: {
 		return { kind, loaded, selected, sent: sentIds.length, partial: partialIds.length,
 			omitted: Math.max(0, loaded - sentIds.length - partialIds.length), sentIds, partialIds, omittedIds };
 	});
-	return { version: 1, groups, sections: [], ...(input.packet.sceneCheckpoint ? { sceneCheckpoint: input.packet.sceneCheckpoint } : {}) };
+	// Exchange text belongs in the checkpoint and GM packet, not a second transcript in every receipt.
+	const checkpoint = input.packet.sceneCheckpoint ? { ...input.packet.sceneCheckpoint } : undefined;
+	if (checkpoint) delete checkpoint.exchanges;
+	return { version: 1, groups, sections: [], ...(checkpoint ? { sceneCheckpoint: checkpoint } : {}) };
 }
 
 export function promptPayloadSections(system: string, dynamic: string, messages: Array<{ content: string }>, action: string, contextAfterDialogue = false): ContextSelection['sections'] {

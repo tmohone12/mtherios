@@ -698,6 +698,19 @@ describe('GM exploration harness', () => {
 		expect(voiced.steps.find(step => step.id === 'plot')?.status).toBe('succeeded');
 	});
 
+	it('keeps GM voice and manner guidance out of persisted floor reactions without mutating the GM input', () => {
+		const publicReaction = { id: 'su', name: 'Su Lan', stance: 'agree', strength: 'settled', alternative: null,
+			odds: { agree: 100, condition: 0, deflect: 0, refuse: 0, oppose: 0, none: 0 } } as const;
+		const guidance = { manner: 'warm', voice: 'Private portrayal note.', voiceKind: 'temperament' } as const;
+		const reactions = [{ ...publicReaction, ...guidance }];
+		const receipt = buildGmTurnReceipt({ observations: [], contextReceipt: buildTurnContextReceipt({ turnId: 't', storyId: 's' }),
+			statePatchCount: 0, eventCount: 0, memoryNodeCount: 0, stateExtractionMode: 'sync', warningCount: 0,
+			floor: { mode: 'on', status: 'decided', reason: null, model: 'test', addresseeId: 'su', addressesRoom: false,
+				actors: [], adherence: null, reactions } });
+		expect(receipt.floor?.reactions).toStrictEqual([publicReaction]);
+		expect(reactions[0]).toMatchObject(guidance);
+	});
+
 	it('publishes the deferred receipt in the same transaction that makes its job visible', async () => {
 		let visibleJob = false;
 		let visibleReceipt: ReturnType<typeof buildGmTurnReceipt> | null = null;

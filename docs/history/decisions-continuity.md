@@ -1,0 +1,7 @@
+# Conditional continuity verification
+
+The accepted narration is checked through a bounded Decisions request only when an included secret or questionable world proposal warrants it. Fresh conversational uncertainty can join the same request. Checkpoint exchanges preserve unanswered questions across compression. No migration or additional service is required.
+
+World-update verification records disagreements in `gmLed.verification` by default. Set `MYTHENGINE_GM_VERIFICATION=enforce` and restart the application to withhold confidently unsupported changes. Return to `shadow` and restart to disable filtering prospectively. Secret protection is independent. Roll back the application to the previous release if needed; this does not undo saved changes.
+
+Validation: the reviewed source passed 4,283 tests (334 skipped), runtime checks, typechecking, production build and continuity evaluations. The publication checkout passed 235 focused tests, 21 runtime tests and typechecking. Use `env -i PATH="$PATH" node scripts/verify-lifecycle.mjs --disposable-pg16` in a clean trusted checkout with local Docker and a cached pgvector/pgvector:pg16 image. Repeat with `--enforce` or `--positive-stance`. Disposable PostgreSQL with mocked provider transport: 20 ordinary turns retained 65 requests including workers, mixed and continued turns each added one request, replay added none. Live model accuracy and latency not measured. Conservative English evidence matching can abstain on paraphrases or unrelated retractions.
