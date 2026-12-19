@@ -21,7 +21,7 @@ vi.mock('./llmSettings', () => ({ resolveServiceGeneration: mocks.resolveService
 import { boundedGmToolResult, cancelAgentRun, getAgentRun, gmCampaignStatus, gmToolDefinitions, gmToolResultForModel, refusesTools, repairGmToolArguments, respondAgentRun, retryFailedAgentRun, startAgentRun } from './agentRuns';
 import { validateToolArguments } from '@earendil-works/pi-ai';
 import { createAgentRuntimeBudget, DEFAULT_AGENT_RUNTIME_LIMITS } from './agentRuntime';
-import { narrationGenerationOptions, narratorChangesInstruction, renderNarrationSpecialistContext } from '$lib/server/turn/orchestrator';
+import { OOC_CONTROL_SYSTEM, narrationGenerationOptions, narratorChangesInstruction, renderNarrationSpecialistContext } from '$lib/server/turn/orchestrator';
 // The turn's final message as processServerTurn builds it: the action, specialist blocks, then the change-list request.
 const narrationPrompt = (...parts: string[]) => [...parts, narratorChangesInstruction({ oocMode: false })].filter(Boolean).join('\n\n');
 import { agentRunHash } from './agentRunHash';
@@ -341,6 +341,53 @@ describe('durable production GM Pi owner with scripted transport', () => {
     expect(mocks.provider).toHaveBeenCalledTimes(1);
     expect(completed.result).toMatchObject({ turn: { narration: 'The keeper remembers the promise.' } });
   });
+  it.each([
+    { gmInvestigation: false, finishReason: 'STOP' }, { gmInvestigation: true, finishReason: 'STOP' },
+    { gmInvestigation: false, finishReason: 'MALFORMED_FUNCTION_CALL' },
+    { gmInvestigation: true, finishReason: 'MALFORMED_FUNCTION_CALL' },
+  ])('keeps native Vertex OOC text-only with investigation=$gmInvestigation ($finishReason)', async ({ gmInvestigation, finishReason }) => {
+    mocks.settings.mockResolvedValue({ effective: { ...shippedAgentSettings, gmInvestigation }, sources: {} });
+    const actual = await vi.importActual<typeof import('$lib/server/turn/provider')>('$lib/server/turn/provider');
+    mocks.provider.mockImplementation(actual.generateServerTextWithMetrics);
+    const bodies: Row[] = [];
+    vi.stubGlobal('fetch', vi.fn(async (url: string, init: RequestInit) => {
+      expect(url).toContain(':generateContent');
+      bodies.push(JSON.parse(String(init.body)));
+      return Response.json({ candidates: [{ finishReason, content: { role: 'model',
+        parts: finishReason === 'STOP' ? [{ text: 'The route is unknown.' }] : [] } }] });
+    }));
+    const prepared = await mocks.prepare();
+    const request = { ...turn, actionType: 'ooc', playerText: 'How did the courier reach the tower?' };
+    Object.assign(prepared, { oocMode: true, narrativeProfile: { ...profile, providerType: 'google-vertex' },
+      narrativeGeneration: { model: 'gemini-2.5-flash', maxTokens: 1024 },
+      narrativeSystem: OOC_CONTROL_SYSTEM, narrativePrompt: `OOC request:\n${request.playerText}` });
+    mocks.process.mockImplementation(async (_request: unknown, options: Row) => {
+      const result = await options.generateNarration(narrationGenerationOptions(prepared, { systemDynamic: '', prompt: prepared.narrativePrompt }));
+      return { narration: result.text, serverVersion: 1 };
+    });
+    try {
+      const completed = await startAgentRun({ turn: request }, 'game');
+      if (finishReason === 'STOP') {
+        expect(completed.status, String(completed.error)).toBe('completed');
+        expect(completed.result).toMatchObject({ turn: { narration: 'The route is unknown.' } });
+        expect(mocks.process.mock.calls[0][1].gmWorldUpdate).toBeUndefined();
+        expect(mocks.process.mock.calls[0][1].gmLed).not.toBe(true);
+      } else {
+        expect(completed.status).toBe('failed');
+        expect(mocks.process).not.toHaveBeenCalled();
+      }
+    } finally { vi.unstubAllGlobals(); }
+    expect(bodies).toHaveLength(1);
+    expect(bodies[0].tools).toBeUndefined();
+    expect(bodies[0].toolConfig).toBeUndefined();
+    expect(bodies[0].systemInstruction.parts).toEqual([{ text: OOC_CONTROL_SYSTEM }]);
+    expect(OOC_CONTROL_SYSTEM).toMatch(/plain text only/i);
+    expect(OOC_CONTROL_SYSTEM).toMatch(/do not narrate/i);
+    expect(bodies[0].contents).toEqual([{ role: 'user', parts: [{ text: prepared.narrativePrompt }] }]);
+    expect(JSON.stringify(bodies)).not.toMatch(/askJev|update_world|Use scoped tools/);
+    expect(tools).toEqual([]);
+  });
+
   it('sends the GM pass no tools when investigation is off, so the turn is one narration request', async () => {
     mocks.settings.mockImplementation(async () => ({ effective: { ...shippedAgentSettings, gmLed: false, gmQuestions: true }, sources: {} }));
     expect(shippedAgentSettings.gmInvestigation).toBe(false);
