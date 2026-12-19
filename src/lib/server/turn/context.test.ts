@@ -1,7 +1,8 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { PgDialect } from 'drizzle-orm/pg-core';
 import type { SQL } from 'drizzle-orm';
-import { agreements, continuityWarnings, entities, entityAliases, factions, npcBeliefs, patchProposals, stories, storyEntries } from '$lib/server/db/schema';
+import { agreements, continuityWarnings, entities, entityAliases, factions, npcBeliefs, patchProposals, stories, storyEntries, worldTimeChanges } from '$lib/server/db/schema';
+import { renderTimeSkipNotice, type ClockChangeRow } from './timeSkip';
 import { filterNarrativeContextEntries, loadTurnContext, NARRATOR_RECENT_ENTRY_LIMIT, TURN_CONTEXT_AGREEMENT_LIMIT, TURN_CONTEXT_ENTITY_LIMIT } from './context';
 
 const dbMocks = vi.hoisted(() => ({
@@ -45,7 +46,7 @@ function conditionArray(value: unknown, left: unknown): unknown[] | undefined {
 	return record.conditions?.map((condition) => conditionArray(condition, left)).find(Boolean);
 }
 
-function createDbMock() {
+function createDbMock(clockChanges: ClockChangeRow[] = []) {
 	const requestedIds = ['npc_present', 'npc_scene', 'loc_hall'];
 	const beliefConditions: unknown[] = [];
 	const agreementOrders: unknown[][] = [];
@@ -206,6 +207,7 @@ function createDbMock() {
 			then: (resolve: (rows: unknown[]) => unknown) => Promise.resolve(selectedTable === factions ? factionRows : selectedTable === agreements ? agreementRows : selectedTable === storyEntries ? recentEntriesDesc : []).then(resolve),
 			limit: vi.fn((limit: number) => {
 				if (selectedTable === stories) return Promise.resolve([storyRow]);
+				if (selectedTable === worldTimeChanges) return Promise.resolve(clockChanges);
 				if (selectedTable === storyEntries) {
 					storyEntryConditions.push(selectedCondition);
 					storyEntryLimits.push(limit);
@@ -275,6 +277,22 @@ beforeEach(() => {
 });
 
 describe('loadTurnContext', () => {
+	it('renders only the gap since the last primary narration without replaying that scene', async () => {
+		const latest = { id: 'day', proposer: 'world_chronicle', status: 'applied', opKey: 'world-chronicle:day',
+			appliedMinutes: 1440, beforeLabel: 'Day 8', afterLabel: 'Day 9', reason: 'advance', metadata: null,
+			createdAt: '2026-01-03T00:00:00Z' };
+		const { db, recentEntriesDesc } = createDbMock([latest, { ...latest, id: 'week', opKey: 'world-chronicle:week',
+			appliedMinutes: 7 * 1440, beforeLabel: 'Day 1', afterLabel: 'Day 8', createdAt: '2026-01-01T00:00:00Z' }]);
+		for (const row of recentEntriesDesc) Object.assign(row, { createdAt: '2026-01-02T00:00:00Z', metadata: {} });
+		dbMocks.getDb.mockReturnValue(db);
+		const ctx = await loadTurnContext('story_1', [], [], 'I wait.', true);
+		expect(ctx.recentEntries).toEqual([]);
+		expect(ctx.sceneCheckpoint).toBeNull();
+		expect(ctx.sceneAfter).toBe(latest.createdAt);
+		expect(renderTimeSkipNotice(ctx.timeSkip!, ctx.events)).toContain(
+			'Time skip: one day passed off-screen since the player character\'s last narrated scene (the clock moved from Day 8 to Day 9).');
+	});
+
 	it('orders unresolved agreements by scene aliases, action and due state before limiting the fetch', async () => {
 		const { db, requestedIds, agreementOrders, agreementLimits } = createDbMock();
 		dbMocks.getDb.mockReturnValue(db);

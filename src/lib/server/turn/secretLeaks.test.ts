@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { evaluateSecretLeaks, isDirectQuestion, renderSecretSurfacingNote } from './secretLeaks';
+import { applySecretLeakOutcome, evaluateSecretLeaks, isDirectQuestion, renderSecretSurfacingNote, revealSecretNow } from './secretLeaks';
 import { describeSecretLeakCondition, readSecretMetadata } from '$lib/contracts/secretLeaks';
 
 const secret = (overrides: Partial<Parameters<typeof evaluateSecretLeaks>[0]['secrets'][number]> = {}) => ({
@@ -19,7 +19,7 @@ describe('secret leak evaluation', () => {
 
 	it('counts a direct question to the holder and surfaces once the count is reached', () => {
 		const first = evaluateSecretLeaks({ secrets: [secret()], currentTurn: 10, sceneLocationId: 'loc_hall', addresseeId: 'char_ned', playerAsks: true });
-		expect(first.askIncrements).toEqual([{ factId: 'fact_parentage', entityId: 'char_ned', count: 1 }]);
+		expect(first.askIncrements).toEqual([{ factId: 'fact_parentage', entityId: 'char_ned', count: 1, snapshot: expect.stringMatching(/^[a-f0-9]{64}$/) }]);
 		expect(first.surfacing).toEqual([]);
 		const second = evaluateSecretLeaks({
 			secrets: [secret({ metadata: { secret: { leak: { conditions: [{ kind: 'asked', entityId: 'char_ned', times: 2 }] }, asks: { char_ned: 1 } } } })],
@@ -63,4 +63,73 @@ describe('secret leak evaluation', () => {
 		expect(note).toContain('do not state it as narrator exposition');
 		expect(describeSecretLeakCondition({ kind: 'asked', entityId: 'char_ned', times: 2 }, { entity: () => 'Ned Stark' })).toBe('the player asks Ned Stark directly 2 times');
 	});
+});
+function store() {
+	let row: Record<string, unknown> = { ...secret(), sourceEntryIds: ['previous'] };
+	const events: unknown[] = [];
+	const db = {
+		failEvent: false,
+		async transaction(work: (tx: unknown) => Promise<unknown>) {
+			const saved = structuredClone(row);
+			try { return await work(db); } catch (error) { row = saved; throw error; }
+		},
+		select: () => db, from: () => db, where: () => db, for: () => db, limit: () => [row],
+		update: () => db, set: (fields: object) => { Object.assign(row, fields); return db; },
+		insert: () => db, values: (event: unknown) => {
+			if (db.failEvent) throw Error('write unavailable');
+			events.push(event); return db;
+		}, onConflictDoNothing: () => db,
+	};
+	row = { ...row, targetEntityId: 'char_absent', serverVersion: 6, currentTurn: 10 };
+	Object.assign(db, { orderBy: () => db, returning: () => [row] });
+	const evaluation = evaluateSecretLeaks({ secrets: [secret({ targetEntityId: 'char_absent' })], currentTurn: 10, sceneLocationId: 'loc_crypts', addresseeId: 'char_ned', playerAsks: true });
+	const apply = (verifiedFactIds: string[], entryId = 'n') => applySecretLeakOutcome({ evaluation, verifiedFactIds,
+		storyId: 'story', entryId, serverVersion: 7, currentTurn: 10, db: db as never });
+	return { db, apply, events, row: () => row };
+}
+it.each(['author', 'condition'])('does not turn a subject or target into a witness on %s disclosure', async mode => {
+	const fixture = store();
+	if (mode === 'author') await revealSecretNow('story', { factId: 'fact_parentage', expectedVersion: 6 }, fixture.db as never);
+	else await fixture.apply(['fact_parentage']);
+	expect(fixture.events).toEqual([expect.objectContaining({ actorEntityIds: [], targetEntityIds: [], visibility: 'player_known' })]);
+});
+it.each(['statement', 'conditions'])('does not charge a stale ask to replacement %s', async field => {
+	const fixture = store();
+	if (field === 'statement') fixture.row().statement = 'A replacement.';
+	else fixture.row().metadata = { secret: { leak: { conditions: [{ kind: 'asked', entityId: 'char_ned', times: 3 }] } } };
+	expect((await fixture.apply([])).askedFactIds).toEqual([]);
+	expect(readSecretMetadata(fixture.row().metadata).asks).toEqual({});
+});
+it('a same-config author save invalidates both the pending ask and verified disclosure', async () => {
+	const fixture = store();
+	fixture.row().metadata = { secret: { leak: readSecretMetadata(fixture.row().metadata).leak, leakUpdatedAt: '2026-12-18T12:00:00Z' } };
+	const result = await fixture.apply(['fact_parentage']);
+	expect(result).toEqual({ askedFactIds: [], revealedFactIds: [], eventIds: [], failed: false });
+	expect(fixture.events).toEqual([]);
+	expect(fixture.row().visibility).toBe('secret');
+	expect(readSecretMetadata(fixture.row().metadata).asks).toEqual({});
+});
+it('counts two accepted entries from the same snapshot but not a replay of either', async () => {
+	const fixture = store();
+	for (const id of ['n', 'n2', 'n', 'n2']) await fixture.apply([], id);
+	expect(readSecretMetadata(fixture.row().metadata).asks).toEqual({ char_ned: 2 });
+});
+it('counts a surfaced ask even when the prose only hints; never upgrades a changed fact', async () => {
+	const fixture = store();
+	await fixture.apply([]);
+	expect(fixture.row()).toMatchObject({ visibility: 'secret', metadata: { secret: { asks: { char_ned: 1 } } } });
+	fixture.row().statement = 'A replacement.';
+	await fixture.apply(['fact_parentage']);
+	expect(fixture.events).toEqual([]);
+});
+it('rolls back a failed reveal without losing the ask; links successful disclosure exactly once', async () => {
+	const fixture = store();
+	fixture.db.failEvent = true;
+	await fixture.apply(['fact_parentage']);
+	expect(fixture.row()).toMatchObject({ visibility: 'secret', metadata: { secret: { asks: { char_ned: 1 } } } });
+	fixture.db.failEvent = false;
+	await fixture.apply(['fact_parentage']);
+	await fixture.apply(['fact_parentage']);
+	expect(fixture.events).toEqual([expect.objectContaining({ type: 'secret_revealed', visibility: 'player_known', sourceEntryIds: ['n'] })]);
+	expect(fixture.row()).toMatchObject({ visibility: 'player_known', sourceEntryIds: ['previous', 'n'] });
 });

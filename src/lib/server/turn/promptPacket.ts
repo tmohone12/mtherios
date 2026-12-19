@@ -41,7 +41,7 @@ import type { SceneCheckpointSelection } from '$lib/contracts/sceneCheckpoint';
 import type { DueEventCandidate } from '$lib/server/events/dueEventFeedback';
 import { BUILT_IN_NARRATIVE_PRESET, compactNarrativeSystem, compileNarrativePreset } from './narrativePreset';
 import { localRuleIds, renderSituationalRulesBlock, selectSituationalRules, type SituationalRule } from './situationalRules';
-import { chooseCampaignFacts, directedQuestion, excerpt, excludedHistory, heldPages, MAX_DIALOGUE_TOKENS, ORDINARY_INPUT_TOKENS, sceneBonds, sceneEvidence, sceneHistory, sceneRank, viewpointEntries, type WindowReceipt } from './continuityWindow';
+import { chooseCampaignFacts, directedQuestion, excerpt, excludedHistory, heldPages, MAX_DIALOGUE_TOKENS, ORDINARY_INPUT_TOKENS, sceneBonds, renderExchanges, sceneEvidence, sceneHistory, sceneRank, viewpointEntries, type WindowReceipt } from './continuityWindow';
 import { renderNarratorChangesForExtraction } from './narratorChanges';
 import { EXTRACTION_SHAPE_INSTRUCTION } from './extractionShape';
 import { gmLedInstruction, NARRATION_ONLY_INSTRUCTION } from './gmLed';
@@ -1706,6 +1706,11 @@ export function buildServerTurnPrompt(
 	const cutaway = Boolean(target && ctx.scenePov);
 	const question = Boolean(target && !cutaway && directedQuestion(options.playerAction ?? '', options.playerActionType));
 	if (target) {
+		if (ctx.sceneAfter && !cutaway) {
+			const cutoff = Date.parse(ctx.sceneAfter);
+			ctx = { ...ctx, recentEntries: ctx.recentEntries.filter(row => Date.parse(row.createdAt) > cutoff),
+				sceneCheckpoint: ctx.sceneCheckpoint?.sceneAfter === ctx.sceneAfter ? ctx.sceneCheckpoint : null };
+		}
 		const history = viewpointEntries(ctx);
 		const otherPov = new Set(cutaway ? ctx.recentEntries.filter(row => isParallelPovEntry(row) && !history.includes(row)).map(row => row.id) : []);
 		ctx = { ...ctx, recentEntries: !question ? history : history.filter(entry => {
@@ -2309,7 +2314,7 @@ export function buildServerTurnPrompt(
 	].filter(Boolean).join('\n') : sceneHandoff;
 	const firstDialoguePosition = ctx.recentEntries.find(entry => entry.id === renderedMessages[0]?.sourceId)?.position ?? 0;
 	const checkpointNotes = rank ? [] : selectSceneCheckpointNotes(ctx.sceneCheckpoint, firstDialoguePosition, retrieved.query);
-	const sceneCheckpoint: SceneCheckpointSelection | undefined = rank ? sceneEvidence(ctx, firstDialoguePosition, rank)
+	const sceneCheckpoint: SceneCheckpointSelection | undefined = rank ? sceneEvidence(ctx, firstDialoguePosition, rank, protagonist?.name)
 		: ctx.sceneCheckpoint && checkpointNotes.length ? {
 			id: ctx.sceneCheckpoint.id, scene: ctx.sceneCheckpoint.scene,
 			sourceStart: ctx.sceneCheckpoint.sourceStart, sourceEnd: ctx.sceneCheckpoint.sourceEnd,
@@ -2339,6 +2344,7 @@ export function buildServerTurnPrompt(
 		sceneProjection?.commitments.length ? `Current canonical commitments: ${sceneProjection.commitments.slice(0, 8).map(commitment => `${commitment.agreementId} (${commitment.status}; ${commitment.parties.join(', ')})`).join(' | ')}` : '',
 		sceneProjection && (sceneProjection.factIds.length || sceneProjection.beliefIds.length) ? `Relevant canon pointers: facts=${sceneProjection.factIds.slice(0, 16).join(', ') || 'none'}; actor beliefs=${sceneProjection.beliefIds.slice(0, 16).join(', ') || 'none'}` : '',
 		]),
+		...renderExchanges(sceneCheckpoint.exchanges ?? [], firstDialoguePosition, capture),
 		...sceneCheckpoint.notes.map(note => capture('sceneCheckpointNotes', note.id, `- [entry:${note.sourceEntryId} position:${note.position}] ${JSON.stringify(note.text)}`)),
 	].join('\n') : '';
 

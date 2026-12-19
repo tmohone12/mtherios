@@ -24,6 +24,9 @@ import { retrieveMemoryPacket } from '$lib/server/memory/retrieval';
 import { worldStateUpdateSchema } from '$lib/services/ai/tools/schemas';
 import { removeMisplacedMechanics, summarizeGameplayEffect, type GameplayEffectSummary } from '$lib/contracts/gameplayEffects';
 import { buildFloorCandidates, floorAdherence, floorModeFrom, floorQuestions, floorResponseSchema, interpretFloorAnswers, interpretReactions, reactionQuestions, renderFloorNote, renderReactionNote, selectFloorCast, type SceneFloor } from './sceneFloor';
+import { verifyPostNarration } from './postNarrationVerification';
+import { applyWorldVerification, buildWorldVerificationCandidates } from './gmVerification';
+import { buildConversationCandidates, conversationChoiceMetadata } from '$lib/server/memory/sceneCheckpoint';
 import { applySecretLeakOutcome, evaluateSecretLeaks, isDirectQuestion, loadLeakableSecrets, renderSecretSurfacingNote, type SecretLeakEvaluation } from './secretLeaks';
 import { checkCompactEvidence, guessAddressee } from './gmLed';
 import { DEFAULT_BACKEND_MEMORY_TOKEN_BUDGET, normalizeRecentDialogueTokens, normalizeRecentDialogueTurns, RECENT_DIALOGUE_SAFETY_TOKENS } from '$lib/services/memorySettings';
@@ -1864,7 +1867,12 @@ export function buildGmTurnReceipt(input: {
 			truncated: input.contextReceipt.truncated,
 		},
 		effects: (input.effects ?? []).slice(0, 32),
-		floor: input.floor ?? null,
+		// Manner and voice guide the GM, not the player-visible record.
+		floor: input.floor?.reactions ? {
+			...input.floor,
+			reactions: input.floor.reactions.map(({ id, name, stance, strength, alternative, odds }) =>
+				({ id, name, stance, strength, alternative, odds })),
+		} : input.floor ?? null,
 		situationalRules: input.situationalRules ?? null,
 		changes: {
 			statePatches: input.statePatchCount,
@@ -4225,6 +4233,9 @@ export async function prepareServerTurnContext(
 			campaignState: readCampaignState(ctxWithTimeline.story.metadata).length,
 			recentEntries: ctxWithTimeline.recentEntries.length, memoryNodes: retrieved.nodes.length,
 			sceneCheckpointNotes: ctxWithTimeline.sceneCheckpoint?.notes.length ?? 0,
+			...(prompt.sceneCheckpoint?.exchanges?.length ? {
+				sceneExchangeSources: prompt.contextRecords.filter(record => record.kind === 'sceneExchangeSources').length,
+			} : {}),
 			timelineEvents: new Set([...ctxWithTimeline.events, ...gmBrief.dueEvents, ...gmBrief.recentEvents, ...gmBrief.scheduledEvents].map(item => item.id)).size,
 			chapters: ctxWithTimeline.chapters.length, arcs: ctxWithTimeline.arcs.length, sagas: ctxWithTimeline.sagas.length,
 			factionSheets: ctxWithTimeline.factions.length, beliefs: ctxWithTimeline.beliefs.length,
@@ -4992,6 +5003,7 @@ export async function processServerTurn(input: unknown, options: ProcessServerTu
 	};
 
 	let narration = '';
+	let secretWireHash: string | undefined;
 	// The passage was continued after a check: an update the GameMaster recorded before the roll covers half the turn.
 	let rollContinued = false;
 	let inlineMemoryEnvelope: TurnMemoryEnvelope | null = null;
@@ -5022,6 +5034,7 @@ export async function processServerTurn(input: unknown, options: ProcessServerTu
 		});
 		if (memoryStream) await memoryStream.finish();
 		if (visibleStream) await visibleStream.finish();
+		secretWireHash = result.secretNoteHash;
 		const memoryOutput = parseTurnMemoryEnvelope(result.text);
 		const declaredChanges = splitNarratorChanges(memoryOutput.error === 'missing_footer' ? result.text : memoryOutput.narration);
 		narration = declaredChanges.narration;
@@ -5441,6 +5454,29 @@ export async function processServerTurn(input: unknown, options: ProcessServerTu
 	}
 	if (gmLed && !gmWorldUpdate && options.gmWorldUpdate) warnings.push('The GameMaster wrote its update before a check continued the passage; state extraction covers the whole turn instead.');
 	if (gmLed && options.gmWorldUpdate?.summaries.length) narratorChanges = { status: 'declared', changes: options.gmWorldUpdate.summaries.slice(0, 12) };
+	const effectiveActionType = oocMode ? 'ooc' : (request.actionType ?? 'do');
+	// Verify the final prose before adding the mechanical action marker. A discarded
+	// pre-roll update never joins this request and still needs normal extraction.
+	const verificationEligible = !oocMode && !parallelPov && request.actionType !== 'think';
+	const world = verificationEligible ? buildWorldVerificationCandidates(gmWorldUpdate, narration) : [];
+	const secrets = verificationEligible && secretLeaks && specialists.secretSurfacingNote
+		? { surfacing: secretLeaks.surfacing, note: specialists.secretSurfacingNote, wireHash: secretWireHash } : undefined;
+	const recent = ctxWithTimeline.recentEntries;
+	const nextPosition = (recent.at(-1)?.position ?? 0) + 1;
+	const metadata = { actionType: effectiveActionType, clientTurnId: request.clientTurnId, source: 'server_turn' };
+	const conversation = (world.length || secrets) && !ctxWithTimeline.timeSkip && !isStoryDirectionTurn(request)
+		? buildConversationCandidates([
+			...recent,
+			{ id: playerEntryId, type: 'user_action', content: request.playerText, position: nextPosition, parentId: null, branchId: null, metadata },
+			{ id: assistantEntryId, type: 'narration', content: narration, position: nextPosition + 1, parentId: playerEntryId, branchId: null, metadata },
+		], assistantEntryId, new Set(ctxWithTimeline.retractedSourceIds), selectProtagonistEntity(ctxWithTimeline.entities)?.name) : [];
+	const verification = await verifyPostNarration({
+		storyId: request.storyId, clientTurnId: request.clientTurnId, narration, signal: options.signal, secrets, world, conversation,
+	});
+	const mode = process.env.MYTHENGINE_GM_VERIFICATION === 'enforce' ? 'enforce' : 'shadow';
+	const checkedWorld = world.length && verification.choices.size
+		? applyWorldVerification(gmWorldUpdate, narration, verification.choices, mode) : null;
+	if (checkedWorld) gmWorldUpdate = checkedWorld.gmWorldUpdate;
 	let stateExtractionMode: 'deferred' | 'sync' | 'none' = gmWorldUpdate ? 'sync' : !oocMode && !classifierExplicitlyDisabled
 		&& (dueEventCandidates.length > 0 || inlineMemoryAccepted || shouldExtractDurableState(request.playerText, narration))
 		? inlineMemoryAccepted ? 'sync' : deferStateExtraction ? 'deferred' : 'sync'
@@ -5448,11 +5484,10 @@ export async function processServerTurn(input: unknown, options: ProcessServerTu
 
 	const floorReceipt = sceneFloor ? { ...sceneFloor, adherence: floorAdherence(sceneFloor, narration, request.playerText) } : null;
 	if (specialists.actionCheck && !oocMode) narration = withActionCheckMarker(narration, specialists.actionCheck, narrationHasSceneHeader(narration));
-	const secretsReceipt = secretLeaks && (secretLeaks.surfacing.length || secretLeaks.askIncrements.length) ? {
-		surfacing: secretLeaks.surfacing.map(item => ({ factId: item.fact.id, title: item.fact.title, condition: item.condition })),
-		asked: secretLeaks.askIncrements,
+	const secretsReceipt = verificationEligible && secretLeaks && (secretLeaks.surfacing.length || secretLeaks.askIncrements.length) ? {
+		triggered: secretLeaks.surfacing.length, asked: secretLeaks.askIncrements.length,
+		verified: verification.revealedFactIds.length,
 	} : null;
-	const effectiveActionType = oocMode ? 'ooc' : (request.actionType ?? 'do');
 	const factionCueReceipt = prompt.factionCueSelection ? {
 		...prompt.factionCueSelection, status: factionCueSent ? 'selected' : 'omitted_from_request',
 		sourceFingerprint: turnStateSourceFingerprint(request.playerText, narration),
@@ -5472,7 +5507,9 @@ export async function processServerTurn(input: unknown, options: ProcessServerTu
 		...(dialoguePass ? { dialoguePass } : {}),
 		...(sceneHeaderReceipt ? { sceneHeader: sceneHeaderReceipt } : {}),
 		stateExtraction: { mode: stateExtractionMode, ...(gmLed ? { source: gmWorldUpdate ? 'gm_update' : 'classifier' } : {}) },
+		...conversationChoiceMetadata(conversation, verification.choices),
 		...(gmLed ? { gmLed: { updateDeclared: Boolean(options.gmWorldUpdate), operations: gmWorldUpdate?.operationCount ?? 0,
+			...(checkedWorld?.disagreements.length ? { verification: { mode, disagreements: checkedWorld.disagreements } } : {}),
 			used: Boolean(gmWorldUpdate), lost: (gmWorldUpdate ?? options.gmWorldUpdate)?.warnings.slice(0, 12) ?? [] } } : {}),
 		...(narratorChanges ? { narratorChanges } : {}),
 		...(factionCueReceipt ? { factionCueReceipt } : {}),
@@ -5544,6 +5581,13 @@ export async function processServerTurn(input: unknown, options: ProcessServerTu
 		const writesStarted = monotonicNow();
 		await tx.insert(storyEntries).values(playerEntryValue).onConflictDoNothing();
 		await tx.insert(storyEntries).values(assistantEntryValue).onConflictDoNothing();
+		if (secretsReceipt && secretLeaks && (verification.revealedFactIds.length || secretLeaks.askIncrements.length)) {
+			const outcome = await recorder.time('turn.secret_leaks.apply', secretsReceipt, () => applySecretLeakOutcome({
+				storyId: request.storyId, currentTurn: ctxWithTimeline.story.currentTurn, entryId: assistantEntryId,
+				serverVersion: turnVersion, evaluation: secretLeaks, verifiedFactIds: verification.revealedFactIds, db: tx,
+			}));
+			if (outcome.failed) warnings.push('Some secret updates could not be recorded.');
+		}
 		// Durable with the evidence, independent of classifier/provider availability.
 		if (!oocMode && !parallelPov) await enqueueBackendJob({
 			storyId: request.storyId, type: 'refresh_scene_checkpoint',
@@ -5871,17 +5915,7 @@ export async function processServerTurn(input: unknown, options: ProcessServerTu
 			warnings.push(`The turn could not be resolved after the failed update: ${error instanceof Error ? error.message : String(error)}`);
 		}
 	}
-	// The narration is saved: surfaced secrets become player knowledge and asked counts advance.
-	if (!oocMode && secretLeaks && (secretLeaks.surfacing.length || secretLeaks.askIncrements.length)) {
-		try {
-			await recorder.time('turn.secret_leaks.apply', { surfacing: secretLeaks.surfacing.length, asked: secretLeaks.askIncrements.length }, () => applySecretLeakOutcome({
-				storyId: request.storyId, currentTurn: ctxWithTimeline.story.currentTurn, entryId: assistantEntryId,
-				serverVersion: turnVersion, evaluation: secretLeaks!,
-			}));
-		} catch (error) {
-			warnings.push(`Secret reveal was not recorded: ${error instanceof Error ? error.message : String(error)}`);
-		}
-	}
+
 	if (classifierProfile && classifierExtractionResult && classifierParseSucceeded && stateApplySucceeded) {
 		try {
 			await logGenerationCall({

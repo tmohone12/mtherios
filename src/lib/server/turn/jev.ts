@@ -39,7 +39,7 @@ export function getJevCooldownRemainingMs(): number {
 
 async function requestDecision(input: {
 	profile: ServerGenerationOptions['profile']; model: string; state: unknown; questions: unknown; signal?: AbortSignal;
-	storyId?: string; operation?: string;
+	storyId?: string; operation?: string; reservedLogId?: string;
 }) {
 	const provider = input.profile.providerType;
 	if (process.env.MYTHENGINE_TEST_LOCAL_ONLY === 'true' && !(provider === 'openai-compatible' && input.model === 'kev-latest')) throw new Error('Isolated test copy permits local Kev decisions only.');
@@ -72,11 +72,13 @@ async function requestDecision(input: {
 	let responseJson: unknown = null;
 	let failure: unknown = null;
 	try {
+		// The scoped budget needs the real token count, not a second copy of private verification evidence.
+		const loggedBody = input.reservedLogId ? JSON.stringify({ redacted: true, model: input.model }) : body;
 		const completeScoped = scopedHooks ? await scopedHooks.beforeRequest({ profile: input.profile, model: input.model,
-			system: 'Typed actor-scoped Decisions request.', prompt: body, signal, maxTokens: 1024, maxRetries: 0 },
-			{ body: JSON.parse(body), serializedBody: body, inputTokens: countTokens(body), reservedOutputTokens: 1024, contextWindowTokens: contextWindow }) : undefined;
+			system: 'Typed actor-scoped Decisions request.', prompt: loggedBody, signal, maxTokens: 1024, maxRetries: 0 },
+			{ body: JSON.parse(loggedBody), serializedBody: loggedBody, inputTokens: countTokens(body), reservedOutputTokens: 1024, contextWindowTokens: contextWindow }) : undefined;
 		if (signal.aborted) throw signal.reason;
-		const response = await fetch(endpoint, { method: 'POST', signal,
+		const response = await fetch(endpoint, { method: 'POST', signal, ...(input.reservedLogId ? { redirect: 'error' as const } : {}),
 			headers: { 'Content-Type': 'application/json', ...(localKev ? {} : { Authorization: `Bearer ${input.profile.apiKey}` }) }, body });
 		responseStatus = response.status;
 		responseJson = await response.json().catch(() => null);
@@ -93,7 +95,7 @@ async function requestDecision(input: {
 			throw new Error(`Jev decision request failed (HTTP ${response.status}).`);
 		}
 		if (signal.aborted) throw signal.reason;
-		await completeScoped?.({ text: JSON.stringify(responseJson), model: input.model, endpoint,
+		await completeScoped?.({ text: input.reservedLogId ? '' : JSON.stringify(responseJson), model: input.model, endpoint,
 			durationMs: Date.now() - start, promptChars: body.length, responseChars: JSON.stringify(responseJson).length,
 			finishReason: 'stop', usage: normalizeServerProviderUsage(responseJson, false) });
 		return { json: responseJson, endpoint, durationMs: Date.now() - start, promptChars: body.length };
@@ -111,9 +113,9 @@ async function requestDecision(input: {
 				responseTokens: usage.success ? usage.data.output_tokens : null,
 				totalTokens: usage.success ? usage.data.input_tokens + usage.data.output_tokens : null,
 				promptChars: body.length, responseChars: responseJson ? JSON.stringify(responseJson).length : null,
-				error: failure ? (failure instanceof Error ? failure.message : String(failure)) : null,
+				error: failure ? input.reservedLogId ? 'Verification unavailable' : (failure instanceof Error ? failure.message : String(failure)) : null,
 				metadata: { statusCode: responseStatus, providerCostUsd: usage.success ? usage.data.cost ?? null : null },
-			});
+			}, input.reservedLogId ? { id: input.reservedLogId } : undefined);
 		}
 	}
 }
@@ -182,7 +184,7 @@ export interface JevChoiceAnswer { choice: string; confidence: number; probabili
 export async function askJevChoices(input: {
 	profile: ServerGenerationOptions['profile']; model: string; state: unknown;
 	questions: Record<string, { instructions: string; criteria: Record<string, string> }>;
-	storyId?: string; operation?: string; signal?: AbortSignal;
+	storyId?: string; operation?: string; signal?: AbortSignal; reservedLogId?: string;
 }): Promise<Record<string, JevChoiceAnswer>> {
 	const response = await requestDecision({ ...input, questions: Object.fromEntries(Object.entries(input.questions)
 		.map(([key, question]) => [key, { type: 'choice', ...question }])) });

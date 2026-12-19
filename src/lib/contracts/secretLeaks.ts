@@ -3,7 +3,7 @@ import { z } from 'zod';
 /**
  * Secrets with leak conditions. A secret is a `facts` row with visibility `secret`; the author
  * attaches leak conditions under `metadata.secret.leak`. When a condition holds during a turn the
- * narrator is told the secret may now surface, and once that narration is saved the fact becomes
+ * narrator may hint at it. Only a verified disclosure in the saved narration makes the fact
  * `player_known` with a source-linked `secret_revealed` story event (see server/turn/secretLeaks.ts).
  */
 export const SECRET_REVEALED_EVENT_TYPE = 'secret_revealed';

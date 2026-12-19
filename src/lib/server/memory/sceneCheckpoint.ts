@@ -2,10 +2,14 @@ import { createHash } from 'node:crypto';
 import { and, desc, eq, gte, inArray, lte, sql } from 'drizzle-orm';
 import { SCENE_CHECKPOINT_ENTRY_LIMIT, sceneCheckpointSchema, type SceneCheckpoint, type SceneCheckpointNote, type SceneCheckpointProjection } from '$lib/contracts/sceneCheckpoint';
 import { getDb } from '$lib/server/db/client';
-import { agreements, backendJobs, entities, facts, npcBeliefs, stories, storyEntries, storyEvents, storyThreads } from '$lib/server/db/schema';
+import { agreements, backendJobs, entities, facts, npcBeliefs, stories, storyEntries, storyEvents, storyThreads, worldTimeChanges } from '$lib/server/db/schema';
+import { TIME_SKIP_PROPOSERS } from '../turn/timeSkip';
 import { isNarrativeCommandInput, isNarrativeControlInput } from '$lib/services/ai/context/controlInput';
 import { parseParallelPovCommand } from '$lib/services/ai/context/parallelPov';
 import { isNarrativeTimelineEvent, storyEventNarrativeCanonCondition } from '$lib/server/events/timeline';
+import { extractSceneExchanges, freshConversationQuestions } from './sceneExchanges';
+
+export { conversationChoiceMetadata } from './sceneExchanges';
 
 type Entry = Pick<typeof storyEntries.$inferSelect, 'id' | 'type' | 'content' | 'position' | 'parentId' | 'branchId' | 'metadata'>;
 type Story = Pick<typeof stories.$inferSelect, 'id' | 'currentLocationId' | 'metadata'>;
@@ -17,12 +21,19 @@ type SceneThread = Pick<typeof storyThreads.$inferSelect, 'id' | 'status' | 'des
 type SceneFact = Pick<typeof facts.$inferSelect, 'id' | 'status' | 'visibility' | 'sourceEntryIds' | 'sourceEventIds'>;
 type SceneBelief = Pick<typeof npcBeliefs.$inferSelect, 'id' | 'believerEntityId' | 'visibility' | 'sourceEntryIds' | 'sourceEventIds'>;
 
+function excludedEvidence(meta: Record<string, unknown>): boolean {
+	return Boolean(meta.retracted || meta.retired || meta.parallelPov || meta.parallel_pov
+		|| [meta.actionType, meta.action_type, meta.narrativeMode, meta.narrative_mode].some(value =>
+			/^(?:think|ooc|parallel_pov|pov)$/i.test(String(value)))
+		|| [meta.visibility, meta.secrecy].some(value => value && !['public', 'player_known'].includes(String(value)))
+		|| (meta.originalMetadata && excludedEvidence(meta.originalMetadata as Record<string, unknown>)));
+}
+
 function isPrimary(entry: Entry): boolean {
 	const meta = entry.metadata ?? {};
-	return !meta.nonCanon && meta.actionType !== 'ooc' && meta.actionType !== 'think' && meta.narrativeMode !== 'ooc' && meta.narrativeMode !== 'parallel_pov'
+	return !excludedEvidence(meta)
 		&& isNarrativeTimelineEvent({ status: 'committed', metadata: meta })
-		&& meta.visibility !== 'secret' && meta.secrecy !== 'secret'
-		&& !meta.parallelPov && !/^\s*###\s*Parallel POV/im.test(entry.content)
+		&& !/^\s*###\s*Parallel POV/im.test(entry.content)
 		&& !(entry.type === 'user_action' && (isNarrativeControlInput(entry.content) || isNarrativeCommandInput(entry.content)));
 }
 
@@ -80,6 +91,17 @@ export function sceneCheckpointSources(entries: Entry[]): { scene: string; entri
 		}
 	}
 	return { scene, entries: primary.slice(start).filter(entry => entry.position <= latest.position) };
+}
+
+/** Pass chronological prior context plus the final writer-shaped pair. Never starts a request. */
+export function buildConversationCandidates(
+	rows: Entry[], finalNarrationId: string, retired: ReadonlySet<string> = new Set(), playerName?: string,
+) {
+	const { entries } = sceneCheckpointSources(rows);
+	const final = entries.at(-1);
+	if (!final || final.id !== finalNarrationId || final.branchId || !final.parentId || final.parentId !== entries.at(-2)?.id
+		|| entries.slice(-3).some(row => retired.has(row.id) || (row.parentId && retired.has(row.parentId)))) return [];
+	return freshConversationQuestions(entries, final, playerName);
 }
 
 function noteKind(text: string): SceneCheckpointNote['kind'] {
@@ -257,11 +279,13 @@ function jsonArrayOverlaps(column: unknown, ids: string[]) {
 
 /** Hash only evidence and visibility fields; later receipts/embeddings must not invalidate memory. */
 const evidenceMetadataKeys = ['nonCanon', 'non_canon', 'invalidated', 'deleted', 'superseded', 'supersededBy', 'superseded_by', 'supersededById', 'superseded_by_id',
-	'actionType', 'action_type', 'narrativeMode', 'narrative_mode', 'sourceType', 'source_type', 'parallelPov', 'visibility', 'secrecy', 'originalMetadata'];
+	'actionType', 'action_type', 'narrativeMode', 'narrative_mode', 'sourceType', 'source_type', 'parallelPov', 'parallel_pov',
+	'retracted', 'retired', 'conversationChoices', 'visibility', 'secrecy', 'originalMetadata'];
 // Avoid transferring hundreds of large prompt/receipt snapshots into the worker.
 const evidenceMetadata = sql<Record<string, unknown>>`coalesce((select jsonb_object_agg(key, value)
 	from jsonb_each(coalesce(${storyEntries.metadata}, '{}'::jsonb)) where key in (${sql.join(evidenceMetadataKeys.map(key => sql`${key}`), sql`, `)})), '{}'::jsonb)`;
-const evidenceSignature = sql<string>`jsonb_build_array(${storyEntries.id}, ${storyEntries.position}, ${storyEntries.type},
+// Retire stale exchange projections when privacy and audience rules change.
+const evidenceSignature = sql<string>`jsonb_build_array('exchange-v3', ${storyEntries.id}, ${storyEntries.position}, ${storyEntries.type},
 	${storyEntries.content}, ${storyEntries.parentId}, ${storyEntries.branchId}, ${evidenceMetadata})::text`;
 async function sourceHash(db: Db | Tx, storyId: string, start: number, end: number): Promise<string> {
 	const evidence = db.select({ signature: evidenceSignature.as('signature'), position: storyEntries.position }).from(storyEntries)
@@ -276,10 +300,25 @@ export async function refreshSceneCheckpoint(storyId: string): Promise<Record<st
 	return getDb().transaction(async tx => {
 		const [story] = await tx.select().from(stories).where(eq(stories.id, storyId)).for('update');
 		if (!story) return { refreshed: false, reason: 'story_missing' };
+		// A clock gap remains a scene boundary after the next primary narration.
+		const [gap] = await tx.select({ createdAt: worldTimeChanges.createdAt }).from(worldTimeChanges).where(and(
+			eq(worldTimeChanges.storyId, storyId), eq(worldTimeChanges.branch, 'primary'), eq(worldTimeChanges.status, 'applied'),
+			sql`${worldTimeChanges.appliedMinutes} > 0`, inArray(worldTimeChanges.proposer, [...TIME_SKIP_PROPOSERS]),
+		)).orderBy(desc(worldTimeChanges.createdAt)).limit(1);
+		const sceneAfter = gap?.createdAt;
+		const playerId = story.settings?.playerEntityId;
+		const players = await tx.select({ name: entities.name }).from(entities).where(and(
+			eq(entities.storyId, storyId), eq(entities.type, 'character'), eq(entities.status, 'active'),
+			inArray(entities.visibility, ['public', 'player_known']), sql`${entities.metadata}->>'mergedInto' is null`,
+			typeof playerId === 'string' && playerId ? eq(entities.id, playerId)
+				: sql`(${entities.state}->>'relationship' = 'self' or ${entities.state}->>'isProtagonist' = 'true')`,
+		)).limit(2);
+		const playerName = players.length === 1 ? players[0].name : undefined;
 		const rows = await tx.select({ id: storyEntries.id, type: storyEntries.type, content: storyEntries.content,
 			position: storyEntries.position, parentId: storyEntries.parentId, branchId: storyEntries.branchId,
 			metadata: evidenceMetadata, signature: evidenceSignature,
-		}).from(storyEntries).where(and(eq(storyEntries.storyId, storyId), inArray(storyEntries.type, ['user_action', 'narration'])))
+		}).from(storyEntries).where(and(eq(storyEntries.storyId, storyId), inArray(storyEntries.type, ['user_action', 'narration']),
+			sceneAfter ? sql`date_trunc('milliseconds', ${storyEntries.createdAt}) > date_trunc('milliseconds', ${sceneAfter}::timestamptz)` : undefined))
 			.orderBy(desc(storyEntries.position)).limit(SCENE_CHECKPOINT_ENTRY_LIMIT);
 		const { scene, entries } = sceneCheckpointSources(rows.reverse());
 		const first = entries[0];
@@ -355,7 +394,7 @@ export async function refreshSceneCheckpoint(storyId: string): Promise<Record<st
 			version: 1, id: `scene_${storyId}_${hash}`, storyId, locationId: story.currentLocationId,
 			scene, branchId: last.branchId, pov: 'primary', sourceStart: first.position, sourceEnd: last.position,
 			sourceEntryIds, sourceHash: hash,
-			notes, projection, createdAt: new Date().toISOString(),
+			notes, sceneAfter, exchanges: extractSceneExchanges(entries, playerName), projection, createdAt: new Date().toISOString(),
 		});
 		await tx.update(stories).set({ metadata: sql`jsonb_set(${stories.metadata}, '{sceneCheckpoint}', ${JSON.stringify(checkpoint)}::jsonb)` }).where(eq(stories.id, storyId));
 		await coalesceQueuedSceneCheckpoints(tx, storyId, startedAt);

@@ -2,6 +2,7 @@ import { createHash, randomInt, randomUUID } from 'node:crypto';
 import { getMtheriosAppConfig } from '$lib/server/app/config';
 import { requestScope } from '$lib/server/requestScopes';
 import { isJevModel } from './jev';
+import { secretNoteOnWire } from './secretWire';
 import { PROVIDERS } from '$lib/services/ai/sdk/providers/config';
 import { anthropicModelRules } from '$lib/services/ai/sdk/claudeModelRules';
 import type { TurnRequest } from '$lib/contracts/memory';
@@ -193,6 +194,7 @@ export interface ServerGenerationResponseHeaders {
 }
 
 export interface ServerGenerationResult {
+	secretNoteHash?: string;
 	text: string;
 	message?: Extract<ServerGenerationMessage, { role: 'assistant' }>;
 	toolCalls?: NativeToolCall[];
@@ -1077,15 +1079,21 @@ async function dispatchServerText(options: ServerGenerationOptions): Promise<Ser
 		let receiptCompleted = false;
 		let flexBusy = false;
 		let scopedComplete: ServerProviderRequestCompletion | undefined;
+		// Both Pi and direct accounting persist attempt errors. A provider may echo the
+		// whole request, even in a streaming/transport failure. Keep status, not its text.
+		const privateRequest = serializedBody.includes('<secrets_surfacing>');
+		const safeFailure = (error: unknown) => privateRequest
+			? `Private GM request failed${receipt?.statusCode ? ` (${receipt.statusCode})` : ''}.`
+			: generationErrorMessage(error, attemptTimeout);
 		const finishAttempt = async (status: 'success' | 'error', error?: unknown) => {
 			if (!receipt || receiptCompleted) return;
 			receiptCompleted = true;
 			receipt.status = status;
-			receipt.error = error == null ? null : generationErrorMessage(error, attemptTimeout);
+			receipt.error = error == null ? null : safeFailure(error);
 			receipt.durationMs = Math.max(0, Date.now() - Date.parse(receipt.startedAt));
 			attempts.push(structuredClone(receipt));
 			try { await options.onAttempt?.(structuredClone(receipt)); } catch (error) {
-				throw new ServerGenerationError(`Provider attempt receipt could not be persisted: ${generationErrorMessage(error, attemptTimeout)}`, { ...errorResult(), usage: receipt.usage, responseChars: receipt.responseChars ?? undefined, finishReason: receipt.finishReason });
+				throw new ServerGenerationError(`Provider attempt receipt could not be persisted: ${safeFailure(error)}`, { ...errorResult(), usage: receipt.usage, responseChars: receipt.responseChars ?? undefined, finishReason: receipt.finishReason });
 			}
 		};
 		try {
@@ -1112,7 +1120,7 @@ async function dispatchServerText(options: ServerGenerationOptions): Promise<Ser
 			try {
 				await options.onResponseHeaders?.({attemptId:receipt.attemptId,requestHash:receipt.requestHash,billingRequestId:receipt.billingRequestId,statusCode:response.status});
 			} catch (error) {
-				throw new ServerGenerationError(`Provider response headers could not be persisted: ${generationErrorMessage(error, attemptTimeout)}`, errorResult());
+				throw new ServerGenerationError(`Provider response headers could not be persisted: ${safeFailure(error)}`, errorResult());
 			}
 			if (!response.ok) {
 				const text = await response.text().catch(() => '');
@@ -1127,7 +1135,7 @@ async function dispatchServerText(options: ServerGenerationOptions): Promise<Ser
 				const retryDelay = !flexBusy && (response.status === 429 || response.headers.has('Retry-After'))
 					? retryAfterMs(response.headers.get('Retry-After'), response.status) : 0;
 				if (retryDelay) providerCooldowns.set(cooldownKey, Date.now() + retryDelay);
-				throw new ServerGenerationError(`Server LLM request failed (${response.status}): ${text || response.statusText}`, {
+				throw new ServerGenerationError(privateRequest ? `Private GM request failed (${response.status}).` : `Server LLM request failed (${response.status}): ${text || response.statusText}`, {
 					...errorResult(), statusCode: response.status, ...(retryDelay ? { retryAfterMs: retryDelay } : {}),
 				});
 			}
@@ -1200,6 +1208,8 @@ async function dispatchServerText(options: ServerGenerationOptions): Promise<Ser
 				...(receipt.servedServiceTier ? { servedServiceTier: receipt.servedServiceTier } : {}),
 			};
 			if (abort.signal.aborted) throw abort.signal.reason ?? new Error('Server LLM request cancelled.');
+			const noteHash = secretNoteOnWire(serializedBody);
+			if (noteHash) result.secretNoteHash = noteHash;
 			await scopedComplete?.(result);
 			return result;
 		} catch (error) {
@@ -1216,7 +1226,7 @@ async function dispatchServerText(options: ServerGenerationOptions): Promise<Ser
 				refusedDispatch = scopedComplete;
 				continue;
 			}
-			const wrapped = new ServerGenerationError(generationErrorMessage(error, attemptTimeout), {
+			const wrapped = new ServerGenerationError(safeFailure(error), {
 				...(error instanceof ServerGenerationError ? error.result : {}), ...errorResult(),
 				...(receipt ? { usage: receipt.usage, responseChars: receipt.responseChars ?? undefined, finishReason: receipt.finishReason } : {}),
 			});

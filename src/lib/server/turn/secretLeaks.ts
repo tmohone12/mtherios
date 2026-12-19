@@ -1,5 +1,6 @@
 import { and, desc, eq, inArray, sql } from 'drizzle-orm';
 import { z } from 'zod';
+import { secretNoteDigest } from './secretWire';
 import { getDb } from '$lib/server/db/client';
 import { entities, facts, stories, storyEvents } from '$lib/server/db/schema';
 import { MutationError } from '$lib/server/engine/mutationSafety';
@@ -40,7 +41,13 @@ export interface SecretLeakEvaluation {
 	/** Secrets whose leak condition holds this turn; the narrator may bring them to light. */
 	surfacing: SurfacingSecret[];
 	/** Direct questions put to a secret's holder this turn, counted before the reveal check. */
-	askIncrements: Array<{ factId: string; entityId: string; count: number }>;
+	askIncrements: Array<{ factId: string; entityId: string; count: number; snapshot: string }>;
+}
+
+// Exclude mutable counts: two independently accepted questions can share a prepared snapshot.
+function secretSnapshot(fact: SurfacingSecret['fact']): string {
+	return secretNoteDigest(JSON.stringify([fact.id, fact.title, fact.statement, fact.subjectEntityId, fact.targetEntityId,
+		readSecretMetadata(fact.metadata).leak, asRecord(asRecord(fact.metadata).secret).leakUpdatedAt]));
 }
 
 /** A player action that puts a question to someone: a question mark or an asking verb. */
@@ -73,7 +80,7 @@ export function evaluateSecretLeaks(input: {
 			if (holders.has(input.addresseeId)) {
 				const count = (secret.asks[input.addresseeId] ?? 0) + 1;
 				asked.set(input.addresseeId, count);
-				askIncrements.push({ factId: fact.id, entityId: input.addresseeId, count });
+				askIncrements.push({ factId: fact.id, entityId: input.addresseeId, count, snapshot: secretSnapshot(fact) });
 			}
 		}
 		const holding = secret.leak.conditions.find(condition => {
@@ -113,79 +120,97 @@ export function renderSecretSurfacingNote(items: SurfacingSecret[], names: { ent
 	].join('\n');
 }
 
-/**
- * After the narration is saved: counts the questions, and turns each surfaced secret into accepted
- * player knowledge with a source-linked `secret_revealed` event. Idempotent per fact and turn.
- */
+/** Each question and each disclosure gets its own savepoint under the narration transaction. */
 export async function applySecretLeakOutcome(input: {
 	storyId: string;
 	currentTurn: number;
 	entryId: string;
 	serverVersion: number;
 	evaluation: SecretLeakEvaluation;
+	verifiedFactIds: readonly string[];
 	db?: DbOrTx;
-}): Promise<{ revealedFactIds: string[]; eventIds: string[]; askedFactIds: string[] }> {
+}): Promise<{ revealedFactIds: string[]; eventIds: string[]; askedFactIds: string[]; failed: boolean }> {
 	const db = input.db ?? getDb();
 	const now = nowIso();
 	const revealedFactIds: string[] = [];
 	const eventIds: string[] = [];
 	const askedFactIds: string[] = [];
-	const surfacingIds = new Set(input.evaluation.surfacing.map(item => item.fact.id));
+	let failed = false;
 	for (const ask of input.evaluation.askIncrements) {
-		if (surfacingIds.has(ask.factId)) continue;
-		const [row] = await db.select({ metadata: facts.metadata }).from(facts).where(and(eq(facts.storyId, input.storyId), eq(facts.id, ask.factId))).limit(1);
-		if (!row) continue;
-		const metadata = asRecord(row.metadata);
-		const secret = asRecord(metadata.secret);
-		const asks = { ...asRecord(secret.asks), [ask.entityId]: ask.count };
-		await db.update(facts).set({ metadata: { ...metadata, secret: { ...secret, asks } }, updatedAt: now })
-			.where(and(eq(facts.storyId, input.storyId), eq(facts.id, ask.factId)));
-		askedFactIds.push(ask.factId);
+		try {
+			const counted = await db.transaction(async tx => {
+				const [row] = await tx.select().from(facts).where(and(eq(facts.storyId, input.storyId), eq(facts.id, ask.factId))).for('update').limit(1);
+				if (!row || row.visibility !== 'secret' || !SECRET_STATUSES.includes(row.status)) return false;
+				const current = readSecretMetadata(row.metadata);
+				if (current.revealed || !current.leak?.conditions.some(c => c.kind === 'asked' && c.entityId === ask.entityId)
+					|| ask.snapshot !== secretSnapshot(row)) return false;
+				const metadata = asRecord(row.metadata);
+				const secret = asRecord(metadata.secret);
+				// The source entry, not the anticipated counter value, identifies this accepted question.
+				const askEntryIds = asStringArray(secret.askEntryIds);
+				if (askEntryIds.includes(input.entryId)) return false;
+				const asks = { ...asRecord(secret.asks), [ask.entityId]: (current.asks[ask.entityId] ?? 0) + 1 };
+				await tx.update(facts).set({ metadata: { ...metadata, secret: { ...secret, asks, askEntryIds: [...askEntryIds, input.entryId] } }, updatedAt: now })
+					.where(and(eq(facts.storyId, input.storyId), eq(facts.id, ask.factId)));
+				return true;
+			});
+			if (counted) askedFactIds.push(ask.factId);
+		} catch { failed = true; }
 	}
-	for (const { fact, condition } of input.evaluation.surfacing) {
-		const [row] = await db.select().from(facts).where(and(eq(facts.storyId, input.storyId), eq(facts.id, fact.id))).limit(1);
-		if (!row || readSecretMetadata(row.metadata).revealed) continue;
-		const eventId = `event_secret_${fact.id}_t${input.currentTurn}`.replace(/[^A-Za-z0-9_-]+/g, '_').slice(0, 200);
-		const metadata = asRecord(row.metadata);
-		const secret = asRecord(metadata.secret);
-		const revealed = { turn: input.currentTurn, entryId: input.entryId, eventId, at: now, by: 'condition', conditionKind: condition.kind };
-		await db.update(facts).set({
-			visibility: 'player_known',
-			metadata: { ...metadata, secret: { ...secret, revealed } },
-			sourceEntryIds: [...new Set([...asStringArray(row.sourceEntryIds), input.entryId])],
-			serverVersion: input.serverVersion,
-			updatedAt: now,
-		}).where(and(eq(facts.storyId, input.storyId), eq(facts.id, fact.id)));
-		await db.insert(storyEvents).values({
-			id: eventId,
-			storyId: input.storyId,
-			type: SECRET_REVEALED_EVENT_TYPE,
-			status: 'committed',
-			title: `Revealed: ${compact(row.title, 120)}`,
-			body: row.statement,
-			actorEntityIds: [row.subjectEntityId, row.targetEntityId].filter((id): id is string => Boolean(id)),
-			targetEntityIds: [],
-			locationId: null,
-			locationIds: [],
-			factionIds: [],
-			threadIds: [],
-			visibility: 'player_known',
-			createdTurn: input.currentTurn,
-			occurredTurn: input.currentTurn,
-			scheduledTurn: null,
-			worldTime: null,
-			memoryImpact: {},
-			sourceEntryIds: [input.entryId],
-			sourcePatchIds: [],
-			metadata: { sourceType: SECRET_LEAK_SOURCE_TYPE, factId: fact.id, conditionKind: condition.kind, condition },
-			serverVersion: input.serverVersion,
-			createdAt: now,
-			updatedAt: now,
-		}).onConflictDoNothing();
-		revealedFactIds.push(fact.id);
-		eventIds.push(eventId);
+	for (const { fact, condition } of input.evaluation.surfacing.slice(0, 4)) {
+		if (!input.verifiedFactIds.includes(fact.id)) continue;
+		try {
+			const eventId = await db.transaction(async tx => {
+				const [row] = await tx.select().from(facts).where(and(eq(facts.storyId, input.storyId), eq(facts.id, fact.id))).for('update').limit(1);
+				if (!row || row.visibility !== 'secret' || !SECRET_STATUSES.includes(row.status)) return null;
+				const current = readSecretMetadata(row.metadata);
+				if (current.revealed || !current.leak || secretSnapshot(row) !== secretSnapshot(fact)) return null;
+				const eventId = `event_secret_${fact.id}_t${input.currentTurn}`.replace(/[^A-Za-z0-9_-]+/g, '_').slice(0, 200);
+				const metadata = asRecord(row.metadata);
+				const secret = asRecord(metadata.secret);
+				const revealed = { turn: input.currentTurn, entryId: input.entryId, eventId, at: now, by: 'condition', conditionKind: condition.kind };
+				await tx.update(facts).set({
+					visibility: 'player_known',
+					metadata: { ...metadata, secret: { ...secret, revealed } },
+					sourceEntryIds: [...new Set([...asStringArray(row.sourceEntryIds), input.entryId])],
+					serverVersion: input.serverVersion,
+					updatedAt: now,
+				}).where(and(eq(facts.storyId, input.storyId), eq(facts.id, fact.id)));
+				await tx.insert(storyEvents).values({
+					id: eventId,
+					storyId: input.storyId,
+					type: SECRET_REVEALED_EVENT_TYPE,
+					status: 'committed',
+					title: `Revealed: ${compact(row.title, 120)}`,
+					body: row.statement,
+					actorEntityIds: [], // A fact's subjects are not evidence of witnesses.
+					targetEntityIds: [],
+					locationId: null,
+					locationIds: [],
+					factionIds: [],
+					threadIds: [],
+					visibility: 'player_known',
+					createdTurn: input.currentTurn,
+					occurredTurn: input.currentTurn,
+					scheduledTurn: null,
+					worldTime: null,
+					memoryImpact: {},
+					sourceEntryIds: [input.entryId],
+					sourcePatchIds: [],
+					metadata: { sourceType: SECRET_LEAK_SOURCE_TYPE, factId: fact.id, conditionKind: condition.kind, condition },
+					serverVersion: input.serverVersion,
+					createdAt: now,
+					updatedAt: now,
+				});
+				return eventId;
+			});
+			if (eventId) {
+				revealedFactIds.push(fact.id);
+				eventIds.push(eventId);
+			}
+		} catch { failed = true; }
 	}
-	return { revealedFactIds, eventIds, askedFactIds };
+	return { revealedFactIds, eventIds, askedFactIds, failed };
 }
 
 // ── Author commands ─────────────────────────────────────────────────────────
@@ -299,7 +324,7 @@ export async function revealSecretNow(storyId: string, input: unknown, db: Db = 
 		await tx.insert(storyEvents).values({
 			id: eventId, storyId, type: SECRET_REVEALED_EVENT_TYPE, status: 'committed',
 			title: `Revealed: ${compact(row.title, 120)}`, body: row.statement,
-			actorEntityIds: [row.subjectEntityId, row.targetEntityId].filter((id): id is string => Boolean(id)),
+			actorEntityIds: [], // A fact's subjects are not evidence of witnesses.
 			targetEntityIds: [], locationId: null, locationIds: [], factionIds: [], threadIds: [], visibility: 'player_known',
 			createdTurn: story.currentTurn, occurredTurn: story.currentTurn, scheduledTurn: null, worldTime: null, memoryImpact: {},
 			sourceEntryIds: [], sourcePatchIds: [], metadata: { sourceType: SECRET_LEAK_SOURCE_TYPE, factId: row.id, by: 'author' },
