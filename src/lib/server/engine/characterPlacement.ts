@@ -17,14 +17,11 @@ import {
 } from '$lib/contracts/characterPlacement';
 import type { getDb } from '$lib/server/db/client';
 import { entities, entityAliases, stories } from '$lib/server/db/schema';
+import { asRecord } from '$lib/server/values';
 
 type PlacementReader = Pick<ReturnType<typeof getDb>, 'select'>;
 type PlacementWriter = Pick<ReturnType<typeof getDb>, 'select' | 'update'>;
 type State = Record<string, unknown>;
-
-function asRecord(value: unknown): State {
-	return value && typeof value === 'object' && !Array.isArray(value) ? value as State : {};
-}
 
 function stringList(value: unknown): string[] {
 	return Array.isArray(value) ? value.filter((item): item is string => typeof item === 'string' && item.trim().length > 0) : [];

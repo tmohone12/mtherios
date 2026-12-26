@@ -39,7 +39,7 @@ const KICK_DELAY_MS = 1_000;
 /** Backoffs further out are picked up by the story's next turn instead of a timer. */
 const MAX_WAKE_MS = 15 * 60_000;
 
-interface Lane { running: Promise<void> | null; again: boolean }
+interface Lane { running: Promise<void>; pending: (() => Promise<void>) | null }
 
 export function createTurnJobs(deps: TurnJobDeps) {
 	const lanes = new Map<string, Lane>();
@@ -49,20 +49,27 @@ export function createTurnJobs(deps: TurnJobDeps) {
 
 	/** Runs `work` now, or once more after the pass in progress; callers share one promise. */
 	function runLane(key: string, work: () => Promise<void>): Promise<void> {
-		const lane = lanes.get(key) ?? { running: null, again: false };
+		const active = lanes.get(key);
+		if (active) {
+			// The latest world pass waits for the latest kick's memory, not the first one's.
+			active.pending = work;
+			return active.running;
+		}
+		const { promise, resolve, reject } = Promise.withResolvers<void>();
+		const lane: Lane = { running: promise, pending: work };
 		lanes.set(key, lane);
-		lane.again = true;
-		lane.running ??= deps.detach(async () => {
+		deps.detach(async () => {
 			try {
-				while (lane.again) {
-					lane.again = false;
-					await work();
+				while (lane.pending) {
+					const next = lane.pending;
+					lane.pending = null;
+					await next();
 				}
 			} finally {
-				lane.running = null;
+				lanes.delete(key);
 			}
-		});
-		return lane.running;
+		}).then(resolve, reject);
+		return promise;
 	}
 
 	async function drain(scope: TurnJobScope, types: readonly BackendJobType[]): Promise<void> {

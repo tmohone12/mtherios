@@ -22,6 +22,7 @@ export const GM_UPDATE_TAG = 'update_world';
 export const GM_LED_UPDATE_TOKEN_RESERVE = 2_000;
 const OPEN_TAG = /<\s*update_world\s*>/i;
 const CLOSE_TAG = /<\s*\/\s*update_world\s*>/i;
+const STREAM_MARKER = '<update_world';
 const SUMMARY_CHARS = 600;
 /** The longest campaign fact the contract takes (contracts/campaignState.ts). */
 const CAMPAIGN_STATEMENT_CHARS = 240;
@@ -74,6 +75,54 @@ export function splitGmWorldUpdate(reply: string): GmWorldUpdateBlock {
 	const body = (close ? rest.slice(0, close.index) : rest).replace(/^\s*`{3,}\w*\s*/, '').replace(/\s*`{3,}\s*$/, '').trim();
 	const after = close ? rest.slice(close.index + close[0].length).replace(/^\s*`{3,}\s*/, '').trim() : '';
 	return { narration: [before, after].filter(Boolean).join('\n\n'), body, status: close ? 'declared' : 'incomplete' };
+}
+
+/**
+ * Passes GM-led narration prose through immediately while holding back only a small marker tail so
+ * `<update_world>` (and any code fence opened just before it) never reaches the player's live stream.
+ */
+export function createGmWorldUpdateStream(
+	onText: (chunk: string) => void | Promise<void>,
+	onDone?: () => void | Promise<void>,
+) {
+	let pending = '';
+	let hidden = false;
+	let doneSent = false;
+	const notifyDone = async () => {
+		if (doneSent) return;
+		doneSent = true;
+		await onDone?.();
+	};
+	return {
+		async push(chunk: string) {
+			if (hidden || !chunk) return;
+			pending += chunk;
+			const marker = pending.toLowerCase().indexOf(STREAM_MARKER);
+			if (marker >= 0) {
+				const visible = pending.slice(0, marker).replace(/\s*`{3,}\w*\s*$/, '');
+				if (visible) await onText(visible);
+				pending = '';
+				hidden = true;
+				await notifyDone();
+				return;
+			}
+			const safeLength = Math.max(0, pending.length - STREAM_MARKER.length - 12);
+			if (safeLength) {
+				await onText(pending.slice(0, safeLength));
+				pending = pending.slice(safeLength);
+			}
+		},
+		async finish() {
+			if (!hidden && pending) await onText(pending);
+			pending = '';
+			await notifyDone();
+		},
+		reset() {
+			pending = '';
+			hidden = false;
+			doneSent = false;
+		},
+	};
 }
 
 /** Some small models end a scalar field with a stray ] before the next

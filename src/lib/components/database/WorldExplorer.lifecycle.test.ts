@@ -87,50 +87,18 @@ describe('WorldExplorer request and editor lifecycle', () => {
 		page.locationWorkspaceDirty = false; page.saving = true; page.protectDraft(event); expect(event.preventDefault).toHaveBeenCalledTimes(2);
 	});
 
-	it('queues one job retry with its exact observed version and refreshes failures', async () => {
+	it('retires the Jobs section, job filters, retry control and job list/detail commands', async () => {
 		const page = explorer();
-		page.activeSection = 'jobs';
-		page.selectedRecord = { id: 'job_a', retryAllowed: true, updatedAt: '2026-09-05 21:00:00.123456+00' };
-		const pending = deferred<unknown>();
-		page.runEngineCommand = vi.fn(() => pending.promise);
-		page.loadSection = vi.fn(async () => true);
-		const first = page.retrySelectedJob();
-		await page.retrySelectedJob();
-		expect(page.runEngineCommand).toHaveBeenCalledExactlyOnceWith('story_a', 'jobs.retry', { jobId: 'job_a', expectedUpdatedAt: '2026-09-05 21:00:00.123456+00' });
-		pending.resolve({ status: 'retry' });
-		await first;
-		expect(page.loadSection).toHaveBeenCalledOnce();
-		expect(page.status).toContain('Retry queued');
-		expect(page.retryingJobId).toBe('');
-	});
-
-	it('does not overwrite another story or job with a late retry failure', async () => {
-		for (const switchStory of [false, true]) {
-			const page = explorer();
-			page.activeSection = 'jobs';
-			page.selectedRecord = { id: 'job_a', retryAllowed: true, updatedAt: '2026-09-05T21:00:00Z' };
-			const pending = deferred<unknown>();
-			page.runEngineCommand = vi.fn(() => pending.promise);
-			const request = page.retrySelectedJob();
-			if (switchStory) page.selectedStoryId = 'story_b';
-			else page.selectedRecord = { id: 'job_b' };
-			page.status = 'Current screen';
-			pending.reject(new Error('Stale job'));
-			await request;
-			expect(page.status).toBe('Current screen');
-		}
-	});
-
-	it('requests failures from the backend and retains refresh errors after retry', async () => {
-		const page = explorer();
-		page.activeSection = 'jobs';
-		page.runEngineCommand = vi.fn(async () => ({ jobs: [] }));
+		expect(page.sections.map((item: { id: string }) => item.id)).not.toContain('jobs');
+		expect(page.retrySelectedJob).toBeUndefined();
+		expect(page.jobStatusFilter).toBeUndefined();
+		expect(page.retryingJobId).toBeUndefined();
+		page.runEngineCommand = vi.fn(async () => ({ records: [] }));
 		await page.loadSection();
-		expect(page.runEngineCommand).toHaveBeenCalledWith('story_a', 'jobs.status', { limit: 100, status: 'failed' });
-		page.selectedRecord = { id: 'job_a', retryAllowed: true, updatedAt: '2026-09-05T21:00:00Z' };
-		page.loadSection = vi.fn(async () => { page.status = 'Refresh failed'; return false; });
-		await page.retrySelectedJob();
-		expect(page.status).toBe('Refresh failed');
+		const jobCommands = page.runEngineCommand.mock.calls
+			.map((call: unknown[]) => String(call[1]))
+			.filter((command: string) => command.startsWith('jobs.') && command !== 'jobs.reindexStory');
+		expect(jobCommands).toEqual([]);
 	});
 
 	it('discards typed LLM edits from every view while retaining the selected service', async () => {

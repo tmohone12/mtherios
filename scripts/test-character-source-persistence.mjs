@@ -62,7 +62,7 @@ try {
 	const { importWorldDatabaseBundle } = await load('server/db/worldDatabaseImport');
 	const { parseStoryExportBundle } = await load('contracts/worldDatabase');
 	const { loadTurnContext } = await load('server/turn/context');
-	const { buildServerTurnPrompt } = await load('server/turn/promptPacket');
+	const { buildTurnPrompt } = await load('server/turn/promptPacket');
 	const { createChapterCharacterReferenceProposals, findChapterCharacterCandidates } = await load('server/jobs/processor');
 	let db = client.getDb();
 	const storyId = 'fixture_npc_story';
@@ -141,7 +141,7 @@ try {
 	assert.equal(restoredProposal.metadata.sourceDraft.evidence[0].sourceId, source.id);
 	assert(restored.sourceRefs.some((ref) => ref.targetRecordId === character.id && ref.sourceId === restoredProposal.id));
 	const context = await loadTurnContext(imported.storyId, [character.id], [character.id]);
-	const nextPrompt = buildServerTurnPrompt(context, { storyId: imported.storyId, query: 'I ask Mara to pilot the next voyage.', packet: '', nodes: [], tokenEstimate: 0, retrievalDebug: [], retrievalTrace: [] }, restored.entries.at(-1).id, { presentNpcIds: [character.id] });
+	const nextPrompt = buildTurnPrompt(context, { storyId: imported.storyId, query: 'I ask Mara to pilot the next voyage.', packet: '', nodes: [], tokenEstimate: 0, retrievalDebug: [], retrievalTrace: [] }, restored.entries.at(-1).id, { presentNpcIds: [character.id] });
 	assert(nextPrompt.prompt.includes(quote));
 	checks.push('Real export/import remaps proposal evidence and canonical source refs; next-turn prompt includes the created biography');
 

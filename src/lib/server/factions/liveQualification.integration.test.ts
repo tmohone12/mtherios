@@ -7,7 +7,7 @@ import { reviewFactionIntentions, reviewGardener } from './workflow';
 import { record, actorPacket, validateIntentions, type Attempt } from './intentions';
 import { resolveServiceGeneration, requireResolvedServiceProfile } from '$lib/server/engine/llmSettings';
 import { generateServerTextWithMetrics, parseJsonFromGeneratedText } from '$lib/server/turn/provider';
-import { buildServerTurnPrompt } from '$lib/server/turn/promptPacket';
+import { buildTurnPrompt } from '$lib/server/turn/promptPacket';
 import type { TurnContext } from '$lib/server/turn/context';
 import type { RetrievedMemoryPacket } from '$lib/contracts/memory';
 
@@ -77,7 +77,7 @@ live('one-time approved real planner, gardener and GM qualification; hard three-
   const ctx={story,entities:rows.filter(row=>row.id!==rival),recentEntries:[],factions:await db.select().from(factions).where(eq(factions.storyId,key)),factionMemberships:[],factionResources:await db.select().from(factionResources).where(eq(factionResources.storyId,key)),factionGoals:await db.select().from(factionGoals).where(eq(factionGoals.storyId,key)),factionProjects:[],agreements:[],threads:await db.select().from(storyThreads).where(eq(storyThreads.storyId,key)),events:await db.select().from(storyEvents).where(eq(storyEvents.storyId,key)),beliefs:[],facts:[],patchProposals:[],continuityWarnings:[],chapters:[],arcs:[],sagas:[],gmBrief:null} as unknown as TurnContext;
   const action='I ask Maera what she wishes to offer. I have not accepted anything.';
   const retrieved={storyId:key,query:action,packet:'',nodes:[],tokenEstimate:0,retrievalDebug:[],retrievalTrace:[]} as RetrievedMemoryPacket;
-  const packet=buildServerTurnPrompt(ctx,retrieved,'live_action',{playerAction:action,presentNpcIds:[envoy]});
+  const packet=buildTurnPrompt(ctx,retrieved,'live_action',{playerAction:action,presentNpcIds:[envoy]});
   ledger.handoff={cue:packet.factionCueSelection,stableContainsPrivateMotive:packet.stableContext.includes(privateMotive),dynamicContainsPrivateMotive:packet.dynamicPrompt.includes(privateMotive),dynamicIncludesForecast:(workflow.forecasts as any[]??[]).some(f=>packet.dynamicPrompt.includes(f.development)),qualification:'retains authored baseline if local decision abstains; not forced model selection'};
   purpose='gm';
   try{const generated=await generateServerTextWithMetrics({profile:requireResolvedServiceProfile('narrative',gm),model:gm.generation.model,

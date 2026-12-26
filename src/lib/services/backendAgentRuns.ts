@@ -138,7 +138,21 @@ const activityEvents = ['run.started', 'run.committing', 'run.completed', 'run.f
   'tool.reserved', 'tool.completed', 'provider.requested', 'provider.completed', 'context.compacted', 'runtime.checkpoint',
   'interaction.pending', 'interaction.answered', 'interaction.reused'] as const;
 
-export function openBackendAgentRunStream(storyId: string, runId: string, after: number, onActivity: (event: BackendAgentActivity) => void, onRefresh: () => void) {
+export interface BackendAgentNarrationHandlers {
+  onChunk?: (text: string) => void;
+  onSnapshot?: (text: string) => void;
+  onDone?: () => void;
+  onReset?: () => void;
+}
+
+export function openBackendAgentRunStream(
+  storyId: string,
+  runId: string,
+  after: number,
+  onActivity: (event: BackendAgentActivity) => void,
+  onRefresh: () => void,
+  narration?: BackendAgentNarrationHandlers,
+) {
   const params = new URLSearchParams({ storyId, runId, after: String(Number.isSafeInteger(after) && after >= 0 ? after : 0) });
   const stream = new EventSource(`/api/engine/run-stream?${params}`);
   for (const type of activityEvents) stream.addEventListener(type, event => {
@@ -149,6 +163,34 @@ export function openBackendAgentRunStream(storyId: string, runId: string, after:
       if (type.startsWith('run.') || type.startsWith('interaction.')) onRefresh();
     } catch { /* The persisted status poll remains available if an event is malformed. */ }
   });
+  if (narration?.onChunk) {
+    stream.addEventListener('narration.chunk', event => {
+      if (!(event instanceof MessageEvent)) return;
+      try {
+        const data = JSON.parse(event.data) as { text?: unknown };
+        if (typeof data.text === 'string' && data.text) narration.onChunk?.(data.text);
+      } catch { /* Ignore malformed chunk */ }
+    });
+  }
+  if (narration?.onSnapshot) {
+    stream.addEventListener('narration.snapshot', event => {
+      if (!(event instanceof MessageEvent)) return;
+      try {
+        const data = JSON.parse(event.data) as { text?: unknown };
+        if (typeof data.text === 'string') narration.onSnapshot?.(data.text);
+      } catch { /* Ignore malformed snapshot */ }
+    });
+  }
+  if (narration?.onDone) {
+    stream.addEventListener('narration.done', () => {
+      narration.onDone?.();
+    });
+  }
+  if (narration?.onReset) {
+    stream.addEventListener('narration.reset', () => {
+      narration.onReset?.();
+    });
+  }
   return stream;
 }
 

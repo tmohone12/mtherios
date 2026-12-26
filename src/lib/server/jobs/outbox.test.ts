@@ -10,14 +10,14 @@ const db = vi.hoisted(() => {
 	const updateWhere = vi.fn((_where: SQL) => ({ returning: updateReturning }));
 	const updateSet = vi.fn((_row: Record<string, any>) => ({ where: updateWhere }));
 	const retryLookup = { currentTurn: 12, status: 'failed', type: 'extract_turn_state', lockedAt: null, lockedBy: null, lastError: null as string | null, metadata: {} as Record<string, unknown> };
+	const selectWhere = vi.fn((_where: SQL): unknown => ({ limit: vi.fn().mockResolvedValue([retryLookup]) }));
+	const from = () => ({ where: selectWhere });
 	return {
 		insert: vi.fn(() => ({ values })),
 		update: vi.fn(() => ({ set: updateSet })),
-		select: vi.fn(() => ({
-			from: vi.fn(() => ({
-				where: vi.fn(() => ({ limit: vi.fn().mockResolvedValue([retryLookup]) })),
-			})),
-		})),
+		select: vi.fn(() => ({ from })),
+		selectDistinct: vi.fn(() => ({ from })),
+		selectWhere,
 		onConflictDoNothing,
 		onConflictDoUpdate,
 		updateSet,
@@ -32,6 +32,9 @@ vi.mock('$lib/server/db/client', () => ({ getDb: () => db }));
 
 import {
 	backendJobClaimPriorityOrder,
+	claimBackendJobs,
+	listBackendJobScopesQueued,
+	nextBackendJobDueAt,
 	backendJobFailureIsRetryable,
 	backendJobRetryBlockReason,
 	backendJobRetryWhere,
@@ -56,6 +59,47 @@ function compiledSql(value: Parameters<PgDialect['sqlToQuery']>[0]) {
 	return new PgDialect().sqlToQuery(value);
 }
 
+describe('background job eligibility', () => {
+	beforeEach(() => { vi.clearAllMocks(); });
+	function waiting(where: SQL, due: boolean, attempts: boolean) {
+		const query = compiledSql(where);
+		expect(query.sql).toContain(`->>'execution','') <> 'api'`);
+		expect(query.sql).toContain('"status" in');
+		expect(query.params).toEqual(expect.arrayContaining(['queued', 'retry']));
+		expect(query.sql.includes('"run_after" <=')).toBe(due);
+		expect(query.sql.includes('"attempt_count"')).toBe(attempts);
+		expect(query.sql).not.toMatch(/"locked_(at|by)"/);
+		return query;
+	}
+	it.each(['story', 'project'])('rechecks due work and types after %s selection', async scope => {
+		db.selectWhere.mockReturnValueOnce([]).mockReturnValueOnce({ orderBy: () => ({ limit: () => [{ id: 'j1' }] }) });
+		const story = scope === 'story';
+		const type = story ? 'extract_turn_state' : 'validate_agent_settings';
+		await claimBackendJobs('w', 5, story ? 's1' : undefined, story ? undefined : 'p1', [type]);
+		expect(compiledSql(db.selectWhere.mock.calls[0][0]).params).toContain('running');
+		const selected = waiting(db.selectWhere.mock.calls[1][0], true, false);
+		const updated = waiting(db.updateWhere.mock.calls[0][0], true, false);
+		const set = db.updateSet.mock.calls[0][0];
+		expect(set).toMatchObject({ status: 'running', lockedBy: 'w', lockedAt: expect.any(String), updatedAt: set.lockedAt });
+		expect(compiledSql(set.attemptCount).sql).toContain('"attempt_count" + 1');
+		expect(selected.sql).toContain(`"${scope}_id" =`);
+		expect(selected.params).toContain(story ? 's1' : 'p1');
+		expect(updated.sql).not.toMatch(/"(story|project)_id"/);
+		expect(updated.params).toContain('j1');
+		for (const query of [selected, updated]) {
+			expect(query.sql).toContain('"type" in');
+			expect(query.params).toEqual(expect.arrayContaining([type, set.lockedAt]));
+		}
+	});
+	it('includes future work in timers and excludes exhausted scopes only at startup', async () => {
+		db.selectWhere.mockReturnValueOnce([{ dueAt: '123' }]).mockReturnValueOnce([]);
+		expect(await nextBackendJobDueAt({ storyId: 's1' }, ['extract_turn_state'])).toBe(123);
+		await listBackendJobScopesQueued();
+		expect(waiting(db.selectWhere.mock.calls[0][0], false, false).params).toEqual(expect.arrayContaining(['s1', 'extract_turn_state']));
+		expect(waiting(db.selectWhere.mock.calls[1][0], false, true).sql).toContain('"attempt_count" < "backend_jobs"."max_attempts"');
+	});
+});
+
 describe('job enqueue conflicts', () => {
 	it('queues project-only work without inventing a story and isolates dedupe', async () => {
 		await enqueueBackendJob({ projectId: 'project_one', type: 'validate_agent_settings', dedupeKey: 'settings-1' });
@@ -65,6 +109,8 @@ describe('job enqueue conflicts', () => {
 		expect(db.values.mock.calls.at(-1)![0].id).not.toBe(first.id);
 		await expect(enqueueBackendJob({ projectId: 'project_one', type: 'extract_turn_state' } as any)).rejects.toThrow('Invalid project/game scope');
 		await expect(enqueueBackendJob({ projectId: 'project_one', storyId: 'story_one', type: 'validate_agent_settings' } as any)).rejects.toThrow('Invalid project/game scope');
+		await expect(enqueueBackendJob({ projectId: 'project_one', type: 'assistant_batch_child' } as any)).rejects.toThrow(/Batch authoring is retired/);
+		expect(db.values).not.toHaveBeenCalledWith(expect.objectContaining({ type: 'assistant_batch_child' }));
 	});
 
 	it('scopes project retry by project and a null game without matching campaign jobs', () => {
@@ -85,7 +131,6 @@ describe('job enqueue conflicts', () => {
 			storyId: 'story_1',
 			trigger: 'scheduled_refresh',
 			scopeId: 'story_1',
-			skipIfPlanned: true,
 		});
 
 		expect(db.onConflictDoNothing).toHaveBeenCalledOnce();
@@ -172,7 +217,7 @@ describe('job enqueue conflicts', () => {
 		const [first, second] = db.values.mock.calls.map(([row]) => row);
 		expect(first.id).toBe(second.id);
 		expect(first.id).toContain('story_1_turn_12');
-		expect(first.payload).toMatchObject({ scheduledForTurn: 12 });
+		expect(first.payload).toEqual({ trigger: 'scheduled_refresh', scheduledForTurn: 12 });
 	});
 
 	it('restores import projections and scene excerpts without advancing factions, chapters, or the plot', async () => {

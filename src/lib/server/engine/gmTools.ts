@@ -24,6 +24,7 @@ import {
 	storyEvents,
 	storyThreads,
 } from '$lib/server/db/schema';
+import { asRecord } from '$lib/server/values';
 
 type JsonRecord = Record<string, unknown>;
 type EntityRow = typeof entities.$inferSelect;
@@ -105,10 +106,6 @@ export interface GmToolData {
 	agreements: Array<typeof agreements.$inferSelect>;
 	threads: Array<typeof storyThreads.$inferSelect>;
 	events: Array<typeof storyEvents.$inferSelect>;
-}
-
-function asRecord(value: unknown): JsonRecord {
-	return value && typeof value === 'object' && !Array.isArray(value) ? value as JsonRecord : {};
 }
 
 function strings(value: unknown, limit = 20): string[] {

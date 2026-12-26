@@ -1,17 +1,19 @@
 import { z } from 'zod';
 
-export const agentRoleSchema = z.enum(['gm', 'assistant', 'research', 'batch']);
+export const agentRoleSchema = z.enum(['gm', 'assistant', 'research']);
 export type AgentRole = z.infer<typeof agentRoleSchema>;
 export const gmContextModeSchema = z.enum(['pinned', 'partial', 'searchable']);
-export const agentToolSchema = z.enum(['read', 'search', 'list', 'write', 'update', 'saveType', 'folder', 'bash', 'map', 'askUserQuestion', 'askPlayerToRoll', 'gmRollDice', 'askJev', 'generateNames', 'research', 'recall', 'generateImage', 'generateFileImage', 'revert', 'clearLayout', 'subagent', 'storyContent']);
+export const agentToolSchema = z.enum(['read', 'search', 'list', 'write', 'update', 'saveType', 'folder', 'bash', 'map', 'askUserQuestion', 'askPlayerToRoll', 'gmRollDice', 'askJev', 'research', 'recall', 'generateImage', 'generateFileImage', 'revert', 'clearLayout', 'storyContent']);
 export type AgentTool = z.infer<typeof agentToolSchema>;
 
 export const agentSettingLabels = {
 	// gmPiRuntime is retired (every new GM turn uses Pi); the key stays readable for saved documents.
+	// gmAdaptiveResearch is retired (no separate adaptive research planner); the key stays readable for saved documents and ignored.
+	// assistantSubagents is retired with batch authoring; the key stays readable and clearable for saved documents and ignored.
 	gmPiRuntime: 'Recoverable GM runtime for new turns (retired; always on)', assistantPiRuntime: 'Recoverable Assistant runtime for new messages',
 	gmLed: 'GM-led turns: the GameMaster looks things up, rolls and records changes itself',
-	gmInvestigation: 'GM investigation before narration', gmResearch: 'GM Research', gmAdaptiveResearch: 'Adaptive GM research for CLI and script turns', gmNames: 'GM Names', gmPlayerRolls: 'Player roll requests', gmQuestions: 'GM questions',
-	gmImages: 'GM chat images', assistantQuestions: 'Assistant questions', assistantSubagents: 'Assistant batch helpers', assistantImages: 'Assistant chat images', automaticCovers: 'Automatic project covers',
+	gmInvestigation: 'GM investigation before narration', gmResearch: 'GM Research', gmAdaptiveResearch: 'Adaptive GM research for CLI and script turns (retired)', gmNames: 'GM Names', gmPlayerRolls: 'Player roll requests', gmQuestions: 'GM questions',
+	gmImages: 'GM chat images', assistantQuestions: 'Assistant questions', assistantSubagents: 'Assistant batch helpers (retired)', assistantImages: 'Assistant chat images', automaticCovers: 'Automatic project covers',
 } as const;
 export type AgentSettingKey = keyof typeof agentSettingLabels;
 export const shippedAgentSettings: Record<AgentSettingKey, boolean> = {

@@ -7,10 +7,11 @@ import { resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { pathToFileURL } from 'node:url';
 
-const flags = process.argv.slice(3);
+const commitments = process.argv[3] === '--commitments' && process.argv.length === 4;
+const flags = commitments ? [] : process.argv.slice(3);
 const positiveStance = flags.includes('--positive-stance');
 const enforce = flags.includes('--enforce');
-assert.deepEqual(process.argv.slice(2), ['--disposable-pg16', ...(positiveStance ? ['--positive-stance'] : []), ...(enforce ? ['--enforce'] : [])], 'Requires explicit --disposable-pg16');
+assert.deepEqual(process.argv.slice(2), ['--disposable-pg16', ...(commitments ? ['--commitments'] : []), ...(positiveStance ? ['--positive-stance'] : []), ...(enforce ? ['--enforce'] : [])], 'Requires explicit --disposable-pg16');
 const supplemental = c => Object.keys(c.body.questions ?? {}).some(key => /^(?:s_\d|source_\d|[wc]_[\da-f]{16}$)/.test(key));
 assert.equal(import.meta.url, pathToFileURL(resolve('scripts/verify-lifecycle.mjs')).href);
 for (const path of ['.env', '.env.local', 'mythengine.config.json']) assert(!existsSync(path), 'Use a clean test worktree');
@@ -72,7 +73,7 @@ try {
 	client = await load('db/client');
 	const sql = client.getSqlClient();
 	assert.equal((await sql`select current_database() as db`)[0].db, 'lifecycle');
-	report = await exercise(load, sql);
+	report = commitments ? await (await import('./replay-commitments.mjs')).replay(load, client, vite) : await exercise(load, sql);
 } finally {
 	await client?.closeDb();
 	await vite?.close();
@@ -263,11 +264,11 @@ async function exercise(load, sql) {
 	assert.equal(exchange(mixed.checkpoint).reaction.sourceEntryId, mixed.entry.id);
 	assert(!mixed.entry.content.includes(statement));
 	const before = calls.length;
-	const { processServerTurn } = await load('turn/orchestrator');
+	const { processTurn } = await load('turn/orchestrator');
 	const replayStart = performance.now();
 	const again = await startAgentRun({ turn: mixed.turn, wait: true }, storyId);
 	assert.equal(again.id, mixed.result.id);
-	const cached = await processServerTurn(mixed.turn);
+	const cached = await processTurn(mixed.turn);
 	const replayMs = performance.now() - replayStart;
 	const replayCalls = calls.length - before;
 	assert.equal(cached.serverVersion, mixed.result.result.turn.serverVersion);
@@ -291,7 +292,7 @@ async function exercise(load, sql) {
 	assert.equal(rolled.entry.metadata.secrets.verified, 1);
 	const beforeReplay = calls.length;
 	assert.equal((await startAgentRun({ turn: rolled.turn, wait: true }, storyId)).id, rolled.result.id);
-	await processServerTurn(rolled.turn);
+	await processTurn(rolled.turn);
 	assert.equal(calls.length, beforeReplay);
 	const [known] = await sql`select visibility, metadata from facts where id='ledger'`;
 	assert.equal(known.visibility, 'player_known');
@@ -363,7 +364,7 @@ async function exercise(load, sql) {
 		assert.equal(fallback.entry.metadata.gmLed.operations, 1);
 		assert.equal((await sql`select id from agreements where terms=${terms}`).length, 1);
 		const sent = calls.length;
-		await processServerTurn(fallback.turn);
+		await processTurn(fallback.turn);
 		assert.equal(calls.length, sent);
 	}
 	const invalid = await play('invalid', { invalid: true, disabled: true, action: 'Open the door.', prose: 'Su Lan opens the door.' });

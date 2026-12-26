@@ -89,7 +89,3 @@ export function getModelContextWindowInfo(model: string, explicitOverride?: numb
 
 	return { tokens: DEFAULT_MODEL_CONTEXT, source: 'model-window-registry-or-default' };
 }
-
-export function getModelContextWindow(model: string, explicitOverride?: number | null): number {
-	return getModelContextWindowInfo(model, explicitOverride).tokens;
-}

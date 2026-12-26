@@ -494,7 +494,7 @@ try {
 	// Scene continuity remains derived from exact evidence across restarts and source mutations.
 	const sceneStory = 'scene_checkpoint_campaign';
 	const { refreshSceneCheckpoint } = await load('server/memory/sceneCheckpoint');
-	const { buildServerTurnPrompt } = await load('server/turn/promptPacket');
+	const { buildTurnPrompt } = await load('server/turn/promptPacket');
 	const { emptyRetrievedMemoryPacket } = await load('server/turn/promptHarness');
 	const { enqueueBackendJob } = await load('server/jobs/outbox');
 	const { runDueBackendJobs } = await load('server/jobs/processor');
@@ -530,10 +530,10 @@ try {
 	assert(sceneContext.sceneCheckpoint, 'Checkpoint did not survive reconnect and evidence validation');
 	assert.equal(sceneContext.recentEntries.length, 200);
 	assert(!sceneContext.recentEntries.some(row => row.id === 'scene_entry_3'));
-	let scenePrompt = buildServerTurnPrompt(sceneContext, emptyRetrievedMemoryPacket(sceneStory, 'Continue.'), 'next');
+	let scenePrompt = buildTurnPrompt(sceneContext, emptyRetrievedMemoryPacket(sceneStory, 'Continue.'), 'next');
 	assert(scenePrompt.prompt.includes('Mara agreed to return the silver bell before dawn.'));
 	assert(scenePrompt.contextRecords.some(row => row.kind === 'sceneCheckpointNotes'));
-	const noCheckpoint = buildServerTurnPrompt({ ...sceneContext, sceneCheckpoint: null }, emptyRetrievedMemoryPacket(sceneStory, 'Continue.'), 'next');
+	const noCheckpoint = buildTurnPrompt({ ...sceneContext, sceneCheckpoint: null }, emptyRetrievedMemoryPacket(sceneStory, 'Continue.'), 'next');
 	assert.deepEqual(scenePrompt.messages, noCheckpoint.messages, 'Checkpoint changed exact dialogue');
 	await db.update(schema.storyEntries).set({ metadata: { gmTurnReceipt: { test: true } } }).where(eq(schema.storyEntries.id, 'scene_entry_3'));
 	assert((await loadTurnContext(sceneStory)).sceneCheckpoint, 'Receipt-only changes invalidated source evidence');

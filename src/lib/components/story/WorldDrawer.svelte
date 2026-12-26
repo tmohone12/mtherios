@@ -661,7 +661,7 @@
 			{/if}
 		</div>
 		<div class="gm-tools">
-			<Button size="sm" variant="secondary" icon={Network} onclick={() => traceBelief()}>Memory graph</Button>
+			<Button size="sm" variant="secondary" icon={Network} onclick={() => traceBelief()}>Open memory</Button>
 			<Button size="sm" variant="primary" icon={Image} onclick={() => changeSection('art')}>Illustrate</Button>
 		</div>
 	</header>

@@ -1,5 +1,4 @@
 import { getPlanningStatus } from '$lib/server/factions/planningStatus';
-import {migrateGame} from './gameMigration';
 import { getLocationMap, listLocationMapHistory, restoreLocationMap, saveLocationMap } from './locationMaps';
 import { addFactionDetail, readFactionProfile, saveFactionHoldings, saveFactionLeader, saveFactionMembers, saveFactionStanding } from '$lib/server/factions/authoring';
 import { listStorySecrets, revealSecretNow, saveSecretLeak } from '$lib/server/turn/secretLeaks';
@@ -12,7 +11,7 @@ import { projectImageStyleSaveSchema } from '$lib/contracts/imageStyle';
 import { saveProjectImageStyle } from './imageStyle';
 import { startAgentRun, submitAgentTurn, getAgentRun, getCurrentAgentRun, getAgentRunHistory, respondAgentRun, cancelAgentRun, retryFailedAgentRun } from './agentRuns';
 import { answerAssistantQuestion, cancelAssistantConversationBatch, cancelAssistantRun, createAssistantConversation, listAssistantConversations, readAssistantConversation, reviewAssistantApproval, undoAssistantStoryApproval, resumeAssistantRun, sendAssistantMessage } from './assistantConversations';
-import { sourceMountsCommand, readRunSourceFile } from './sourceFiles';
+import { readRunSourceFile } from './sourceFiles';
 import { getAgentSettings, saveAgentSettings, runProjectAgentJob } from './agentSettings';
 import { agentSettingsReadSchema, agentSettingsSaveSchema } from '$lib/contracts/agentTools';
 import { MutationError } from './mutationSafety';
@@ -38,7 +37,6 @@ import {
 	engineMemoryRecoveryArgsSchema,
 	engineRebuildSummariesArgsSchema,
 	engineRetryJobArgsSchema,
-	engineOrchestratorRunArgsSchema,
 	enginePlotBrainPlanArgsSchema,
 	enginePlotBrainRetireArgsSchema,
 	enginePromptPacketDebugArgsSchema,
@@ -57,7 +55,6 @@ import {
 	llmSettingsPatchSchema,
 	reindexStoryRequestSchema,
 	searchQuerySchema,
-	type AiHelperGenerateCommandResult,
 	type CampaignProjection,
 	type EngineCacheStatus,
 	type EngineCacheStatusArgs,
@@ -153,7 +150,7 @@ import {
 	upsertBackendLivingMemoryFromLocal,
 	upsertBackendSagaFromLocal,
 } from '$lib/server/memory/canonical';
-import { normalizeGmToolArgs, prepareServerTurn, prepareServerTurnPreview, type ProcessServerTurnOptions, type PreparedServerTurnSummary, type PreparedServerTurnPreview } from '$lib/server/turn/orchestrator';
+import { normalizeGmToolArgs, prepareTurnRequest, previewTurnContext, type ProcessTurnOptions, type PreparedTurnSummary, type PreparedTurnPreview } from '$lib/server/turn/orchestrator';
 import { publishEngineEvent } from './events';
 import {
 	advanceStoryTurn,
@@ -186,11 +183,6 @@ import {
 } from './serviceCommands';
 import { runWorldChronicleAdvanceCommand } from './worldChronicleCommands';
 import { listWorldChronicleEvents, reviewWorldChronicleEvent, type WorldChronicleReviewInput } from '$lib/server/jobs/worldChronicle';
-import {
-	runEngineOrchestrator,
-	type EngineOrchestratorRunInput,
-	type EngineOrchestratorRunResult,
-} from './orchestrator';
 import { getAppStatus, type AppStatusInput } from './appStatus';
 import { getDatabaseHealth } from './databaseHealth';
 import { listApiCallLogs, recordApiCallLog } from './apiCallLogs';
@@ -198,11 +190,8 @@ import { listLlmServiceSettings } from './llmSettings';
 import { describeModelSettings, saveLegacyServicePatches, saveModelSettings } from './modelSettings';
 import { probeModelConnection } from './modelProbe';
 import { lookupModelServiceTiers } from './modelServiceTiers';
-import { runHelperGeneration } from './helperGeneration';
 import {
-	helperGenerateArgsSchema,
 	modelConnectionProbeArgsSchema,
-	type HelperGenerateArgs,
 	type ModelConnectionProbeArgs,
 	type ModelConnectionProbeResult,
 } from '$lib/contracts/modelTasks';
@@ -266,6 +255,7 @@ import {
 	previewEntityResolution as previewEntityResolutionCommand,
 	reviewPatchProposal as reviewPatchProposalCommand,
 } from './canonRepair';
+import { nowIso, asRecord } from '$lib/server/values';
 
 type JsonRecord = Record<string, unknown>;
 type LlmSettingsSaveInput = {
@@ -282,6 +272,8 @@ const patchProposalReviewArgsSchema = z.object({
 });
 
 export interface EngineCommandHandlers {
+	/** Server-only capability; never forwarded to model tools. */
+	localDeliveryAuthor?: boolean;
 	loadAppStatus?: (input: AppStatusInput) => Promise<JsonRecord>;
 	loadDatabaseHealth?: () => Promise<JsonRecord>;
 	listApiCallLogs?: (input: Parameters<typeof listApiCallLogs>[0]) => Promise<JsonRecord[]>;
@@ -290,7 +282,6 @@ export interface EngineCommandHandlers {
 	saveLlmSettings?: (input: LlmSettingsSaveInput) => Promise<LlmServiceSetting[]>;
 	probeModelConnection?: (args: ModelConnectionProbeArgs) => Promise<ModelConnectionProbeResult>;
 	lookupModelServiceTiers?: (model: string) => Promise<ModelServiceTiersCommandResult>;
-	runHelperGeneration?: (args: HelperGenerateArgs) => Promise<AiHelperGenerateCommandResult>;
 	buildPromptPacketDebug?: (input: PromptPacketDebugInput) => Promise<JsonRecord>;
 	getWorldDatabaseSchema?: () => Promise<JsonRecord> | JsonRecord;
 	importWorldDatabaseBundle?: (input: WorldDatabaseImportRequest) => Promise<JsonRecord>;
@@ -349,12 +340,12 @@ export interface EngineCommandHandlers {
 	continuityAudit?: (input: Parameters<typeof continuityAuditCommand>[0]) => Promise<JsonRecord>;
 	cleanupCanonDrift?: (input: Parameters<typeof cleanupCanonDriftCommand>[0]) => Promise<JsonRecord>;
 	submitTurn?: (input: unknown) => Promise<TurnSubmissionResponse>;
-	agentTurnOptions?: ProcessServerTurnOptions;
+	agentTurnOptions?: ProcessTurnOptions;
 	loadTimelineBrief?: (input: Parameters<typeof loadGmTimelineBrief>[0]) => Promise<GmTimelineBrief>;
 	scheduleTimelineEvent?: (input: Parameters<typeof scheduleTimelineEvent>[0]) => Promise<StoryEventRow>;
 	advanceStoryTurn?: typeof advanceStoryTurn;
-	prepareTurn?: (input: unknown) => Promise<PreparedServerTurnSummary>;
-	previewTurn?: (input: unknown) => Promise<PreparedServerTurnPreview>;
+	prepareTurn?: (input: unknown) => Promise<PreparedTurnSummary>;
+	previewTurn?: (input: unknown) => Promise<PreparedTurnPreview>;
 	retrieveMemory?: (input: Parameters<typeof runMemoryRetrieveCommand>[0]) => Promise<RetrievedMemoryPacket>;
 	pullSyncChanges?: (input: Parameters<typeof runSyncPullCommand>[0]) => Promise<SyncPullCommandResult>;
 	pushSyncOperations?: (input: Parameters<typeof runSyncPushCommand>[0]) => Promise<SyncPushCommandResult>;
@@ -372,11 +363,6 @@ export interface EngineCommandHandlers {
 	listWorldChronicle?: (storyId: string, limit: number) => Promise<unknown>;
 	runPlotBrainPlan?: (input: EnginePlotBrainPlanArgs & { storyId: string }) => Promise<JsonRecord>;
 	runPlotBrainRetire?: (input: EnginePlotBrainRetireArgs & { storyId: string }) => Promise<JsonRecord>;
-	runOrchestrator?: (input: EngineOrchestratorRunInput) => Promise<EngineOrchestratorRunResult>;
-}
-
-function nowIso(): string {
-	return new Date().toISOString();
 }
 
 function commandId(request: EngineCommandRequest): string {
@@ -396,10 +382,6 @@ function responseBase(request: EngineCommandRequest): Omit<EngineCommandResponse
 		createdAt: timestamp,
 		updatedAt: timestamp,
 	};
-}
-
-function asRecord(value: unknown): JsonRecord {
-	return value && typeof value === 'object' && !Array.isArray(value) ? value as JsonRecord : {};
 }
 
 function stringField(value: unknown): string {
@@ -442,10 +424,35 @@ function promptSectionIds(sections: JsonRecord[]): string[] {
 		.filter((id): id is string => typeof id === 'string' && id.trim().length > 0);
 }
 
+// Deliberately not registered in the HTTP, MCP or model command union.
+export { executeLocalStandingCommand } from './standingBackup';
+
 export async function executeEngineCommand(
 	request: EngineCommandRequest,
 	handlers: EngineCommandHandlers = {},
 ): Promise<EngineCommandResponse> {
+	// Private author operations never enter the shared command/event stream or resolve aliases.
+	if (request.command === 'world.rival') {
+		const base = responseBase(request);
+		if (!handlers.localDeliveryAuthor) return { ...base, status: 'failed', error: 'Local author required.' };
+		try {
+			const { reviewRival } = await import('../events/rivalPreparation');
+			return { ...base, status: 'succeeded', result: await reviewRival(request.storyId, request.args), updatedAt: nowIso() };
+		} catch {
+			return { ...base, status: 'failed', error: 'Review the current rival, placement and agenda.' };
+		}
+	}
+	if (request.command === 'world.delivery') {
+		const base = responseBase(request);
+		if (!handlers.localDeliveryAuthor) return { ...base, status: 'failed', error: 'Local author required.' };
+		try {
+			const { runDeliveryCommand } = await import('../factions/delivery');
+			const result = await runDeliveryCommand(request.storyId, request.args);
+			return { ...base, status: 'succeeded', result, updatedAt: nowIso() };
+		} catch (error) {
+			return { ...base, status: 'failed', error: error instanceof Error ? error.message : 'Delivery rejected.' };
+		}
+	}
 	const loadAppStatus = handlers.loadAppStatus ?? getAppStatus;
 	const loadDatabaseHealth = handlers.loadDatabaseHealth ?? getDatabaseHealth;
 	const listApiLogs = handlers.listApiCallLogs ?? listApiCallLogs;
@@ -455,7 +462,6 @@ export async function executeEngineCommand(
 	const saveLlmSettings = handlers.saveLlmSettings ?? ((input: LlmSettingsSaveInput) => saveLegacyServicePatches(input.settings, input.secrets));
 	const probeConnection = handlers.probeModelConnection ?? probeModelConnection;
 	const lookupServiceTiers = handlers.lookupModelServiceTiers ?? lookupModelServiceTiers;
-	const generateHelper = handlers.runHelperGeneration ?? runHelperGeneration;
 	const loadPromptPacketDebug = handlers.buildPromptPacketDebug ?? buildPromptPacketDebug;
 	const loadWorldDatabaseSchema = handlers.getWorldDatabaseSchema ?? (() => TERMINAL_WORLD_DATABASE_SCHEMA);
 	const importWorldDatabase = handlers.importWorldDatabaseBundle ?? importWorldDatabaseBundle;
@@ -515,8 +521,8 @@ export async function executeEngineCommand(
 	const loadTimelineBrief = handlers.loadTimelineBrief ?? loadGmTimelineBrief;
 	const scheduleTimeline = handlers.scheduleTimelineEvent ?? scheduleTimelineEvent;
 	const advanceTimelineTurn = handlers.advanceStoryTurn ?? advanceStoryTurn;
-	const prepareTurn = handlers.prepareTurn ?? prepareServerTurn;
-	const previewTurn = handlers.previewTurn ?? prepareServerTurnPreview;
+	const prepareTurn = handlers.prepareTurn ?? prepareTurnRequest;
+	const previewTurn = handlers.previewTurn ?? previewTurnContext;
 	const retrieveMemory = handlers.retrieveMemory ?? runMemoryRetrieveCommand;
 	const pullSyncChanges = handlers.pullSyncChanges ?? runSyncPullCommand;
 	const pushSyncOperations = handlers.pushSyncOperations ?? runSyncPushCommand;
@@ -540,14 +546,6 @@ export async function executeEngineCommand(
 	const reviewProposal = handlers.reviewPatchProposal ?? reviewPatchProposalCommand;
 	const runContinuityAudit = handlers.continuityAudit ?? continuityAuditCommand;
 	const runCanonDriftCleanup = handlers.cleanupCanonDrift ?? cleanupCanonDriftCommand;
-	const runOrchestrator = handlers.runOrchestrator ?? ((input: EngineOrchestratorRunInput) => runEngineOrchestrator(input, {
-		runTool: (call) => executeEngineCommand({
-			storyId: input.storyId,
-			command: call.command,
-			clientCommandId: `${input.clientCommandId ?? base.commandId}:${call.id}`,
-			args: call.args,
-		}, handlers),
-	}));
 	const submitTurn = handlers.submitTurn ?? ((input: unknown) => submitAgentTurn(input, {
 		...handlers.agentTurnOptions,
 		runGmTool: async (call) => {
@@ -583,6 +581,24 @@ export async function executeEngineCommand(
 				projectionChanges: response.projectionChanges,
 			},
 		});
+	};
+	const succeed = (
+		result: EngineCommandResponse['result'],
+		projectionChanges: EngineCommandResponse['projectionChanges'],
+		stateTarget?: string,
+	) => {
+		const response = {
+			...base,
+			status: 'succeeded',
+			result,
+			projectionChanges,
+			updatedAt: nowIso(),
+		} satisfies EngineCommandResponse;
+		if (stateTarget !== undefined) {
+			publishEngineEvent({ storyId: stateTarget, type: 'state.changed', data: response.projectionChanges });
+		}
+		publishSucceededEvent(response);
+		return response;
 	};
 
 	publishEngineEvent({
@@ -620,11 +636,6 @@ export async function executeEngineCommand(
 				const response = { ...base, status: 'succeeded', result, updatedAt: nowIso() } satisfies EngineCommandResponse;
 				return response;
 			}
-			case 'source.mounts.list': case 'source.mounts.save': case 'source.mounts.remove': {
-				if (request.storyId !== '__app__') throw new MutationError('SCOPE_DENIED', 'Source folders are managed in project settings.');
-				const result = await sourceMountsCommand(request.command, request.args);
-				return { ...base, status: 'succeeded', result, updatedAt: nowIso() } satisfies EngineCommandResponse;
-			}
 			case 'source.file.read': {
 				if (request.storyId !== (request.args.gameId ?? '__app__')) throw new MutationError('SCOPE_DENIED', 'Source command does not match its run scope.');
 				const result = await readRunSourceFile(request.args);
@@ -656,11 +667,6 @@ export async function executeEngineCommand(
 				return response;
 			}
 
-      case 'content.games.previewMove': case 'content.games.move': {
-        if(request.storyId!=='__app__'&&request.storyId!==request.args.gameId)throw new MutationError('SCOPE_DENIED','Command game scope does not match migration scope.');
-        const result=await migrateGame(request.args,request.command==='content.games.previewMove');
-        const response={...base,status:'succeeded',result,updatedAt:nowIso()} satisfies EngineCommandResponse;publishSucceededEvent(response);return response;
-      }
       case 'content.canonicalTypes.read': case 'content.canonicalTypes.preview': case 'content.canonicalTypes.save': case 'content.canonicalTypes.history': case 'content.canonicalTypes.previewRestore': case 'content.canonicalTypes.restore':
       case 'content.folders.previewArchive': case 'content.folders.archive': case 'content.folders.previewRestore': case 'content.folders.restore': case 'content.folders.previewCopy': case 'content.folders.copy': case 'content.folders.list': case 'content.folders.create': case 'content.folders.previewMove': case 'content.folders.move':
       case 'content.history': case 'content.history.previewRestore': case 'content.history.restore':
@@ -713,45 +719,29 @@ export async function executeEngineCommand(
 				const services = asRecord(status.services);
 				const qdrant = asRecord(services.qdrant);
 				const ollama = asRecord(services.ollama);
-				const response = {
-					...base,
-					status: 'succeeded',
-					result: status,
-					projectionChanges: {
-						appStatus: {
-							ok: status.ok !== false,
-							mode: typeof status.mode === 'string' ? status.mode : 'terminal-process',
-							storyId,
-							qdrantOk: qdrant.ok === true,
-							ollamaOk: ollama.ok === true,
-						},
+				return succeed(status, {
+					appStatus: {
+						ok: status.ok !== false,
+						mode: typeof status.mode === 'string' ? status.mode : 'terminal-process',
+						storyId,
+						qdrantOk: qdrant.ok === true,
+						ollamaOk: ollama.ok === true,
 					},
-					updatedAt: nowIso(),
-				} satisfies EngineCommandResponse;
-				publishSucceededEvent(response);
-				return response;
+				});
 			}
 			case 'app.health': {
 				const health = await loadDatabaseHealth();
 				const tableCount = typeof health.table_count === 'number'
 					? health.table_count
 					: typeof health.tableCount === 'number' ? health.tableCount : null;
-				const response = {
-					...base,
-					status: 'succeeded',
-					result: health,
-					projectionChanges: {
-						appHealth: {
-							ok: health.ok !== false,
-							configured: health.configured === true,
-							database: typeof health.database === 'string' ? health.database : null,
-							tableCount,
-						},
+				return succeed(health, {
+					appHealth: {
+						ok: health.ok !== false,
+						configured: health.configured === true,
+						database: typeof health.database === 'string' ? health.database : null,
+						tableCount,
 					},
-					updatedAt: nowIso(),
-				} satisfies EngineCommandResponse;
-				publishSucceededEvent(response);
-				return response;
+				});
 			}
 			case 'apiCallLogs.list': {
 				const args = apiCallLogListArgsSchema.parse(request.args ?? {});
@@ -762,40 +752,24 @@ export async function executeEngineCommand(
 					serviceId: args.serviceId ?? null,
 					limit: args.limit,
 				});
-				const response = {
-					...base,
-					status: 'succeeded',
-					result: { logs },
-					projectionChanges: {
-						apiCallLogs: {
-							storyId,
-							logCount: logs.length,
-							limit: args.limit,
-						},
+				return succeed({ logs }, {
+					apiCallLogs: {
+						storyId,
+						logCount: logs.length,
+						limit: args.limit,
 					},
-					updatedAt: nowIso(),
-				} satisfies EngineCommandResponse;
-				publishSucceededEvent(response);
-				return response;
+				});
 			}
 			case 'apiCallLogs.record': {
 				const args = apiCallLogCreateSchema.parse(request.args ?? {});
 				const log = await recordApiLog(args);
 				const logRow = asRecord(log);
-				const response = {
-					...base,
-					status: 'succeeded',
-					result: { logged: Boolean(log), log },
-					projectionChanges: {
-						apiCallLogs: {
-							logged: Boolean(log),
-							logId: typeof logRow.id === 'string' ? logRow.id : null,
-						},
+				return succeed({ logged: Boolean(log), log }, {
+					apiCallLogs: {
+						logged: Boolean(log),
+						logId: typeof logRow.id === 'string' ? logRow.id : null,
 					},
-					updatedAt: nowIso(),
-				} satisfies EngineCommandResponse;
-				publishSucceededEvent(response);
-				return response;
+				});
 			}
 			case 'prompts.presets.list':
 			case 'prompts.presets.get':
@@ -899,91 +873,36 @@ export async function executeEngineCommand(
 				// Read-only: no settings change, so no state.changed. Args (and any typed secret) are never published.
 				const args = modelConnectionProbeArgsSchema.parse(request.args ?? {});
 				const probe = await probeConnection(args);
-				const response = {
-					...base,
-					status: 'succeeded',
-					result: { probe },
-					projectionChanges: { modelSettings: { probedProvider: args.providerType, ok: probe.ok } },
-					updatedAt: nowIso(),
-				} satisfies EngineCommandResponse;
-				publishSucceededEvent(response);
-				return response;
+				return succeed({ probe }, { modelSettings: { probedProvider: args.providerType, ok: probe.ok } });
 			}
 			case 'settings.models.serviceTiers': {
 				// Read-only public price lookup: no settings change, so no state.changed. A failed lookup is an empty list.
 				const args = modelServiceTiersArgsSchema.parse(request.args ?? {});
 				const result = await lookupServiceTiers(args.model);
-				const response = {
-					...base,
-					status: 'succeeded',
-					result,
-					projectionChanges: { modelSettings: { serviceTiersModel: args.model, tierCount: result.tiers.length, serviceTiersStatus: result.status } },
-					updatedAt: nowIso(),
-				} satisfies EngineCommandResponse;
-				publishSucceededEvent(response);
-				return response;
-			}
-			case 'ai.helper.generate': {
-				// The prompt and generated text stay in the response; the event names only the task.
-				const args = helperGenerateArgsSchema.parse(request.args ?? {});
-				const result = await generateHelper(args);
-				const response = {
-					...base,
-					status: 'succeeded',
-					result,
-					projectionChanges: { helpers: { taskId: args.taskId } },
-					updatedAt: nowIso(),
-				} satisfies EngineCommandResponse;
-				publishSucceededEvent(response);
-				return response;
+				return succeed(result, { modelSettings: { serviceTiersModel: args.model, tierCount: result.tiers.length, serviceTiersStatus: result.status } });
 			}
 			case 'settings.llm.list': {
 				const settings = await listLlmSettings();
-				const response = {
-					...base,
-					status: 'succeeded',
-					result: { settings },
-					projectionChanges: {
-						llmSettings: {
-							settingCount: settings.length,
-						},
+				return succeed({ settings }, {
+					llmSettings: {
+						settingCount: settings.length,
 					},
-					updatedAt: nowIso(),
-				} satisfies EngineCommandResponse;
-				publishSucceededEvent(response);
-				return response;
+				});
 			}
 			case 'settings.llm.models': {
 				// Only Anthropic needs this: its model list requires the key, which stays on the server.
 				const models = await listSavedAnthropicModels(request.args ?? {}, await listLlmSettings());
-				const response = {
-					...base,
-					status: 'succeeded',
-					result: { models },
-					projectionChanges: { llmSettings: { modelCount: models.length } },
-					updatedAt: nowIso(),
-				} satisfies EngineCommandResponse;
-				publishSucceededEvent(response);
-				return response;
+				return succeed({ models }, { llmSettings: { modelCount: models.length } });
 			}
 			case 'settings.llm.save': {
 				const args = llmSettingsPatchSchema.parse(request.args ?? {});
 				const settings = await saveLlmSettings(args);
-				const response = {
-					...base,
-					status: 'succeeded',
-					result: { settings },
-					projectionChanges: {
-						llmSettings: {
-							settingCount: settings.length,
-							secretRefCount: args.secrets.length,
-						},
+				return succeed({ settings }, {
+					llmSettings: {
+						settingCount: settings.length,
+						secretRefCount: args.secrets.length,
 					},
-					updatedAt: nowIso(),
-				} satisfies EngineCommandResponse;
-				publishEngineEvent({ storyId: request.storyId, type: 'state.changed', data: response.projectionChanges });
-				publishSucceededEvent(response);
-				return response;
+				}, request.storyId);
 			}
 			case 'debug.promptPacket': {
 				const args = enginePromptPacketDebugArgsSchema.parse(request.args ?? {});
@@ -1032,35 +951,19 @@ export async function executeEngineCommand(
 			case 'database.schema.get': {
 				const schema = await loadWorldDatabaseSchema();
 				const schemaRecord = asRecord(schema);
-				const response = {
-					...base,
-					status: 'succeeded',
-					result: schema,
-					projectionChanges: {
-						database: {
-							schemaVersion: typeof schemaRecord.schemaVersion === 'number' ? schemaRecord.schemaVersion : null,
-							name: typeof schemaRecord.name === 'string' ? schemaRecord.name : null,
-						},
+				return succeed(schema, {
+					database: {
+						schemaVersion: typeof schemaRecord.schemaVersion === 'number' ? schemaRecord.schemaVersion : null,
+						name: typeof schemaRecord.name === 'string' ? schemaRecord.name : null,
 					},
-					updatedAt: nowIso(),
-				} satisfies EngineCommandResponse;
-				publishSucceededEvent(response);
-				return response;
+				});
 			}
 			case 'database.seed.preview': {
 				const args = seedPreviewRequestSchema.parse(request.args ?? {});
 				const result = previewWorldSeedSource(args);
-				const response = {
-					...base,
-					status: 'succeeded',
-					result,
-					projectionChanges: {
-						seedPreview: result.summary,
-					},
-					updatedAt: nowIso(),
-				} satisfies EngineCommandResponse;
-				publishSucceededEvent(response);
-				return response;
+				return succeed(result, {
+					seedPreview: result.summary,
+				});
 			}
 			case 'database.seed.import': {
 				const args = seedImportRequestSchema.parse(request.args ?? {});
@@ -1075,62 +978,36 @@ export async function executeEngineCommand(
 				});
 				const imported = asRecord(result);
 				const storyId = typeof imported.storyId === 'string' ? imported.storyId : request.storyId;
-				const response = {
-					...base,
-					status: 'succeeded',
-					result: { ...asRecord(result), bundle, preview },
-					projectionChanges: {
-						seedImport: {
-							ok: imported.ok !== false,
-							storyId,
-							shelfId: typeof bundle.shelf.id === 'string' ? bundle.shelf.id : null,
-							counts: asRecord(imported.counts),
-						},
+				return succeed({ ...asRecord(result), bundle, preview }, {
+					seedImport: {
+						ok: imported.ok !== false,
+						storyId,
+						shelfId: typeof bundle.shelf.id === 'string' ? bundle.shelf.id : null,
+						counts: asRecord(imported.counts),
 					},
-					updatedAt: nowIso(),
-				} satisfies EngineCommandResponse;
-				publishEngineEvent({ storyId, type: 'state.changed', data: response.projectionChanges });
-				publishSucceededEvent(response);
-				return response;
+				}, storyId);
 			}
 			case 'database.importWorldBundle': {
 				const args = worldDatabaseImportRequestSchema.parse(request.args ?? {});
 				const result = await importWorldDatabase(args);
 				const imported = asRecord(result);
 				const storyId = typeof imported.storyId === 'string' ? imported.storyId : request.storyId;
-				const response = {
-					...base,
-					status: 'succeeded',
-					result,
-					projectionChanges: {
-						databaseImport: {
-							ok: imported.ok !== false,
-							storyId,
-							counts: asRecord(imported.counts),
-						},
+				return succeed(result, {
+					databaseImport: {
+						ok: imported.ok !== false,
+						storyId,
+						counts: asRecord(imported.counts),
 					},
-					updatedAt: nowIso(),
-				} satisfies EngineCommandResponse;
-				publishEngineEvent({ storyId, type: 'state.changed', data: response.projectionChanges });
-				publishSucceededEvent(response);
-				return response;
+				}, storyId);
 			}
 			case 'googleAgent.models': {
 				const result = await loadGoogleAgentModels();
 				const models = Array.isArray(result.data) ? result.data : [];
-				const response = {
-					...base,
-					status: 'succeeded',
-					result,
-					projectionChanges: {
-						googleAgentPlatform: {
-							modelCount: models.length,
-						},
+				return succeed(result, {
+					googleAgentPlatform: {
+						modelCount: models.length,
 					},
-					updatedAt: nowIso(),
-				} satisfies EngineCommandResponse;
-				publishSucceededEvent(response);
-				return response;
+				});
 			}
 			case 'wiki.brief':
 			case 'wiki.context':
@@ -1210,22 +1087,13 @@ export async function executeEngineCommand(
 				const args = withCommandStoryId(request.storyId, request.args ?? {});
 				const result = await materializeWikiVault(args);
 				const record = asRecord(result);
-				const response = {
-					...base,
-					status: 'succeeded',
-					result,
-					projectionChanges: {
-						wiki: {
-							action: 'storyVault.materialize',
-							storyId: typeof args.storyId === 'string' ? args.storyId : request.storyId,
-							ok: record.ok !== false,
-						},
+				return succeed(result, {
+					wiki: {
+						action: 'storyVault.materialize',
+						storyId: typeof args.storyId === 'string' ? args.storyId : request.storyId,
+						ok: record.ok !== false,
 					},
-					updatedAt: nowIso(),
-				} satisfies EngineCommandResponse;
-				publishEngineEvent({ storyId: request.storyId, type: 'state.changed', data: response.projectionChanges });
-				publishSucceededEvent(response);
-				return response;
+				}, request.storyId);
 			}
 			case 'wiki.storyVault.archive': {
 				const args = asRecord(request.args);
@@ -1233,22 +1101,14 @@ export async function executeEngineCommand(
 				const result = await archiveWikiVault(storyId);
 				const record = asRecord(result);
 				const bytes = record.bytes instanceof Uint8Array ? record.bytes : null;
-				const response = {
-					...base,
-					status: 'succeeded',
-					result,
-					projectionChanges: {
-						wiki: {
-							action: 'storyVault.archive',
-							storyId,
-							ok: true,
-							byteLength: bytes?.byteLength ?? null,
-						},
+				return succeed(result, {
+					wiki: {
+						action: 'storyVault.archive',
+						storyId,
+						ok: true,
+						byteLength: bytes?.byteLength ?? null,
 					},
-					updatedAt: nowIso(),
-				} satisfies EngineCommandResponse;
-				publishSucceededEvent(response);
-				return response;
+				});
 			}
 			case 'campaign.bootstrap': {
 				const args = engineCampaignBootstrapArgsSchema.parse(request.args ?? {});
@@ -1689,24 +1549,15 @@ export async function executeEngineCommand(
 				});
 				const patched = asRecord(result);
 				const storyId = typeof patched.storyId === 'string' ? patched.storyId : null;
-				const response = {
-					...base,
-					status: 'succeeded',
-					result,
-					projectionChanges: {
-						worldRecord: {
-							type: args.type,
-							recordId: args.recordId,
-							storyId,
-							patchId: typeof patched.patchId === 'string' ? patched.patchId : null,
-							serverVersion: typeof patched.serverVersion === 'number' ? patched.serverVersion : null,
-						},
+				return succeed(result, {
+					worldRecord: {
+						type: args.type,
+						recordId: args.recordId,
+						storyId,
+						patchId: typeof patched.patchId === 'string' ? patched.patchId : null,
+						serverVersion: typeof patched.serverVersion === 'number' ? patched.serverVersion : null,
 					},
-					updatedAt: nowIso(),
-				} satisfies EngineCommandResponse;
-				publishEngineEvent({ storyId: storyId ?? request.storyId, type: 'state.changed', data: response.projectionChanges });
-				publishSucceededEvent(response);
-				return response;
+				}, storyId ?? request.storyId);
 			}
 			case 'world.character.draftUpdate': {
 				const args = engineCharacterDraftUpdateArgsSchema.parse(request.args ?? {});
@@ -1775,21 +1626,13 @@ export async function executeEngineCommand(
 				const result = await exportStory(request.storyId);
 				const exported = asRecord(result);
 				const storyEntries = Array.isArray(exported.storyEntries) ? exported.storyEntries : [];
-				const response = {
-					...base,
-					status: 'succeeded',
-					result,
-					projectionChanges: {
-						storyExport: {
-							storyId: request.storyId,
-							entryCount: storyEntries.length,
-							source: typeof exported.source === 'string' ? exported.source : null,
-						},
+				return succeed(result, {
+					storyExport: {
+						storyId: request.storyId,
+						entryCount: storyEntries.length,
+						source: typeof exported.source === 'string' ? exported.source : null,
 					},
-					updatedAt: nowIso(),
-				} satisfies EngineCommandResponse;
-				publishSucceededEvent(response);
-				return response;
+				});
 			}
 			case 'story.delete': {
 				const args = storyDeleteRequestSchema.parse(request.args ?? {});
@@ -1797,45 +1640,27 @@ export async function executeEngineCommand(
 				const resultRecord = asRecord(result);
 				const deleted = resultRecord.ok !== false;
 				const warnings = Array.isArray(resultRecord.warnings) ? resultRecord.warnings : [];
-				const response = {
-					...base,
-					status: 'succeeded',
-					result,
-					projectionChanges: {
-						story: {
-							storyId: request.storyId,
-							deleted,
-							mode: typeof resultRecord.mode === 'string' ? resultRecord.mode : args.mode,
-							canonDeleted: resultRecord.canonDeleted === true,
-							artifactCleanup: asRecord(resultRecord.artifactCleanup),
-							warningCount: warnings.length,
-						},
+				return succeed(result, {
+					story: {
+						storyId: request.storyId,
+						deleted,
+						mode: typeof resultRecord.mode === 'string' ? resultRecord.mode : args.mode,
+						canonDeleted: resultRecord.canonDeleted === true,
+						artifactCleanup: asRecord(resultRecord.artifactCleanup),
+						warningCount: warnings.length,
 					},
-					updatedAt: nowIso(),
-				} satisfies EngineCommandResponse;
-				publishEngineEvent({ storyId: request.storyId, type: 'state.changed', data: response.projectionChanges });
-				publishSucceededEvent(response);
-				return response;
+				}, request.storyId);
 			}
 			case 'story.restore': {
 				const result = await restoreStory(request.storyId);
 				const restored = asRecord(result);
-				const response = {
-					...base,
-					status: 'succeeded',
-					result,
-					projectionChanges: {
-						story: {
-							storyId: request.storyId,
-							restored: restored.ok !== false,
-							serverVersion: typeof restored.serverVersion === 'number' ? restored.serverVersion : null,
-						},
+				return succeed(result, {
+					story: {
+						storyId: request.storyId,
+						restored: restored.ok !== false,
+						serverVersion: typeof restored.serverVersion === 'number' ? restored.serverVersion : null,
 					},
-					updatedAt: nowIso(),
-				} satisfies EngineCommandResponse;
-				publishEngineEvent({ storyId: request.storyId, type: 'state.changed', data: response.projectionChanges });
-				publishSucceededEvent(response);
-				return response;
+				}, request.storyId);
 			}
 			case 'story.importIndexedDb': {
 				const args = indexedDbImportRequestSchema.parse(request.args ?? {});
@@ -1843,103 +1668,51 @@ export async function executeEngineCommand(
 				const imported = asRecord(result);
 				const skipped = Array.isArray(imported.skipped) ? imported.skipped : [];
 				const merged = Array.isArray(imported.merged) ? imported.merged : [];
-				const response = {
-					...base,
-					status: 'succeeded',
-					result,
-					projectionChanges: {
-						storyImport: {
-							storyId: typeof imported.storyId === 'string' ? imported.storyId : request.storyId,
-							serverVersion: typeof imported.serverVersion === 'number' ? imported.serverVersion : null,
-							counts: asRecord(imported.counts),
-							skippedCount: skipped.length,
-							mergedCount: merged.length,
-						},
+				return succeed(result, {
+					storyImport: {
+						storyId: typeof imported.storyId === 'string' ? imported.storyId : request.storyId,
+						serverVersion: typeof imported.serverVersion === 'number' ? imported.serverVersion : null,
+						counts: asRecord(imported.counts),
+						skippedCount: skipped.length,
+						mergedCount: merged.length,
 					},
-					updatedAt: nowIso(),
-				} satisfies EngineCommandResponse;
-				publishEngineEvent({ storyId: request.storyId, type: 'state.changed', data: response.projectionChanges });
-				publishSucceededEvent(response);
-				return response;
+				}, request.storyId);
 			}
 			case 'shelf.list': {
 				const shelves = await listShelves();
-				const response = {
-					...base,
-					status: 'succeeded',
-					result: { shelves },
-					projectionChanges: {
-						shelfCatalog: { count: shelves.length },
-					},
-					updatedAt: nowIso(),
-				} satisfies EngineCommandResponse;
-				publishSucceededEvent(response);
-				return response;
+				return succeed({ shelves }, {
+					shelfCatalog: { count: shelves.length },
+				});
 			}
 			case 'shelf.get': {
 				const args = asRecord(request.args ?? {});
 				const shelfId = stringField(args.shelfId) || request.storyId;
 				const shelf = await getShelf(shelfId);
-				const response = {
-					...base,
-					status: 'succeeded',
-					result: { shelf },
-					projectionChanges: { shelf },
-					updatedAt: nowIso(),
-				} satisfies EngineCommandResponse;
-				publishSucceededEvent(response);
-				return response;
+				return succeed({ shelf }, { shelf });
 			}
 			case 'shelf.create': {
 				const args = createShelfRequestSchema.parse(request.args ?? {});
 				const result = await createShelf(args);
 				const created = asRecord(result);
-				const response = {
-					...base,
-					status: 'succeeded',
-					result,
-					projectionChanges: {
-						shelf: {
-							shelfId: typeof created.shelfId === 'string' ? created.shelfId : null,
-							created: true,
-						},
+				return succeed(result, {
+					shelf: {
+						shelfId: typeof created.shelfId === 'string' ? created.shelfId : null,
+						created: true,
 					},
-					updatedAt: nowIso(),
-				} satisfies EngineCommandResponse;
-				publishEngineEvent({ storyId: request.storyId, type: 'state.changed', data: response.projectionChanges });
-				publishSucceededEvent(response);
-				return response;
+				}, request.storyId);
 			}
 			case 'shelf.update': {
 				const rawArgs = asRecord(request.args ?? {});
 				const shelfId = stringField(rawArgs.shelfId) || request.storyId;
 				const args = updateShelfRequestSchema.parse(rawArgs);
 				const shelf = await updateShelf(shelfId, args);
-				const response = {
-					...base,
-					status: 'succeeded',
-					result: { shelf },
-					projectionChanges: { shelf },
-					updatedAt: nowIso(),
-				} satisfies EngineCommandResponse;
-				publishEngineEvent({ storyId: request.storyId, type: 'state.changed', data: response.projectionChanges });
-				publishSucceededEvent(response);
-				return response;
+				return succeed({ shelf }, { shelf }, request.storyId);
 			}
 			case 'shelf.delete': {
 				const args = asRecord(request.args ?? {});
 				const shelfId = stringField(args.shelfId) || request.storyId;
 				const result = await deleteShelf(shelfId);
-				const response = {
-					...base,
-					status: 'succeeded',
-					result,
-					projectionChanges: { shelf: { shelfId, deleted: true } },
-					updatedAt: nowIso(),
-				} satisfies EngineCommandResponse;
-				publishEngineEvent({ storyId: request.storyId, type: 'state.changed', data: response.projectionChanges });
-				publishSucceededEvent(response);
-				return response;
+				return succeed(result, { shelf: { shelfId, deleted: true } }, request.storyId);
 			}
 			case 'story.list': {
 				const args = asRecord(request.args ?? {});
@@ -1947,59 +1720,33 @@ export async function executeEngineCommand(
 					shelfId: typeof args.shelfId === 'string' ? args.shelfId : null,
 					includeArchived: args.includeArchived === true,
 				});
-				const response = {
-					...base,
-					status: 'succeeded',
-					result: { stories },
-					projectionChanges: {
-						storyCatalog: {
-							count: stories.length,
-						},
+				return succeed({ stories }, {
+					storyCatalog: {
+						count: stories.length,
 					},
-					updatedAt: nowIso(),
-				} satisfies EngineCommandResponse;
-				publishSucceededEvent(response);
-				return response;
+				});
 			}
 			case 'story.create': {
 				const args = createStoryRequestSchema.parse(request.args ?? {});
 				const result = await createStory(args);
 				const created = asRecord(result);
-				const response = {
-					...base,
-					status: 'succeeded',
-					result,
-					projectionChanges: {
-						story: {
-							storyId: typeof created.storyId === 'string' ? created.storyId : null,
-							serverVersion: typeof created.serverVersion === 'number' ? created.serverVersion : null,
-							created: true,
-							...(args.startWorkflow ? { startWorkflow: args.startWorkflow } : {}),
-						},
+				return succeed(result, {
+					story: {
+						storyId: typeof created.storyId === 'string' ? created.storyId : null,
+						serverVersion: typeof created.serverVersion === 'number' ? created.serverVersion : null,
+						created: true,
+						...(args.startWorkflow ? { startWorkflow: args.startWorkflow } : {}),
 					},
-					updatedAt: nowIso(),
-				} satisfies EngineCommandResponse;
-				publishEngineEvent({ storyId: request.storyId, type: 'state.changed', data: response.projectionChanges });
-				publishSucceededEvent(response);
-				return response;
+				}, request.storyId);
 			}
 			case 'entity.create':
 			case 'entity.upsert': {
 				const args = entityUpsertRequestSchema.parse(request.args ?? {});
 				const result = await upsertEntity(request.storyId, asRecord(args.entry));
-				const response = {
-					...base,
-					status: 'succeeded',
-					result,
-					projectionChanges: {
-						entity: result.entity,
-						serverVersion: result.serverVersion,
-					},
-					updatedAt: nowIso(),
-				} satisfies EngineCommandResponse;
-				publishEngineEvent({ storyId: request.storyId, type: 'state.changed', data: response.projectionChanges });
-				publishSucceededEvent(response);
-				return response;
+				return succeed(result, {
+					entity: result.entity,
+					serverVersion: result.serverVersion,
+				}, request.storyId);
 			}
 			case 'entity.resolve': {
 				const args = asRecord(request.args ?? {});
@@ -2024,22 +1771,14 @@ export async function executeEngineCommand(
 					maxCandidates: typeof args.maxCandidates === 'number' ? args.maxCandidates : undefined,
 				});
 				const summary = asRecord(result.resolution);
-				const response = {
-					...base,
-					status: 'succeeded',
-					result,
-					projectionChanges: {
-						entityResolution: {
-							storyId: request.storyId,
-							decision: typeof summary.decision === 'string' ? summary.decision : null,
-							entityId: typeof summary.matchedEntityId === 'string' ? summary.matchedEntityId : null,
-							confidence: typeof summary.confidence === 'number' ? summary.confidence : null,
-						},
+				return succeed(result, {
+					entityResolution: {
+						storyId: request.storyId,
+						decision: typeof summary.decision === 'string' ? summary.decision : null,
+						entityId: typeof summary.matchedEntityId === 'string' ? summary.matchedEntityId : null,
+						confidence: typeof summary.confidence === 'number' ? summary.confidence : null,
 					},
-					updatedAt: nowIso(),
-				} satisfies EngineCommandResponse;
-				publishSucceededEvent(response);
-				return response;
+				});
 			}
 			case 'entity.alias.add': {
 				const args = asRecord(request.args ?? {});
@@ -2051,22 +1790,13 @@ export async function executeEngineCommand(
 					sourceEventIds: Array.isArray(args.sourceEventIds) ? args.sourceEventIds.filter((value): value is string => typeof value === 'string') : [],
 					sourcePatchIds: Array.isArray(args.sourcePatchIds) ? args.sourcePatchIds.filter((value): value is string => typeof value === 'string') : [],
 				});
-				const response = {
-					...base,
-					status: 'succeeded',
-					result,
-					projectionChanges: {
-						entityAlias: {
-							storyId: request.storyId,
-							entityId: result.entityId,
-							alias: result.alias,
-						},
+				return succeed(result, {
+					entityAlias: {
+						storyId: request.storyId,
+						entityId: result.entityId,
+						alias: result.alias,
 					},
-					updatedAt: nowIso(),
-				} satisfies EngineCommandResponse;
-				publishEngineEvent({ storyId: request.storyId, type: 'state.changed', data: response.projectionChanges });
-				publishSucceededEvent(response);
-				return response;
+				}, request.storyId);
 			}
 			case 'entity.merge': {
 				const args = asRecord(request.args ?? {});
@@ -2077,41 +1807,23 @@ export async function executeEngineCommand(
 					expectedVersion: typeof args.expectedVersion === 'number' ? args.expectedVersion : undefined,
 					reason: typeof args.reason === 'string' ? args.reason : null,
 				});
-				const response = {
-					...base,
-					status: 'succeeded',
-					result,
-					projectionChanges: {
-						entityMerge: {
-							storyId: request.storyId,
-							keepEntityId: result.keepEntityId,
-							mergeEntityId: result.mergeEntityId,
-							mergedAliasCount: Array.isArray(result.mergedAliases) ? result.mergedAliases.length : 0,
-						},
+				return succeed(result, {
+					entityMerge: {
+						storyId: request.storyId,
+						keepEntityId: result.keepEntityId,
+						mergeEntityId: result.mergeEntityId,
+						mergedAliasCount: Array.isArray(result.mergedAliases) ? result.mergedAliases.length : 0,
 					},
-					updatedAt: nowIso(),
-				} satisfies EngineCommandResponse;
-				publishEngineEvent({ storyId: request.storyId, type: 'state.changed', data: response.projectionChanges });
-				publishSucceededEvent(response);
-				return response;
+				}, request.storyId);
 			}
 			case 'entity.delete': {
 				const args = engineEntityDeleteArgsSchema.parse(request.args ?? {});
 				const result = await deleteEntity(request.storyId, args.entityId);
-				const response = {
-					...base,
-					status: 'succeeded',
-					result,
-					projectionChanges: {
-						entityId: result.entityId,
-						deleted: result.deleted,
-						serverVersion: result.serverVersion,
-					},
-					updatedAt: nowIso(),
-				} satisfies EngineCommandResponse;
-				publishEngineEvent({ storyId: request.storyId, type: 'state.changed', data: response.projectionChanges });
-				publishSucceededEvent(response);
-				return response;
+				return succeed(result, {
+					entityId: result.entityId,
+					deleted: result.deleted,
+					serverVersion: result.serverVersion,
+				}, request.storyId);
 			}
 			case 'patchProposal.review': {
 				const args = patchProposalReviewArgsSchema.parse(request.args ?? {});
@@ -2201,41 +1913,23 @@ export async function executeEngineCommand(
 			case 'chapter.upsert': {
 				const args = chapterUpsertRequestSchema.parse(request.args ?? {});
 				const result = await upsertChapter(request.storyId, asRecord(args.chapter));
-				const response = {
-					...base,
-					status: 'succeeded',
-					result,
-					projectionChanges: {
-						chapter: result.chapter,
-						serverVersion: result.serverVersion,
-					},
-					updatedAt: nowIso(),
-				} satisfies EngineCommandResponse;
-				publishEngineEvent({ storyId: request.storyId, type: 'state.changed', data: response.projectionChanges });
-				publishSucceededEvent(response);
-				return response;
+				return succeed(result, {
+					chapter: result.chapter,
+					serverVersion: result.serverVersion,
+				}, request.storyId);
 			}
 			case 'chapter.delete': {
 				const args = chapterDeleteRequestSchema.parse(request.args ?? {});
 				const result = await removeChapter(request.storyId, args.chapterId);
-				const response = {
-					...base,
-					status: 'succeeded',
-					result,
-					projectionChanges: {
-						chapter: {
-							id: result.chapterId,
-							deleted: result.deleted,
-						},
-						unwrappedArcIds: result.unwrappedArcIds,
-						unwrappedArcs: result.unwrappedArcs,
-						serverVersion: result.serverVersion,
+				return succeed(result, {
+					chapter: {
+						id: result.chapterId,
+						deleted: result.deleted,
 					},
-					updatedAt: nowIso(),
-				} satisfies EngineCommandResponse;
-				publishEngineEvent({ storyId: request.storyId, type: 'state.changed', data: response.projectionChanges });
-				publishSucceededEvent(response);
-				return response;
+					unwrappedArcIds: result.unwrappedArcIds,
+					unwrappedArcs: result.unwrappedArcs,
+					serverVersion: result.serverVersion,
+				}, request.storyId);
 			}
 			case 'chapter.rewriteSummary': {
 				const args = chapterRewriteSummaryRequestSchema.parse(request.args ?? {});
@@ -2258,39 +1952,21 @@ export async function executeEngineCommand(
 			case 'arc.upsert': {
 				const args = arcUpsertRequestSchema.parse(request.args ?? {});
 				const result = await upsertArc(request.storyId, asRecord(args.arc));
-				const response = {
-					...base,
-					status: 'succeeded',
-					result,
-					projectionChanges: {
-						arc: result.arc,
-						serverVersion: result.serverVersion,
-					},
-					updatedAt: nowIso(),
-				} satisfies EngineCommandResponse;
-				publishEngineEvent({ storyId: request.storyId, type: 'state.changed', data: response.projectionChanges });
-				publishSucceededEvent(response);
-				return response;
+				return succeed(result, {
+					arc: result.arc,
+					serverVersion: result.serverVersion,
+				}, request.storyId);
 			}
 			case 'arc.delete': {
 				const args = arcDeleteRequestSchema.parse(request.args ?? {});
 				const result = await removeArc(request.storyId, args.arcId);
-				const response = {
-					...base,
-					status: 'succeeded',
-					result,
-					projectionChanges: {
-						arc: {
-							id: result.arcId,
-							deleted: result.deleted,
-						},
-						serverVersion: result.serverVersion,
+				return succeed(result, {
+					arc: {
+						id: result.arcId,
+						deleted: result.deleted,
 					},
-					updatedAt: nowIso(),
-				} satisfies EngineCommandResponse;
-				publishEngineEvent({ storyId: request.storyId, type: 'state.changed', data: response.projectionChanges });
-				publishSucceededEvent(response);
-				return response;
+					serverVersion: result.serverVersion,
+				}, request.storyId);
 			}
 			case 'turn.rewrite': {
 				const args = turnRewriteRequestSchema.parse(request.args ?? {});
@@ -2364,42 +2040,24 @@ export async function executeEngineCommand(
 			case 'saga.upsert': {
 				const args = sagaUpsertRequestSchema.parse(request.args ?? {});
 				const result = await upsertSaga(request.storyId, asRecord(args.saga));
-				const response = {
-					...base,
-					status: 'succeeded',
-					result,
-					projectionChanges: {
-						saga: result.saga,
-						serverVersion: result.serverVersion,
-					},
-					updatedAt: nowIso(),
-				} satisfies EngineCommandResponse;
-				publishEngineEvent({ storyId: request.storyId, type: 'state.changed', data: response.projectionChanges });
-				publishSucceededEvent(response);
-				return response;
+				return succeed(result, {
+					saga: result.saga,
+					serverVersion: result.serverVersion,
+				}, request.storyId);
 			}
 			case 'livingMemory.upsert': {
 				const args = livingMemoryUpsertRequestSchema.parse(request.args ?? {});
 				const records = (args.record ? [args.record, ...args.records] : args.records).map(asRecord);
 				if (records.length === 0) throw new Error('Missing living-memory record.');
 				const result = await upsertLivingMemory(request.storyId, args.kind, records);
-				const response = {
-					...base,
-					status: 'succeeded',
-					result,
-					projectionChanges: {
-						livingMemory: {
-							kind: result.kind,
-							recordIds: result.recordIds,
-							counts: result.counts,
-						},
-						serverVersion: result.serverVersion,
+				return succeed(result, {
+					livingMemory: {
+						kind: result.kind,
+						recordIds: result.recordIds,
+						counts: result.counts,
 					},
-					updatedAt: nowIso(),
-				} satisfies EngineCommandResponse;
-				publishEngineEvent({ storyId: request.storyId, type: 'state.changed', data: response.projectionChanges });
-				publishSucceededEvent(response);
-				return response;
+					serverVersion: result.serverVersion,
+				}, request.storyId);
 			}
 			case 'timeline.brief': {
 				const args = engineTimelineBriefArgsSchema.parse(request.args ?? {});
@@ -2645,38 +2303,6 @@ export async function executeEngineCommand(
 				});
 				return response;
 			}
-			case 'orchestrator.run': {
-				const args = engineOrchestratorRunArgsSchema.parse(request.args ?? {});
-				const orchestrator = await runOrchestrator({
-					...args,
-					storyId: request.storyId,
-					clientCommandId: request.clientCommandId ?? base.commandId,
-				});
-				const response = {
-					...base,
-					status: 'succeeded',
-					result: orchestrator,
-					projectionChanges: {
-						orchestrator: {
-							runId: orchestrator.runId,
-							mode: orchestrator.mode,
-							roleCount: orchestrator.roles.length,
-							stepCount: orchestrator.steps.length,
-							toolCallCount: orchestrator.toolCalls.length,
-							toolResultCount: orchestrator.toolResults.length,
-							executed: orchestrator.executed,
-						},
-					},
-					updatedAt: nowIso(),
-				} satisfies EngineCommandResponse;
-				publishEngineEvent({
-					storyId: request.storyId,
-					type: 'orchestrator.completed',
-					data: response.projectionChanges,
-				});
-				publishSucceededEvent(response);
-				return response;
-			}
 			case 'turn.submit': {
 				const args = asRecord(request.args);
 				const turnInput = turnRequestSchema.parse({
@@ -2808,30 +2434,12 @@ export async function executeEngineCommand(
 					...args,
 					storyId: request.storyId,
 				}));
-				const response = {
-					...base,
-					status: 'succeeded',
-					result: sync,
-					projectionChanges: {
-						sync: {
-							serverVersion: sync.serverVersion,
-							changeCount: sync.changes.length,
-						},
-					},
-					updatedAt: nowIso(),
-				} satisfies EngineCommandResponse;
-				publishEngineEvent({
-					storyId: request.storyId,
-					type: 'command.succeeded',
-					data: {
-						commandId: response.commandId,
-						clientCommandId: response.clientCommandId,
-						command: response.command,
-						status: response.status,
-						projectionChanges: response.projectionChanges,
+				return succeed(sync, {
+					sync: {
+						serverVersion: sync.serverVersion,
+						changeCount: sync.changes.length,
 					},
 				});
-				return response;
 			}
 			case 'sync.push': {
 				const args = asRecord(request.args);
@@ -2839,32 +2447,14 @@ export async function executeEngineCommand(
 					...args,
 					storyId: request.storyId,
 				}));
-				const response = {
-					...base,
-					status: 'succeeded',
-					result: sync,
-					projectionChanges: {
-						sync: {
-							serverVersion: sync.serverVersion,
-							changeCount: sync.changes.length,
-							appliedOpCount: sync.appliedOpIds.length,
-							rejectedCount: sync.rejected.length,
-						},
-					},
-					updatedAt: nowIso(),
-				} satisfies EngineCommandResponse;
-				publishEngineEvent({
-					storyId: request.storyId,
-					type: 'command.succeeded',
-					data: {
-						commandId: response.commandId,
-						clientCommandId: response.clientCommandId,
-						command: response.command,
-						status: response.status,
-						projectionChanges: response.projectionChanges,
+				return succeed(sync, {
+					sync: {
+						serverVersion: sync.serverVersion,
+						changeCount: sync.changes.length,
+						appliedOpCount: sync.appliedOpIds.length,
+						rejectedCount: sync.rejected.length,
 					},
 				});
-				return response;
 			}
 			case 'jobs.reindexStory': {
 				const args = reindexStoryRequestSchema.parse({

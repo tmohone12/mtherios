@@ -3,7 +3,6 @@ import { jsonObjectSchema, memoryVisibilitySchema, storyEventTypeSchema } from '
 import { worldChronicleCreativitySchema, worldChronicleEventfulnessSchema, worldChronicleReviewActionSchema, worldChronicleSpanSchema } from './worldChronicle';
 import { secretLeakSchema } from './secretLeaks';
 import { factionStandingTierSchema } from './factionStanding';
-import { smallBrainModeSchema, smallBrainResultSchema } from '../services/ai/sdk/schemas/smallBrain';
 import { MODEL_SERVICE_TIERS, modelConnectionProbeResultSchema, type ModelSettingsView } from './modelTasks';
 
 export const llmServiceSettingSchema = z.object({
@@ -103,21 +102,6 @@ export const modelServiceTiersCommandResultSchema = z.object({
 }).strict();
 export type ModelServiceTiersCommandResult = z.infer<typeof modelServiceTiersCommandResultSchema>;
 
-/**
- * ai.helper.generate result; args are helperGenerateArgsSchema. `system` is the system prompt
- * actually sent (a saved override replaces the browser's). Parameters are the values the
- * transport sent; a null temperature was not sent (the model rejects sampling).
- */
-export const aiHelperGenerateCommandResultSchema = z.object({
-	text: z.string(),
-	model: z.string(),
-	providerType: z.string(),
-	system: z.string(),
-	temperature: z.number().nullable(),
-	maxTokens: z.number().int().nullable(),
-	durationMs: z.number().nonnegative(),
-}).strict();
-
 export const recordPatchRequestSchema = z.object({
 	updates: jsonObjectSchema,
 	reason: z.string().default('Manual explorer edit.'),
@@ -167,46 +151,6 @@ export const reindexStoryRequestSchema = z.object({
 	model: z.string().nullable().default(null),
 	/** Also queue a whole-story `backfill_memory_embeddings` pass in the background lane (vectors from another model are cleared and rebuilt). */
 	memoryNodes: z.boolean().default(false),
-});
-
-export const smallBrainRunRequestSchema = z.object({
-	storyId: z.string().min(1),
-	mode: smallBrainModeSchema,
-	entryId: z.string().min(1).optional(),
-	query: z.string().max(4000).optional(),
-	sceneEntityIds: z.array(z.string()).max(24).optional(),
-	presentNpcIds: z.array(z.string()).max(24).optional(),
-	locationId: z.string().nullable().optional(),
-	threadIds: z.array(z.string()).max(24).optional(),
-	currentFactionId: z.string().nullable().optional(),
-	includeSecret: z.boolean().optional(),
-	tokenBudget: z.coerce.number().int().min(160).max(2400).optional(),
-	limit: z.coerce.number().int().min(1).max(50).optional(),
-	dryRun: z.boolean().optional(),
-}).strict();
-
-export const smallBrainRunResponseSchema = z.object({
-	ok: z.boolean(),
-	storyId: z.string(),
-	mode: smallBrainModeSchema,
-	model: z.string(),
-	result: smallBrainResultSchema.nullable(),
-	warnings: z.array(z.string()),
-}).strict().superRefine((value, ctx) => {
-	if (value.ok && value.result === null) {
-		ctx.addIssue({
-			code: 'custom',
-			path: ['result'],
-			message: 'Successful small-brain responses must include a result.',
-		});
-	}
-	if (value.result !== null && value.mode !== value.result.mode) {
-		ctx.addIssue({
-			code: 'custom',
-			path: ['mode'],
-			message: 'Small-brain response mode must match result mode.',
-		});
-	}
 });
 
 export const engineRunDueJobsArgsSchema = z.object({
@@ -595,62 +539,6 @@ export const enginePlotBrainRetireArgsSchema = z.object({
 	serverVersion: z.number().int().positive().optional(),
 });
 
-export const engineOrchestratorAgentRoleSchema = z.enum([
-	'game_master',
-	'memory_context',
-	'player_guidance',
-	// Older role IDs remain readable in saved run receipts.
-	'dm_narrator',
-	'rules_referee',
-	'state_scribe',
-	'lorekeeper',
-	'lore_curator',
-	'faction_simulator',
-	'npc_memory',
-	'continuity_auditor',
-]);
-
-export const engineOrchestratorModeSchema = z.enum([
-	'turn',
-	'world_tick',
-	'audit',
-	'memory',
-	'lore_curation',
-	'custom',
-]);
-
-export const engineOrchestratorContextSchema = z.object({
-	locationId: z.string().nullable().optional(),
-	sceneEntityIds: z.array(z.string()).default([]),
-	presentNpcIds: z.array(z.string()).default([]),
-	threadIds: z.array(z.string()).default([]),
-	currentFactionId: z.string().nullable().optional(),
-	memoryTokenBudget: z.number().int().min(0).max(100000).optional(),
-	contextBudget: z.number().int().min(1).max(1000000).optional(),
-	recentDialogueTokens: z.number().int().min(512).max(64000).optional(),
-	recentDialogueTurns: z.number().int().min(1).max(40).optional(),
-	includeSecret: z.boolean().default(false),
-	currentTurn: z.number().int().nonnegative().optional(),
-	currentWorldTime: z.string().nullable().optional(),
-	entryLimit: z.number().int().min(1).max(200).optional(),
-});
-
-export const engineOrchestratorRunArgsSchema = z.object({
-	mode: engineOrchestratorModeSchema.default('turn'),
-	goal: z.string().min(1),
-	playerText: z.string().min(1).optional(),
-	clientTurnId: z.string().min(1).optional(),
-	context: engineOrchestratorContextSchema.default({
-		sceneEntityIds: [],
-		presentNpcIds: [],
-		threadIds: [],
-		includeSecret: false,
-	}),
-	roles: z.array(engineOrchestratorAgentRoleSchema).optional(),
-	execute: z.boolean().default(false),
-	maxToolCalls: z.number().int().min(1).max(20).default(8),
-});
-
 export const engineCommandResponseSchema = z.object({
 	commandId: z.string(),
 	clientCommandId: z.string().nullable().default(null),
@@ -668,10 +556,7 @@ export const engineCommandResponseSchema = z.object({
 export type LlmServiceSetting = z.infer<typeof llmServiceSettingSchema>;
 export type LlmServiceSettingPatch = z.infer<typeof llmServiceSettingPatchSchema>;
 export type ModelSettingsProbeCommandResult = z.infer<typeof modelSettingsProbeCommandResultSchema>;
-export type AiHelperGenerateCommandResult = z.infer<typeof aiHelperGenerateCommandResultSchema>;
 export type RecordPatchRequest = z.infer<typeof recordPatchRequestSchema>;
-export type SmallBrainRunRequest = z.infer<typeof smallBrainRunRequestSchema>;
-export type SmallBrainRunResponse = z.infer<typeof smallBrainRunResponseSchema>;
 export type EngineWorldRecordDetailArgs = z.infer<typeof engineWorldRecordDetailArgsSchema>;
 export type EngineWorldRecordPatchArgs = z.infer<typeof engineWorldRecordPatchArgsSchema>;
 export type ApiCallLogCreate = z.infer<typeof apiCallLogCreateSchema>;
@@ -694,10 +579,6 @@ export type EngineEntityDeleteArgs = z.infer<typeof engineEntityDeleteArgsSchema
 export type EngineTimelineBriefArgs = z.infer<typeof engineTimelineBriefArgsSchema>;
 export type EngineTimelineScheduleArgs = z.infer<typeof engineTimelineScheduleArgsSchema>;
 export type EngineTimelineAdvanceArgs = z.infer<typeof engineTimelineAdvanceArgsSchema>;
-export type EngineOrchestratorAgentRole = z.infer<typeof engineOrchestratorAgentRoleSchema>;
-export type EngineOrchestratorMode = z.infer<typeof engineOrchestratorModeSchema>;
-export type EngineOrchestratorContext = z.infer<typeof engineOrchestratorContextSchema>;
-export type EngineOrchestratorRunArgs = z.infer<typeof engineOrchestratorRunArgsSchema>;
 export type EngineRunDueJobsArgs = z.infer<typeof engineRunDueJobsArgsSchema>;
 export type EngineRollupArcJobArgs = z.infer<typeof engineRollupArcJobArgsSchema>;
 export type EngineWorldChronicleAdvanceArgs = z.infer<typeof engineWorldChronicleAdvanceArgsSchema>;

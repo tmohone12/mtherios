@@ -2,6 +2,28 @@ import { describe, expect, it } from 'vitest';
 import { remapImportedRecordIds } from './importIds';
 
 describe('import record identities', () => {
+	it.each([['entries', 'events'], ['storyEntries', 'storyEvents']])(
+		'uses resolver semantics only on protected %s and %s revision layers', (entries, events) => {
+			const metadata = {
+				supersedesEntryId: ' first ', clientTurnId: 'first', branchId: 'main',
+				originalMetadata: { originalMetadata: { invalidatesIds: ['\tfirst\n', ' missing ', 42, null, ' '] } },
+				audit: { supersedesEntryId: ' first ' }, otherId: ' first ', text: ' first ',
+			};
+			const source = { [entries]: [{ id: 'first', metadata, parentId: ' first ', branchId: 'main' }],
+				[events]: [{ id: 'main', metadata: { supersedesEventIds: [' main '] }, sourceEntryIds: [' first '] }],
+				other: [{ metadata }] };
+			const ids = new Map<string, string>();
+			const copy = remapImportedRecordIds(source, { storyId: 'copy', ids });
+			expect(copy[entries][0]).toEqual({ ...source[entries][0], id: ids.get('first'), metadata: {
+				...metadata, supersedesEntryId: ids.get('first'),
+				originalMetadata: { originalMetadata: { invalidatesIds: [ids.get('first'), ' missing ', 42, null, ' '] } },
+			} });
+			expect(copy[events][0]).toEqual({ id: ids.get('main'), metadata: { supersedesEventIds: [ids.get('main')] }, sourceEntryIds: [' first '] });
+			expect(copy.other[0].metadata.supersedesEntryId).toBe(' first ');
+			expect(remapImportedRecordIds(source)[entries][0].metadata).toMatchObject({ supersedesEntryId: ' first ' });
+			expect(metadata.supersedesEntryId).toBe(' first ');
+		}
+	);
 	it('retains the link from an actor claim to its witness when duplicating a world', () => {
 		const original = { story: { id: 'old' }, entities: [{ id: 'pilot', type: 'character' }],
 			entries: [{ id: 'first' }], memoryNodes: [{ id: 'knock', entityIds: ['pilot'], sourceEntryIds: ['first'],

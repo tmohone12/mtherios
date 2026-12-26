@@ -1,13 +1,7 @@
 import { json, type RequestHandler } from '@sveltejs/kit';
 import { apiCallLogCreateSchema } from '$lib/contracts/engine';
 import { executeLegacyEngineCommand } from '$lib/server/engine/routeCompatibility';
-import { apiError, readJson } from '$lib/server/memory/http';
-
-function positiveInteger(value: string | null, fallback: number): number {
-	if (!value) return fallback;
-	const parsed = Number.parseInt(value, 10);
-	return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
-}
+import { apiError, positiveInteger, readJson } from '$lib/server/memory/http';
 
 export const GET: RequestHandler = async ({ url }) => {
 	try {

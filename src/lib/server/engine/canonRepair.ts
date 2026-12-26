@@ -31,6 +31,7 @@ import { boundCharacterIdentity } from './characterContinuity';
 import { appendCharacterDevelopments, appendKnownFacts, foldAuthoredTextIntoDevelopments, readCharacterDevelopments } from '$lib/contracts/automaticCharacterUpdate';
 import { validateLocationParent } from './locationRecords';
 import { isEffectiveContainment } from '$lib/server/memory/locationLore';
+import { nowIso, asRecord } from '$lib/server/values';
 
 type JsonRecord = Record<string, unknown>;
 type Db = ReturnType<typeof getDb>;
@@ -41,14 +42,6 @@ type ProposalApplication = {
 	affectedEntityIds: string[];
 	metadata?: JsonRecord;
 };
-
-function nowIso(): string {
-	return new Date().toISOString();
-}
-
-function asRecord(value: unknown): JsonRecord {
-	return value && typeof value === 'object' && !Array.isArray(value) ? value as JsonRecord : {};
-}
 
 function unique(values: Array<string | null | undefined>): string[] {
 	return [...new Set(values.filter((value): value is string => Boolean(value && value.trim())) )];
@@ -1326,9 +1319,17 @@ export async function reviewPatchProposal(input: {
 	};
 }
 
+export type PreparedChapterCharacterUpdate = {
+	snapshot: typeof patchProposals.$inferSelect;
+	metadata: JsonRecord;
+	operations?: (typeof patchProposals.$inferSelect)['operations'];
+	confidence?: number;
+};
+
 export async function applyChapterScribeCharacterContextProposals(input: {
 	storyId: string;
 	proposalIds: string[];
+	prepared?: ReadonlyMap<string, PreparedChapterCharacterUpdate>;
 	reviewer?: string | null;
 	notes?: string | null;
 }): Promise<JsonRecord> {
@@ -1348,7 +1349,7 @@ export async function applyChapterScribeCharacterContextProposals(input: {
 			eq(patchProposals.proposedBy, 'chapter_scribe'),
 			inArray(patchProposals.status, ['pending', 'needs_review']),
 		)).for('update');
-		const proposals = rows.filter((proposal) => (
+		const eligible = rows.filter((proposal) => (
 			proposal.storyId === input.storyId
 			&& proposalIds.includes(proposal.id)
 			&& proposal.proposalType === 'character_context_update'
@@ -1356,16 +1357,32 @@ export async function applyChapterScribeCharacterContextProposals(input: {
 			&& (proposal.status === 'pending' || proposal.status === 'needs_review')
 			&& asRecord(proposal.metadata).sourceType === 'chapter_character_context'
 		));
+		const applications: JsonRecord[] = [];
+		const proposals = eligible.flatMap(row => {
+			const prepared = input.prepared?.get(row.id);
+			// An editor can change evidence or operations without bumping serverVersion.
+			// Never write even a review status over a different locked snapshot.
+			if (prepared && !isDeepStrictEqual(row, prepared.snapshot)) {
+				applications.push({ proposalId: row.id, status: 'skipped', reason: 'stale_proposal_snapshot' });
+				return [];
+			}
+			const changes = prepared ? {
+				metadata: prepared.metadata,
+				...(prepared.operations !== undefined ? { operations: prepared.operations } : {}),
+				...(prepared.confidence !== undefined ? { confidence: prepared.confidence } : {}),
+			} : {};
+			return [{ proposal: { ...row, ...changes }, changes }];
+		});
 		if (proposals.length === 0) {
-			return { serverVersion: null, proposalIds: [], applications: [], appliedCount: 0, affectedEntityIds: [] };
+			return { serverVersion: null, proposalIds: [], applications, appliedCount: 0, affectedEntityIds: [] };
 		}
 
 		const serverVersion = await bumpStoryVersionTx(tx, input.storyId);
-		const applications: JsonRecord[] = [];
 		const affectedEntityIds: string[] = [];
 		let appliedCount = 0;
 		// Prefer the newest chapter when recovery has multiple drafts for an actor.
-		for (const proposal of proposals.sort((a, b) => Number(asRecord(b.metadata).chapterNumber ?? 0) - Number(asRecord(a.metadata).chapterNumber ?? 0))) {
+		proposals.sort((a, b) => Number(b.proposal.metadata.chapterNumber ?? 0) - Number(a.proposal.metadata.chapterNumber ?? 0));
+		for (const { proposal, changes } of proposals) {
 			const baseVersion = asRecord(proposal.metadata).characterUpdateBaseVersion;
 			if (typeof baseVersion === 'number') {
 				const [current] = await tx.select({ serverVersion: entities.serverVersion }).from(entities)
@@ -1374,6 +1391,7 @@ export async function applyChapterScribeCharacterContextProposals(input: {
 				// record to this batch's own version; that is not somebody else's change.
 				if (!current || (current.serverVersion !== baseVersion && !affectedEntityIds.includes(proposal.targetRecordId))) {
 					await tx.update(patchProposals).set({
+						...changes,
 						status: 'needs_review',
 						metadata: { ...asRecord(proposal.metadata), staleReason: 'Character changed after refresh preparation; regenerate from current state.' },
 						updatedAt: now,
@@ -1401,6 +1419,7 @@ export async function applyChapterScribeCharacterContextProposals(input: {
 				...asRecord(application.metadata),
 			};
 			await tx.update(patchProposals).set({
+				...changes,
 				status: nextStatus,
 				decision: nextStatus === 'needs_review' ? null : 'approved',
 				validatedBy: reviewer,
@@ -1425,7 +1444,7 @@ export async function applyChapterScribeCharacterContextProposals(input: {
 
 		return {
 			serverVersion,
-			proposalIds: proposals.map((proposal) => proposal.id),
+			proposalIds: proposals.map(({ proposal }) => proposal.id),
 			applications,
 			appliedCount,
 			affectedEntityIds: unique(affectedEntityIds),

@@ -1,3 +1,4 @@
+import { requireDeliveryFreeSnapshot } from './deliverySnapshot';
 import { importCanonicalWorkspace } from '$lib/server/engine/canonicalContent';
 import { importContentSnapshot, previewContentImportConflicts } from '$lib/server/engine/content';
 import { importJournalIllustrations } from '$lib/server/engine/illustrationPortability';
@@ -46,6 +47,7 @@ import { remapImportedRecordIds } from './importIds';
 import { locationKindSchema, locationLoreSchema } from '$lib/contracts/locationLore';
 import { isEffectiveContainment } from '$lib/server/memory/locationLore';
 import { validateLocationParent } from '$lib/server/engine/locationRecords';
+import { nowIso, asRecord, asNumber } from '$lib/server/values';
 
 type JsonRecord = Record<string, unknown>;
 
@@ -79,16 +81,8 @@ interface WorldDatabaseTables {
 	sagas: JsonRecord[];
 }
 
-function nowIso(): string {
-	return new Date().toISOString();
-}
-
 function id(prefix = 'world'): string {
 	return `${prefix}_${globalThis.crypto?.randomUUID?.() ?? `${Date.now()}_${Math.random().toString(36).slice(2)}`}`;
-}
-
-function asRecord(value: unknown): JsonRecord {
-	return value && typeof value === 'object' && !Array.isArray(value) ? value as JsonRecord : {};
 }
 
 function asArray(value: unknown): JsonRecord[] {
@@ -101,10 +95,6 @@ function asString(value: unknown, fallback = ''): string {
 
 function asNullableString(value: unknown): string | null {
 	return typeof value === 'string' && value.length > 0 ? value : null;
-}
-
-function asNumber(value: unknown, fallback = 0): number {
-	return typeof value === 'number' && Number.isFinite(value) ? value : fallback;
 }
 
 function asBoolean(value: unknown, fallback = false): boolean {
@@ -999,7 +989,7 @@ export async function previewWorldDatabaseImport(input: unknown) {
 	}, { isolationLevel: 'repeatable read', accessMode: 'read only' });
 }
 
-export async function importWorldDatabaseBundle(input: unknown) {
+export async function importWorldDatabaseBundle(input: unknown, recovery?: import('../engine/standingBackup').Recovery) {
 	const request = worldDatabaseImportRequestSchema.parse(input);
 	validateImportVersion(request.bundle);
 	const importedAt = nowIso();
@@ -1009,7 +999,7 @@ export async function importWorldDatabaseBundle(input: unknown) {
   const portraitSourceProjectId = asString(originalStory.shelfId);
   const originalCanonical=tables.canonicalContent;
 	const originalEntries = tables.entries;
-	if (!request.options.preserveIds) tables = remapImportedRecordIds(tables);
+	if (!request.options.preserveIds) tables = remapImportedRecordIds(tables,recovery);
 	assertUniqueEntryPositions(tables.entries);
 	assertKnownEventTypes(tables.events);
 	const storyRow = storyValue(tables.story, importedAt);
@@ -1056,7 +1046,10 @@ export async function importWorldDatabaseBundle(input: unknown) {
     // Follow authoring's project -> record lock order, including replacement imports.
     await tx.execute(sql`select id from shelves where id in (${resolvedShelf.shelfId},${existing?.shelfId??resolvedShelf.shelfId}) order by id for update`);
     if(existing&&request.options.replaceExisting){
-      await tx.execute(sql`select id from stories where id=${storyId} for update`);
+      const locked = await requireDeliveryFreeSnapshot(tx, storyId, 'lock-story');
+      if (!locked) throw Error('Replacement destination changed');
+      const [protectedStory]=await tx.execute(sql`select revision from standing_history where story_id=${storyId}`);
+      if (protectedStory && (!recovery || recovery.revision!==protectedStory.revision || recovery.version!==locked.server_version)) throw Error('Current authenticated standing backup required');
       replacedAssetKeys.push(...(await tx.execute(sql`select storage_key from assets where game_id=${storyId} for update`)).map(row=>String(row.storage_key)));
       await tx.delete(stories).where(eq(stories.id,storyId));
     }
@@ -1076,7 +1069,14 @@ export async function importWorldDatabaseBundle(input: unknown) {
 
 		// A snapshot import is all-or-nothing. Conflicts must roll back, not silently drop canon.
 		for (const [index, row] of tables.entries.entries()) {
-			await tx.insert(storyEntries).values(entryValue(row, storyId, importedAt, index));
+			const entry = entryValue(row, storyId, importedAt, index);
+			if (recovery) {
+				// Only SQL NULL permits legacy adjacency or a default main branch.
+				// Never promote an explicit empty link during authenticated restore.
+				if (typeof row.parentId === 'string') entry.parentId = row.parentId;
+				if (typeof row.branchId === 'string') entry.branchId = row.branchId;
+			}
+			await tx.insert(storyEntries).values(entry);
 		}
 		increment(counts, 'entries', tables.entries.length);
 		if (request.bundle.journalIllustrations?.length) {
@@ -1171,6 +1171,7 @@ export async function importWorldDatabaseBundle(input: unknown) {
 
 		for (const row of tables.sagas) await tx.insert(sagas).values(sagaValue(row, storyId, importedAt));
 		increment(counts, 'sagas', tables.sagas.length);
+		if (recovery) await recovery.install(tx,storyId);
 		await importCanonicalWorkspace(tx,resolvedShelf.shelfId,storyId,tables.canonicalContent);
     if (request.bundle.authoredContent !== undefined) {
       const content = await importContentSnapshot(tx, { projectId: resolvedShelf.shelfId, gameId: storyId }, request.bundle.authoredContent,new Map(originalCanonical.map((row,index)=>[String(row.kind)+'/'+String(row.recordId),String(tables.canonicalContent[index].recordId)])),createdAssetKeys);

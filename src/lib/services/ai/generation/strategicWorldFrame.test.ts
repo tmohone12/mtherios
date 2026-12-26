@@ -4,6 +4,34 @@ import { finalizeStrategicWorldFrame } from './strategicWorldFrame';
 import type { StrategicWorldBrainInput } from '../context/strategicWorldBrainInput';
 
 describe('finalizeStrategicWorldFrame', () => {
+	it('rejects forced titles and bodies before capping the remaining pressure beats', () => {
+		const parsed = strategicWorldFrameSchema.parse({
+			plotCards: [{
+				title: 'The vault',
+				pressureBeats: [
+					{ title: 'You leave the vault', body: 'A bell rings.' },
+					{ title: 'A letter', body: 'Aurion returns to the Eastern Wing.' },
+					{ title: 'A letter', body: 'If Aurion returns to the Eastern Wing, a letter awaits.' },
+					{ title: 'Visitor', body: 'A messenger knocks at the vault door.' },
+					{ title: 'Noise', body: 'A horse screams in the stable.' },
+					{ title: 'Overflow', body: 'A bell rings.' },
+				],
+			}],
+		});
+		const input = {
+			story: { id: 'story_alpha' }, trigger: 'manual', currentArc: null,
+			currentArcChapters: [], recentArcs: [], recentEntries: [], previousStrategicFrame: null,
+		} as unknown as StrategicWorldBrainInput;
+
+		const frame = finalizeStrategicWorldFrame(input, parsed as never);
+
+		expect(frame.plotCards[0].pressureBeats.map(({ title, body }) => ({ title, body }))).toEqual([
+			{ title: 'A letter', body: 'If Aurion returns to the Eastern Wing, a letter awaits.' },
+			{ title: 'Visitor', body: 'A messenger knocks at the vault door.' },
+			{ title: 'Noise', body: 'A horse screams in the stable.' },
+		]);
+	});
+
 	it('fills stable ids and enforces the active plot budget', () => {
 		const parsed = strategicWorldFrameSchema.parse({
 			arcNumber: 2,

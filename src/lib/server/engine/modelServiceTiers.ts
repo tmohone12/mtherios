@@ -1,4 +1,5 @@
 import type { ModelServiceTierOffer, ModelServiceTiersCommandResult, OpenRouterServiceTier } from '$lib/contracts/engine';
+import { asRecord } from '$lib/server/values';
 
 /**
  * settings.models.serviceTiers: which OpenRouter service tiers one model offers, and at what price,
@@ -28,10 +29,6 @@ const defaultDeps: ServiceTierLookupDeps = {
 	ttlMs: 60 * 60 * 1000,
 	timeoutMs: 10_000,
 };
-
-function asRecord(value: unknown): Record<string, unknown> {
-	return value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {};
-}
 
 /**
  * "google/gemini-4-argon" → ["google", "gemini-4-argon"]. Null for anything but an exact

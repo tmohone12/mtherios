@@ -4,14 +4,14 @@ import { validateProjectAgentSettings } from '$lib/server/engine/agentSettings';
 import { processImageJob } from '$lib/server/engine/imageJobs';
 import { processAssistantBatchJob } from '$lib/server/engine/assistantBatchWorker';
 import { createHash } from 'node:crypto';
-import { and, asc, desc, eq, gt, inArray, isNull, lt, lte, notInArray, sql } from 'drizzle-orm';
+import { and, asc, desc, eq, gt, inArray, notInArray, sql } from 'drizzle-orm';
+import { makePgArray } from 'drizzle-orm/pg-core/utils/array';
 import { z } from 'zod';
 import { getDb } from '$lib/server/db/client';
-import { agreements, arcs, backendJobs, chapters, continuityWarnings, entities, factionGoals, factionProjects, factionResources, factions, memoryNodes, npcBeliefs, npcEventLinks, patchProposals, relationships, sagas, stories, storyEntries, storyEvents, storyThreads } from '$lib/server/db/schema';
+import { agreements, arcs, backendJobs, chapters, continuityWarnings, entities, factionGoals, factionProjects, factionResources, factions, memoryNodes, npcBeliefs, npcEventLinks, patchProposals, sagas, stories, storyEntries, storyEvents, storyThreads } from '$lib/server/db/schema';
 import { gmTurnReceiptSchema, type MemoryNode } from '$lib/contracts/memory';
 import { type CampaignStateFact, type ChapterCampaignFactAction } from '$lib/contracts/campaignState';
 import { CHAPTER_TURN_COUNT, CHAPTERS_PER_ARC, selectArcRollupBatches, selectCompletedChapterTurns, selectNextChapterWindow } from '$lib/services/chapterCadence';
-export { selectArcRollupBatches } from '$lib/services/chapterCadence';
 import { generateChronologicalMemory, generateSagaMemory, type MemoryInput, type SagaMemory, type SagaSource } from './summaryGeneration';
 import { chapterSourceForArc } from './chapterSummarySource';
 export { chapterSourceForArc } from './chapterSummarySource';
@@ -24,7 +24,7 @@ import {
 import { getMtheriosAppConfig } from '$lib/server/app/config';
 import { getStoryVaultStatus, materializeStoryVault, type StoryVaultStatus } from '$lib/server/wiki/storyVault';
 import { indexWiki } from '$lib/server/wiki/wikiCore';
-import { claimBackendJobs, deferClaimedBackendJob, enqueueBackendJob, enqueueChapterSummaryJob, enqueuePlotBrainJob, enqueueStoryVaultSyncJob, enqueueTurnProjectionJobs, backendJobFailureIsRetryable, enqueueTurnStateExtractionJob, markBackendJobComplete, markBackendJobFailed, turnStateSourceFingerprint, type BackendJobType } from './outbox';
+import { claimBackendJob, claimBackendJobs, claimedBackendJobWhere, deferClaimedBackendJob, enqueueBackendJob, enqueueChapterSummaryJob, enqueuePlotBrainJob, enqueueStoryVaultSyncJob, enqueueTurnProjectionJobs, backendJobFailure, enqueueTurnStateExtractionJob, markBackendJobComplete, markBackendJobFailed, turnStateSourceFingerprint, type BackendJobType } from './outbox';
 import { refreshSceneCheckpoint } from '$lib/server/memory/sceneCheckpoint';
 import { indexCanonicalRecords } from '$lib/server/engine/canonicalSearch';
 import { recordApiCallLog } from '$lib/server/engine/apiCallLogs';
@@ -51,14 +51,15 @@ import { buildStateExtractionPrompt, isPlayerCorrectionEntry, type AgreementCont
 import {
 	buildStateExtractionResponseSchema,
 	buildStateExtractionRepairPrompt,
+	classifierRepairRequest,
 	parseRepairedStateExtraction,
 	classifierGenerationMaxTokens,
 	classifierRepairGeneration,
 	DEFAULT_STATE_EXTRACTION_SYSTEM,
 	parseStateExtractionResult,
 	shouldExtractDurableState,
-} from '$lib/server/turn/orchestrator';
-import { applyChapterScribeCharacterContextProposals } from '$lib/server/engine/canonRepair';
+} from '$lib/server/turn/classifierExtraction';
+import { applyChapterScribeCharacterContextProposals, type PreparedChapterCharacterUpdate } from '$lib/server/engine/canonRepair';
 import { refineChapterCharacterUpdates } from '$lib/server/engine/characterDrafts';
 import { ACTOR_KNOWLEDGE_LINK_ROLES } from '$lib/server/engine/gmTools';
 import { isCharacterTitleOnlyName, resolveEntityIdentity, shouldReuseResolvedEntity } from '$lib/server/memory/entityResolver';
@@ -74,7 +75,6 @@ import {
 	type ServerGenerationAttempt,
 } from '$lib/server/turn/provider';
 import { extractMtheriosSummarySection, formatMtheriosMemorySummary, summarizeMtheriosMemoryForContext, summarizeMtheriosMemoryForRollup, type MtheriosCharacterState } from '$lib/services/ai/context/mtheriosSummaryFormat';
-import { type PlotBrainLifecycleState } from '$lib/server/plotBrain/lifecycle';
 import { closeThreadPressure } from '$lib/server/engine/plotEditing';
 import { applyDueEventFeedback, applyFactionCueFeedback, dueEventCandidateSchema, isFactionCueCandidate, type DueEventCandidate } from '$lib/server/events/dueEventFeedback';
 import {
@@ -85,38 +85,22 @@ import {
 	type ChapterThreadPlan,
 } from '$lib/server/plotBrain/chapterThreads';
 import { auditDueFactionProjects } from '$lib/server/factions/projects';
-import {
-	canonicalFactionIdentity,
-	isWorldSimEligibleFaction,
-	type FactionDoctrineKind,
-	type FactionMovePlan,
-} from '$lib/server/factions/autonomy';
-
-export {
-	buildFactionMovePlan,
-	canonicalFactionIdentity,
-	inferFactionDoctrine,
-	isWorldSimEligibleFaction,
-	isExplicitDynasticParticipant,
-	selectFactionWorldTickCandidates,
-} from '$lib/server/factions/autonomy';
-export type { FactionDoctrineKind, FactionMovePlan } from '$lib/server/factions/autonomy';
+import { isWorldSimEligibleFaction } from '$lib/services/ai/context/factionEligibility';
+import { nowIso, asRecord, asStringArray, asNumber } from '$lib/server/values';
+export { nowIso, asRecord, asStringArray, asNumber } from '$lib/server/values';
 
 type AnyBackendJobRow = typeof backendJobs.$inferSelect;
 export type BackendJobRow = AnyBackendJobRow & { storyId: string };
 type ArcRow = typeof arcs.$inferSelect;
 export type ChapterRow = typeof chapters.$inferSelect;
 type FactionRow = typeof factions.$inferSelect;
-type FactionProjectRow = typeof factionProjects.$inferSelect;
-type EntityRow = typeof entities.$inferSelect;
 export type StoryEntryRow = typeof storyEntries.$inferSelect;
 export type StoryEventRow = typeof storyEvents.$inferSelect;
-type RelationshipRow = typeof relationships.$inferSelect;
 type ProcessorDb = ReturnType<typeof getDb>;
 type ProcessorTransaction = Parameters<Parameters<ProcessorDb['transaction']>[0]>[0];
 type DbWriter = Pick<ReturnType<typeof getDb>, 'insert'>;
 type ProjectionWriter = Pick<ProcessorDb, 'insert'>;
-type ProviderProfile = NonNullable<Awaited<ReturnType<typeof resolveServiceGeneration>>['profile']>;
+import { generationErrorResult } from '$lib/server/turn/turnDiagnostics';
 type GenerationResult = ServerGenerationResult | ServerGenerationError['result'];
 
 const ARC_ROLLUP_THREAD_LIMIT = 20;
@@ -159,41 +143,6 @@ export function projectionSourceEventsMatch(expected: ProjectionEventSourceRow[]
 			&& current.body === event.body
 			&& JSON.stringify(current.sourceEntryIds) === JSON.stringify(event.sourceEntryIds)
 			&& current.serverVersion === event.serverVersion;
-	});
-}
-
-
-async function projectionChaptersStillMatch(storyId: string, expected: Array<Pick<ChapterRow, 'id' | 'serverVersion' | 'metadata' | 'sourceEntryIds' | 'sourceEventIds'>>): Promise<boolean> {
-	if (expected.length === 0) return true;
-	const current = await getDb().select({ id: chapters.id, serverVersion: chapters.serverVersion, metadata: chapters.metadata, sourceEntryIds: chapters.sourceEntryIds, sourceEventIds: chapters.sourceEventIds })
-		.from(chapters)
-		.where(and(eq(chapters.storyId, storyId), inArray(chapters.id, expected.map((chapter) => chapter.id))));
-	if (current.length !== expected.length) return false;
-	const currentById = new Map(current.map((chapter) => [chapter.id, chapter]));
-	return expected.every((chapter) => {
-		const row = currentById.get(chapter.id);
-		if (!row) return false;
-		return row.serverVersion === chapter.serverVersion
-			&& JSON.stringify(row.metadata) === JSON.stringify(chapter.metadata)
-			&& JSON.stringify(row.sourceEntryIds) === JSON.stringify(chapter.sourceEntryIds)
-			&& JSON.stringify(row.sourceEventIds) === JSON.stringify(chapter.sourceEventIds);
-	});
-}
-
-async function projectionArcsStillMatch(storyId: string, expected: Array<Pick<ArcRow, 'id' | 'serverVersion' | 'metadata' | 'chapterIds' | 'sourceEventIds'>>): Promise<boolean> {
-	if (expected.length === 0) return true;
-	const current = await getDb().select({ id: arcs.id, serverVersion: arcs.serverVersion, metadata: arcs.metadata, chapterIds: arcs.chapterIds, sourceEventIds: arcs.sourceEventIds })
-		.from(arcs)
-		.where(and(eq(arcs.storyId, storyId), inArray(arcs.id, expected.map((arc) => arc.id))));
-	if (current.length !== expected.length) return false;
-	const currentById = new Map(current.map((arc) => [arc.id, arc]));
-	return expected.every((arc) => {
-		const row = currentById.get(arc.id);
-		if (!row) return false;
-		return row.serverVersion === arc.serverVersion
-			&& JSON.stringify(row.metadata) === JSON.stringify(arc.metadata)
-			&& JSON.stringify(row.chapterIds) === JSON.stringify(arc.chapterIds)
-			&& JSON.stringify(row.sourceEventIds) === JSON.stringify(arc.sourceEventIds);
 	});
 }
 
@@ -440,10 +389,6 @@ type FactionPressureReason = {
 	updatedAt: string;
 };
 
-export function nowIso(): string {
-	return new Date().toISOString();
-}
-
 function id(prefix = 'job'): string {
 	return `${prefix}_${globalThis.crypto?.randomUUID?.() ?? `${Date.now()}_${Math.random().toString(36).slice(2)}`}`;
 }
@@ -466,14 +411,6 @@ function timePhaseSync<T>(
 	return recorder ? recorder.timeSync(phase, metadata, fn) : fn();
 }
 
-export function asStringArray(value: unknown): string[] {
-	return Array.isArray(value) ? value.filter((item): item is string => typeof item === 'string') : [];
-}
-
-export function asRecord(value: unknown): Record<string, unknown> {
-	return value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {};
-}
-
 export function factionIsOperational(
 	faction: Pick<FactionRow, 'goals' | 'memberEntityIds' | 'territoryIds' | 'metadata'> & { pressure?: number },
 	hasNormalizedAnchor = false,
@@ -484,33 +421,6 @@ export function factionIsOperational(
 		|| asStringArray(faction.goals).length > 0
 		|| asStringArray(faction.memberEntityIds).length > 0
 		|| asStringArray(faction.territoryIds).length > 0;
-}
-
-export function factionMoveWakesPlotDirector(move: {
-	urgency: 'low' | 'medium' | 'high' | 'critical';
-	autonomousProjectCompleted?: boolean;
-}): boolean {
-	return move.urgency === 'high' || move.urgency === 'critical' || move.autonomousProjectCompleted === true;
-}
-
-export function hasCurrentStoryFactionSimulationMetadata(metadataValue: unknown): boolean {
-	const metadata = asRecord(metadataValue);
-	return metadata.currentStoryEvidence === true
-		&& metadata.worldSimEnabled === true
-		&& metadata.worldSimPromoted === true
-		&& typeof metadata.factionType === 'string'
-		&& Boolean(metadata.factionType.trim());
-}
-
-export function factionCanReceiveCharacterTagSync(
-	faction: Pick<FactionRow, 'id' | 'metadata'>,
-): boolean {
-	const metadata = asRecord(faction.metadata);
-	return metadata.scratchSeed !== true && !faction.id.startsWith('veil_scratch_');
-}
-
-export function asNumber(value: unknown, fallback = 0): number {
-	return typeof value === 'number' && Number.isFinite(value) ? value : fallback;
 }
 
 function asOptionalInt(value: unknown, min: number, max: number): number | undefined {
@@ -759,27 +669,6 @@ export function stableId(prefix: string, parts: string[]): string {
 	return `${prefix}_${normalized.slice(0, 147)}_${hash}`;
 }
 
-export function worldTickEventId(input: {
-	storyId: string;
-	factionId: string;
-	currentTurn: number;
-	pressureBand: number;
-	jevEnabled: boolean;
-	projectOrGoalId: string;
-	plan: FactionMovePlan;
-}): string {
-	return stableId('event_world_tick', input.jevEnabled ? [
-		input.storyId, input.factionId, String(input.currentTurn), String(input.pressureBand),
-	] : [
-		input.storyId, input.factionId, input.projectOrGoalId, String(input.pressureBand),
-		input.plan.actionType, input.plan.projectKind ?? 'none',
-		input.plan.targetFactionIds.slice().sort().join(','),
-		input.plan.projectProgressBefore == null
-			? `turn:${input.currentTurn}`
-			: `prior:${Math.round(input.plan.projectProgressBefore * 10000)}`,
-	]);
-}
-
 export function projectionFingerprint(value: unknown): string {
 	return createHash('sha256').update(JSON.stringify(value)).digest('hex').slice(0, 32);
 }
@@ -829,7 +718,7 @@ function normalizedCharacterReference(value: string): string {
 }
 
 async function reconcileDeferredExtractionReceipt(
-	job: Pick<BackendJobRow, 'id' | 'storyId' | 'payload' | 'attemptCount' | 'maxAttempts'>,
+	job: Pick<BackendJobRow, 'id' | 'storyId' | 'payload' | 'attemptCount' | 'lockedBy' | 'lockedAt'>,
 	status: 'running' | 'succeeded' | 'skipped' | 'queued' | 'failed',
 	details: { result?: Record<string, unknown>; error?: string } = {},
 ): Promise<void> {
@@ -837,36 +726,45 @@ async function reconcileDeferredExtractionReceipt(
 	const assistantEntryId = asRecord(job.payload).assistantEntryId;
 	if (typeof assistantEntryId !== 'string' || !assistantEntryId.trim()) return;
 	try {
-		const [entry] = await getDb().select({ metadata: storyEntries.metadata })
-			.from(storyEntries)
-			.where(and(eq(storyEntries.storyId, job.storyId), eq(storyEntries.id, assistantEntryId)))
-			.limit(1);
-		const metadata = asRecord(entry?.metadata);
-		const parsed = gmTurnReceiptSchema.safeParse(metadata.gmTurnReceipt);
-		if (!parsed.success) return;
-		const result = details.result ?? {};
-		const count = (key: string) => Array.isArray(result[key]) ? result[key].length : 0;
-		const receipt = {
-			...parsed.data,
-			stateExtractionStatus: status,
-			stateExtractionJobId: job.id,
-			stateExtractionError: details.error ?? null,
-			changes: status === 'succeeded' ? {
-				statePatches: count('patchIds'),
-				events: count('eventIds'),
-				memoryNodes: count('memoryNodeIds'),
-			} : parsed.data.changes,
-			effects: status === 'succeeded' ? z.array(gameplayEffectSummarySchema).max(32).catch([]).parse(result.effects ?? []) : parsed.data.effects,
-			steps: parsed.data.steps.map((step) => step.id === 'canon' ? {
-				...step,
-				status: status === 'queued' || status === 'running' ? 'running' as const : status,
-				detail: details.error ?? (typeof result.status === 'string' ? result.status : job.id),
-			} : step),
-		};
-		await getDb().update(storyEntries).set({
-			metadata: { ...metadata, gmTurnReceipt: receipt },
-			updatedAt: nowIso(),
-		}).where(and(eq(storyEntries.storyId, job.storyId), eq(storyEntries.id, assistantEntryId)));
+		await getDb().transaction(async tx => {
+			// A retry may have been claimed again between settlement and receipt publication.
+			const guard = status === 'running' ? claimedBackendJobWhere(job) : and(
+				eq(backendJobs.id, job.id), eq(backendJobs.attemptCount, job.attemptCount),
+				eq(backendJobs.status, status === 'queued' ? 'retry' : status === 'failed' ? 'failed' : 'complete'),
+			);
+			const [owner] = await tx.select({ id: backendJobs.id }).from(backendJobs).where(guard).for('update');
+			if (!owner) return;
+			const [entry] = await tx.select({ metadata: storyEntries.metadata })
+				.from(storyEntries)
+				.where(and(eq(storyEntries.storyId, job.storyId), eq(storyEntries.id, assistantEntryId)))
+				.for('update').limit(1);
+			const metadata = asRecord(entry?.metadata);
+			const parsed = gmTurnReceiptSchema.safeParse(metadata.gmTurnReceipt);
+			if (!parsed.success) return;
+			const result = details.result ?? {};
+			const count = (key: string) => Array.isArray(result[key]) ? result[key].length : 0;
+			const receipt = {
+				...parsed.data,
+				stateExtractionStatus: status,
+				stateExtractionJobId: job.id,
+				stateExtractionError: details.error ?? null,
+				changes: status === 'succeeded' ? {
+					statePatches: count('patchIds'),
+					events: count('eventIds'),
+					memoryNodes: count('memoryNodeIds'),
+				} : parsed.data.changes,
+				effects: status === 'succeeded' ? z.array(gameplayEffectSummarySchema).max(32).catch([]).parse(result.effects ?? []) : parsed.data.effects,
+				steps: parsed.data.steps.map((step) => step.id === 'canon' ? {
+					...step,
+					status: status === 'queued' || status === 'running' ? 'running' as const : status,
+					detail: details.error ?? (typeof result.status === 'string' ? result.status : job.id),
+				} : step),
+			};
+			await tx.update(storyEntries).set({
+				metadata: sql`${storyEntries.metadata} || ${JSON.stringify({ gmTurnReceipt: receipt })}::jsonb`,
+				updatedAt: nowIso(),
+			}).where(and(eq(storyEntries.storyId, job.storyId), eq(storyEntries.id, assistantEntryId)));
+		});
 	} catch (error) {
 		console.warn('[jobs] deferred extraction receipt reconciliation failed:', error);
 	}
@@ -914,18 +812,24 @@ function plausibleCharacterReferenceName(value: string): boolean {
 
 export function chapterCharacterReferenceCandidates(input: {
 	digest: ChapterMemoryDigest;
-	events: Array<{ id?: string | null; title?: string | null; body?: string | null }>;
+	events: Array<{ id?: string | null; title?: string | null; body?: string | null; status?: string; visibility?: string; metadata?: unknown }>;
 	existingNames?: string[];
 	recurringNames?: string[];
 }): ChapterCharacterReferenceCandidate[] {
 	const existing = new Set((input.existingNames ?? []).map(normalizedCharacterReference));
+	// Limit reference evidence without filtering an actor's own event history.
+	const evidence = input.events.filter(event => {
+		const meta = asRecord(event.metadata);
+		return (event.status === undefined || event.status === 'committed') && event.visibility !== 'secret'
+			&& meta.nonCanon !== true && meta.non_canon !== true && meta.superseded !== true;
+	});
 	const candidates: ChapterCharacterReferenceCandidate[] = [];
 	for (const rawName of input.digest.keyCharacters) {
 		const name = cleanCharacterReferenceName(rawName);
 		const normalized = normalizedCharacterReference(name);
 		if (!plausibleCharacterReferenceName(name) || existing.has(normalized)) continue;
 
-		const sourceEventIds = uniqueStrings(input.events
+		const sourceEventIds = uniqueStrings(evidence
 			.filter((event) => characterReferenceMentioned(`${event.title ?? ''} ${event.body ?? ''}`, name))
 			.map((event) => event.id ?? '')
 			.filter(Boolean));
@@ -1006,35 +910,6 @@ async function bumpStoryVersion(storyId: string, db: Pick<ReturnType<typeof getD
 }
 
 
-function generationErrorResult(error: unknown): ServerGenerationError['result'] | null {
-	return error instanceof ServerGenerationError ? error.result : null;
-}
-
-async function logDeferredStateExtractionCall(options: {
-	job: BackendJobRow;
-	clientTurnId: string;
-	profile: ProviderProfile;
-	result: GenerationResult;
-	status: 'success' | 'error';
-	error?: unknown;
-	metadata?: Record<string, unknown>;
-}): Promise<void> {
-	await recordGenerationApiCalls({
-		storyId: options.job.storyId,
-		serviceId: 'classifier',
-		operation: 'turn.state_extraction',
-		profile: options.profile,
-		result: options.result,
-		status: options.status,
-		error: options.error,
-		metadata: {
-			jobId: options.job.id,
-			clientTurnId: options.clientTurnId,
-			deferred: true,
-			...options.metadata,
-		},
-	});
-}
 
 function eventMemoryType(row: StoryEventRow): MemoryNode['type'] {
 	if (row.type === 'faction_move') return 'faction';
@@ -1042,8 +917,7 @@ function eventMemoryType(row: StoryEventRow): MemoryNode['type'] {
 	return 'episodic';
 }
 
-function eventImportance(row: StoryEventRow): number {
-	const impact = asRecord(row.memoryImpact);
+function eventImportance(row: StoryEventRow, impact: Record<string, unknown>): number {
 	const explicitImportance = asNumber(impact.importance, Number.NaN);
 	if (Number.isFinite(explicitImportance)) return clamp(explicitImportance, 0, 1);
 	if (row.type === 'promise' || row.type === 'betrayal' || row.type === 'agreement') return 0.9;
@@ -1051,27 +925,16 @@ function eventImportance(row: StoryEventRow): number {
 	return 0.65;
 }
 
-function eventMemoryKind(row: StoryEventRow): 'episodic' | 'prospective' {
-	return row.status === 'scheduled' && row.scheduledTurn !== null ? 'prospective' : 'episodic';
-}
-
-function eventMemoryKeywords(row: StoryEventRow): string[] {
-	const impact = asRecord(row.memoryImpact);
-	return uniqueStrings([
-		row.type,
-		row.status !== 'committed' ? row.status : '',
-		typeof impact.durability === 'string' ? impact.durability : '',
-		impact.requiresReflection === true ? 'requires_reflection' : '',
-	]);
-}
-
-function eventProjectionMetadata(row: StoryEventRow, options: { jobId: string }): Record<string, unknown> {
+export function buildEventMemoryNodeValues(
+	row: StoryEventRow,
+	options: { jobId: string; updatedAt: string },
+): typeof memoryNodes.$inferInsert {
 	const impact = asRecord(row.memoryImpact);
 	const metadata: Record<string, unknown> = {
 		...asRecord(row.metadata),
 		sourceType: 'event_projection',
 		jobId: options.jobId,
-		memoryKind: eventMemoryKind(row),
+		memoryKind: row.status === 'scheduled' && row.scheduledTurn !== null ? 'prospective' : 'episodic',
 		status: row.status,
 		validFromTurn: row.occurredTurn ?? row.createdTurn,
 		occurredTurn: row.occurredTurn,
@@ -1084,13 +947,7 @@ function eventProjectionMetadata(row: StoryEventRow, options: { jobId: string })
 	const emotions = asStringArray(impact.emotions);
 	if (emotions.length > 0) metadata.emotions = emotions;
 	if (impact.requiresReflection !== undefined) metadata.requiresReflection = Boolean(impact.requiresReflection);
-	return metadata;
-}
 
-export function buildEventMemoryNodeValues(
-	row: StoryEventRow,
-	options: { jobId: string; updatedAt: string },
-): typeof memoryNodes.$inferInsert {
 	return {
 		id: `mem_event_${row.id}`,
 		storyId: row.storyId,
@@ -1098,17 +955,22 @@ export function buildEventMemoryNodeValues(
 		title: row.title,
 		content: row.body,
 		summary: row.body.replace(/\s+/g, ' ').slice(0, 360),
-		keywords: eventMemoryKeywords(row),
+		keywords: uniqueStrings([
+			row.type,
+			row.status !== 'committed' ? row.status : '',
+			typeof impact.durability === 'string' ? impact.durability : '',
+			impact.requiresReflection === true ? 'requires_reflection' : '',
+		]),
 		entityIds: uniqueStrings([...asStringArray(row.actorEntityIds), ...asStringArray(row.targetEntityIds)]),
 		factionIds: asStringArray(row.factionIds),
 		threadIds: asStringArray(row.threadIds),
 		locationId: row.locationId ?? null,
 		visibility: row.visibility,
-		importance: eventImportance(row),
+		importance: eventImportance(row, impact),
 		sourceEntryIds: asStringArray(row.sourceEntryIds),
 		sourceEventIds: [row.id],
 		sourcePatchIds: asStringArray(row.sourcePatchIds),
-		metadata: eventProjectionMetadata(row, { jobId: options.jobId }),
+		metadata,
 		serverVersion: row.serverVersion,
 		createdAt: row.createdAt,
 		updatedAt: options.updatedAt,
@@ -1147,7 +1009,6 @@ async function createMemoryNodesFromEvents(job: BackendJobRow): Promise<{
 	const eventIds = asStringArray(payload.eventIds);
 	const rows = await loadEventRows(job.storyId, eventIds);
 	const updatedAt = nowIso();
-	let created = 0;
 	const memoryNodeIds: string[] = [];
 	for (const row of rows) {
 		if (!shouldProjectEventToMemory(row)) continue;
@@ -1160,7 +1021,6 @@ async function createMemoryNodesFromEvents(job: BackendJobRow): Promise<{
 			target: memoryNodes.id,
 			set: updateValues,
 		});
-		created += 1;
 		memoryNodeIds.push(values.id);
 	}
 	const embeddingJobId = memoryNodeIds.length > 0
@@ -1171,43 +1031,33 @@ async function createMemoryNodesFromEvents(job: BackendJobRow): Promise<{
 			payload: { memoryNodeIds, sourceJobId: job.id },
 		})
 		: null;
-	return { created, memoryNodeIds, embeddingJobId };
+	return { created: memoryNodeIds.length, memoryNodeIds, embeddingJobId };
 }
 
-function eventText(row: StoryEventRow): string {
-	return compactWhitespace(`${row.type} ${row.title} ${row.body}`);
+function pressureEvent(row: StoryEventRow, now: string) {
+	const text = compactWhitespace(`${row.type} ${row.title} ${row.body}`);
+	return {
+		text, reason: pressureReason(row, text, now),
+		factionIds: new Set(asStringArray(row.factionIds)),
+		entityIds: new Set([...asStringArray(row.actorEntityIds), ...asStringArray(row.targetEntityIds)]),
+	};
 }
 
-function nameMentioned(text: string, name: string): boolean {
-	const normalized = compactWhitespace(name);
-	if (normalized.length < 3) return false;
-	const pattern = normalized.split(/\s+/).map(escapeRegExp).join('\\s+');
-	return new RegExp(`(^|[^a-z0-9])${pattern}([^a-z0-9]|$)`, 'i').test(text);
-}
-
-function factionAliases(faction: FactionRow): string[] {
+function matchingPressureReasons(faction: FactionRow, events: ReturnType<typeof pressureEvent>[]) {
+	if (!events.length) return [];
 	const metadata = asRecord(faction.metadata);
-	return uniqueStrings([
-		faction.name,
-		...asStringArray(metadata.aliases),
-		...asStringArray(metadata.names),
-	]);
-}
-
-function eventMentionsFaction(row: StoryEventRow, faction: FactionRow): boolean {
-	if (asStringArray(row.factionIds).includes(faction.id)) return true;
-	const eventEntityIds = new Set([
-		...asStringArray(row.actorEntityIds),
-		...asStringArray(row.targetEntityIds),
-	]);
-	const factionEntityIds = uniqueStrings([
-		faction.id,
-		faction.entityId ?? '',
-		...asStringArray(faction.memberEntityIds),
-	]);
-	if (factionEntityIds.some((entityId) => eventEntityIds.has(entityId))) return true;
-	const text = eventText(row);
-	return factionAliases(faction).some((alias) => nameMentioned(text, alias));
+	const members = uniqueStrings([faction.id, faction.entityId ?? '', ...asStringArray(faction.memberEntityIds)]);
+	const aliases = uniqueStrings([faction.name, ...asStringArray(metadata.aliases), ...asStringArray(metadata.names)])
+		.map(compactWhitespace).filter(name => name.length >= 3).map(name => {
+			const pattern = name.split(/\s+/).map(escapeRegExp).join('\\s+');
+			return new RegExp(`(^|[^a-z0-9])${pattern}([^a-z0-9]|$)`, 'i');
+		});
+	const matches: FactionPressureReason[] = [];
+	for (const event of events) {
+		if (event.factionIds.has(faction.id) || members.some(id => event.entityIds.has(id))
+			|| aliases.some(pattern => pattern.test(event.text))) matches.push(event.reason);
+	}
+	return matches;
 }
 
 /** Share of a faction's pressure kept per completed turn. */
@@ -1247,9 +1097,9 @@ function pressureTextBonus(text: string): { bonus: number; reason: string } {
 	return checks.find((check) => check.pattern.test(text)) ?? { bonus: 0, reason: 'event type' };
 }
 
-function pressureReason(row: StoryEventRow, now: string): FactionPressureReason {
+function pressureReason(row: StoryEventRow, text: string, now: string): FactionPressureReason {
 	const base = pressureBase(row);
-	const textBonus = pressureTextBonus(eventText(row));
+	const textBonus = pressureTextBonus(text);
 	const delta = clamp(base + textBonus.bonus, 0, 16);
 	return {
 		eventId: row.id,
@@ -1300,24 +1150,15 @@ async function upsertFactionPressureMemoryNode(input: {
 	jobId: string;
 	db?: DbWriter;
 }): Promise<void> {
-	const content = factionPressureContent({
-		faction: input.faction,
-		pressure: input.pressure,
-		reasons: input.reasons,
-	});
+	const content = factionPressureContent(input);
 	const eventTypes = uniqueStrings(input.reasons.map((reason) => reason.eventType));
-	await (input.db ?? getDb()).insert(memoryNodes).values({
-		id: `mem_faction_pressure_${input.faction.id}`,
-		storyId: input.faction.storyId,
-		type: 'faction',
+	const shared = {
 		title: `${input.faction.name} pressure`,
 		content,
 		summary: snippet(content, 360),
 		keywords: uniqueStrings(['faction', 'pressure', 'terminal_pressure_job', ...eventTypes]),
 		entityIds: uniqueStrings([input.faction.entityId ?? '', ...asStringArray(input.faction.memberEntityIds)]),
 		factionIds: [input.faction.id],
-		threadIds: [],
-		locationId: null,
 		visibility: 'secret',
 		importance: clamp(0.55 + (input.pressure / 220), 0.55, 0.95),
 		sourceEntryIds: asStringArray(input.faction.sourceEntryIds),
@@ -1331,33 +1172,17 @@ async function upsertFactionPressureMemoryNode(input: {
 			pressure: input.pressure,
 		},
 		serverVersion: input.serverVersion,
-		createdAt: input.now,
 		updatedAt: input.now,
-	}).onConflictDoUpdate({
-		target: memoryNodes.id,
-		set: {
-			title: `${input.faction.name} pressure`,
-			content,
-			summary: snippet(content, 360),
-			keywords: uniqueStrings(['faction', 'pressure', 'terminal_pressure_job', ...eventTypes]),
-			entityIds: uniqueStrings([input.faction.entityId ?? '', ...asStringArray(input.faction.memberEntityIds)]),
-			factionIds: [input.faction.id],
-			visibility: 'secret',
-			importance: clamp(0.55 + (input.pressure / 220), 0.55, 0.95),
-			sourceEntryIds: asStringArray(input.faction.sourceEntryIds),
-			sourceEventIds: input.sourceEventIds,
-			sourcePatchIds: asStringArray(input.faction.sourcePatchIds),
-			metadata: {
-				sourceType: 'terminal_faction_pressure_job',
-				jobId: input.jobId,
-				factionId: input.faction.id,
-				factionName: input.faction.name,
-				pressure: input.pressure,
-			},
-			serverVersion: input.serverVersion,
-			updatedAt: input.now,
-		},
-	});
+	};
+	await (input.db ?? getDb()).insert(memoryNodes).values({
+		...shared,
+		id: `mem_faction_pressure_${input.faction.id}`,
+		storyId: input.faction.storyId,
+		type: 'faction',
+		threadIds: [],
+		locationId: null,
+		createdAt: input.now,
+	}).onConflictDoUpdate({ target: memoryNodes.id, set: shared });
 }
 
 async function updateFactionPressure(job: BackendJobRow, recorder?: TimingRecorder): Promise<Record<string, unknown>> {
@@ -1391,15 +1216,10 @@ async function scoreFactionPressure(job: BackendJobRow, recorder?: TimingRecorde
 		)).limit(factionEntityIds.length)
 		: [];
 	const factionEntityById = new Map(factionEntityRows.map((entity) => [entity.id, entity]));
-	const factionRows = allFactionRows.filter((faction) =>
-		isWorldSimEligibleFaction(faction, faction.entityId ? factionEntityById.get(faction.entityId) : null)
-		&& (factionIsOperational(faction, normalizedAnchorIds.has(faction.id))
-			|| rows.some((row) => eventMentionsFaction(row, faction))));
-	if (allFactionRows.length === 0) {
-		return { updatedFactions: 0, eventCount: rows.length, reason: 'no_factions' };
-	}
-
+	if (!allFactionRows.length) return { updatedFactions: 0, eventCount: rows.length, reason: 'no_factions' };
 	const now = nowIso();
+	const events = rows.map(row => pressureEvent(row, now));
+
 	// Pressure is recent intensity, not a lifetime total: it cools by 15% per completed turn. Without this
 	// every power in a long story sat at 100 (eight of them in The Silver Tiger by turn 1126), so ranking by
 	// pressure and the "high pressure" world tick meant nothing.
@@ -1410,19 +1230,17 @@ async function scoreFactionPressure(job: BackendJobRow, recorder?: TimingRecorde
 		return typeof last === 'number' && Number.isFinite(last) ? Math.max(0, pressureTurn - last) : 0;
 	};
 	const cooledPressure = (faction: FactionRow) => Math.round(faction.pressure * FACTION_PRESSURE_RETENTION ** turnsSince(faction));
-	const changedFactions = timePhaseSync(recorder, 'job.update_faction_pressure.match_factions', {
-		events: rows.length,
-		factions: factionRows.length,
-	}, () => factionRows.map((faction) => {
+	const matchStats = { events: rows.length, factions: 0 };
+	const changedFactions = timePhaseSync(recorder, 'job.update_faction_pressure.match_factions', matchStats, () => allFactionRows.flatMap(faction => {
+		if (!isWorldSimEligibleFaction(faction, faction.entityId ? factionEntityById.get(faction.entityId) : null)) return [];
+		const matches = matchingPressureReasons(faction, events);
+		// Seen mentions still qualify a faction, but cannot score twice.
+		if (!matches.length && !factionIsOperational(faction, normalizedAnchorIds.has(faction.id))) return [];
+		matchStats.factions++;
 		const existingSourceEventIds = asStringArray(faction.sourceEventIds);
 		const alreadySeen = new Set(existingSourceEventIds);
-		const matchedRows = rows
-			.filter((row) => !alreadySeen.has(row.id))
-			.filter((row) => eventMentionsFaction(row, faction));
-		const reasons = matchedRows
-			.map((row) => pressureReason(row, now))
-			.filter((reason) => reason.delta > 0);
-		if (reasons.length === 0) return null;
+		const reasons = matches.filter(reason => !alreadySeen.has(reason.eventId) && reason.delta > 0);
+		if (reasons.length === 0) return [];
 
 		const metadata = asRecord(faction.metadata);
 		const recentReasons = [...recentPressureReasons(metadata), ...reasons].slice(-12);
@@ -1430,16 +1248,8 @@ async function scoreFactionPressure(job: BackendJobRow, recorder?: TimingRecorde
 		const pressure = clamp(cooledPressure(faction) + delta, 0, 100);
 		// Seen-event ids only stop one event counting twice; the newest few hundred are enough.
 		const sourceEventIds = uniqueStrings([...existingSourceEventIds, ...reasons.map((reason) => reason.eventId)]).slice(-300);
-		return { faction, metadata, recentReasons, reasons, delta, pressure, sourceEventIds };
-	}).filter((item): item is {
-		faction: FactionRow;
-		metadata: Record<string, unknown>;
-		recentReasons: FactionPressureReason[];
-		reasons: FactionPressureReason[];
-		delta: number;
-		pressure: number;
-		sourceEventIds: string[];
-	} => Boolean(item)));
+		return [{ faction, metadata, recentReasons, reasons, delta, pressure, sourceEventIds }];
+	}));
 
 	// Cool untouched factions independently of whether this batch added any pressure.
 	const touched = new Set(changedFactions.map((change) => change.faction.id));
@@ -1450,7 +1260,7 @@ async function scoreFactionPressure(job: BackendJobRow, recorder?: TimingRecorde
 			updatedFactions: 0,
 			eventCount: rows.length,
 			changes: [],
-			reason: rows.length === 0 ? 'no_events' : factionRows.length === 0 ? 'no_operational_factions' : 'no_new_matching_events',
+			reason: rows.length === 0 ? 'no_events' : matchStats.factions === 0 ? 'no_operational_factions' : 'no_new_matching_events',
 		};
 	}
 
@@ -1544,131 +1354,6 @@ async function scoreFactionPressure(job: BackendJobRow, recorder?: TimingRecorde
 	};
 }
 
-
-
-
-export function factionProjectIsAutonomous(project: Pick<FactionProjectRow, 'metadata'>): boolean {
-	const metadata = asRecord(project.metadata);
-	return metadata.sourceType === 'autonomous_faction_project' || metadata.worldSimEnabled === true;
-}
-
-export function factionCanStartAutonomousProject(projects: Array<Pick<FactionProjectRow, 'factionId' | 'status' | 'metadata'>>, factionId: string): boolean {
-	return !projects.some(project => project.factionId === factionId
-		&& ['planned', 'active'].includes(project.status) && factionProjectIsAutonomous(project));
-}
-
-export function factionProjectIsReady(project: Pick<FactionProjectRow, 'status' | 'metadata' | 'dueTurn'>, currentTurn: number): boolean {
-	if (project.status !== 'active' || !factionProjectIsAutonomous(project)) return false;
-	const metadata = asRecord(project.metadata);
-	const nextActionTurn = metadata.nextActionTurn;
-	if (typeof nextActionTurn === 'number' && Number.isFinite(nextActionTurn)) return nextActionTurn <= currentTurn;
-	return project.dueTurn == null || project.dueTurn <= currentTurn;
-}
-
-export function factionProjectPausesAmbient(project: Pick<FactionProjectRow, 'status' | 'metadata' | 'dueTurn'>, currentTurn: number): boolean {
-	return project.status === 'active' && factionProjectIsAutonomous(project)
-		&& !factionProjectIsReady(project, currentTurn);
-}
-
-
-export function factionIsCurrentEra(faction: FactionRow, entityById: Map<string, EntityRow>): boolean {
-	const entity = faction.entityId ? entityById.get(faction.entityId) : undefined;
-	return isWorldSimEligibleFaction(faction, entity);
-}
-
-function worldTickActionKey(plan: Pick<FactionMovePlan, 'action' | 'projectId' | 'targetFactionIds'>): string {
-	return JSON.stringify([plan.projectId, plan.action.toLowerCase().replace(/\s+/g, ' ').trim(), [...plan.targetFactionIds].sort()]);
-}
-
-export function repeatsFactionMove(plan: Pick<FactionMovePlan, 'action' | 'projectId' | 'targetFactionIds'>,
-	factionId: string, factionMetadata: unknown,
-	events: Array<Pick<StoryEventRow, 'metadata'>>): boolean {
-	if (plan.projectId) return false;
-	const key = worldTickActionKey(plan);
-	if (asRecord(factionMetadata).lastWorldSimActionKey === key) return true;
-	return events.some(event => {
-		const previous = asRecord(event.metadata);
-		return previous.sourceType === 'terminal_world_sim_tick' && previous.factionId === factionId
-			&& !previous.projectId && worldTickActionKey({ projectId: null,
-				action: String(previous.action ?? ''), targetFactionIds: asStringArray(previous.targetFactionIds) }) === key;
-	});
-}
-
-export function chooseFactionTarget(input: {
-	faction: FactionRow;
-	factionKind: FactionDoctrineKind;
-	factions: FactionRow[];
-	doctrineByFactionId: Map<string, FactionDoctrineKind>;
-	entityById: Map<string, EntityRow>;
-	currentTurn: number;
-	preferredFactionId?: string | null;
-	goalText?: string;
-	relationshipRows?: Array<Pick<RelationshipRow, 'sourceEntityId' | 'targetEntityId' | 'type'>>;
-	recentEvents?: Array<Pick<StoryEventRow, 'id' | 'factionIds' | 'visibility' | 'status'>>;
-}): FactionRow | null {
-	const actingIdentity = canonicalFactionIdentity(input.faction, input.faction.entityId ? input.entityById.get(input.faction.entityId) : null);
-	if (input.preferredFactionId) {
-		const preferred = input.factions.find((faction) => faction.id === input.preferredFactionId);
-		const preferredIdentity = preferred
-			? canonicalFactionIdentity(preferred, preferred.entityId ? input.entityById.get(preferred.entityId) : null)
-			: null;
-		return preferred && preferredIdentity !== actingIdentity && factionIsCurrentEra(preferred, input.entityById) ? preferred : null;
-	}
-	const others = input.factions.filter((faction) => canonicalFactionIdentity(
-		faction,
-		faction.entityId ? input.entityById.get(faction.entityId) : null,
-	) !== actingIdentity && factionIsCurrentEra(faction, input.entityById));
-	if (others.length === 0) return null;
-	const preferredKinds: Partial<Record<FactionDoctrineKind, FactionDoctrineKind[]>> = {
-		feudal_house: ['feudal_house'],
-		commercial: ['feudal_house', 'civic', 'commercial'],
-		faith: ['feudal_house', 'civic'],
-		military_order: ['feudal_house', 'civic', 'military_order'],
-		civic: ['feudal_house', 'commercial', 'civic'],
-		scholarly: ['feudal_house', 'civic', 'scholarly'],
-	};
-	const goalText = input.goalText?.toLowerCase() ?? '';
-	const tie = (target: FactionRow) => Number.parseInt(createHash('sha256')
-		.update(`${input.faction.id}:${input.currentTurn}:${target.id}`).digest('hex').slice(0, 8), 16);
-	const score = (target: FactionRow) => {
-		let value = 0;
-		if (target.name.length > 3 && goalText.includes(target.name.toLowerCase())) value += 8;
-		if (input.faction.enemies.includes(target.id) || target.enemies.includes(input.faction.id)) value += 4;
-		if (input.faction.allies.includes(target.id) || target.allies.includes(input.faction.id)) value += /allian|treaty|trade|support/i.test(goalText) ? 4 : 1;
-		if (input.faction.territoryIds.some(id => target.territoryIds.includes(id))) value += 3;
-		if (input.faction.entityId && target.entityId && input.relationshipRows?.some(row =>
-			(row.sourceEntityId === input.faction.entityId && row.targetEntityId === target.entityId)
-				|| (row.sourceEntityId === target.entityId && row.targetEntityId === input.faction.entityId))) value += 2;
-		if (input.recentEvents?.some(event => event.status === 'committed'
-			&& event.factionIds.includes(input.faction.id) && event.factionIds.includes(target.id)
-			&& (event.visibility === 'player_known' || asStringArray(input.faction.sourceEventIds).includes(event.id)))) value += 3;
-		return value ? value + Number(Boolean(preferredKinds[input.factionKind]?.includes(input.doctrineByFactionId.get(target.id) ?? 'generic'))) : 0;
-	};
-	return others.filter(target => score(target) > 0).sort((a, b) => score(b) - score(a)
-		|| tie(a) - tie(b)
-		|| a.id.localeCompare(b.id))[0] ?? null;
-}
-
-
-
-
-
-
-
-export function eligibleNpcBackgroundActors(rows: EntityRow[], narration: string, currentTurn: number, playerEntityId?: string): EntityRow[] {
-	const visibleText = narration.toLowerCase();
-	return rows.filter((actor) => {
-		if (actor.type !== 'character' || actor.status !== 'active' || actor.id === playerEntityId) return false;
-		const state = asRecord(actor.state);
-		const relationship = asRecord(state.relationship);
-		if (state.isProtagonist === true || state.relationship === 'self' || relationship.status === 'self' || relationship.status === 'player_character') return false;
-		if (typeof state.currentPlan !== 'string' || !state.currentPlan.trim()) return false;
-		if (asStringArray(actor.sourceEntryIds).length === 0 && asStringArray(actor.sourceEventIds).length === 0) return false;
-		if (visibleText.includes(actor.name.toLowerCase())) return false;
-		return typeof state.lastIndependentActionTurn !== 'number' || currentTurn - state.lastIndependentActionTurn >= 5;
-	}).sort((a, b) => a.id.localeCompare(b.id));
-}
-
 async function evaluateWorldSimTick(job: BackendJobRow, recorder?: TimingRecorder): Promise<Record<string, unknown>> {
 	const payload = asRecord(job.payload);
 	// A retry after a blocked review must reuse the same immutable settlement receipt.
@@ -1678,34 +1363,14 @@ async function evaluateWorldSimTick(job: BackendJobRow, recorder?: TimingRecorde
 	if (isFactionLaneHold(settlement)) return { ...settlement, settlement, createdEvents: 0 };
 	const review = await reviewFactionIntentions(job.storyId, job.id, asStringArray(payload.materialFactionIds));
 	if (!isFactionLaneHold(review) && payload.planAfterTick === true) {
-		await enqueuePlotBrainJob({ storyId: job.storyId, trigger: 'scheduled_refresh', scopeId: job.id, skipIfPlanned: true });
+		await enqueuePlotBrainJob({ storyId: job.storyId, trigger: 'scheduled_refresh', scopeId: job.id });
 	}
 	return { ...review, settlement, createdEvents: 0 };
 }
 
-async function loadMemoryNodesForEmbedding(job: BackendJobRow, limit = 100) {
-	const payload = asRecord(job.payload);
-	const memoryNodeIds = asStringArray(payload.memoryNodeIds);
-	const db = getDb();
-	if (memoryNodeIds.length > 0) {
-		return db
-			.select()
-			.from(memoryNodes)
-			.where(and(
-				eq(memoryNodes.storyId, job.storyId),
-				inArray(memoryNodes.id, memoryNodeIds),
-			))
-			.limit(limit);
-	}
-	return db
-		.select()
-		.from(memoryNodes)
-		.where(and(
-			eq(memoryNodes.storyId, job.storyId),
-			sql`${memoryNodes.embedding} is null`,
-		))
-		.orderBy(desc(memoryNodes.importance), desc(memoryNodes.updatedAt))
-		.limit(limit);
+// One text[] parameter even when a story spans many passes.
+function embeddingIds(ids: string[]) {
+	return sql`${sql.param(ids, { mapToDriverValue: makePgArray })}::text[]`;
 }
 
 /** A whole-story embedding pass stops after this long and continues in a follow-up job. */
@@ -1739,105 +1404,111 @@ async function embedMemoryNodes(job: BackendJobRow): Promise<Record<string, unkn
 	if (!config) {
 		return { deferred: true, reason: 'Memory embedding provider/model is not configured.' };
 	}
-	const explicitNodeIds = asStringArray(asRecord(job.payload).memoryNodeIds);
-	const wholeStory = explicitNodeIds.length === 0;
-	let stale: Array<{ id: string }> = [];
-	let backfillJobId: string | null = null;
+	const db = getDb();
+	const payload = asRecord(job.payload);
+	const ids = [...new Set(asStringArray(payload.memoryNodeIds))];
+	const wholeStory = ids.length === 0;
+	const noWork = { embedded: 0, skipped: 0, cleared: 0, reason: 'No memory nodes need embeddings.' };
+	// An explicit follow-up must never fall back to clearing and scanning the story.
+	if (wholeStory && ('changedFrom' in payload || 'overflowFrom' in payload)) return noWork;
+
+	const story = eq(memoryNodes.storyId, job.storyId);
+	const missing = and(story, sql`${memoryNodes.embedding} is null`);
+	const foreign = and(story, sql`${memoryNodes.embedding} is not null`, foreignEmbeddingCondition(config));
+	let cleared = 0;
+	let backfillJobId: string | undefined;
 	if (wholeStory) {
-		stale = await getDb().update(memoryNodes).set({ embedding: null, updatedAt: nowIso() }).where(and(
-			eq(memoryNodes.storyId, job.storyId),
-			sql`${memoryNodes.embedding} is not null`,
-			foreignEmbeddingCondition(config),
-		)).returning({ id: memoryNodes.id });
+		cleared = (await db.update(memoryNodes).set({ embedding: null, updatedAt: nowIso() })
+			.where(foreign).returning({ id: memoryNodes.id })).length;
 	} else {
-		// A per-turn job never clears other nodes; it hands a model change to the background backfill.
-		const [foreign] = await getDb().select({ id: memoryNodes.id }).from(memoryNodes).where(and(
-			eq(memoryNodes.storyId, job.storyId),
-			sql`${memoryNodes.embedding} is not null`,
-			foreignEmbeddingCondition(config),
-		)).limit(1);
-		if (foreign) backfillJobId = await enqueueMemoryEmbeddingBackfill(job.storyId, 'model_changed', { detectedBy: job.id });
+		const [stale] = await db.select({ id: memoryNodes.id }).from(memoryNodes).where(foreign).limit(1);
+		if (stale) backfillJobId = await enqueueMemoryEmbeddingBackfill(job.storyId, 'model_changed', { detectedBy: job.id });
 	}
+
 	const startedAt = Date.now();
+	const limit = Math.max(1, config.batchSize * 8);
+	const attempted: string[] = [];
+	const changedIds: string[] = [];
+	const { provider, model, dimensions } = config;
+	const backfill = backfillJobId ? { backfillJobId } : {};
 	let embedded = 0;
-	let skipped = 0;
-	let passes = 0;
-	while (true) {
-		const nodes = await loadMemoryNodesForEmbedding(job, Math.max(1, config.batchSize * 8));
-		if (nodes.length === 0) break;
-		passes += 1;
+	do {
+		const { id, title, content, summary, keywords } = memoryNodes;
+		const query = db.select({ id, title, content, summary, keywords }).from(memoryNodes);
+		const nodes = await (wholeStory
+			? query.where(and(missing, attempted.length ? sql`${id} <> all(${embeddingIds(attempted)})` : undefined))
+				.orderBy(desc(memoryNodes.importance), desc(memoryNodes.updatedAt)).limit(limit)
+			: query.where(and(story, sql`${id} = any(${embeddingIds(ids.slice(0, limit))})`)));
+		if (!nodes.length) break;
 		for (let i = 0; i < nodes.length; i += config.batchSize) {
 			const batch = nodes.slice(i, i + config.batchSize);
-			const vectors = await embedMemoryTexts(batch.map(memoryNodeEmbeddingText), config, undefined, 'background');
-			for (let j = 0; j < batch.length; j += 1) {
-				const node = batch[j];
-				let vector: number[];
-				try {
-					vector = validateMemoryEmbeddingVector(vectors[j], config.dimensions);
-				} catch (error) {
-					const message = error instanceof Error ? error.message : String(error);
-					if (message.includes('dimensions')) {
-						return {
-							embedded,
-							skipped: skipped + (nodes.length - embedded),
-							reason: message,
-							expectedDimensions: config.dimensions,
-							provider: config.provider,
-							model: config.model,
-						};
-					}
-					throw error;
-				}
+			const raw = await embedMemoryTexts(batch.map(memoryNodeEmbeddingText), config, undefined, 'background');
+			if (raw.length !== batch.length) {
+				throw Object.assign(new Error(`Expected ${batch.length} embedding vectors, received ${raw.length}.`), { retryable: true });
+			}
+			let vectors: number[][];
+			try {
+				vectors = raw.map(vector => validateMemoryEmbeddingVector(vector, dimensions));
+			} catch (error) {
+				if (!(error instanceof Error)) throw error;
+				if (!error.message.includes('dimensions')) throw Object.assign(error, { retryable: true });
+				return {
+					embedded, changed: changedIds.length, skipped: nodes.length - i, cleared, remaining: null,
+					reason: error.message, expectedDimensions: dimensions, provider, model, dimensions, ...backfill,
+				};
+			}
+			for (const [j, node] of batch.entries()) {
 				const updatedAt = nowIso();
-				await getDb().update(memoryNodes).set({
-					embedding: vector,
-					metadata: {
-						...asRecord(node.metadata),
-						embedding: {
-							provider: config.provider,
-							model: config.model,
-							dimensions: vector.length,
-							jobId: job.id,
-							updatedAt,
-						},
-					},
-					updatedAt,
-				}).where(and(eq(memoryNodes.storyId, job.storyId), eq(memoryNodes.id, node.id)));
-				embedded += 1;
+				const embedding = { provider, model, dimensions, jobId: job.id, updatedAt };
+				const [written] = await db.update(memoryNodes).set({
+					embedding: vectors[j], updatedAt,
+					metadata: sql`${memoryNodes.metadata} || ${JSON.stringify({ embedding })}::jsonb`,
+				}).where(and(
+					story, eq(id, node.id), eq(title, node.title), eq(content, node.content),
+					sql`${summary} is not distinct from ${node.summary}`, eq(keywords, node.keywords),
+				)).returning({ id });
+				if (written) embedded++;
+				else changedIds.push(node.id);
+				// Even a successful vector could be cleared again before our next read.
+				if (wholeStory) attempted.push(node.id);
 			}
 		}
-		if (explicitNodeIds.length > 0 || Date.now() - startedAt > EMBED_MEMORY_NODES_TIME_BUDGET_MS) break;
-	}
+	} while (wholeStory && Date.now() - startedAt <= EMBED_MEMORY_NODES_TIME_BUDGET_MS);
+
 	let remaining = 0;
-	let continuedJobId: string | null = null;
+	let continuedJobId: string | undefined;
 	if (wholeStory) {
-		const [row] = await getDb().select({ count: sql<number>`count(*)::int` }).from(memoryNodes)
-			.where(and(eq(memoryNodes.storyId, job.storyId), sql`${memoryNodes.embedding} is null`));
-		remaining = Number(row?.count ?? 0);
-		if (remaining > 0 && embedded > 0) {
+		const [row] = await db.select({ count: sql<number>`count(*)::int` }).from(memoryNodes).where(missing);
+		remaining = Number(row.count);
+		if (remaining && (embedded || (changedIds.length && !payload.changedRetry))) {
 			continuedJobId = await enqueueBackendJob({
-				storyId: job.storyId,
-				type: 'backfill_memory_embeddings',
-				dedupeKey: `embed-continue-${job.storyId}-${remaining}`,
-				payload: { serverVersion: asRecord(job.payload).serverVersion ?? null, continuedFrom: job.id, reason: 'time_budget' },
+				storyId: job.storyId, type: 'backfill_memory_embeddings', dedupeKey: `embed-continue-${job.id}`,
+				payload: { serverVersion: payload.serverVersion ?? null, continuedFrom: job.id, reason: 'time_budget', changedRetry: !embedded },
 				maxAttempts: 3,
 			});
 		}
+	} else {
+		// Bound foreground work by input IDs, so even a page of deleted IDs advances.
+		const tail = ids.slice(limit);
+		remaining = tail.length;
+		const followUp = {
+			storyId: job.storyId, maxAttempts: job.maxAttempts,
+			type: job.type === 'backfill_memory_embeddings' ? 'backfill_memory_embeddings' : 'embed_memory_nodes',
+		} as const;
+		if (tail.length) continuedJobId = await enqueueBackendJob({
+			...followUp, dedupeKey: `embed-continue-${job.id}`,
+			payload: { ...payload, memoryNodeIds: tail, overflowFrom: job.id },
+		});
+		if (changedIds.length && !('changedFrom' in payload)) await enqueueBackendJob({
+			...followUp, dedupeKey: `embed-changed-${job.id}`,
+			payload: { ...payload, memoryNodeIds: changedIds, changedFrom: job.id },
+		});
 	}
-	if (embedded === 0 && stale.length === 0 && passes === 0) {
-		return { embedded: 0, skipped: 0, cleared: 0, ...(backfillJobId ? { backfillJobId } : {}), reason: 'No memory nodes need embeddings.' };
-	}
+	if (!embedded && !changedIds.length && !cleared && !continuedJobId) return { ...noWork, ...backfill };
 	return {
-		embedded,
-		skipped,
-		cleared: stale.length,
-		remaining,
+		embedded, changed: changedIds.length, skipped: 0, cleared, remaining, ...backfill,
 		...(continuedJobId ? { continuedJobId } : {}),
-		...(backfillJobId ? { backfillJobId } : {}),
-		durationMs: Date.now() - startedAt,
-		provider: config.provider,
-		model: config.model,
-		dimensions: config.dimensions,
+		durationMs: Date.now() - startedAt, provider, model, dimensions,
 	};
 }
 
@@ -1926,47 +1597,12 @@ export async function loadEventsForEntries(storyId: string, entryIds: string[], 
 		.sort((a, b) => a.createdAt.localeCompare(b.createdAt));
 }
 
-function narrativeChapterSources(entries: StoryEntryRow[], events: StoryEventRow[]): {
-	entries: StoryEntryRow[];
-	events: StoryEventRow[];
-} {
-	const narrativeEntries = filterNarrativeContextEntries(entries);
-	const entryIds = new Set(narrativeEntries.map((entry) => entry.id));
-	return {
-		entries: narrativeEntries,
-		events: events.filter((event) => {
-			if (!isNarrativeChapterEvent(event)) return false;
-			const sourceIds = asStringArray(event.sourceEntryIds);
-			return sourceIds.length === 0 || sourceIds.some((entryId) => entryIds.has(entryId));
-		}),
-	};
-}
-
 function stripNarrationHeader(value: string): string {
 	return value.replace(/^\s*\[[^\]]*(?:Time|Location|Weather)[^\]]*\]\s*/i, '').trim();
 }
 
-function summarizePlayerAction(value: string): string {
-	const text = compactWhitespace(value.replace(/^>\s*/, ''));
-	return text
-		.replace(/^I\s+say\b/i, 'says')
-		.replace(/^I\s+ask\b/i, 'asks')
-		.replace(/^I\s+look\b/i, 'looks')
-		.replace(/^I\s+walk\b/i, 'walks')
-		.replace(/^I\s+rise\b/i, 'rises')
-		.replace(/^I\s+/i, 'acts: ');
-}
-
 function cleanSummaryBeat(value: string, max = 220): string {
 	return snippet(stripNarrationHeader(value).replace(/^OOC:\s*/i, 'OOC correction: '), max);
-}
-
-function checkpointBeat(entry: StoryEntryRow): string {
-	if (entry.type === 'user_action') {
-		const action = summarizePlayerAction(entry.content);
-		return /^(?:says|asks|looks|walks|rises|acts:)\b/i.test(action) ? `The player character ${action}` : action;
-	}
-	return cleanSummaryBeat(entry.content, 320);
 }
 
 function meaningfulEventString(event: StoryEventRow): string | null {
@@ -1974,51 +1610,6 @@ function meaningfulEventString(event: StoryEventRow): string | null {
 	const body = cleanSummaryBeat(event.body, 180);
 	if (!title || title.toLowerCase() === 'turn resolved') return null;
 	return `${event.type}: ${title}${body ? ` - ${body}` : ''}`;
-}
-
-function meaningfulEventStoryString(event: StoryEventRow): string | null {
-	const title = compactWhitespace(event.title);
-	const body = cleanSummaryBeat(event.body, 320);
-	if (!title || title.toLowerCase() === 'turn resolved') return null;
-	if (!body || body.toLowerCase() === title.toLowerCase()) return title;
-	return `${title} - ${body}`;
-}
-
-function chapterSynopsisParagraphs(beats: string[]): string[] {
-	// Deterministic inspection retains every beat. Failed LLM work is never promoted to a completed chapter.
-	return uniqueStrings(beats);
-}
-
-function entryTimeMinutes(entry: StoryEntryRow): number | null {
-	const match = entry.content.match(/^\s*\[[^\]]*\bTime\s+(\d{1,2}):(\d{2})\b/i);
-	if (!match) return null;
-	const hours = Number.parseInt(match[1], 10);
-	const minutes = Number.parseInt(match[2], 10);
-	if (!Number.isFinite(hours) || !Number.isFinite(minutes)) return null;
-	return (hours * 60) + minutes;
-}
-
-function chapterTimePassed(entries: StoryEntryRow[]): string {
-	const times = entries.map(entryTimeMinutes).filter((time): time is number => time !== null);
-	if (times.length < 2) return 'Time passed in this chapter: not established.';
-	const elapsed = times[times.length - 1] - times[0];
-	if (elapsed < 0) return 'Time passed in this chapter: not established.';
-	if (elapsed <= 1) return 'Time passed in this chapter: a minute or less.';
-	if (elapsed <= 5) return 'Time passed in this chapter: a few minutes.';
-	if (elapsed < 60) return `Time passed in this chapter: about ${elapsed} minutes.`;
-	const hours = Math.floor(elapsed / 60);
-	const minutes = elapsed % 60;
-	return `Time passed in this chapter: about ${hours} hour${hours === 1 ? '' : 's'}${minutes ? ` and ${minutes} minutes` : ''}.`;
-}
-
-function titleCaseFromId(value: string): string {
-	return value
-		.replace(/^(npc|pc|entity|character|char)_+/i, '')
-		.split(/[_\s-]+/)
-		.filter(Boolean)
-		.map((part) => `${part.charAt(0).toUpperCase()}${part.slice(1).toLowerCase()}`)
-		.join(' ')
-		.trim() || value;
 }
 
 function eventEntityIds(events: StoryEventRow[]): string[] {
@@ -2030,23 +1621,6 @@ function eventEntityIds(events: StoryEventRow[]): string[] {
 
 function eventSummaryForCharacter(event: StoryEventRow): string {
 	return meaningfulEventString(event) ?? (cleanSummaryBeat(event.body, 220) || 'Linked to this source event.');
-}
-
-function characterStatesForEvents(events: StoryEventRow[]): MtheriosCharacterState[] {
-	return eventEntityIds(events).map((entityId) => {
-		const relevantEvents = events
-			.filter((event) => [
-				...asStringArray(event.actorEntityIds),
-				...asStringArray(event.targetEntityIds),
-			].includes(entityId))
-			.map(eventSummaryForCharacter)
-			.filter(Boolean);
-		return {
-			name: titleCaseFromId(entityId),
-			entityId,
-			bullets: uniqueStrings(relevantEvents).slice(0, 3),
-		};
-	});
 }
 
 function parseCurrentAnchor(entries: StoryEntryRow[], first: StoryEntryRow, last: StoryEntryRow): string {
@@ -2064,143 +1638,6 @@ function parseCurrentAnchor(entries: StoryEntryRow[], first: StoryEntryRow, last
 		}
 	}
 	return `positions ${first.position}-${last.position} | time unknown | location unknown | weather unknown, temp C unknown`;
-}
-
-function deriveChapterTitle(number: number, entries: StoryEntryRow[], events: StoryEventRow[]): string {
-	const eventTitle = events
-		.map((event) => compactWhitespace(event.title))
-		.find((title) => title && title.toLowerCase() !== 'turn resolved');
-	const firstAction = entries.find((entry) => entry.type === 'user_action')?.content;
-	const seed = eventTitle || firstAction || entries[0]?.content || `Chapter ${number}`;
-	const title = snippet(seed, 70).replace(/[.!?]+$/g, '');
-	return title || `Chapter ${number}`;
-}
-
-export function buildChapterSummary(entries: StoryEntryRow[], events: StoryEventRow[]): string {
-	({ entries, events } = narrativeChapterSources(entries, events));
-	if (entries.length === 0) {
-		return formatMtheriosMemorySummary({
-			checkpoint: 'Chapter checkpoint contained no canonical narrative entries.',
-			sourceCoverage: ['Non-canon control turns were excluded.'],
-		});
-	}
-	const first = entries[0];
-	const last = entries[entries.length - 1];
-	const eventStoryLines = events.map(meaningfulEventStoryString).filter((event): event is string => Boolean(event));
-	const eventLines = events.map(meaningfulEventString).filter((event): event is string => Boolean(event));
-	const recentLines = uniqueStrings([
-		...chapterSynopsisParagraphs(eventStoryLines),
-		...chapterSynopsisParagraphs(entries.map(checkpointBeat)),
-		chapterTimePassed(entries),
-	]);
-	const activeThreads = uniqueStrings(eventLines).slice(0, 16);
-	return formatMtheriosMemorySummary({
-		checkpoint: `Chapter checkpoint covering transcript positions ${first.position}-${last.position}.`,
-		sourceCoverage: [
-			`Transcript positions ${first.position}-${last.position}.`,
-			`${entries.length} entries covered.`,
-			`${events.length} source event records.`,
-		],
-		currentScene: parseCurrentAnchor(entries, first, last),
-		recentStoryState: recentLines,
-		characterStates: characterStatesForEvents(events),
-		activeThreads,
-		toneToContinue: 'Continue from the established scene pressure, character choices, and unresolved consequences.',
-	});
-}
-
-function friendlyEventType(type: string): string {
-	return compactWhitespace(type.replace(/[_-]+/g, ' ')).toLowerCase();
-}
-
-function locationFromAnchor(anchor: string): string | null {
-	const parts = anchor.split('|').map((part) => part.trim()).filter(Boolean);
-	const location = parts.length >= 3 ? parts[2] : null;
-	if (!location || /location unknown/i.test(location)) return null;
-	return location;
-}
-
-function locationsForChapter(entries: StoryEntryRow[], events: StoryEventRow[]): string[] {
-	const first = entries[0];
-	const last = entries[entries.length - 1];
-	const anchor = first && last ? locationFromAnchor(parseCurrentAnchor(entries, first, last)) : null;
-	return uniqueStrings([
-		anchor ?? '',
-		...events.flatMap((event) => {
-			const metadata = asRecord(event.metadata);
-			return [
-				metadata.location,
-				metadata.locationName,
-				metadata.place,
-			].filter((value): value is string => typeof value === 'string');
-		}),
-	].map((value) => compactWhitespace(value)).filter(Boolean)).slice(0, 8);
-}
-
-function chapterKeywords(entries: StoryEntryRow[], events: StoryEventRow[], keyLocations: string[], keyCharacters: string[]): string[] {
-	const eventTypes = events.map((event) => friendlyEventType(event.type)).filter(Boolean);
-	const titleTerms = events
-		.map((event) => compactWhitespace(event.title))
-		.filter((title) => title && title.toLowerCase() !== 'turn resolved')
-		.flatMap((title) => title.split(/\s+/).filter((part) => /^[A-Za-z][A-Za-z'-]{3,}$/.test(part)))
-		.map((part) => part.replace(/[^\w'-]/g, '').toLowerCase());
-	const locationTerms = keyLocations.flatMap((location) => location.split(/,\s*|\s+-\s+/).map((part) => part.trim().toLowerCase()));
-	const characterTerms = keyCharacters.map((character) => character.toLowerCase());
-	const chapterTerms = entries.length ? ['chapter', 'continuity memory'] : [];
-	return uniqueStrings([
-		...eventTypes,
-		...characterTerms,
-		...locationTerms,
-		...titleTerms,
-		...chapterTerms,
-	]).slice(0, 16);
-}
-
-function chapterTone(events: StoryEventRow[]): string {
-	const types = new Set(events.map((event) => event.type));
-	if (types.has('betrayal')) return 'betrayal pressure';
-	if (types.has('death') || types.has('injury')) return 'danger and consequence';
-	if (types.has('relationship_shift')) return 'courtly tension';
-	if (types.has('faction_move')) return 'political pressure';
-	if (types.has('reveal') || types.has('clue_discovery')) return 'revelatory tension';
-	return 'unresolved pressure';
-}
-
-export function buildChapterMemoryDigest(number: number, entries: StoryEntryRow[], events: StoryEventRow[]): ChapterMemoryDigest {
-	({ entries, events } = narrativeChapterSources(entries, events));
-	const keyCharacters = eventEntityIds(events).map(titleCaseFromId);
-	const keyLocations = locationsForChapter(entries, events);
-	const eventThreads = events.map(meaningfulEventString).filter((event): event is string => Boolean(event));
-	const eventTitles = events
-		.map((event) => compactWhitespace(event.title))
-		.filter((title) => title && title.toLowerCase() !== 'turn resolved');
-	const threadIds = uniqueStrings(events.flatMap((event) => asStringArray(event.threadIds)));
-	const plotThreads = uniqueStrings([
-		...threadIds,
-		...eventTitles,
-		...eventThreads,
-	]).slice(0, 12);
-	const keywords = chapterKeywords(entries, events, keyLocations, keyCharacters);
-	return {
-		title: deriveChapterTitle(number, entries, events),
-		summary: buildChapterSummary(entries, events),
-		keywords,
-		keyCharacters,
-		keyLocations,
-		plotThreads,
-		emotionalTone: chapterTone(events),
-		source: 'deterministic',
-	};
-}
-
-export async function summarizeChapterMemoryWithLlm(
-	entries: StoryEntryRow[],
-	events: StoryEventRow[],
-	_fallback: ChapterMemoryDigest,
-	existingThreads: Array<typeof storyThreads.$inferSelect>,
-	campaignFacts: CampaignStateFact[] = [],
-): Promise<ChapterMemoryDigest> {
-	return summarizeChapterMemoryFromInput(chapterMemoryInput(entries, events, existingThreads, campaignFacts), entries);
 }
 
 /** The exact summarizer request for a chapter window. Frozen with the window so a
@@ -2577,7 +2014,7 @@ async function chapterLearnedEvents(storyId: string, entityIds: string[], chapte
 	return learned;
 }
 
-export async function createChapterCharacterContextUpdateProposals(input: {
+type ChapterContextInput = {
 	storyId: string;
 	chapter: typeof chapters.$inferSelect;
 	digest: ChapterMemoryDigest;
@@ -2585,21 +2022,21 @@ export async function createChapterCharacterContextUpdateProposals(input: {
 	sourceEntryIds: string[];
 	serverVersion: number;
 	now: string;
-}): Promise<Record<string, unknown>> {
-	const db = getDb();
+};
+
+type ChapterContextDraft = {
+	values: typeof patchProposals.$inferInsert;
+	counts: { candidates: number; created: number; updated: number; skipped: number };
+};
+
+function chapterContextDrafts(input: ChapterContextInput, activeCharacters: (typeof entities.$inferSelect)[]) {
 	const ids = eventEntityIds(input.events);
 	const idSet = new Set(ids);
-	const activeCharacters = await db.select().from(entities).where(and(
-		eq(entities.storyId, input.storyId),
-		eq(entities.type, 'character'),
-		eq(entities.status, 'active'),
-	)).limit(160);
 	const rows = activeCharacters.filter((entity) =>
 		idSet.has(entity.id) || Boolean(chapterCharacterSummaryForEntity(input.digest, entity))
 	).slice(0, 12);
-	let created = 0;
-	let updated = 0;
-	let skipped = 0;
+	const counts = { candidates: rows.length, created: 0, updated: 0, skipped: 0 };
+	const drafts: ChapterContextDraft[] = [];
 
 	for (const entity of rows) {
 		const currentState = asRecord(entity.state);
@@ -2617,7 +2054,7 @@ export async function createChapterCharacterContextUpdateProposals(input: {
 			events: input.events,
 		}));
 		if (!patch) {
-			skipped += 1;
+			counts.skipped += 1;
 			continue;
 		}
 		const values = chapterCharacterContextProposalValues({
@@ -2632,26 +2069,82 @@ export async function createChapterCharacterContextUpdateProposals(input: {
 			serverVersion: input.serverVersion,
 			now: input.now,
 		});
-		const [existingProposal] = await db.select().from(patchProposals).where(and(
-			eq(patchProposals.storyId, input.storyId),
-			eq(patchProposals.proposalType, 'character_context_update'),
-			eq(patchProposals.targetRecordId, entity.id),
-			eq(patchProposals.proposedBy, 'chapter_scribe'),
-			inArray(patchProposals.status, ['pending', 'needs_review']),
-		)).limit(1);
-		if (existingProposal) {
-			await db.update(patchProposals).set(refreshChapterCharacterContextProposalValues(existingProposal, values))
-				.where(eq(patchProposals.id, existingProposal.id));
-			updated += 1;
-			continue;
-		}
+		drafts.push({ values, counts });
+	}
+	return { counts, drafts };
+}
 
-		const [inserted] = await db.insert(patchProposals).values(values).onConflictDoNothing().returning({ id: patchProposals.id });
-		created += inserted ? 1 : 0;
-		skipped += inserted ? 0 : 1;
+// Return only refresh fields so an existing row keeps its identity and review state.
+function foldChapterContextDrafts(first: typeof patchProposals.$inferInsert, rest: ChapterContextDraft[]) {
+	let changes: Partial<typeof patchProposals.$inferInsert> = {};
+	for (const { values } of rest) {
+		const row = { ...first, ...changes };
+		changes = refreshChapterCharacterContextProposalValues({
+			operations: row.operations ?? [], sourceEntryIds: row.sourceEntryIds ?? [],
+			sourceEventIds: row.sourceEventIds ?? [], metadata: row.metadata ?? {},
+		}, values);
+	}
+	return changes;
+}
+
+export async function createChapterCharacterContextWindow(input: ChapterContextInput, previous?: ChapterContextInput) {
+	if (previous && previous.storyId !== input.storyId) throw new Error('Character window spans multiple stories.');
+	const db = getDb();
+	const activeCharacters = await db.select().from(entities).where(and(
+		eq(entities.storyId, input.storyId),
+		eq(entities.type, 'character'),
+		eq(entities.status, 'active'),
+	)).limit(160);
+	const prior = previous && chapterContextDrafts(previous, activeCharacters);
+	const current = chapterContextDrafts(input, activeCharacters);
+	const groups = new Map<string, ChapterContextDraft[]>();
+	for (const draft of [...(prior?.drafts ?? []), ...current.drafts]) {
+		const id = draft.values.targetRecordId;
+		groups.set(id, [...(groups.get(id) ?? []), draft]);
 	}
 
-	return { candidates: rows.length, created, updated, skipped };
+	if (groups.size) await db.transaction(async tx => {
+		const pending = (ids: string[]) => tx.select().from(patchProposals).where(and(
+			eq(patchProposals.storyId, input.storyId),
+			eq(patchProposals.proposalType, 'character_context_update'),
+			inArray(patchProposals.targetRecordId, ids),
+			eq(patchProposals.proposedBy, 'chapter_scribe'),
+			inArray(patchProposals.status, ['pending', 'needs_review']),
+		)).for('update');
+
+		// A closed stable id skips only that chapter. Recheck for a concurrent
+		// pending insert before trying any remaining chapter on its own.
+		while (groups.size) {
+			for (const row of await pending([...groups.keys()])) {
+				const drafts = groups.get(row.targetRecordId);
+				if (!drafts) continue;
+				await tx.update(patchProposals).set(foldChapterContextDrafts(row, drafts))
+					.where(eq(patchProposals.id, row.id));
+				for (const draft of drafts) draft.counts.updated++;
+				groups.delete(row.targetRecordId);
+			}
+			if (!groups.size) break;
+			const inserts = [...groups.values()].map(([first, ...rest]) => ({
+				...first.values, ...foldChapterContextDrafts(first.values, rest),
+			}));
+			const inserted = await tx.insert(patchProposals).values(inserts).onConflictDoNothing().returning({ id: patchProposals.id });
+			const created = new Set(inserted.map(row => row.id));
+			for (const [id, [first, ...rest]] of groups) {
+				if (created.has(first.values.id)) {
+					first.counts.created++;
+					for (const draft of rest) draft.counts.updated++;
+				} else {
+					first.counts.skipped++;
+					if (rest.length) {
+						groups.set(id, rest);
+						continue;
+					}
+				}
+				groups.delete(id);
+			}
+		}
+	});
+	return { previous: prior?.counts, current: current.counts };
 }
 
 export function storedChapterMemoryDigest(chapter: ChapterRow): ChapterMemoryDigest {
@@ -2692,8 +2185,7 @@ export async function findChapterCharacterCandidates(storyId: string, chapterLim
 	for (const { chapter, digest } of [...namedChapters].reverse()) {
 		if (!digest.keyCharacters.length) continue;
 		const eventRows = chapter.sourceEventIds.length ? await db.select().from(storyEvents).where(and(eq(storyEvents.storyId, storyId), inArray(storyEvents.id, chapter.sourceEventIds), eq(storyEvents.status, 'committed'))) : [];
-		const visibleEvents = eventRows.filter((event) => event.visibility !== 'secret' && asRecord(event.metadata).nonCanon !== true && asRecord(event.metadata).non_canon !== true && asRecord(event.metadata).superseded !== true);
-		const saved = await createChapterCharacterReferenceProposals({ storyId, chapter, digest, events: visibleEvents, sourceEntryIds: chapter.sourceEntryIds, serverVersion: story.serverVersion, now: nowIso(), recurringNames });
+		const saved = await createChapterCharacterReferenceProposals({ storyId, chapter, digest, events: eventRows, sourceEntryIds: chapter.sourceEntryIds, serverVersion: story.serverVersion, now: nowIso(), recurringNames });
 		for (const key of ['candidates', 'created', 'updated', 'skipped'] as const) result[key] += Number(saved[key] ?? 0);
 	}
 	return { ...result, reason: result.namedChapters === 0 ? 'The saved chapters contain no named-character digest tags. No candidates were invented.' : result.candidates === 0 ? 'No recurring or sufficiently evidenced unresolved characters were found in these saved chapters.' : null };
@@ -2732,13 +2224,8 @@ export async function autoApplyChapterCharacterContextUpdates(input: {
 	// Keep one prior chapter eligible so an interrupted refresh can catch up.
 	const windowStart = Math.max(1, input.chapterNumber - 1);
 	const db = getDb();
-	const proposals = await db.select({
-		id: patchProposals.id,
-		targetRecordId: patchProposals.targetRecordId,
-		operations: patchProposals.operations,
-		metadata: patchProposals.metadata,
-		sourceEntryIds: patchProposals.sourceEntryIds,
-	}).from(patchProposals).where(and(
+	// Keep the complete read snapshot for comparison under the proposal lock.
+	const proposals = await db.select().from(patchProposals).where(and(
 		eq(patchProposals.storyId, input.storyId),
 		eq(patchProposals.proposalType, 'character_context_update'),
 		eq(patchProposals.proposedBy, 'chapter_scribe'),
@@ -2760,14 +2247,15 @@ export async function autoApplyChapterCharacterContextUpdates(input: {
 	const candidateIds = [...new Set(eligibleProposals.map(proposal => proposal.targetRecordId).filter((id): id is string => !!id))];
 	const canonicalRows = candidateIds.length ? await db.select().from(entities).where(and(eq(entities.storyId, input.storyId), inArray(entities.id, candidateIds))) : [];
 	const canonicalById = new Map(canonicalRows.map(row => [row.id, row]));
-	for (const proposal of eligibleProposals) {
-		const canonical = canonicalById.get(proposal.targetRecordId);
-		if (!canonical) continue;
-		proposal.metadata = { ...asRecord(proposal.metadata), characterUpdateBaseVersion: canonical.serverVersion };
-		await db.update(patchProposals).set({ metadata: proposal.metadata }).where(and(
-			eq(patchProposals.storyId, input.storyId), eq(patchProposals.id, proposal.id),
-			inArray(patchProposals.status, ['pending', 'needs_review']),
-		));
+	const prepared = new Map<string, PreparedChapterCharacterUpdate>();
+	for (const snapshot of eligibleProposals) {
+		const canonical = canonicalById.get(snapshot.targetRecordId);
+		prepared.set(snapshot.id, {
+			snapshot,
+			metadata: canonical
+				? { ...snapshot.metadata, characterUpdateBaseVersion: canonical.serverVersion }
+				: snapshot.metadata,
+		});
 	}
 	const candidates = eligibleProposals.flatMap((proposal) => {
 		const state = characterContextOperationState(proposal.operations);
@@ -2841,18 +2329,20 @@ export async function autoApplyChapterCharacterContextUpdates(input: {
 					.filter((proposal) => proposal.targetRecordId)
 					.map((proposal) => [proposal.targetRecordId as string, proposal]),
 			);
-			let updatedCount = 0;
+			const refined = new Map<string, PreparedChapterCharacterUpdate>();
 			for (const update of refinement.updates) {
 				const proposal = proposalsByEntityId.get(update.entityId);
 				if (!proposal) continue;
-				await db.update(patchProposals).set({
+				const base = prepared.get(proposal.id)!;
+				refined.set(proposal.id, {
+					snapshot: proposal,
 					confidence: update.confidence,
 					operations: replaceCharacterContextOperationState(proposal.operations, {
 						...characterContextOperationState(proposal.operations),
 						...update.state,
-					}),
+					}) ?? proposal.operations,
 					metadata: {
-						...asRecord(proposal.metadata),
+						...base.metadata,
 						characterUpdateServiceId: refinement.effectiveServiceId,
 						characterUpdateModel: refinement.model,
 						characterUpdatePromptChars: refinement.promptChars,
@@ -2860,14 +2350,9 @@ export async function autoApplyChapterCharacterContextUpdates(input: {
 						characterUpdateSourceIds: sourceEvidence.map(entry => entry.id),
 						characterUpdatedAt: nowIso(),
 					},
-					updatedAt: nowIso(),
-				}).where(and(
-					eq(patchProposals.storyId, input.storyId),
-					eq(patchProposals.id, proposal.id),
-					inArray(patchProposals.status, ['pending', 'needs_review']),
-				));
-				updatedCount += 1;
+				});
 			}
+			for (const [id, update] of refined) prepared.set(id, update);
 			characterUpdate = {
 				status: refinement.status,
 				reason: refinement.reason,
@@ -2878,7 +2363,7 @@ export async function autoApplyChapterCharacterContextUpdates(input: {
 				proposedCount: refinement.proposedCount ?? 0,
 				unsupportedCount: refinement.unsupportedCount ?? 0,
 				refused: refinement.refused ?? [],
-				updatedCount,
+				updatedCount: refined.size,
 			};
 		} catch (error) {
 			console.warn('[jobs] character update refinement failed; applying deterministic chapter evidence:', error);
@@ -2894,6 +2379,7 @@ export async function autoApplyChapterCharacterContextUpdates(input: {
 	const result = await applyChapterScribeCharacterContextProposals({
 		storyId: input.storyId,
 		proposalIds,
+		prepared,
 		reviewer: 'chapter_scribe_auto',
 		notes: `Automatic character continuity refresh after chapters ${windowStart}-${input.chapterNumber}.`,
 	});
@@ -2997,19 +2483,26 @@ export interface ArcMemoryFields {
 	trackedEntityIds: string[];
 }
 
+function loadThreadStatuses(tx: Pick<ProcessorDb, 'select'>, storyId: string) {
+	return tx.select({ id: storyThreads.id, status: storyThreads.status }).from(storyThreads).where(eq(storyThreads.storyId, storyId));
+}
+
+type ThreadStatusRow = Pick<typeof storyThreads.$inferSelect, 'id' | 'status'>;
+function activeThreadIds(ids: string[], threads: ThreadStatusRow[]) {
+	const active = new Set(threads.filter(thread => thread.status !== 'closed' && thread.status !== 'abandoned').map(thread => thread.id));
+	return uniqueStrings(ids).filter(id => active.has(id));
+}
+
 export function canonicalArcOpenThreadIds(
 	arcChapters: Array<Pick<ChapterRow, 'metadata' | 'openThreads'>>,
-	canonicalThreads: Array<Pick<typeof storyThreads.$inferSelect, 'id' | 'status'>>,
+	canonicalThreads: ThreadStatusRow[],
 ): string[] {
-	const activeIds = new Set(canonicalThreads
-		.filter(thread => thread.status !== 'closed' && thread.status !== 'abandoned')
-		.map(thread => thread.id));
-	return uniqueStrings(arcChapters.flatMap((chapter) => {
+	return activeThreadIds(arcChapters.flatMap((chapter) => {
 		const metadata = asRecord(chapter.metadata);
 		return Array.isArray(metadata.openThreadIds)
 			? asStringArray(metadata.openThreadIds)
 			: asStringArray(chapter.openThreads);
-	})).filter(id => activeIds.has(id));
+	}), canonicalThreads);
 }
 
 function sectionLines(section: string): string[] {
@@ -3119,15 +2612,6 @@ export function buildArcMemoryFields(arcChapters: ArcSummaryChapter[]): ArcMemor
 	};
 }
 
-export function buildArcSummary(arcChapters: ArcSummaryChapter[]): string {
-	const fields = buildArcMemoryFields(arcChapters);
-	return [
-		`Arc overview:\n${arcChapters.map(chapter => summarizeMtheriosMemoryForRollup(chapter.sceneOutcome)).join('\n\n')}`,
-		fields.unresolvedThreads.length ? `Open threads:\n${fields.unresolvedThreads.map(thread => `- ${thread}`).join('\n')}` : '',
-		fields.characterArcs.length ? `Character movement:\n${fields.characterArcs.map(arc => `- ${arc.name}: ${arc.development}`).join('\n')}` : '',
-	].filter(Boolean).join('\n\n');
-}
-
 export async function summarizeArcMemoryWithLlm(storyId: string, arcChapters: ChapterRow[]) {
 	if (arcChapters.length !== CHAPTERS_PER_ARC || arcChapters.some((chapter, index) => index > 0 && chapter.number !== arcChapters[index - 1].number + 1)) {
 		throw new Error(`Arc requires ${CHAPTERS_PER_ARC} consecutive chapters.`);
@@ -3151,84 +2635,73 @@ export async function summarizeArcMemoryWithLlm(storyId: string, arcChapters: Ch
 	return { title: generated.title, summary, model: generated.model, fields, sourceAccounts: generated.accounts };
 }
 
-export async function upsertArcMemoryNode(input: {
+export async function upsertRollupMemoryNode(input: {
 	db?: ProjectionWriter;
 	storyId: string;
-	arcId: string;
 	title: string;
 	summary: string;
-	chapterIds: string[];
 	sourceEntryIds: string[];
-	entityIds: string[];
 	sourceEventIds: string[];
 	openThreadIds: string[];
+	entityIds: string[];
 	serverVersion: number;
 	now: string;
 	jobId: string;
 	sourceFingerprint: string;
 	sourceStart: number;
 	sourceEnd: number;
-	branchIds: string[];
-}): Promise<void> {
+} & ({ arcId: string; chapterIds: string[]; branchIds: string[] } | { sagaId: string; arcIds: string[] })): Promise<void> {
 	const db = input.db ?? getDb();
-	await db.insert(memoryNodes).values({
-		id: `mem_arc_${input.arcId}`,
-		storyId: input.storyId,
-		type: 'plot_ledger',
+	const arc = 'arcId' in input;
+	const kind = arc ? 'arc' : 'saga';
+	const changes = {
 		title: input.title,
 		content: input.summary,
 		summary: input.summary,
-		keywords: ['arc', 'terminal_rollup'],
 		entityIds: input.entityIds,
-		factionIds: [],
 		threadIds: input.openThreadIds,
-		locationId: null,
-		visibility: 'player_known',
-		importance: 0.78,
 		sourceEntryIds: input.sourceEntryIds,
 		sourceEventIds: input.sourceEventIds,
-		sourcePatchIds: [],
 		metadata: {
-			sourceType: 'terminal_arc_job',
+			sourceType: `terminal_${kind}_job`,
 			jobId: input.jobId,
-			chapterIds: input.chapterIds,
-			projectionCompiler: ARC_PROJECTION_COMPILER,
+			...(arc ? { chapterIds: input.chapterIds, branchIds: input.branchIds } : { arcIds: input.arcIds }),
+			projectionCompiler: arc ? ARC_PROJECTION_COMPILER : SAGA_PROJECTION_COMPILER,
 			projectionFingerprint: input.sourceFingerprint,
 			campaignId: input.storyId,
 			sourceStart: input.sourceStart,
 			sourceEnd: input.sourceEnd,
-			branchIds: input.branchIds,
 			pov: 'primary',
 		},
 		serverVersion: input.serverVersion,
-		createdAt: input.now,
 		updatedAt: input.now,
+	};
+	await db.insert(memoryNodes).values({
+		...changes,
+		id: `mem_${kind}_${arc ? input.arcId : input.sagaId}`,
+		storyId: input.storyId,
+		type: 'plot_ledger',
+		keywords: [kind, 'terminal_rollup'],
+		factionIds: [],
+		locationId: null,
+		visibility: 'player_known',
+		importance: arc ? 0.78 : 0.86,
+		sourcePatchIds: [],
+		createdAt: input.now,
 	}).onConflictDoUpdate({
 		target: memoryNodes.id,
-		set: {
-			title: input.title,
-			content: input.summary,
-			summary: input.summary,
-			entityIds: input.entityIds,
-			threadIds: input.openThreadIds,
-			sourceEntryIds: input.sourceEntryIds,
-			sourceEventIds: input.sourceEventIds,
-			metadata: {
-				sourceType: 'terminal_arc_job',
-				jobId: input.jobId,
-				chapterIds: input.chapterIds,
-				projectionCompiler: ARC_PROJECTION_COMPILER,
-				projectionFingerprint: input.sourceFingerprint,
-				campaignId: input.storyId,
-				sourceStart: input.sourceStart,
-				sourceEnd: input.sourceEnd,
-				branchIds: input.branchIds,
-				pov: 'primary',
-			},
-			serverVersion: input.serverVersion,
-			updatedAt: input.now,
-		},
+		set: changes,
 		setWhere: sql`${memoryNodes.serverVersion} <= excluded.server_version`,
+	});
+}
+
+function rollupInputsMatch<T extends { id: string; serverVersion: number }>(expected: T[], current: T[], fields: (keyof T)[]): boolean {
+	if (current.length !== expected.length) return false;
+	const byId = new Map(current.map(row => [row.id, row]));
+	return expected.every(input => {
+		const row = byId.get(input.id);
+		return row && row.serverVersion === input.serverVersion
+			&& fields.every(key => JSON.stringify(row[key]) === JSON.stringify(input[key]));
 	});
 }
 
@@ -3239,10 +2712,9 @@ export async function rollupArc(
 ): Promise<Record<string, unknown>> {
 	const chaptersPerArc = CHAPTERS_PER_ARC;
 	const db = getDb();
-	const [chapterRows, arcRows, canonicalThreadRows] = await timePhase(recorder, 'job.rollup_arc.load_context', { chaptersPerArc }, () => Promise.all([
+	const [chapterRows, arcRows] = await timePhase(recorder, 'job.rollup_arc.load_context', { chaptersPerArc }, () => Promise.all([
 		db.select().from(chapters).where(eq(chapters.storyId, job.storyId)).orderBy(asc(chapters.number)),
 		db.select().from(arcs).where(eq(arcs.storyId, job.storyId)).orderBy(asc(arcs.number)),
-		db.select({ id: storyThreads.id, status: storyThreads.status }).from(storyThreads).where(eq(storyThreads.storyId, job.storyId)),
 	]));
 	const covered = new Set(arcRows.flatMap((arc) => asStringArray(arc.chapterIds)));
 	const uncovered = chapterRows.filter((chapter) => !covered.has(chapter.id));
@@ -3277,20 +2749,6 @@ export async function rollupArc(
 			sourceEventIds,
 			chapterFingerprints: arcChapters.map((chapter) => asRecord(chapter.metadata).projectionFingerprint ?? null),
 		});
-		const openThreadIds = canonicalArcOpenThreadIds(arcChapters, canonicalThreadRows);
-		const chaptersStillMatch = await timePhase(recorder, 'job.rollup_arc.revalidate_chapters', {
-			chapters: arcChapters.length,
-		}, () => projectionChaptersStillMatch(job.storyId, arcChapters));
-		if (!chaptersStillMatch) {
-			return {
-				created: false,
-				reason: 'projection_dependencies_changed',
-				uncoveredChapters: uncovered.length,
-				chaptersPerArc,
-			};
-		}
-		const now = nowIso();
-		const serverVersion = await timePhase(recorder, 'job.rollup_arc.bump_version', {}, () => bumpStoryVersion(job.storyId));
 		const metadata = {
 			sourceType: 'terminal_arc_job',
 			summarySource: 'llm',
@@ -3315,54 +2773,31 @@ export async function rollupArc(
 			trackedEntityIds: fields.trackedEntityIds,
 		};
 
-		const [arc] = await timePhase(recorder, 'job.rollup_arc.persist_projection', {
+		const result = await timePhase(recorder, 'job.rollup_arc.persist_projection', {
 			chapterCount: arcChapters.length,
 		}, () => db.transaction(async (tx) => {
 			await tx.select({ id: stories.id }).from(stories).where(eq(stories.id, job.storyId)).for('update');
 			// Another rollup may have completed while this batch was being summarized.
 			const currentArcs = await tx.select({ number: arcs.number, chapterIds: arcs.chapterIds }).from(arcs).where(eq(arcs.storyId, job.storyId));
 			const currentCoverage = new Set(currentArcs.flatMap(arc => asStringArray(arc.chapterIds)));
-			if (chapterIds.some(id => currentCoverage.has(id))) return [];
-			const number = currentArcs.reduce((latest, arc) => Math.max(latest, arc.number), 0) + 1;
+			if (chapterIds.some(id => currentCoverage.has(id))) return 'superseded' as const;
 			const currentChapters = await tx.select().from(chapters).where(and(eq(chapters.storyId, job.storyId), inArray(chapters.id, chapterIds)));
-			if (currentChapters.length !== arcChapters.length || arcChapters.some(chapter => {
-				const current = currentChapters.find(row => row.id === chapter.id);
-				return !current || current.sceneOutcome !== chapter.sceneOutcome || current.serverVersion !== chapter.serverVersion;
-			})) return [];
-
+			if (!rollupInputsMatch(arcChapters, currentChapters, ['sceneOutcome', 'metadata', 'sourceEntryIds', 'sourceEventIds'])) {
+				return 'dependencies_changed' as const;
+			}
+			const openThreadIds = canonicalArcOpenThreadIds(arcChapters, await loadThreadStatuses(tx, job.storyId));
+			const number = currentArcs.reduce((latest, arc) => Math.max(latest, arc.number), 0) + 1;
+			const serverVersion = await bumpStoryVersion(job.storyId, tx);
+			const now = nowIso();
+			const projection = { storyId: job.storyId, title, summary, chapterIds, sourceEventIds, openThreadIds, serverVersion };
 			const [savedArc] = await tx.insert(arcs).values({
-				id: arcId,
-				storyId: job.storyId,
-				number,
-				title,
-				summary,
-				chapterIds,
-				sourceEventIds,
-				openThreadIds,
-				metadata,
-				serverVersion,
-				createdAt: now,
-				updatedAt: now,
+				...projection, id: arcId, number, metadata, createdAt: now, updatedAt: now,
 			}).onConflictDoNothing().returning();
-			if (!savedArc) return [];
-			await upsertArcMemoryNode({
-				db: tx,
-				storyId: job.storyId,
-				arcId,
-				title,
-				summary,
-				chapterIds,
-				sourceEntryIds,
-				entityIds: fields.trackedEntityIds,
-				sourceEventIds,
-				openThreadIds,
-				serverVersion,
-				now,
-				jobId: job.id,
-				sourceFingerprint,
-				sourceStart: Number.isFinite(sourceStart) ? sourceStart : 0,
-				sourceEnd,
-				branchIds,
+			if (!savedArc) return 'superseded' as const;
+			await upsertRollupMemoryNode({
+				...projection, db: tx, arcId, now, jobId: job.id, branchIds,
+				sourceEntryIds, entityIds: fields.trackedEntityIds, sourceFingerprint,
+				sourceStart: metadata.sourceStart ?? 0, sourceEnd,
 			});
 			// Dependent work commits with the arc; a retry finds the arc covered and
 			// would otherwise never queue the saga or Director review again.
@@ -3379,27 +2814,18 @@ export async function rollupArc(
 				trigger: 'arc_created',
 				scopeId: savedArc.id,
 			}, tx);
-			return [{ ...savedArc, sagaJobId, plotBrainJobId }];
+			return { arcId: savedArc.id, number: savedArc.number, chapterCount: arcChapters.length, sagaJobId, plotBrainJobId };
 		}));
-		if (!arc) continue;
-		createdArcs.push({ arcId: arc.id, number: arc.number, chapterCount: arcChapters.length, sagaJobId: arc.sagaJobId, plotBrainJobId: arc.plotBrainJobId });
+		if (result === 'dependencies_changed') {
+			return { created: createdArcs.length > 0, reason: 'projection_dependencies_changed', uncoveredChapters: uncovered.length,
+				chaptersPerArc, arcCount: createdArcs.length, arcs: createdArcs };
+		}
+		if (result !== 'superseded') createdArcs.push(result);
 	}
 	if (createdArcs.length === 0) return { created: false, reason: 'projection_superseded' };
 
-	const firstArc = createdArcs[0];
-	const latestArc = createdArcs[createdArcs.length - 1];
-	const plotBrainJobId = latestArc.plotBrainJobId;
-	const sagaJobId = latestArc.sagaJobId;
-	return {
-		created: true,
-		arcId: firstArc.arcId,
-		number: firstArc.number,
-		chapterCount: firstArc.chapterCount,
-		arcCount: createdArcs.length,
-		arcs: createdArcs,
-		plotBrainJobId,
-		sagaJobId,
-	};
+	const { sagaJobId, plotBrainJobId } = createdArcs[createdArcs.length - 1];
+	return { created: true, ...createdArcs[0], arcCount: createdArcs.length, arcs: createdArcs, plotBrainJobId, sagaJobId };
 }
 
 type SagaSummaryArc = Pick<ArcRow, 'id' | 'number' | 'title' | 'summary' | 'chapterIds' | 'sourceEventIds' | 'openThreadIds' | 'metadata'>;
@@ -3407,38 +2833,32 @@ type SagaSummaryArc = Pick<ArcRow, 'id' | 'number' | 'title' | 'summary' | 'chap
 export interface SagaMemoryFields {
 	keyFactionShifts: string[];
 	majorPowerChanges: string[];
-	lingeringThreads: string[];
 	overallTone: string;
 	trackedEntityIds: string[];
 }
 
-export function selectSagaRollupBatches<T extends { id: string }>(
+export function planSagaRollup<T extends { id: string }>(
 	arcRows: T[],
 	sagaRows: Array<{ arcIds: string[] }>,
 	arcsPerSaga = SAGA_ROLLUP_ARCS,
-): T[][] {
+) {
 	const covered = new Set(sagaRows.flatMap((saga) => asStringArray(saga.arcIds)));
 	const uncovered = arcRows.filter((arc) => !covered.has(arc.id));
 	const batches: T[][] = [];
 	for (let index = 0; index + arcsPerSaga <= uncovered.length; index += arcsPerSaga) {
 		batches.push(uncovered.slice(index, index + arcsPerSaga));
 	}
-	return batches;
+	return { batches, uncoveredCount: uncovered.length };
 }
 
 export function buildSagaMemoryFields(sagaArcs: SagaSummaryArc[]): SagaMemoryFields {
 	const metadataRows = sagaArcs.map((arc) => asRecord(arc.metadata));
 	const keyFactionShifts = uniqueStrings(metadataRows.flatMap((metadata) => asStringArray(metadata.keyFactionShifts))).slice(0, 24);
 	const majorPowerChanges = uniqueStrings(metadataRows.flatMap((metadata) => asStringArray(metadata.majorPowerChanges))).slice(0, 24);
-	const lingeringThreads = uniqueStrings(sagaArcs.flatMap((arc) => [
-		...asStringArray(arc.openThreadIds),
-		...asStringArray(asRecord(arc.metadata).unresolvedThreads),
-	])).slice(0, 32);
 	const tones = uniqueStrings(metadataRows.flatMap((metadata) => typeof metadata.emotionalProgression === 'string' ? [metadata.emotionalProgression] : [])).slice(0, 12);
 	return {
 		keyFactionShifts,
 		majorPowerChanges,
-		lingeringThreads,
 		overallTone: tones.length ? tones.join(' -> ') : 'Carry forward the consequences, power shifts, and unresolved threads established by these arcs.',
 		trackedEntityIds: uniqueStrings(metadataRows.flatMap((metadata) => asStringArray(metadata.trackedEntityIds))).slice(0, 32),
 	};
@@ -3463,75 +2883,6 @@ export function renderSagaSummary(saga: Pick<SagaMemory, 'period' | 'sections' |
 	].filter(Boolean).join('\n\n');
 }
 
-export async function upsertSagaMemoryNode(input: {
-	db?: ProjectionWriter;
-	storyId: string;
-	sagaId: string;
-	title: string;
-	summary: string;
-	arcIds: string[];
-	sourceEntryIds: string[];
-	sourceEventIds: string[];
-	openThreadIds: string[];
-	entityIds: string[];
-	serverVersion: number;
-	now: string;
-	jobId: string;
-	sourceFingerprint: string;
-	sourceStart: number;
-	sourceEnd: number;
-}): Promise<void> {
-	const db = input.db ?? getDb();
-	const metadata = {
-		sourceType: 'terminal_saga_job',
-		jobId: input.jobId,
-		arcIds: input.arcIds,
-		projectionCompiler: SAGA_PROJECTION_COMPILER,
-		projectionFingerprint: input.sourceFingerprint,
-		campaignId: input.storyId,
-		sourceStart: input.sourceStart,
-		sourceEnd: input.sourceEnd,
-		pov: 'primary',
-	};
-	await db.insert(memoryNodes).values({
-		id: `mem_saga_${input.sagaId}`,
-		storyId: input.storyId,
-		type: 'plot_ledger',
-		title: input.title,
-		content: input.summary,
-		summary: input.summary,
-		keywords: ['saga', 'terminal_rollup'],
-		entityIds: input.entityIds,
-		factionIds: [],
-		threadIds: input.openThreadIds,
-		locationId: null,
-		visibility: 'player_known',
-		importance: 0.86,
-		sourceEntryIds: input.sourceEntryIds,
-		sourceEventIds: input.sourceEventIds,
-		sourcePatchIds: [],
-		metadata,
-		serverVersion: input.serverVersion,
-		createdAt: input.now,
-		updatedAt: input.now,
-	}).onConflictDoUpdate({
-		target: memoryNodes.id,
-		set: {
-			title: input.title,
-			content: input.summary,
-			summary: input.summary,
-			entityIds: input.entityIds,
-			threadIds: input.openThreadIds,
-			sourceEntryIds: input.sourceEntryIds,
-			sourceEventIds: input.sourceEventIds,
-			metadata,
-			serverVersion: input.serverVersion,
-			updatedAt: input.now,
-		},
-		setWhere: sql`${memoryNodes.serverVersion} <= excluded.server_version`,
-	});
-}
-
 /** Sagas from another compiler (the v1 five-arc concatenation) are replaced; their arcs count as uncovered. */
 function isCurrentSaga(saga: { metadata: unknown }): boolean {
 	return asRecord(saga.metadata).projectionCompiler === SAGA_PROJECTION_COMPILER;
@@ -3539,16 +2890,13 @@ function isCurrentSaga(saga: { metadata: unknown }): boolean {
 
 async function rollupSaga(job: BackendJobRow, recorder?: TimingRecorder): Promise<Record<string, unknown>> {
 	const db = getDb();
-	const [arcRows, sagaRows, canonicalThreadRows] = await timePhase(recorder, 'job.rollup_saga.load_context', { arcsPerSaga: SAGA_ROLLUP_ARCS }, () => Promise.all([
+	const [arcRows, sagaRows] = await timePhase(recorder, 'job.rollup_saga.load_context', { arcsPerSaga: SAGA_ROLLUP_ARCS }, () => Promise.all([
 		db.select().from(arcs).where(eq(arcs.storyId, job.storyId)).orderBy(asc(arcs.number)).limit(200),
 		db.select().from(sagas).where(eq(sagas.storyId, job.storyId)).orderBy(asc(sagas.number)).limit(100),
-		db.select({ id: storyThreads.id, status: storyThreads.status }).from(storyThreads).where(eq(storyThreads.storyId, job.storyId)),
 	]));
 	const currentSagas = sagaRows.filter(isCurrentSaga);
-	const coveredSagaArcs = new Set(currentSagas.flatMap((saga) => asStringArray(saga.arcIds)));
-	const uncoveredArcs = arcRows.filter((arc) => !coveredSagaArcs.has(arc.id));
-	const batches = selectSagaRollupBatches(arcRows, currentSagas, SAGA_ROLLUP_ARCS);
-	if (batches.length === 0) return { created: false, reason: 'saga_threshold_not_met', uncoveredArcs: uncoveredArcs.length, arcsPerSaga: SAGA_ROLLUP_ARCS };
+	const { batches, uncoveredCount: uncoveredArcs } = planSagaRollup(arcRows, currentSagas);
+	if (batches.length === 0) return { created: false, reason: 'saga_threshold_not_met', uncoveredArcs, arcsPerSaga: SAGA_ROLLUP_ARCS };
 
 	const createdSagas: Array<{ sagaId: string; number: number; arcCount: number }> = [];
 	for (const sagaArcs of batches) {
@@ -3572,22 +2920,6 @@ async function rollupSaga(job: BackendJobRow, recorder?: TimingRecorder): Promis
 			arcIds,
 			arcFingerprints: sagaArcs.map((arc) => asRecord(arc.metadata).projectionFingerprint ?? null),
 		});
-		const activeThreadIds = new Set(canonicalThreadRows.filter((thread) => thread.status !== 'closed' && thread.status !== 'abandoned').map((thread) => thread.id));
-		const openThreadIds = uniqueStrings(sagaArcs.flatMap((arc) => arc.openThreadIds)).filter((threadId) => activeThreadIds.has(threadId));
-		const arcsStillMatch = await timePhase(recorder, 'job.rollup_saga.revalidate_arcs', {
-			arcs: sagaArcs.length,
-		}, () => projectionArcsStillMatch(job.storyId, sagaArcs));
-		if (!arcsStillMatch) {
-			return {
-				created: createdSagas.length > 0,
-				reason: 'projection_dependencies_changed',
-				uncoveredArcs: uncoveredArcs.length,
-				arcsPerSaga: SAGA_ROLLUP_ARCS,
-				sagas: createdSagas,
-			};
-		}
-		const now = nowIso();
-		const serverVersion = await timePhase(recorder, 'job.rollup_saga.bump_version', {}, () => bumpStoryVersion(job.storyId));
 		const metadata = {
 			sourceType: 'terminal_saga_job',
 			summarySource: 'llm',
@@ -3610,69 +2942,73 @@ async function rollupSaga(job: BackendJobRow, recorder?: TimingRecorder): Promis
 			consequence: generated.consequence,
 			continuity: generated.continuity,
 		};
-		const [saga] = await timePhase(recorder, 'job.rollup_saga.persist_projection', { arcCount: sagaArcs.length }, () => db.transaction(async (tx) => {
+		const result = await timePhase(recorder, 'job.rollup_saga.persist_projection', { arcCount: sagaArcs.length }, () => db.transaction(async (tx) => {
 			await tx.select({ id: stories.id }).from(stories).where(eq(stories.id, job.storyId)).for('update');
 			// Another rollup may have covered these arcs while this saga was being written.
 			const currentRows = await tx.select({ id: sagas.id, number: sagas.number, arcIds: sagas.arcIds, metadata: sagas.metadata }).from(sagas).where(eq(sagas.storyId, job.storyId));
 			const current = currentRows.filter(isCurrentSaga);
-			if (current.some((row) => asStringArray(row.arcIds).some((arcId) => arcIds.includes(arcId)))) return [];
+			if (current.some((row) => asStringArray(row.arcIds).some((arcId) => arcIds.includes(arcId)))) return 'superseded' as const;
+			const currentArcs = await tx.select({ id: arcs.id, serverVersion: arcs.serverVersion, metadata: arcs.metadata,
+				chapterIds: arcs.chapterIds, sourceEventIds: arcs.sourceEventIds }).from(arcs)
+				.where(and(eq(arcs.storyId, job.storyId), inArray(arcs.id, arcIds)));
+			if (!rollupInputsMatch(sagaArcs, currentArcs, ['metadata', 'chapterIds', 'sourceEventIds'])) {
+				return 'dependencies_changed' as const;
+			}
+			const serverVersion = await bumpStoryVersion(job.storyId, tx);
+			const now = nowIso();
 			const outdatedIds = currentRows.filter((row) => !isCurrentSaga(row)).map((row) => row.id);
 			if (outdatedIds.length) {
 				await tx.delete(memoryNodes).where(and(eq(memoryNodes.storyId, job.storyId), inArray(memoryNodes.id, outdatedIds.map((id) => `mem_saga_${id}`))));
 				await tx.delete(sagas).where(and(eq(sagas.storyId, job.storyId), inArray(sagas.id, outdatedIds)));
 			}
+			const openThreadIds = activeThreadIds(sagaArcs.flatMap(arc => arc.openThreadIds), await loadThreadStatuses(tx, job.storyId));
 			const number = current.reduce((latest, row) => Math.max(latest, row.number), 0) + 1;
-			const [savedSaga] = await tx.insert(sagas).values({
-				id: sagaId,
-				storyId: job.storyId,
-				number,
-				title,
-				summary,
-				arcIds,
+			const changes = {
+				number, title, summary, arcIds, sourceEventIds, openThreadIds, metadata, serverVersion, updatedAt: now,
 				keyFactionShifts: fields.keyFactionShifts,
 				majorPowerChanges: fields.majorPowerChanges,
 				lingeringThreads: generated.openThreads,
 				overallTone: fields.overallTone,
-				sourceEventIds,
-				openThreadIds,
-				metadata,
-				serverVersion,
-				createdAt: now,
-				updatedAt: now,
+			};
+			const [savedSaga] = await tx.insert(sagas).values({
+				...changes, id: sagaId, storyId: job.storyId, createdAt: now,
 			}).onConflictDoUpdate({
 				target: sagas.id,
-				set: { number, title, summary, arcIds, keyFactionShifts: fields.keyFactionShifts, majorPowerChanges: fields.majorPowerChanges, lingeringThreads: generated.openThreads, overallTone: fields.overallTone, sourceEventIds, openThreadIds, metadata, serverVersion, updatedAt: now },
+				set: changes,
 				setWhere: sql`${sagas.serverVersion} <= excluded.server_version`,
 			}).returning();
-			if (savedSaga) await upsertSagaMemoryNode({
-				db: tx,
-				storyId: job.storyId,
-				sagaId: savedSaga.id,
-				title: `Saga ${number}: ${title}`,
-				summary,
-				arcIds,
-				sourceEntryIds,
-				sourceEventIds,
-				openThreadIds,
-				entityIds: fields.trackedEntityIds,
-				serverVersion,
-				now,
-				jobId: job.id,
-				sourceFingerprint,
-				sourceStart: Number.isFinite(sourceStart) ? sourceStart : 0,
-				sourceEnd,
+			if (!savedSaga) return 'superseded' as const;
+			await upsertRollupMemoryNode({
+				db: tx, storyId: job.storyId, sagaId: savedSaga.id, now, jobId: job.id, serverVersion,
+				title: `Saga ${number}: ${title}`, summary, arcIds, sourceEntryIds, sourceEventIds, openThreadIds,
+				entityIds: fields.trackedEntityIds, sourceFingerprint, sourceStart: metadata.sourceStart ?? 0, sourceEnd,
 			});
-			return [savedSaga];
+			return { sagaId: savedSaga.id, number: savedSaga.number, arcCount: sagaArcs.length };
 		}));
-		if (!saga) continue;
-		createdSagas.push({ sagaId: saga.id, number: saga.number, arcCount: sagaArcs.length });
+		if (result === 'dependencies_changed') {
+			return { created: createdSagas.length > 0, reason: 'projection_dependencies_changed', uncoveredArcs,
+				arcsPerSaga: SAGA_ROLLUP_ARCS, sagas: createdSagas };
+		}
+		if (result !== 'superseded') createdSagas.push(result);
 	}
 	if (createdSagas.length === 0) return { created: false, reason: 'projection_superseded' };
 	return { created: true, sagaId: createdSagas[0].sagaId, number: createdSagas[0].number, arcCount: createdSagas[0].arcCount, sagas: createdSagas };
 }
 
+export function storyVaultSyncOptions(payload: Record<string, unknown>, sourceJobId: string) {
+	const recreate = payload.recreate === true;
+	const options = {
+		clean: payload.clean !== false, index: payload.index === true,
+		provider: typeof payload.provider === 'string' ? payload.provider : null,
+		model: typeof payload.model === 'string' ? payload.model : null,
+	};
+	const dryRun = payload.dryRun === true;
+	return { ...options, dryRun, recreate, followup: { ...options, dryRun, sourceJobId } };
+}
+
 async function syncStoryVault(job: BackendJobRow, recorder?: TimingRecorder): Promise<Record<string, unknown>> {
 	const payload = asRecord(job.payload);
+	const { clean, index, recreate, dryRun, provider, model, followup } = storyVaultSyncOptions(payload, job.id);
 	const config = getMtheriosAppConfig();
 	const requestedVersion = asNumber(payload.serverVersion, 0);
 	const beforeStatus = await timePhase(recorder, 'job.sync_story_vault.status_before', { requestedVersion }, () => getStoryVaultStatus(job.storyId, config));
@@ -3685,22 +3021,11 @@ async function syncStoryVault(job: BackendJobRow, recorder?: TimingRecorder): Pr
 			collection: beforeStatus.collection,
 			counts: beforeStatus.manifest?.counts ?? {},
 		}
-		: await timePhase(recorder, 'job.sync_story_vault.materialize', { clean: payload.clean !== false }, () => materializeStoryVault({
-			storyId: job.storyId,
-			clean: payload.clean !== false,
-		}));
-	const shouldIndex = payload.index === true || config.wikiAutoIndexStoryVaults;
-	const indexed = shouldIndex
-		? await timePhase(recorder, 'job.sync_story_vault.index', {
-			recreate: payload.recreate === true,
-			dryRun: payload.dryRun === true,
-		}, () => indexWiki({
-			storyId: job.storyId,
-			recreate: payload.recreate === true,
-			dryRun: payload.dryRun === true,
-			provider: typeof payload.provider === 'string' ? payload.provider : null,
-			model: typeof payload.model === 'string' ? payload.model : null,
-		}))
+		: await timePhase(recorder, 'job.sync_story_vault.materialize', { clean }, () =>
+			materializeStoryVault({ storyId: job.storyId, clean }));
+	const indexed = index || config.wikiAutoIndexStoryVaults
+		? await timePhase(recorder, 'job.sync_story_vault.index', { recreate, dryRun }, () =>
+			indexWiki({ storyId: job.storyId, recreate, dryRun, provider, model }))
 		: null;
 	const status = await timePhase(recorder, 'job.sync_story_vault.status_after', {}, () => getStoryVaultStatus(job.storyId, config));
 	const followupVersion = storyVaultFollowupVersion(status);
@@ -3709,14 +3034,7 @@ async function syncStoryVault(job: BackendJobRow, recorder?: TimingRecorder): Pr
 			storyId: job.storyId,
 			serverVersion: followupVersion,
 			reason: 'catchup',
-			payload: {
-				clean: payload.clean,
-				index: payload.index,
-				recreate: payload.recreate,
-				provider: payload.provider,
-				model: payload.model,
-				sourceJobId: job.id,
-			},
+			payload: followup,
 		}))
 		: null;
 	return {
@@ -3744,13 +3062,14 @@ export function storyVaultFollowupVersion(
 
 async function indexCanonicalRecordsJob(job: BackendJobRow): Promise<Record<string, unknown>> {
 	const payload = asRecord(job.payload);
-	const maxRecords = Number(payload.maxRecords);
+	const limit = Number(payload.maxRecords);
+	const maxRecords = Number.isFinite(limit) ? limit : 40;
 	const result = await indexCanonicalRecords({
 		storyId: job.storyId,
 		recordTypes: asStringArray(payload.recordTypes),
 		recordId: typeof payload.recordId === 'string' ? payload.recordId : null,
 		recreate: payload.recreate === true,
-		maxRecords: Number.isFinite(maxRecords) ? maxRecords : 40,
+		maxRecords,
 	});
 	if (typeof result.failed === 'number' && result.failed > 0) {
 		throw new Error(`Canonical indexing failed for ${result.failed} record${result.failed === 1 ? '' : 's'} in ${result.collection}.`);
@@ -3759,13 +3078,9 @@ async function indexCanonicalRecordsJob(job: BackendJobRow): Promise<Record<stri
 		await enqueueBackendJob({
 			storyId: job.storyId,
 			type: 'index_canonical_records',
-			dedupeKey: `canonical-index-cont-${job.id}-${Date.now()}`,
-			payload: {
-				...payload,
-				recreate: false,
-				maxRecords: Number.isFinite(maxRecords) ? maxRecords : 40,
-				continuedFromJobId: job.id,
-			},
+			// A replay shares its pending child; the next batch has its own parent ID.
+			dedupeKey: `canonical-index-cont-${job.id}`,
+			payload: { ...payload, recreate: false, maxRecords, continuedFromJobId: job.id },
 			maxAttempts: 3,
 		});
 	}
@@ -3799,9 +3114,7 @@ export async function extractTurnState(job: BackendJobRow, recorder?: TimingReco
 		narration,
 	});
 	const initialSources = await timePhase(recorder, 'job.extract_turn_state.validate_sources', {}, validateSources);
-	if (initialSources.error) {
-		return { status: 'skipped_source_invalid', reason: initialSources.error, operationCount: 0 };
-	}
+	if (initialSources.error) return skip(initialSources.error, 'initial');
 	// The narrator's own list of what this passage changed, saved with the narration.
 	const narratorChanges = narratorChangesFromMetadata(initialSources.entries.find(entry => entry.id === assistantEntryId)?.metadata);
 	const memorySettingsPayload = asRecord(payload.memorySettings);
@@ -3857,7 +3170,7 @@ export async function extractTurnState(job: BackendJobRow, recorder?: TimingReco
 	// Resolved once, only when needed; an unavailable Decisions role leaves the Classifier path unchanged.
 	const classifierDecisionService = () => decisionService ??= resolveDecisionService().catch(() => null);
 	const [campaignStory] = await getDb().select({ metadata: stories.metadata }).from(stories).where(eq(stories.id, job.storyId)).limit(1);
-	const extractionPlan = buildDeferredStateExtractionPrompt({
+	const context = {
 		campaignMetadata: campaignStory?.metadata,
 		characters: classifierCharacters,
 		agreements: classifierAgreements,
@@ -3868,17 +3181,20 @@ export async function extractTurnState(job: BackendJobRow, recorder?: TimingReco
 		narratorChanges,
 		playerText,
 		narration,
-		responseSchema: stateExtractionResponseSchema.schema,
+	};
+	const extractionPlan = buildDeferredStateExtractionPrompt({
+		...context, responseSchema: stateExtractionResponseSchema.schema,
 		attemptCount: job.attemptCount,
 		lastError: job.lastError,
 	});
 	const initialGeneration = extractionPlan.compactRecovery
 		? classifierRepairGeneration(classifierGeneration, { finishReason: 'length' })
 		: { maxTokens: classifierMaxTokens, reasoningEffort: classifierGeneration.reasoningEffort ?? 'off' };
-	let extractionPrompt = extractionPlan.prompt;
-	let extractionSystem = extractionPlan.compactRecovery
-		? `${classifierSystem}\nRecover the prior invalid extraction. Return strict JSON only.`
-		: classifierSystem;
+	let request = {
+		...initialGeneration, temperature: classifierGeneration.temperature, prompt: extractionPlan.prompt,
+		system: extractionPlan.compactRecovery
+			? `${classifierSystem}\nRecover the prior invalid extraction. Return strict JSON only.` : classifierSystem,
+	};
 	const effectiveServiceId = 'classifier';
 	const responseFormat = getProviderCapabilities(classifierProfile, classifierGeneration.model).structuredOutputs
 		? 'json_schema'
@@ -3892,72 +3208,96 @@ export async function extractTurnState(job: BackendJobRow, recorder?: TimingReco
 		responseSchemaName: 'mtherios_state_patch',
 		compactRecovery: extractionPlan.compactRecovery,
 	};
-	let attemptNumber = 1;
-	let attemptLogged = false;
-	const logAttempt = async (options: Parameters<typeof logDeferredStateExtractionCall>[0]) => {
-		if (attemptLogged) return;
-		await logDeferredStateExtractionCall({ ...options, metadata: {
-			...options.metadata,
-			extractionAttempt: attemptNumber,
-			extractionAttemptKind: attemptNumber === 1 ? 'initial' : 'json_repair',
-		} });
-		attemptLogged = true;
-	};
-	const recordProviderAttempt = (attempt: ServerGenerationAttempt) => logDeferredStateExtractionCall({
-		job, clientTurnId, profile: classifierProfile, result: generationAttemptResult(attempt),
-		status: attempt.status, error: attempt.error ?? undefined,
-		metadata: { ...logMetadata, extractionAttempt: attemptNumber,
-			extractionAttemptKind: attemptNumber === 1 ? 'initial' : 'json_repair',
-			parseOutcome: 'not_started', applyOutcome: 'not_started' },
-	});
 	let extractionResult: ServerGenerationResult;
-	try {
-		extractionResult = await timePhase(recorder, 'job.extract_turn_state.llm', {
+	let attempt = { n: 1, logged: false };
+	const nextAttempt = () => {
+		attempt = { n: attempt.n + 1, logged: false };
+	};
+	const log = async (
+		status: 'success' | 'error',
+		result: GenerationResult,
+		outcome: { parseOutcome: string; applyOutcome: string; [key: string]: unknown },
+		options: { snapshot: 'none' | 'prompt' | 'output'; error?: unknown; provider?: boolean },
+	) => {
+		// Provider callbacks are independent of the single terminal log for this attempt.
+		if (!options.provider && attempt.logged) return;
+		const snapshot = options.snapshot === 'none' ? {} : {
+			debugSnapshot: buildTurnDebugSnapshot({
+				kind: 'state_extraction', playerText, system: request.system, prompt: request.prompt,
+				...(options.snapshot === 'output' ? { output: extractionResult.text } : {}),
+			}),
+		};
+		await recordGenerationApiCalls({
+			storyId: job.storyId,
 			serviceId: 'classifier',
-			effectiveServiceId,
-			model: classifierGeneration.model ?? null,
-		}, () => generateServerTextWithMetrics({
+			operation: 'turn.state_extraction',
 			profile: classifierProfile,
-			model: classifierGeneration.model,
-			temperature: classifierGeneration.temperature,
-			maxTokens: initialGeneration.maxTokens,
-			reasoningEffort: initialGeneration.reasoningEffort,
-			...serviceTierOption(classifierGeneration),
-			system: extractionSystem,
-			prompt: extractionPrompt,
-			responseSchema: stateExtractionResponseSchema,
-			onAttempt: recordProviderAttempt,
-		}));
-	} catch (error) {
-		const failedResult = generationErrorResult(error);
-		if (failedResult) {
-			await timePhase(recorder, 'job.extract_turn_state.log_error', {
-				statusCode: failedResult.statusCode ?? null,
-			}, () => logAttempt({
-				job,
-				clientTurnId,
-				profile: classifierProfile,
-				result: failedResult,
-				status: 'error',
-				error,
-				metadata: {
-					...logMetadata,
-					parseOutcome: 'not_started',
-					applyOutcome: 'not_started',
-					reasoningTokens: failedResult.usage?.reasoningTokens ?? null,
-					statusCode: failedResult.statusCode ?? null,
-					debugSnapshot: buildTurnDebugSnapshot({
-						kind: 'state_extraction',
-						playerText,
-						system: extractionSystem,
-						prompt: extractionPrompt,
-					}),
-				},
-			}));
+			result, status, error: options.error,
+			metadata: {
+				jobId: job.id, clientTurnId, deferred: true,
+				...logMetadata, ...outcome, ...snapshot,
+				extractionAttempt: attempt.n,
+				extractionAttemptKind: attempt.n === 1 ? 'initial' : 'json_repair',
+			},
+		});
+		if (!options.provider) attempt.logged = true;
+	};
+	async function skip(reason: string, parseOutcome: 'initial' | 'before_repair' | 'not_started' | 'valid') {
+		const skipped = { status: 'skipped_source_invalid', reason, operationCount: 0 };
+		if (parseOutcome === 'initial') return skipped;
+		if (parseOutcome !== 'before_repair') {
+			await log('success', extractionResult, { parseOutcome, applyOutcome: 'skipped_source_invalid', reason },
+				{ snapshot: 'none' });
 		}
+		return { ...skipped, chapterSummaryJobId };
+	}
+	const callClassifier = async (kind: 'initial' | 'repair') => {
+		const repair = kind === 'repair';
+		if (repair) {
+			logMetadata.maxOutputTokens = request.maxTokens;
+			logMetadata.compactRecovery = true;
+			nextAttempt();
+		}
+		const notStarted = { parseOutcome: 'not_started', applyOutcome: 'not_started' };
+		try {
+			const result = await timePhase(recorder, repair ? 'job.extract_turn_state.llm_repair' : 'job.extract_turn_state.llm', {
+				serviceId: 'classifier',
+				effectiveServiceId,
+				model: classifierGeneration.model ?? null,
+			}, () => generateServerTextWithMetrics({
+				profile: classifierProfile,
+				model: classifierGeneration.model,
+				...serviceTierOption(classifierGeneration), ...request,
+				responseSchema: stateExtractionResponseSchema,
+				onAttempt: (provider: ServerGenerationAttempt) => log(provider.status, generationAttemptResult(provider),
+					notStarted, { snapshot: 'none', provider: true, error: provider.error ?? undefined }),
+			}));
+			return { ok: true, result } as const;
+		} catch (error) {
+			const failedResult = generationErrorResult(error);
+			if (failedResult) {
+				const statusCode = failedResult.statusCode ?? null;
+				const recordFailure = () => log('error', failedResult, {
+					...notStarted,
+					...(repair ? {} : { reasoningTokens: failedResult.usage?.reasoningTokens ?? null, statusCode }),
+				}, { snapshot: 'prompt', error });
+				if (repair) await recordFailure();
+				else await timePhase(recorder, 'job.extract_turn_state.log_error', { statusCode }, recordFailure);
+			} else if (repair) {
+				// No repair result to account for. The original parse failure was already logged.
+				attempt.logged = true;
+			}
+			return { ok: false, error } as const;
+		}
+	};
+	const initial = await callClassifier('initial');
+	if (initial.ok) {
+		extractionResult = initial.result;
+	} else {
+		const { error } = initial;
 		// No retry is coming (the provider refused the request, or the attempts are spent): rather than record
 		// nothing for this turn, let the Decisions model settle where the player is and who is present.
-		const lastChance = job.attemptCount >= job.maxAttempts || !backendJobFailureIsRetryable(error);
+		const lastChance = backendJobFailure(job, error).status === 'failed';
 		const basics = lastChance ? await timePhase(recorder, 'job.extract_turn_state.scene_basics_fallback', {}, async () => {
 			const [scene] = await getDb().select({ currentLocationId: stories.currentLocationId, settings: stories.settings }).from(stories).where(eq(stories.id, job.storyId)).limit(1);
 			const playerEntityId = typeof asRecord(scene?.settings).playerEntityId === 'string' ? String(asRecord(scene?.settings).playerEntityId)
@@ -3974,11 +3314,7 @@ export async function extractTurnState(job: BackendJobRow, recorder?: TimingReco
 		extractionResult = { text: basics.text, model: basics.model, endpoint: '', durationMs: 0, promptChars: 0, responseChars: basics.text.length, usage: emptyServerGenerationUsage() };
 	}
 	const postGenerationSources = await timePhase(recorder, 'job.extract_turn_state.revalidate_sources_after_generation', {}, validateSources);
-	if (postGenerationSources.error) {
-		await logAttempt({ job, clientTurnId, profile: classifierProfile, result: extractionResult,
-			status: 'success', metadata: { ...logMetadata, parseOutcome: 'not_started', applyOutcome: 'skipped_source_invalid', reason: postGenerationSources.error } });
-		return { status: 'skipped_source_invalid', reason: postGenerationSources.error, operationCount: 0, chapterSummaryJobId };
-	}
+	if (postGenerationSources.error) return skip(postGenerationSources.error, 'not_started');
 
 	let parsedUpdate: ReturnType<typeof parseStateExtractionResult> | null = null;
 	let applyStarted = false;
@@ -3987,12 +3323,9 @@ export async function extractTurnState(job: BackendJobRow, recorder?: TimingReco
 			parsedUpdate = timePhaseSync(recorder, 'job.extract_turn_state.parse_update', {}, () => parseStateExtractionResult(extractionResult.text));
 		} catch (validationError) {
 			// A retried (compact recovery) answer gets the same repair and salvage as a first answer.
-			await logAttempt({ job, clientTurnId, profile: classifierProfile, result: extractionResult,
-				status: 'error', error: validationError, metadata: {
-					...logMetadata, parseOutcome: 'error', applyOutcome: 'not_started', repairPlanned: true,
-					debugSnapshot: buildTurnDebugSnapshot({ kind: 'state_extraction', playerText,
-						system: extractionSystem, prompt: extractionPrompt, output: extractionResult.text }),
-				} });
+			await log('error', extractionResult, {
+				parseOutcome: 'error', applyOutcome: 'not_started', repairPlanned: true,
+			}, { snapshot: 'output', error: validationError });
 			// The Decisions model fills invalid judgment fields before a second Classifier call is spent.
 			const decisions = await classifierDecisionService();
 			const judged = decisions ? await timePhase(recorder, 'job.extract_turn_state.decision_judgments', {}, () => decideExtractionJudgments({
@@ -4003,67 +3336,14 @@ export async function extractTurnState(job: BackendJobRow, recorder?: TimingReco
 				Object.assign(logMetadata, { decisionJudgments: judged.decided });
 			} else {
 				const repairSources = await timePhase(recorder, 'job.extract_turn_state.revalidate_sources_before_repair', {}, validateSources);
-				if (repairSources.error) {
-					return { status: 'skipped_source_invalid', reason: repairSources.error, operationCount: 0, chapterSummaryJobId };
-				}
-				extractionPrompt = buildStateExtractionRepairPrompt({
-					campaignMetadata: campaignStory?.metadata,
-					dueEventCandidates,
-					characters: classifierCharacters,
-					agreements: classifierAgreements,
-					locations: classifierLocations,
-					factions: classifierFactions,
-					items: classifierItems,
-					narratorChanges,
-					playerText,
-					narration,
-					attemptedOutput: extractionResult.text,
-					validationError: validationError instanceof Error ? validationError.message : String(validationError),
-				});
-				extractionSystem = `${classifierSystem}\nRepair invalid extraction JSON. Return strict JSON only.`;
-				const repairGeneration = classifierRepairGeneration(classifierGeneration, extractionResult);
+				if (repairSources.error) return skip(repairSources.error, 'before_repair');
+				request = classifierRepairRequest(classifierSystem, classifierGeneration, extractionResult, validationError, context);
 				const initialExtractionText = extractionResult.text;
-				logMetadata.maxOutputTokens = repairGeneration.maxTokens;
-				logMetadata.compactRecovery = true;
-				attemptNumber += 1;
-				try {
-					extractionResult = await timePhase(recorder, 'job.extract_turn_state.llm_repair', {
-						serviceId: 'classifier',
-						effectiveServiceId,
-						model: classifierGeneration.model ?? null,
-					}, () => generateServerTextWithMetrics({
-						profile: classifierProfile,
-						model: classifierGeneration.model,
-						temperature: 0,
-						maxTokens: repairGeneration.maxTokens,
-						maxRetries: 0,
-						reasoningEffort: repairGeneration.reasoningEffort,
-						...serviceTierOption(classifierGeneration),
-						system: extractionSystem,
-						prompt: extractionPrompt,
-						responseSchema: stateExtractionResponseSchema,
-						onAttempt: recordProviderAttempt,
-					}));
-				} catch (repairError) {
-					const failedResult = generationErrorResult(repairError);
-					if (failedResult) {
-						attemptLogged = false;
-						await logAttempt({ job, clientTurnId, profile: classifierProfile, result: failedResult,
-							status: 'error', error: repairError, metadata: {
-								...logMetadata, parseOutcome: 'not_started', applyOutcome: 'not_started',
-								debugSnapshot: buildTurnDebugSnapshot({ kind: 'state_extraction', playerText,
-									system: extractionSystem, prompt: extractionPrompt }),
-							} });
-					}
-					throw repairError;
-				}
-				attemptLogged = false;
+				const repaired = await callClassifier('repair');
+				if (!repaired.ok) throw repaired.error;
+				extractionResult = repaired.result;
 				const repairedSources = await timePhase(recorder, 'job.extract_turn_state.revalidate_sources_after_repair', {}, validateSources);
-				if (repairedSources.error) {
-					await logAttempt({ job, clientTurnId, profile: classifierProfile, result: extractionResult,
-						status: 'success', metadata: { ...logMetadata, parseOutcome: 'not_started', applyOutcome: 'skipped_source_invalid', reason: repairedSources.error } });
-					return { status: 'skipped_source_invalid', reason: repairedSources.error, operationCount: 0, chapterSummaryJobId };
-				}
+				if (repairedSources.error) return await skip(repairedSources.error, 'not_started');
 				parsedUpdate = timePhaseSync(recorder, 'job.extract_turn_state.parse_repaired_update', {}, () => parseRepairedStateExtraction(extractionResult.text, initialExtractionText));
 				if (parsedUpdate.warnings.length) Object.assign(logMetadata, { salvageWarnings: parsedUpdate.warnings });
 			}
@@ -4090,28 +3370,11 @@ export async function extractTurnState(job: BackendJobRow, recorder?: TimingReco
 				sourceFingerprint, cue: factionCue.data, feedback: parsedUpdate.dueEventFeedback });
 		}
 		if (parsedUpdate.operationCount === 0) {
-			await timePhase(recorder, 'job.extract_turn_state.log_success', {}, () => logAttempt({
-				job,
-				clientTurnId,
-				profile: classifierProfile,
-				result: extractionResult,
-				status: 'success',
-				metadata: {
-					...logMetadata,
-					parseOutcome: 'valid',
-					applyOutcome: 'no_changes',
-					operationCount: 0,
-					finishReason: extractionResult.finishReason ?? null,
-					reasoningTokens: extractionResult.usage.reasoningTokens ?? null,
-					debugSnapshot: buildTurnDebugSnapshot({
-						kind: 'state_extraction',
-						playerText,
-						system: extractionSystem,
-						prompt: extractionPrompt,
-						output: extractionResult.text,
-					}),
-				},
-			}));
+			await timePhase(recorder, 'job.extract_turn_state.log_success', {}, () => log('success', extractionResult, {
+				parseOutcome: 'valid', applyOutcome: 'no_changes', operationCount: 0,
+				finishReason: extractionResult.finishReason ?? null,
+				reasoningTokens: extractionResult.usage.reasoningTokens ?? null,
+			}, { snapshot: 'output' }));
 			return { status: feedbackAppliedEventIds.length ? 'event_feedback_applied' : 'no_changes',
 				operationCount: 0, eventIds: feedbackAppliedEventIds, chapterSummaryJobId };
 		}
@@ -4147,12 +3410,7 @@ export async function extractTurnState(job: BackendJobRow, recorder?: TimingReco
 						deferredExtractionApplyReceipt: storedReceipt,
 					},
 					updatedAt: appliedAt,
-				}).where(and(
-					eq(backendJobs.id, job.id),
-					eq(backendJobs.status, 'running'),
-					job.lockedAt === null ? isNull(backendJobs.lockedAt) : eq(backendJobs.lockedAt, job.lockedAt),
-					job.lockedBy === null ? isNull(backendJobs.lockedBy) : eq(backendJobs.lockedBy, job.lockedBy),
-				)).returning({ id: backendJobs.id });
+				}).where(claimedBackendJobWhere(job)).returning({ id: backendJobs.id });
 				if (!marked) throw new Error(`Deferred extraction job claim was lost while recording apply: ${job.id}`);
 				return storedReceipt;
 			};
@@ -4193,73 +3451,60 @@ export async function extractTurnState(job: BackendJobRow, recorder?: TimingReco
 			const update = suppressedTransientState
 				? preserveDurableDeferredState(parsedUpdate!.update)
 				: parsedUpdate!.update;
-			if (!deferredStateUpdateHasOperations(update)) {
-				const applied = {
+			const hasOps = deferredStateUpdateHasOperations(update);
+			let serverVersion = story.serverVersion;
+			let applied;
+			if (hasOps) {
+				const [versionRow] = await tx.update(stories).set({
+					serverVersion: sql`${stories.serverVersion} + 1`,
+					updatedAt: nowIso(),
+				}).where(eq(stories.id, job.storyId)).returning({ serverVersion: stories.serverVersion });
+				if (!versionRow) throw new Error(`Story not found while applying deferred state: ${job.storyId}`);
+				serverVersion = versionRow.serverVersion;
+				applied = await applyValidatedTurnUpdate({
+					storyId: job.storyId,
+					playerEntryId,
+					assistantEntryId,
+					narration: suppressedTransientState ? '' : narration,
+					update,
+					parseWarnings: parsedUpdate!.warnings,
+					retrievedMemoryIds: asStringArray(payload.retrievedMemoryIds),
+					serverVersion,
+					mode: 'supplemental',
+					timelineTurn,
+					suppressCurrentNpcAgency: suppressedTransientState,
+					memorySettings,
+				}, {
+					transaction: tx,
+					enqueueProjectionJobs: false,
+				});
+			} else {
+				applied = {
 					eventIds: [] as string[],
 					patchIds: [] as string[],
 					memoryNodeIds: [] as string[],
 					warnings: [] as string[],
 					effects: [] as ApplyTurnUpdateResult['effects'],
 				};
-				if (suppressedTransientState) applied.warnings.push(DEFERRED_STALE_TRANSIENT_WARNING);
-				await persistApplyReceipt({
-					assistantEntryId,
-					serverVersion: story.serverVersion,
-					operationCount: 0,
-					suppressedTransientState,
-					noChanges: true,
-					sourceFingerprint,
-					...applied,
-					effects: [],
-				});
-				return {
-					serverVersion: story.serverVersion,
-					applied,
-					suppressedTransientState,
-					noChanges: true,
-				} as const;
 			}
-
-			const [versionRow] = await tx.update(stories).set({
-				serverVersion: sql`${stories.serverVersion} + 1`,
-				updatedAt: nowIso(),
-			}).where(eq(stories.id, job.storyId)).returning({ serverVersion: stories.serverVersion });
-			if (!versionRow) throw new Error(`Story not found while applying deferred state: ${job.storyId}`);
-			const applied = await applyValidatedTurnUpdate({
-				storyId: job.storyId,
-				playerEntryId,
-				assistantEntryId,
-				narration: suppressedTransientState ? '' : narration,
-				update,
-				parseWarnings: parsedUpdate!.warnings,
-				retrievedMemoryIds: asStringArray(payload.retrievedMemoryIds),
-				serverVersion: versionRow.serverVersion,
-				mode: 'supplemental',
-				timelineTurn,
-				suppressCurrentNpcAgency: suppressedTransientState,
-				memorySettings,
-			}, {
-				transaction: tx,
-				enqueueProjectionJobs: false,
-			});
 			if (suppressedTransientState) applied.warnings.push(DEFERRED_STALE_TRANSIENT_WARNING);
-			if (applied.eventIds.length > 0 || applied.memoryNodeIds.length > 0 || applied.patchIds.length > 0) {
+			if (hasOps && (applied.eventIds.length > 0 || applied.memoryNodeIds.length > 0 || applied.patchIds.length > 0)) {
 				await enqueueTurnProjectionJobs({
 					storyId: job.storyId,
 					eventIds: applied.eventIds,
 					memoryNodeIds: applied.memoryNodeIds,
 					patchIds: applied.patchIds,
-					serverVersion: versionRow.serverVersion,
+					serverVersion,
 					chapterDedupeKey: `chapter-summary-${assistantEntryId}`,
 					memorySettings,
 				}, tx);
 			}
 			await persistApplyReceipt({
 				assistantEntryId,
-				serverVersion: versionRow.serverVersion,
-				operationCount: parsedUpdate!.operationCount,
+				serverVersion,
+				operationCount: hasOps ? parsedUpdate!.operationCount : 0,
 				suppressedTransientState,
-				noChanges: false,
+				noChanges: !hasOps,
 				eventIds: applied.eventIds,
 				patchIds: applied.patchIds,
 				memoryNodeIds: applied.memoryNodeIds,
@@ -4268,15 +3513,14 @@ export async function extractTurnState(job: BackendJobRow, recorder?: TimingReco
 				effects: applied.effects.map(summarizeGameplayEffect),
 			});
 			return {
-				serverVersion: versionRow.serverVersion,
+				serverVersion,
 				applied,
 				suppressedTransientState,
-				noChanges: false,
+				noChanges: !hasOps,
 			} as const;
 		}));
 		if ('alreadyApplied' in serializedApply) {
-			await logAttempt({ job, clientTurnId, profile: classifierProfile, result: extractionResult,
-				status: 'success', metadata: { ...logMetadata, parseOutcome: 'valid', applyOutcome: 'already_applied' } });
+			await log('success', extractionResult, { parseOutcome: 'valid', applyOutcome: 'already_applied' }, { snapshot: 'none' });
 			return {
 				status: 'already_applied',
 				...serializedApply.alreadyApplied,
@@ -4284,38 +3528,21 @@ export async function extractTurnState(job: BackendJobRow, recorder?: TimingReco
 			};
 		}
 		if ('sourceError' in serializedApply) {
-			await logAttempt({ job, clientTurnId, profile: classifierProfile, result: extractionResult,
-				status: 'success', metadata: { ...logMetadata, parseOutcome: 'valid', applyOutcome: 'skipped_source_invalid', reason: serializedApply.sourceError } });
-			return { status: 'skipped_source_invalid', reason: serializedApply.sourceError, operationCount: 0, chapterSummaryJobId };
+			return await skip(serializedApply.sourceError!, 'valid');
 		}
 		const { applied, serverVersion, suppressedTransientState, noChanges } = serializedApply;
-		await timePhase(recorder, 'job.extract_turn_state.log_success', {}, () => logAttempt({
-			job,
-			clientTurnId,
-			profile: classifierProfile,
-			result: extractionResult,
-			status: 'success',
-			metadata: {
-				...logMetadata,
-				parseOutcome: 'valid',
-				applyOutcome: noChanges ? 'no_changes' : 'applied',
-				operationCount: noChanges ? 0 : parsedUpdate!.operationCount,
-				suppressedTransientState,
-				appliedEventCount: applied.eventIds.length,
-				appliedPatchCount: applied.patchIds.length,
-				appliedMemoryNodeCount: applied.memoryNodeIds.length,
-				applyWarningCount: applied.warnings.length,
-				finishReason: extractionResult.finishReason ?? null,
-				reasoningTokens: extractionResult.usage.reasoningTokens ?? null,
-				debugSnapshot: buildTurnDebugSnapshot({
-					kind: 'state_extraction',
-					playerText,
-					system: extractionSystem,
-					prompt: extractionPrompt,
-					output: extractionResult.text,
-				}),
-			},
-		}));
+		await timePhase(recorder, 'job.extract_turn_state.log_success', {}, () => log('success', extractionResult, {
+			parseOutcome: 'valid',
+			applyOutcome: noChanges ? 'no_changes' : 'applied',
+			operationCount: noChanges ? 0 : parsedUpdate!.operationCount,
+			suppressedTransientState,
+			appliedEventCount: applied.eventIds.length,
+			appliedPatchCount: applied.patchIds.length,
+			appliedMemoryNodeCount: applied.memoryNodeIds.length,
+			applyWarningCount: applied.warnings.length,
+			finishReason: extractionResult.finishReason ?? null,
+			reasoningTokens: extractionResult.usage.reasoningTokens ?? null,
+		}, { snapshot: 'output' }));
 		return {
 			status: noChanges ? 'no_changes' : 'applied',
 			serverVersion,
@@ -4331,72 +3558,15 @@ export async function extractTurnState(job: BackendJobRow, recorder?: TimingReco
 			chapterSummaryJobId,
 		};
 	} catch (error) {
-		await timePhase(recorder, 'job.extract_turn_state.log_error', {}, () => logAttempt({
-			job,
-			clientTurnId,
-			profile: classifierProfile,
-			result: extractionResult,
-			status: 'error',
-			error,
-			metadata: {
-				...logMetadata,
-				parseOutcome: parsedUpdate ? 'valid' : 'error',
-				applyOutcome: applyStarted ? 'error' : 'not_started',
-				operationCount: parsedUpdate?.operationCount ?? null,
-				finishReason: extractionResult.finishReason ?? null,
-				reasoningTokens: extractionResult.usage.reasoningTokens ?? null,
-				debugSnapshot: buildTurnDebugSnapshot({
-					kind: 'state_extraction',
-					playerText,
-					system: extractionSystem,
-					prompt: extractionPrompt,
-					output: extractionResult.text,
-				}),
-			},
-		}));
+		await timePhase(recorder, 'job.extract_turn_state.log_error', {}, () => log('error', extractionResult, {
+			parseOutcome: parsedUpdate ? 'valid' : 'error',
+			applyOutcome: applyStarted ? 'error' : 'not_started',
+			operationCount: parsedUpdate?.operationCount ?? null,
+			finishReason: extractionResult.finishReason ?? null,
+			reasoningTokens: extractionResult.usage.reasoningTokens ?? null,
+		}, { snapshot: 'output', error }));
 		throw error;
 	}
-}
-
-export function plotBrainJobSkipReason(
-	lifecycle: Pick<PlotBrainLifecycleState, 'fresh' | 'hasPendingFrame' | 'hasStoredPendingFrame' | 'quiet'>,
-	skipIfPlanned: boolean,
-	wakeQuietPeriod = false,
-): 'already_planned' | 'pending_frame' | 'quiet_period' | null {
-	if (lifecycle.hasPendingFrame) return 'pending_frame';
-	if (lifecycle.quiet && !wakeQuietPeriod) return 'quiet_period';
-	if (skipIfPlanned && lifecycle.fresh) return 'already_planned';
-	return null;
-}
-
-export function stalePlotBrainPendingFrameId(metadataValue: unknown, serverVersion: number): string | null {
-	const plotBrain = asRecord(asRecord(metadataValue).plotBrain);
-	const pendingFrameId = typeof plotBrain.pendingFrameId === 'string' ? plotBrain.pendingFrameId.trim() : '';
-	const frameId = typeof asRecord(plotBrain.pendingFrame).id === 'string' ? String(asRecord(plotBrain.pendingFrame).id).trim() : '';
-	if (!pendingFrameId || frameId !== pendingFrameId) return null;
-	const baseVersion = typeof plotBrain.pendingBaseServerVersion === 'number' && Number.isFinite(plotBrain.pendingBaseServerVersion)
-		? Math.floor(plotBrain.pendingBaseServerVersion)
-		: null;
-	return baseVersion === serverVersion ? null : pendingFrameId;
-}
-
-export function plotBrainJobIsSuperseded(
-	job: Pick<BackendJobRow, 'id' | 'payload'>,
-	currentTurn: number,
-): boolean {
-	const payload = asRecord(job.payload);
-	if (payload.trigger !== 'scheduled_refresh') return false;
-	const idTurn = /(?:^|_)turn_(\d+)$/.exec(job.id)?.[1];
-	const scheduledForTurn = typeof payload.scheduledForTurn === 'number' && Number.isFinite(payload.scheduledForTurn)
-		? Math.max(0, Math.floor(payload.scheduledForTurn))
-		: idTurn
-			? Number(idTurn)
-			: null;
-	return scheduledForTurn !== null && scheduledForTurn < Math.max(0, Math.floor(currentTurn));
-}
-
-async function planPlotBrain(job: BackendJobRow, recorder?: TimingRecorder): Promise<Record<string, unknown>> {
- return reviewGardener(job.storyId, { material: asRecord(job.payload).trigger === 'faction_shock' });
 }
 
 async function processBackendJob(job: BackendJobRow, recorder?: TimingRecorder): Promise<Record<string, unknown>> {
@@ -4450,7 +3620,7 @@ async function processBackendJob(job: BackendJobRow, recorder?: TimingRecorder):
 				// Retired: nothing reads its warnings. Older queued rows complete without work.
 				return { status: 'retired' };
 			case 'plan_plot_brain':
-				return planPlotBrain(job, recorder);
+				return reviewGardener(job.storyId, { material: asRecord(job.payload).trigger === 'faction_shock' });
 			case 'simulate_world_happenings': {
 				const { simulateWorldHappenings } = await import('./worldChronicle');
 				return simulateWorldHappenings(job);
@@ -4506,23 +3676,23 @@ async function runClaimedJob(job: AnyBackendJobRow): Promise<{
 			if (deferred) publishBackendJobStatus({ ...job, attemptCount: deferred.attemptCount }, 'deferred', { result });
 			return { completed: false, result, timing: jobTimingReport(job, 'deferred', recorder.timings) };
 		}
-		await timePhase(recorder, 'job.mark_complete', {}, () => markBackendJobComplete(job));
-		if (job.type === 'extract_turn_state' && campaignJob) {
+		const marked = await timePhase(recorder, 'job.mark_complete', {}, () => markBackendJobComplete(job));
+		if (marked && job.type === 'extract_turn_state' && campaignJob) {
 			await reconcileDeferredExtractionReceipt(campaignJob, deferredExtractionTerminalReceiptStatus(result), { result });
 		}
-		publishBackendJobStatus(job, 'completed', { result });
+		if (marked) publishBackendJobStatus(job, 'completed', { result });
 		return {
-			completed: true,
+			completed: marked,
 			result,
 			timing: jobTimingReport(job, 'completed', recorder.timings),
 		};
 	} catch (error) {
 		const message = describeBackendJobError(error);
-		await timePhase(recorder, 'job.mark_failed', { error: message }, () => markBackendJobFailed(job, error));
-		if (job.type === 'extract_turn_state' && campaignJob) {
-			await reconcileDeferredExtractionReceipt(campaignJob, job.attemptCount >= job.maxAttempts ? 'failed' : 'queued', { error: message });
+		const marked = await timePhase(recorder, 'job.mark_failed', { error: message }, () => markBackendJobFailed(job, error));
+		if (marked && job.type === 'extract_turn_state' && campaignJob) {
+			await reconcileDeferredExtractionReceipt(campaignJob, marked === 'failed' ? 'failed' : 'queued', { error: message });
 		}
-		publishBackendJobStatus(job, 'failed', { error: message });
+		if (marked) publishBackendJobStatus(job, 'failed', { error: message });
 		return {
 			completed: false,
 			error: message,
@@ -4562,18 +3732,6 @@ export async function runDueBackendJobs(workerId = `worker_${Date.now()}`, limit
 	return { claimed: jobs.length, completed, failed, timings };
 }
 
-export function backendJobManualClaimWhere(jobId: string, claimedAt: string) {
-	return and(
-		eq(backendJobs.id, jobId),
-		inArray(backendJobs.status, ['queued', 'retry']),
-		sql`coalesce(${backendJobs.payload}->>'execution','') <> 'api'`,
-		lte(backendJobs.runAfter, claimedAt),
-		lt(backendJobs.attemptCount, backendJobs.maxAttempts),
-		isNull(backendJobs.lockedAt),
-		isNull(backendJobs.lockedBy),
-	)!;
-}
-
 export async function runBackendJobNow(jobId: string, workerId = `manual_${Date.now()}`): Promise<{
 	jobId: string;
 	completed: boolean;
@@ -4581,14 +3739,7 @@ export async function runBackendJobNow(jobId: string, workerId = `manual_${Date.
 	error?: string;
 	timings?: BackendJobTimingReport;
 }> {
-	const claimedAt = nowIso();
-	const [job] = await getDb().update(backendJobs).set({
-		status: 'running',
-		attemptCount: sql`${backendJobs.attemptCount} + 1`,
-		lockedAt: claimedAt,
-		lockedBy: workerId,
-		updatedAt: claimedAt,
-	}).where(backendJobManualClaimWhere(jobId, claimedAt)).returning();
+	const job = await claimBackendJob(jobId, workerId);
 	if (!job) {
 		throw new Error(`Backend job is not runnable or was claimed by another worker: ${jobId}`);
 	}
@@ -4673,7 +3824,7 @@ export async function getBackendJobStats(storyId?: string | null, projectId?: st
 			.from(backendJobs)
 			.where(and(finished, inArray(backendJobs.type, stageTypes)))
 			.orderBy(backendJobs.storyId, backendJobs.projectId, backendJobs.type, backendJobs.status, desc(backendJobs.updatedAt)),
-		db.select({ id: stories.id, metadata: stories.metadata })
+		db.select({ id: stories.id, lastPlanAt: sql<unknown>`${stories.metadata}->'plotBrain'->'lastPlanAt'` })
 			.from(stories)
 			.where(storyId ? eq(stories.id, storyId) : projectId ? eq(stories.shelfId, projectId) : undefined),
 	]);
@@ -4692,7 +3843,7 @@ export async function getBackendJobStats(storyId?: string | null, projectId?: st
 	];
 	const latestSuccessfulAt = new Map<string, string>();
 	for (const story of storyRows) {
-		const lastPlanAt = asRecord(asRecord(story.metadata).plotBrain).lastPlanAt;
+		const { lastPlanAt } = story;
 		if (typeof lastPlanAt === 'string' && Number.isFinite(Date.parse(lastPlanAt))) {
 			latestSuccessfulAt.set(`${story.id}:plan_plot_brain`, lastPlanAt);
 		}
@@ -4700,7 +3851,18 @@ export async function getBackendJobStats(storyId?: string | null, projectId?: st
 
 	const stats = summarizeBackendJobs(rows, latestSuccessfulAt);
 	if (!storyId) return { ...stats, providerCooldownMs: Math.max(getProviderCooldownRemainingMs(), getJevCooldownRemainingMs()) };
-	const [entries, extractionJobs] = await Promise.all([
+	const [entries, extractionJobs] = await loadMemoryCoverageInputs(db, storyId);
+	return {
+		...stats,
+		providerCooldownMs: Math.max(getProviderCooldownRemainingMs(), getJevCooldownRemainingMs()),
+		memoryCoverage: deriveMemoryCoverage(entries, extractionJobs),
+	};
+}
+
+function loadMemoryCoverageInputs(db: ProcessorDb, storyId: string) {
+	// Keep historical attempts in job totals, but compare only the latest source for each narration.
+	const assistant = sql`${backendJobs.payload}->'assistantEntryId'`;
+	return Promise.all([
 		db.select({
 			id: storyEntries.id,
 			type: storyEntries.type,
@@ -4710,41 +3872,23 @@ export async function getBackendJobStats(storyId?: string | null, projectId?: st
 			metadata: storyEntries.metadata,
 			serverVersion: storyEntries.serverVersion,
 		}).from(storyEntries).where(eq(storyEntries.storyId, storyId)).orderBy(asc(storyEntries.position)),
-		db.select({
+		db.selectDistinctOn([assistant], {
 			status: backendJobs.status,
 			createdAt: backendJobs.createdAt,
 			updatedAt: backendJobs.updatedAt,
 			lastError: backendJobs.lastError,
 			payload: backendJobs.payload,
-		}).from(backendJobs).where(and(eq(backendJobs.storyId, storyId), eq(backendJobs.type, 'extract_turn_state'))),
+		}).from(backendJobs).where(and(eq(backendJobs.storyId, storyId), eq(backendJobs.type, 'extract_turn_state'),
+			sql`jsonb_typeof(${assistant}) = 'string'`))
+			.orderBy(assistant, desc(backendJobs.createdAt), desc(backendJobs.updatedAt), desc(backendJobs.id)),
 	]);
-	return {
-		...stats,
-		providerCooldownMs: Math.max(getProviderCooldownRemainingMs(), getJevCooldownRemainingMs()),
-		memoryCoverage: deriveMemoryCoverage(entries, extractionJobs),
-	};
 }
 
 export async function recoverMemoryCoverage(input: { storyId: string; limit?: number; order?: 'oldest' | 'recent' }): Promise<Record<string, unknown>> {
 	const limit = Math.max(1, Math.min(25, Math.trunc(input.limit ?? 1)));
 	const db = getDb();
-	const [entries, jobs, story] = await Promise.all([
-		db.select({
-			id: storyEntries.id,
-			type: storyEntries.type,
-			content: storyEntries.content,
-			position: storyEntries.position,
-			parentId: storyEntries.parentId,
-			metadata: storyEntries.metadata,
-			serverVersion: storyEntries.serverVersion,
-		}).from(storyEntries).where(eq(storyEntries.storyId, input.storyId)).orderBy(asc(storyEntries.position)),
-		db.select({
-			status: backendJobs.status,
-			createdAt: backendJobs.createdAt,
-			updatedAt: backendJobs.updatedAt,
-			lastError: backendJobs.lastError,
-			payload: backendJobs.payload,
-		}).from(backendJobs).where(and(eq(backendJobs.storyId, input.storyId), eq(backendJobs.type, 'extract_turn_state'))),
+	const [[entries, jobs], story] = await Promise.all([
+		loadMemoryCoverageInputs(db, input.storyId),
 		db.select({ serverVersion: stories.serverVersion }).from(stories).where(eq(stories.id, input.storyId)).limit(1),
 	]);
 	const gaps = findMemoryCoverageGaps(entries, jobs);
@@ -4803,14 +3947,26 @@ export function summarizeMemoryStageFreshness(
 	rows: BackendJobPreview[],
 	latestSuccessfulAt = new Map<string, string>(),
 ): MemoryStageFreshnessReport {
-	const latestCompletedCreatedAt = new Map(latestSuccessfulAt);
+	return stageFreshness(rows, latestCompletions(rows, latestSuccessfulAt));
+}
+
+// Database timestamps and ISO seeds can use different separators and offsets.
+function newer(stamp: string, previous?: string): boolean {
+	const prior = previous ? Date.parse(previous) : NaN;
+	return Date.parse(stamp) > (Number.isNaN(prior) ? -Infinity : prior);
+}
+
+function latestCompletions(rows: BackendJobPreview[], seed: Map<string, string>) {
+	const latest = new Map(seed);
 	for (const row of rows) {
 		if (row.status !== 'complete') continue;
 		const key = jobFamilyKey(row);
-		const previous = latestCompletedCreatedAt.get(key);
-		if (!previous || row.createdAt > previous) latestCompletedCreatedAt.set(key, row.createdAt);
+		if (newer(row.createdAt, latest.get(key))) latest.set(key, row.createdAt);
 	}
+	return latest;
+}
 
+function stageFreshness(rows: BackendJobPreview[], latestCompletedCreatedAt: Map<string, string>): MemoryStageFreshnessReport {
 	const summarize = (types: readonly string[]): MemoryStageFreshness => {
 		const stageRows = rows.filter((row) => types.includes(row.type));
 		if (stageRows.length === 0) return { ...UNKNOWN_MEMORY_STAGE_FRESHNESS };
@@ -4821,7 +3977,7 @@ export function summarizeMemoryStageFreshness(
 		let latestRow: BackendJobPreview | null = null;
 		for (const row of stageRows) {
 			jobCount += jobWeight(row);
-			if (!latestRow || row.updatedAt > latestRow.updatedAt) latestRow = row;
+			if (!latestRow || newer(row.updatedAt, latestRow.updatedAt)) latestRow = row;
 			if (row.status === 'complete') completedCount += jobWeight(row);
 			if (row.status === 'running' || row.status === 'queued' || row.status === 'retry') activeCount++;
 			if (row.status === 'failed' && !isSupersededJobFailure(row, latestCompletedCreatedAt)) failedCount++;
@@ -4848,28 +4004,20 @@ export function summarizeBackendJobs(
 	rows: BackendJobPreview[],
 	latestSuccessfulAt = new Map<string, string>(),
 ): BackendJobStats {
-	const now = nowIso();
+	const now = Date.now();
 	const byStatus: Record<string, number> = {};
 	const byType: Record<string, number> = {};
 	const readyByType: Record<string, number> = {};
 	const failedByType: Record<string, number> = {};
 	const failureClasses = new Map<string, Omit<BackendJobFailureClass, 'sourceVersions'> & { sourceVersions: Set<number> }>();
 	const storyIds = new Set<string>();
-	const latestCompletedCreatedAt = new Map(latestSuccessfulAt);
+	const latestCompletedCreatedAt = latestCompletions(rows, latestSuccessfulAt);
 	let activeFailed = 0;
-	const readyJobs: BackendJobPreview[] = [];
-	const delayedJobs: BackendJobPreview[] = [];
+	const readyJobs = { count: 0, first: Infinity, stamp: null as string | null };
+	const delayedJobs = { ...readyJobs };
 	const runningJobs: BackendJobPreview[] = [];
 	const recentFailures: BackendJobPreview[] = [];
 	const memoryProcessing = { complete: 0, failed: 0, waiting: 0, running: 0 };
-
-	for (const row of rows) {
-		if (row.status === 'complete') {
-			const key = jobFamilyKey(row);
-			const previous = latestCompletedCreatedAt.get(key);
-			if (!previous || row.createdAt > previous) latestCompletedCreatedAt.set(key, row.createdAt);
-		}
-	}
 
 	let total = 0;
 	for (const row of rows) {
@@ -4885,12 +4033,12 @@ export function summarizeBackendJobs(
 		}
 		if (row.storyId) storyIds.add(row.storyId);
 
-		const runnable = row.status === 'queued' || row.status === 'retry';
-		if (runnable && row.runAfter <= now) {
-			readyJobs.push(row);
-			readyByType[row.type] = (readyByType[row.type] ?? 0) + 1;
-		} else if (runnable) {
-			delayedJobs.push(row);
+		if (row.status === 'queued' || row.status === 'retry') {
+			const due = Date.parse(row.runAfter);
+			const bucket = due <= now ? readyJobs : delayedJobs;
+			bucket.count++;
+			if (due < bucket.first) { bucket.first = due; bucket.stamp = row.runAfter; }
+			if (bucket === readyJobs) readyByType[row.type] = (readyByType[row.type] ?? 0) + 1;
 		}
 
 		if (row.status === 'running') runningJobs.push(row);
@@ -4903,7 +4051,7 @@ export function summarizeBackendJobs(
 				if (existing) {
 					existing.count += 1;
 					existing.sourceVersions = sourceVersion === null ? existing.sourceVersions : existing.sourceVersions.add(sourceVersion);
-					if (row.updatedAt > existing.latestUpdatedAt) {
+					if (newer(row.updatedAt, existing.latestUpdatedAt)) {
 						existing.latestUpdatedAt = row.updatedAt;
 						existing.lastError = row.lastError ? snippet(row.lastError, 500) : existing.lastError;
 					}
@@ -4927,32 +4075,31 @@ export function summarizeBackendJobs(
 		}
 	}
 
-	readyJobs.sort((a, b) => a.runAfter.localeCompare(b.runAfter) || a.createdAt.localeCompare(b.createdAt));
-	delayedJobs.sort((a, b) => a.runAfter.localeCompare(b.runAfter) || a.createdAt.localeCompare(b.createdAt));
-	runningJobs.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
-	recentFailures.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+	const newestFirst = (a: BackendJobPreview, b: BackendJobPreview) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt);
+	runningJobs.sort(newestFirst);
+	recentFailures.sort(newestFirst);
 
 	return {
 		total,
 		memoryProcessing,
-		memoryStageFreshness: summarizeMemoryStageFreshness(rows, latestSuccessfulAt),
+		memoryStageFreshness: stageFreshness(rows, latestCompletedCreatedAt),
 		queued: byStatus.queued ?? 0,
 		retry: byStatus.retry ?? 0,
 		running: byStatus.running ?? 0,
 		complete: byStatus.complete ?? 0,
 		failed: activeFailed,
-		ready: readyJobs.length,
-		delayed: delayedJobs.length,
+		ready: readyJobs.count,
+		delayed: delayedJobs.count,
 		storyCount: storyIds.size,
 		byStatus,
 		byType,
 		readyByType,
 		failedByType,
 		failureClasses: [...failureClasses.values()]
-			.sort((a, b) => b.count - a.count || b.latestUpdatedAt.localeCompare(a.latestUpdatedAt))
+			.sort((a, b) => b.count - a.count || Date.parse(b.latestUpdatedAt) - Date.parse(a.latestUpdatedAt))
 			.map((failure) => ({ ...failure, sourceVersions: [...failure.sourceVersions].sort((a, b) => a - b) })),
-		oldestReadyAt: readyJobs[0]?.runAfter ?? null,
-		nextRunAfter: delayedJobs[0]?.runAfter ?? null,
+		oldestReadyAt: readyJobs.stamp,
+		nextRunAfter: delayedJobs.stamp,
 		recentFailures: recentFailures.slice(0, 8).map(compactJobPreview),
 		runningJobs: runningJobs.slice(0, 8).map(compactJobPreview),
 	};

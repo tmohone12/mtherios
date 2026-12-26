@@ -25,6 +25,30 @@ function inactiveEraValue(value: unknown): boolean {
 	return ['dead', 'deceased', 'historical', 'inactive', 'archived', 'merged', 'superseded'].includes(key);
 }
 
+function hasHistoricalReference(metadata: Record<string, unknown>): boolean {
+	return metadata.historical === true || metadata.historical === 'true';
+}
+
+function hasScratchReference(
+	faction: WorldSimFaction,
+	linkedEntity?: WorldSimFactionEntity | null,
+): boolean {
+	const factionMetadata = metadataWithOriginal(faction.metadata);
+	const entityMetadata = metadataWithOriginal(linkedEntity?.metadata);
+	return factionMetadata.scratchSeed === true
+		|| entityMetadata.scratchSeed === true
+		|| faction.id.startsWith('veil_scratch_');
+}
+
+/** Reference-only lore (scratch seeds and historical duplicates) is never a live affiliation target. */
+export function isReferenceFaction(
+	faction: WorldSimFaction,
+	linkedEntity?: WorldSimFactionEntity | null,
+): boolean {
+	return hasScratchReference(faction, linkedEntity)
+		|| hasHistoricalReference(metadataWithOriginal(faction.metadata));
+}
+
 export function canonicalFactionIdentity(
 	faction: WorldSimFaction,
 	linkedEntity?: WorldSimFactionEntity | null,
@@ -57,13 +81,11 @@ export function isWorldSimEligibleFaction(
 		|| (typeof factionMetadata.mergedInto === 'string' && Boolean(factionMetadata.mergedInto.trim()))) return false;
 	if (inactiveEraValue(linkedEntity?.status)) return false;
 	// A faction retired as junk or a duplicate (metadata.historical) is kept for its history and never acts or lists.
-	if (factionMetadata.historical === true || factionMetadata.historical === 'true') return false;
+	if (hasHistoricalReference(factionMetadata)) return false;
 	if (factionMetadata.activeEra === false || entityState.activeEra === false || entityMetadata.activeEra === false) return false;
 	if ([factionMetadata.lifeStatus, entityState.lifeStatus, entityMetadata.lifeStatus].some(inactiveEraValue)) return false;
 
-	const scratch = factionMetadata.scratchSeed === true
-		|| entityMetadata.scratchSeed === true
-		|| faction.id.startsWith('veil_scratch_');
+	const scratch = hasScratchReference(faction, linkedEntity);
 	const generatedTag = factionMetadata.sourceType === 'character_faction_tag' || faction.id.startsWith('faction_tag_');
 	if (!scratch && !generatedTag) return factionMetadata.worldSimEnabled !== false;
 

@@ -21,3 +21,21 @@ export function hasConfiguredProviderProfile(profiles: APIProfile[]): boolean {
 export function shouldRequireProviderSetup(state: ProviderSetupState): boolean {
 	return !state.onboardingComplete && !state.serverReady;
 }
+
+export interface OnboardingStepState {
+	step: number;
+	/** Onboarding finished before this wizard opened. */
+	onboardedBefore: boolean;
+	/** The server can run turns: every required model task is ready. */
+	serverReady: boolean;
+	storyTitle: string;
+}
+
+/** Whether Continue is available on a wizard step. Character and Lore are optional; only the Story title is required. */
+export function onboardingCanContinue({ step, onboardedBefore, serverReady, storyTitle }: OnboardingStepState): boolean {
+	switch (step) {
+		case 0: return !shouldRequireProviderSetup({ onboardingComplete: onboardedBefore, serverReady });
+		case 2: return Boolean(storyTitle.trim());
+		default: return true;
+	}
+}

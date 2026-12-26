@@ -120,14 +120,6 @@ export async function fetchBackendEntriesAround(storyId: string, position: numbe
 	return storyEntriesAroundResponseSchema.parse(raw);
 }
 
-export async function runBackendWorldSimTick(story: Story): Promise<Record<string, unknown> | null> {
-	if (!story.serverStoryId) return null;
-	return postEngineCommand(story.serverStoryId, 'jobs.worldSim', {
-		localVersion: story.serverVersion ?? 0,
-		force: true,
-	}) as Promise<Record<string, unknown>>;
-}
-
 export interface BackendArcRollupResult {
 	jobId: string | null;
 	created: boolean;
@@ -245,30 +237,6 @@ export async function fetchBackendCommitments(story: Story) {
 export async function retireBackendPlot(story: Story, serverVersion: number) {
 	if (!story.serverStoryId) throw new Error('This action requires a backend story.');
 	return postEngineCommand(story.serverStoryId, 'plotBrain.retire', { serverVersion, reason: 'Retired from the Plot Director editor.', quietTurns: 5 });
-}
-
-export async function runBackendPlotBrainPlan(
-	story: Story,
-	options: {
-		trigger?: string;
-		execute?: boolean;
-		currentTurn?: number;
-		currentWorldTime?: string | null;
-		includeSecret?: boolean;
-		frameId?: string;
-		replacePendingFrameId?: string;
-	} = {},
-): Promise<Record<string, unknown> | null> {
-	if (!story.serverStoryId) return null;
-	return postEngineCommand(story.serverStoryId, 'plotBrain.plan', {
-		trigger: options.trigger ?? 'manual',
-		execute: options.execute ?? false,
-		currentTurn: options.currentTurn ?? 0,
-		currentWorldTime: options.currentWorldTime ?? null,
-		includeSecret: options.includeSecret ?? true,
-		...(options.frameId ? { frameId: options.frameId } : {}),
-		...(options.replacePendingFrameId ? { replacePendingFrameId: options.replacePendingFrameId } : {}),
-	}) as Promise<Record<string, unknown>>;
 }
 
 export async function importLocalStoryToBackend(storyId: string): Promise<{

@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import type { RetrievedMemoryPacket } from '$lib/contracts/memory';
 import { capture, coast, compact } from '../evals/gmContinuity';
 import type { TurnContext } from './context';
-import { buildServerTurnPrompt } from './promptPacket';
+import { buildTurnPrompt } from './promptPacket';
 import { normalizeCharacterCard, renderCharacterCard } from './characterContext';
 import { chapterCharacterContextPatch } from '$lib/server/jobs/processor';
 
@@ -176,7 +176,7 @@ describe('character contract in turn context', () => {
 
 	it("keeps the addressed character's full personality and voice through context assembly", () => {
 		const action = 'I ask Maera Belaerys what she wants for the ledger.';
-		const prompt = buildServerTurnPrompt(scene(), packet(action), 'entry_current', { playerAction: action, presentNpcIds: ['npc_maera', 'npc_corlys'] });
+		const prompt = buildTurnPrompt(scene(), packet(action), 'entry_current', { playerAction: action, presentNpcIds: ['npc_maera', 'npc_corlys'] });
 		const narratorCard = prompt.prompt.split('Character npc_maera / Maera Belaerys')[1] ?? '';
 		expect(narratorCard).toContain(LONG_VOICE);
 		expect(narratorCard).toContain(LONG_PERSONALITY);
@@ -186,7 +186,7 @@ describe('character contract in turn context', () => {
 
 	it('keeps secret GM links out of the NPC packet while the narrator still sees them labelled', () => {
 		const action = 'I ask Maera Belaerys about the feast.';
-		const prompt = buildServerTurnPrompt(scene(), packet(action), 'entry_current', { playerAction: action, presentNpcIds: ['npc_maera'] });
+		const prompt = buildTurnPrompt(scene(), packet(action), 'entry_current', { playerAction: action, presentNpcIds: ['npc_maera'] });
 		expect(prompt.prompt).toContain('[secret narrator-only] linked: The magistrate plans to poison Maera at the feast');
 		const speakerCard = prompt.dialogueActorCards.find(card => card.id === 'npc_maera')!.text;
 		expect(speakerCard).not.toContain('poison');

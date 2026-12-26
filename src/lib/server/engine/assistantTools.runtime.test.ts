@@ -34,6 +34,20 @@ describe('Assistant Pi domain boundary', () => {
     expect(mocks.readSource).toHaveBeenCalledTimes(1);
   });
 
+  it('records a stale mounted source call as failed without source_mounts access or logical fallback', async () => {
+    const retired = Object.assign(new Error('External source folders are retired. This source is unavailable.'), { code: 'SOURCE_UNAVAILABLE' });
+    mocks.readSource.mockRejectedValue(retired);
+    const call = { tool: 'read', callId: 'old-mount-read', args: { kind: 'source', sourceRef: 'mount:old-mount:lore%2Fpromise.md', startLine: 1, lineCount: 1 } };
+    await expect(executeAssistantTool(authority, call)).rejects.toMatchObject({ code: 'SOURCE_UNAVAILABLE' });
+    expect(mocks.readSource).toHaveBeenCalledWith({ role: 'assistant', projectId: 'project', gameId: null }, { sourceRef: 'mount:old-mount:lore%2Fpromise.md', startLine: 1, lineCount: 1 });
+    const queries = mocks.execute.mock.calls.map(([statement]) => dialect.sqlToQuery(statement).sql);
+    expect(queries.some(sql => sql.includes('insert into assistant_tool_calls') && sql.includes("'failed'"))).toBe(true);
+    expect(queries.some(sql => /source_mounts/.test(sql))).toBe(false);
+    await expect(executeAssistantTool(authority, { tool: 'list', callId: 'old-mount-list', args: { kind: 'source', sourceKind: 'mounted', mountId: 'old-mount' } })).rejects.toThrow();
+    expect(mocks.readSource).toHaveBeenCalledTimes(1);
+    expect(mocks.execute.mock.calls.some(([statement]) => /source_mounts/.test(dialect.sqlToQuery(statement).sql))).toBe(false);
+  });
+
   it('replays an exact completed call without reading or writing again and rejects swapped tools', async () => {
     const args = { kind: 'item', id: 'bridge' };
     mocks.execute.mockImplementation(async statement => {

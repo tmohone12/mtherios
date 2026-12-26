@@ -124,7 +124,7 @@
 		<div class="legacy-notice">
 			<TriangleAlert class="mt-0.5 h-4 w-4 shrink-0 text-warning" />
 			<div class="grid min-w-0 gap-2.5">
-				<span>This browser still holds keys for {legacyProviders.join(', ')} from an older version. They are no longer used: suggestions and story setup now run on the server.</span>
+				<span>This browser still holds keys for {legacyProviders.join(', ')} from an older version. They are no longer used; provider keys stay on the server.</span>
 				{#if legacyConfirmForget}
 					<span class="text-[var(--text-muted)]">Forget them here? A key the server does not have is lost.</span>
 					<div class="flex flex-wrap gap-2">

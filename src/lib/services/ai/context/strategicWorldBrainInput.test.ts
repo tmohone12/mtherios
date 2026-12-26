@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { buildStrategicWorldBrainSystemPrompt, buildStrategicWorldBrainUserPrompt } from './strategicWorldBrainInput';
+import { buildStrategicWorldBrainUserPrompt } from './strategicWorldBrainInput';
 
 const STATE_TAXONOMY = 'Faction goals define why a faction fights; schemes define how they try to win; story threads define how the war becomes player-facing plot; world events record what actually happened.';
 
@@ -115,21 +115,6 @@ describe('buildStrategicWorldBrainUserPrompt', () => {
 		expect(prompt).toContain('warPressureCard');
 		expect(prompt).toContain('forward planning pass');
 		expect(prompt).toContain(STATE_TAXONOMY);
-	});
-
-	it('keeps the state taxonomy in the strategic system prompt', () => {
-		const prompt = buildStrategicWorldBrainSystemPrompt();
-		expect(prompt).toContain(STATE_TAXONOMY);
-		expect(prompt).toContain('WAR DOCTRINE');
-		expect(prompt).toContain('warPressureCard');
-		expect(prompt).toContain('tensionSeeds');
-		expect(prompt).toContain('antagonistCandidates');
-		expect(prompt).toContain('plotCards');
-		expect(prompt).toContain('activationPlan');
-		expect(prompt).toContain('plotBrainWritePlan');
-		expect(prompt).toContain('Pressure, not rails');
-		expect(prompt).toContain('distinct unresolved story tension');
-		expect(prompt).toContain('Open threads preserve continuity; they are not activation orders');
 	});
 
 	it('feeds previous plot cards back as durable plot-brain memory', () => {

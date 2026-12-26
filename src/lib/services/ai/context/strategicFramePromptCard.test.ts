@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { appliedStrategicFrameFromProjection, storedStrategicFrameForStory, buildStrategicNarratorBlock, buildStrategicWorldSimBlock, normalizeStrategicFrameActivations, selectStrategicSceneCue } from './strategicFramePromptCard';
+import { appliedStrategicFrameForStory, storedStrategicFrameForStory, buildStrategicNarratorBlock, normalizeStrategicFrameActivations, selectStrategicSceneCue } from './strategicFramePromptCard';
 import { strategicEvidenceRefSchema, strategicWorldFrameSchema } from '$lib/services/ai/sdk/schemas/strategicWorldBrain';
 import type { StrategicWorldFrame } from '$lib/types';
 
@@ -145,9 +145,9 @@ describe('strategic frame prompt-card plot pressure', () => {
 		const metadata = { plotBrain: { lastFrame: stored, lastFrameId: stored.id, lastFrameTurn: 10 } };
 		expect(storedStrategicFrameForStory('story_alpha', metadata)?.id).toBe(stored.id);
 		expect(storedStrategicFrameForStory('other_story', metadata)).toBeNull();
-		expect(appliedStrategicFrameFromProjection({ story: { id: 'story_alpha', currentTurn: 230, metadata } })).toBeNull();
+		expect(appliedStrategicFrameForStory('story_alpha', 230, metadata)).toBeNull();
 	});
-	it('selects only an applied projection frame and never a pending draft', () => {
+	it('selects only an applied story frame and never a pending draft', () => {
 		const applied = strategicWorldFrameSchema.parse({
 			id: 'frame-applied',
 			storyId: 'story_alpha',
@@ -161,12 +161,10 @@ describe('strategic frame prompt-card plot pressure', () => {
 			activationPlan: { activateNow: ['plot-pending'] },
 		});
 
-		expect(appliedStrategicFrameFromProjection({
-			story: { id: 'story_alpha', currentTurn: 10, metadata: { plotBrain: { lastFrame: applied, lastFrameId: applied.id, lastFrameTurn: 9, pendingFrame: pending } } },
+		expect(appliedStrategicFrameForStory('story_alpha', 10, {
+			plotBrain: { lastFrame: applied, lastFrameId: applied.id, lastFrameTurn: 9, pendingFrame: pending },
 		})?.id).toBe('frame-applied');
-		expect(appliedStrategicFrameFromProjection({
-			story: { id: 'story_alpha', currentTurn: 10, metadata: { plotBrain: { pendingFrame: pending } } },
-		})).toBeNull();
+		expect(appliedStrategicFrameForStory('story_alpha', 10, { plotBrain: { pendingFrame: pending } })).toBeNull();
 	});
 
 	it('keeps refresh-due applied frames visible until retirement or hard staleness', () => {
@@ -176,22 +174,18 @@ describe('strategic frame prompt-card plot pressure', () => {
 			plotCards: [{ id: 'plot-active', title: 'The Applied Levy' }],
 			activationPlan: { activateNow: ['plot-active'] },
 		});
-		const projection = (plotBrain: Record<string, unknown>) => ({
-			story: { id: 'story_alpha', currentTurn: 30, metadata: { plotBrain: { lastFrame: applied, lastFrameId: applied.id, ...plotBrain } } },
-		});
+		const select = (plotBrain: Record<string, unknown>, storyId = 'story_alpha') =>
+			appliedStrategicFrameForStory(storyId, 30, { plotBrain: { lastFrame: applied, lastFrameId: applied.id, ...plotBrain } });
 
-		expect(appliedStrategicFrameFromProjection(projection({ lastFrameTurn: 29 }))?.id).toBe('frame-applied');
-		expect(appliedStrategicFrameFromProjection(projection({ lastFrameId: 'frame-other', lastFrameTurn: 29 }))).toBeNull();
-		expect(appliedStrategicFrameFromProjection({
-			...projection({ lastFrameTurn: 29 }),
-			story: { ...projection({ lastFrameTurn: 29 }).story, id: 'story_other' },
-		})).toBeNull();
-		expect(appliedStrategicFrameFromProjection(projection({ lastFrameTurn: 29, active: false }))).toBeNull();
-		expect(appliedStrategicFrameFromProjection(projection({ lastFrameTurn: 29, needsDevelopment: true }))?.id).toBe('frame-applied');
-		expect(appliedStrategicFrameFromProjection(projection({ lastFrameTurn: 21 }))?.id).toBe('frame-applied');
-		expect(appliedStrategicFrameFromProjection(projection({ lastFrameTurn: 18 }))?.id).toBe('frame-applied');
-		expect(appliedStrategicFrameFromProjection(projection({}))).toBeNull();
-		expect(appliedStrategicFrameFromProjection(projection({ lastFrameTurn: 17 }))).toBeNull();
+		expect(select({ lastFrameTurn: 29 })?.id).toBe(applied.id);
+		expect(select({ lastFrameId: 'frame-other', lastFrameTurn: 29 })).toBeNull();
+		expect(select({ lastFrameTurn: 29 }, 'story_other')).toBeNull();
+		expect(select({ lastFrameTurn: 29, active: false })).toBeNull();
+		expect(select({ lastFrameTurn: 29, needsDevelopment: true })?.id).toBe(applied.id);
+		expect(select({ lastFrameTurn: 21 })?.id).toBe(applied.id);
+		expect(select({ lastFrameTurn: 18 })?.id).toBe(applied.id);
+		expect(select({})).toBeNull();
+		expect(select({ lastFrameTurn: 17 })).toBeNull();
 	});
 
 	it('remaps unambiguous thread activation aliases and drops unrelated legacy ids', () => {
@@ -229,16 +223,6 @@ describe('strategic frame prompt-card plot pressure', () => {
 		expect(block).not.toContain('[simmer/emerging/rumored/66]');
 	});
 
-	it('feeds plot pressure beats to world simulation', () => {
-		const block = buildStrategicWorldSimBlock(frame);
-
-		expect(block).toContain('Plot pressure cards');
-		expect(block).toContain('The Flour Ring');
-		expect(block).toContain('Beat: Bread prices rise early');
-		expect(block).toContain('clue: Two bakers repeat the same phrase.');
-		expect(block).not.toContain('Let prices and rumors move first.');
-	});
-
 	it('preserves a separate bullet line for every active card', () => {
 		const twoCards = {
 			...frame,
@@ -249,9 +233,8 @@ describe('strategic frame prompt-card plot pressure', () => {
 			],
 		} as unknown as StrategicWorldFrame;
 
-		for (const block of [buildStrategicNarratorBlock(twoCards), buildStrategicWorldSimBlock(twoCards)]) {
-			expect(block.split('\n').filter(line => line.startsWith('- ['))).toHaveLength(2);
-		}
+		const block = buildStrategicNarratorBlock(twoCards);
+		expect(block.split('\n').filter(line => line.startsWith('- ['))).toHaveLength(2);
 	});
 
 	it('emits nothing when the frame activates no plot cards', () => {
@@ -261,7 +244,6 @@ describe('strategic frame prompt-card plot pressure', () => {
 		} as unknown as StrategicWorldFrame;
 
 		expect(buildStrategicNarratorBlock(dormant)).toBe('');
-		expect(buildStrategicWorldSimBlock(dormant)).toBe('');
 	});
 
 	it('tells the narrator to leave explicitly dormant choices pending', () => {
@@ -289,13 +271,12 @@ describe('strategic frame prompt-card plot pressure', () => {
 			],
 		} as unknown as StrategicWorldFrame;
 
-		for (const block of [buildStrategicNarratorBlock(mixed), buildStrategicWorldSimBlock(mixed)]) {
-			expect(block).toContain('The Flour Ring');
-			expect(block).not.toContain('Secret dormant master plan');
-			expect(block).not.toContain('Advance the dormant master plan');
-			expect(block).not.toContain('Dormant Coup');
-			expect(block).not.toContain('Coup begins');
-		}
+		const block = buildStrategicNarratorBlock(mixed);
+		expect(block).toContain('The Flour Ring');
+		expect(block).not.toContain('Secret dormant master plan');
+		expect(block).not.toContain('Advance the dormant master plan');
+		expect(block).not.toContain('Dormant Coup');
+		expect(block).not.toContain('Coup begins');
 	});
 
 	it('chooses the strongest linked canon antagonist for each active plot', () => {
@@ -330,12 +311,11 @@ describe('strategic frame prompt-card plot pressure', () => {
 			}],
 		} as unknown as StrategicWorldFrame;
 
-		for (const block of [buildStrategicNarratorBlock(unbound), buildStrategicWorldSimBlock(unbound)]) {
-			expect(block).toContain('Opposition candidate (unbound): The Paper Devil');
-			expect(block).toContain('Treat this identity as provisional');
-			expect(block).toContain('Motive: Control the grain route.');
-			expect(block).toContain('Method: Forged manifests.');
-		}
+		const block = buildStrategicNarratorBlock(unbound);
+		expect(block).toContain('Opposition candidate (unbound): The Paper Devil');
+		expect(block).toContain('Treat this identity as provisional');
+		expect(block).toContain('Motive: Control the grain route.');
+		expect(block).toContain('Method: Forged manifests.');
 		expect(buildStrategicNarratorBlock(unbound, 'plot_flour_ring')).not.toContain('The Paper Devil');
 	});
 });

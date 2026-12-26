@@ -29,6 +29,8 @@ class StoryUiStore {
 	turnDetailsRequest = $state<TurnDetailsRequest | null>(null);
 	/** The newest finished run, shown inside the newest passage's Turn details. */
 	lastRun = $state.raw<BackendAgentRun | null>(null);
+	/** Live streamed narration text for the currently running turn, cleared when the run commits or stops. */
+	streamingNarration = $state<{ runId: string; clientTurnId?: string; text: string; done?: boolean } | null>(null);
 
 	/** Reader focus mode, saved in uiSettings.readerFocus so it survives a reload. */
 	get focusMode(): boolean {
@@ -90,6 +92,7 @@ class StoryUiStore {
 		this.chromeTucked = false;
 		this.turnDetailsRequest = null;
 		this.lastRun = null;
+		this.streamingNarration = null;
 	}
 }
 

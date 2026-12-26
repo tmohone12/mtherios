@@ -5,14 +5,13 @@ import {
 	PLOT_BRAIN_REFRESH_AFTER_TURNS,
 	PLOT_BRAIN_STALE_AFTER_TURNS,
 } from '$lib/services/ai/context/plotBrainFreshness';
+import { asRecord } from '$lib/server/values';
 
 export {
 	isPlotBrainFrameFresh,
 	PLOT_BRAIN_REFRESH_AFTER_TURNS,
 	PLOT_BRAIN_STALE_AFTER_TURNS,
 } from '$lib/services/ai/context/plotBrainFreshness';
-
-type JsonRecord = Record<string, unknown>;
 
 export interface PlotBrainLifecycleState {
 	hasFrame: boolean;
@@ -24,10 +23,6 @@ export interface PlotBrainLifecycleState {
 	quietUntilTurn: number | null;
 	lastFrameTurn: number | null;
 	shouldPlan: boolean;
-}
-
-function asRecord(value: unknown): JsonRecord {
-	return value && typeof value === 'object' && !Array.isArray(value) ? value as JsonRecord : {};
 }
 
 function finiteTurn(value: unknown): number | null {

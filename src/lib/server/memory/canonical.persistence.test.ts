@@ -33,6 +33,8 @@ describe('canonical campaign persistence boundaries', () => {
 	it('imports every transcript entry at the limit, including the final entry', async () => {
 		const inserted: Array<{ table: unknown; row: Record<string, unknown> }> = [];
 		const db = {
+			transaction: (fn: (tx: unknown) => unknown): unknown => fn(db),
+			execute: vi.fn().mockResolvedValue([]),
 			insert: (table: unknown) => ({ values: (row: Record<string, unknown>) => {
 				inserted.push({ table, row });
 				return { onConflictDoUpdate: async () => {}, onConflictDoNothing: async () => {} };
@@ -49,7 +51,10 @@ describe('canonical campaign persistence boundaries', () => {
 
 	it('reads the story and every export table through a read-only repeatable-read transaction', async () => {
 		const selected: unknown[] = [];
-		const tx = { execute: vi.fn().mockResolvedValue([]).mockResolvedValueOnce([]).mockResolvedValueOnce([{ id: 'p' }]).mockResolvedValueOnce([{ id: 'story_snapshot' }]).mockResolvedValueOnce([]).mockResolvedValueOnce([]).mockResolvedValueOnce([]).mockResolvedValueOnce([]), select: () => {
+		const tx = { execute: vi.fn().mockResolvedValue([])
+			.mockResolvedValueOnce([]) // No private delivery receipts in this snapshot.
+			.mockResolvedValueOnce([]) // No private standing history.
+			.mockResolvedValueOnce([]).mockResolvedValueOnce([{ id: 'p' }]).mockResolvedValueOnce([{ id: 'story_snapshot' }]).mockResolvedValueOnce([]).mockResolvedValueOnce([]).mockResolvedValueOnce([]).mockResolvedValueOnce([]), select: () => {
 			let table: unknown;
 			const rows = () => table === stories ? [{ id: 'story_snapshot', title: 'Snapshot', shelfId: 'p' }]
 				: table === shelves ? [{ id: 'p', name: 'Snapshot Project', slug: 'snapshot_project', settings: {} }] : [];

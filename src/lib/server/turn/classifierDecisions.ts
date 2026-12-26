@@ -9,7 +9,7 @@
 import { characterAliases, type CharacterContextRecord } from '$lib/utils/characterState';
 import { askJevChoices, confidentJevChoice } from './jev';
 import type { DecisionService } from './decisionService';
-import { normalizeStateExtractionText, parseStateExtractionResult, type ParsedStateExtraction } from './orchestrator';
+import { normalizeStateExtractionText, parseStateExtractionResult, type ParsedStateExtraction } from './classifierExtraction';
 import { turnUpdateOperationCount } from './patchValidator';
 
 type Row = Record<string, unknown>;

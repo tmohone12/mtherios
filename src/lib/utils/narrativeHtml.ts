@@ -241,7 +241,7 @@ function asideText(paragraph: string): string | null {
 }
 
 /** The size the reader reserves for a speaker portrait, in CSS pixels at the default text size (the style scales it in em). */
-const SPEAKER_PORTRAIT_SIZE = 28;
+const SPEAKER_PORTRAIT_SIZE = 56;
 
 export interface FormatNarrativeOptions {
 	/**

@@ -6,7 +6,7 @@ import {getDb} from '$lib/server/db/client';
 import {entities,factionGoals,factionMemberships,factionProjects,factions,npcEventLinks,relationships,stories,storyEvents} from '$lib/server/db/schema';
 import {fingerprint,record,strings,worldDay} from './intentions';
 import {factionKnowledgeActors,resolveDecisionAuthority} from './decisionContext';
-import {isWorldSimEligibleFaction} from './autonomy';
+import {isWorldSimEligibleFaction} from '$lib/services/ai/context/factionEligibility';
 import {boundReliefProof,confirmedOutcomeDue,objectiveFingerprint,persistentProjectSchema,reliefConfigSchema,reliefExecutionProofSchema,reliefOutcomeSchema,type PersistentProject} from './projectLifecycle';
 import {evaluateVerification,personallyReceived,verificationReportSchema,verificationConditionSchema} from './verificationContract';
 import {NEGOTIATION_PLANNER_PROMPT,negotiationCanonicalTerms,negotiationSandboxSchema,type NegotiationSandbox} from './negotiationPrototype';

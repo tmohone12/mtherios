@@ -91,7 +91,7 @@ export function failedDraftRestoreTarget(input: {
 
 type ServerRunSnapshot = { clientTurnId: string; status: string };
 
-export type ServerTurnStart<Run extends ServerRunSnapshot> =
+export type TurnStart<Run extends ServerRunSnapshot> =
 	| { kind: 'run'; run: Run; restoreDraft: boolean; storyChanged: boolean }
 	| { kind: 'failed'; error: unknown; storyChanged: boolean; /** The move was sent and the server could not be asked whether it arrived. */ unconfirmed: boolean };
 
@@ -101,14 +101,14 @@ export type ServerTurnStart<Run extends ServerRunSnapshot> =
  * ID instead of being sent again. `storyChanged` tells the caller not to show the run
  * in a composer that now belongs to another story.
  */
-export async function startServerTurn<Run extends ServerRunSnapshot>(input: {
+export async function startTurn<Run extends ServerRunSnapshot>(input: {
 	serverStoryId: string;
 	clientTurnId: string;
 	stillSelected: () => boolean;
 	prepare: () => Promise<{ serverStoryId: string; serverVersion: number }>;
 	start: (request: { storyId: string; localVersion: number; clientTurnId: string }) => Promise<Run>;
 	current: (serverStoryId: string) => Promise<Run | null>;
-}): Promise<ServerTurnStart<Run>> {
+}): Promise<TurnStart<Run>> {
 	let sent = false;
 	try {
 		const prepared = await input.prepare();

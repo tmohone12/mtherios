@@ -10,7 +10,7 @@ import { historyTime, historyValue } from './RevisionHistory.svelte';
 const read = (name: string) => readFileSync(`src/lib/components/content/${name}.svelte`, 'utf8');
 const styleOf = (source: string) => source.match(/<style>([\s\S]*?)<\/style>/)?.[1] ?? '';
 
-const OWNED = ['ContentWorkspace', 'AssistantPanel', 'ChatgptConnection', 'CanonicalContentEditor', 'CanonicalLayout', 'CanonicalTypeEditor', 'FolderManager', 'GameMigration', 'PrivateImagePreview', 'RevisionHistory', 'GmContextSelect'];
+const OWNED = ['ContentWorkspace', 'AssistantPanel', 'ChatgptConnection', 'CanonicalContentEditor', 'CanonicalLayout', 'CanonicalTypeEditor', 'FolderManager', 'PrivateImagePreview', 'RevisionHistory', 'GmContextSelect'];
 
 describe('parseContentSource', () => {
 	it('reads the three ?source= deep links', () => {
@@ -85,7 +85,6 @@ describe('engine commands are unchanged', () => {
 	const commands: Record<string, string[]> = {
 		ContentWorkspace: ['content.canonical', 'content.canonical.edit', 'content.canonicalTypes.read', 'content.export', 'content.folders.list', 'content.history', 'content.history.previewRestore', 'content.history.restore', 'content.import', 'content.import.preview', 'content.list', 'content.organize', 'content.read', 'content.types.list', 'content.types.preview', 'content.types.save', 'content.update', 'content.write', 'shelf.list', 'story.list'],
 		FolderManager: ['content.folders.', 'content.folders.create', 'content.folders.list', 'content.folders.preview'],
-		GameMigration: ['content.games.move', 'content.games.previewMove'],
 		CanonicalContentEditor: ['content.canonical', 'content.canonical.copy', 'content.canonical.create', 'content.canonical.edit', 'content.canonical.history', 'content.canonical.previewRestore', 'content.canonical.restore', 'content.canonicalTypes.read'],
 		CanonicalTypeEditor: ['content.canonicalTypes.'],
 		AssistantPanel: ['assistant.approval.review', 'assistant.batch.cancel', 'assistant.conversation.create', 'assistant.conversation.list', 'assistant.conversation.read', 'assistant.message.send', 'assistant.question.answer', 'assistant.run.cancel', 'assistant.run.resume', 'assistant.storyEdit.undo', 'source.file.read'],
@@ -103,7 +102,6 @@ describe('engine commands are unchanged', () => {
 	it('keeps each caller on the same story id', () => {
 		expect(read('ContentWorkspace')).toContain("postEngineCommand('__app__', name, args)");
 		expect(read('FolderManager')).toContain("postEngineCommand('__app__', name, { projectId, ...(gameId ? { gameId } : {}), ...args })");
-		expect(read('GameMigration')).toContain("postEngineCommand('__app__', apply ? 'content.games.move' : 'content.games.previewMove', { projectId, gameId, destinationProjectId: destination, sharedItemIds: selected, ...(apply ? { expectedSnapshot: review?.expectedSnapshot } : {}) })");
 		expect(read('CanonicalTypeEditor')).toContain("postEngineCommand('__app__', 'content.canonicalTypes.' + command, { projectId, kind, ...args })");
 		expect(read('CanonicalContentEditor')).toContain("postEngineCommand(gameId, command, { projectId, gameId, kind, ...(recordId ? { id: recordId } : {}), ...args })");
 		expect(read('CanonicalContentEditor')).toContain("postEngineCommand('__app__', 'content.canonicalTypes.read', { projectId, kind })");

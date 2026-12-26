@@ -1,7 +1,6 @@
 <script lang="ts">
 	import { onMount } from 'svelte';
 	import { agentSettingLabels, type AgentSettingKey, type AgentSettingsDocument } from '$lib/contracts/agentTools';
-	import SourceMountSettings from './SourceMountSettings.svelte';
 	import { Button } from '$lib/components/ui';
 
 	type ScopeRow = { id: string; name?: string; title?: string; shelfId?: string };
@@ -17,20 +16,18 @@
 	let requestNumber = 0;
 	const groups: Array<{ title: string; description: string; keys: AgentSettingKey[] }> = [
 		{ title: 'Run your conversations', description: 'Choose how the Assistant runs its tools. GM turns always use the recoverable runtime; saved runs keep their original runtime and selected model.', keys: ['assistantPiRuntime'] },
-		{ title: 'At the game table', description: 'Give the GM tools to investigate the world and involve you in the scene.', keys: ['gmLed', 'gmInvestigation', 'gmResearch', 'gmAdaptiveResearch', 'gmNames', 'gmPlayerRolls', 'gmQuestions'] },
-		{ title: 'Your writing Assistant', description: 'Control how the Assistant asks for direction and works on project material.', keys: ['assistantQuestions', 'assistantSubagents'] },
+		{ title: 'At the game table', description: 'Give the GM tools to investigate the world and involve you in the scene.', keys: ['gmLed', 'gmInvestigation', 'gmResearch', 'gmNames', 'gmPlayerRolls', 'gmQuestions'] },
+		{ title: 'Your writing Assistant', description: 'Control how the Assistant asks for direction and works on project material.', keys: ['assistantQuestions'] },
 	];
 	const descriptions: Partial<Record<AgentSettingKey, string>> = {
 		assistantPiRuntime: 'Saves tool activity so a run can recover after a restart. Off uses the older Assistant runtime.',
 		gmLed: 'The GameMaster model runs the whole turn: it rolls its own dice, writes the passage and records what changed itself. No helper model decides the scene, the outcome or the state update. The same model writes the chapters, arcs and sagas of the story and how its characters changed in each chapter, with the Summaries and Character continuity models as backup. It looks records up only where "GM investigation" is on; each lookup or dice roll adds a request to the turn. Off: the older pipeline, where separate models set up the scene before narration and extract the changes after it.',
 		gmInvestigation: 'Allow the GM to look up missing details. Each follow-up can resend the turn and increase cost. GM-led turns can still use enabled dice and questions when this is off.',
 		gmResearch: 'With GM Investigation enabled, let the GM search story history and read original passages.',
-		gmAdaptiveResearch: 'Extra research for turns sent straight to the server (CLI and scripts). Turns from the story composer already plan their own research.',
-		gmNames: 'Let the GM use the name generator.',
+		gmNames: 'Let the GM name new NPCs with local name profiles (ASOIAF stories only).',
 		gmPlayerRolls: 'Let the GM request a roll from you. GM dice remain available independently.',
 		gmQuestions: 'Let the GM pause and ask you a question before continuing.',
 		assistantQuestions: 'Let the Assistant pause for your answer.',
-		assistantSubagents: 'Let the Assistant delegate batches of authoring work to helpers.',
 		gmImages: 'Allow the GM to request artwork during a conversation.',
 		assistantImages: 'Allow the Assistant to request artwork during a conversation.',
 		automaticCovers: 'Project-wide cover generation. Change this in Project defaults.',
@@ -113,8 +110,7 @@
 		{/each}
 		<div class="actions"><Button variant="primary" onclick={save} disabled={busy}>Save tool preferences</Button><Button variant="ghost" onclick={loadScope} disabled={busy}>Reload saved preferences</Button></div>
 		<p class="ui-hint save-status" role="status">{busy ? 'Updating preferences…' : message}</p>
-		<div class="model-note"><strong>Models are configured separately</strong><p>Assistant: {view.profiles.find(profile => profile.service_id === 'assistant' && profile.enabled)?.model ?? 'Configuration required'}<br />Batch helpers: {view.profiles.find(profile => profile.service_id === 'batchAuthoring' && profile.enabled)?.model ?? 'Configuration required'}</p><small>Choose these models in Settings → Models (Authoring).</small></div>
-		<SourceMountSettings {projectId} />
+		<div class="model-note"><strong>Models are configured separately</strong><p>Assistant: {view.profiles.find(profile => profile.service_id === 'assistant' && profile.enabled)?.model ?? 'Configuration required'}</p><small>Choose this model in Settings → Models (Authoring).</small></div>
 	{:else if !busy && !projectId && !message}
 		<p class="empty-state">Create a project in the Library to set GM and Assistant preferences.</p>
 	{/if}

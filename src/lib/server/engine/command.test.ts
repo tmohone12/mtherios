@@ -2,6 +2,34 @@ import { describe, expect, it, vi } from 'vitest';
 import { executeEngineCommand } from './command';
 import { resetEngineEventsForTest, subscribeEngineEvents } from './events';
 
+async function expectSuccessEvents(
+	request: Parameters<typeof executeEngineCommand>[0],
+	handlers: Parameters<typeof executeEngineCommand>[1],
+	stateTarget?: string,
+) {
+	resetEngineEventsForTest();
+	const events: Array<{ storyId: string | null; type: string; data: Record<string, unknown> }> = [];
+	const unsubscribe = subscribeEngineEvents(null, ({ storyId, type, data }) => events.push({ storyId, type, data }));
+	try {
+		const response = await executeEngineCommand(request, { listStories: async () => [], ...handlers });
+		expect(response.status).toBe('succeeded');
+		const { storyId, command, clientCommandId } = request;
+		const ids = { commandId: clientCommandId, clientCommandId, command };
+		const { projectionChanges } = response;
+		expect(events).toStrictEqual([
+			{ storyId, type: 'command.received', data: ids },
+			{ storyId, type: 'command.running', data: { ...ids, status: 'running' } },
+			...(stateTarget === undefined ? [] : [{ storyId: stateTarget, type: 'state.changed', data: projectionChanges }]),
+			{ storyId, type: 'command.succeeded', data: { ...ids, status: 'succeeded', projectionChanges } },
+		]);
+		expect(events.at(-1)?.data.projectionChanges).toBe(projectionChanges);
+		if (stateTarget !== undefined) expect(events[2].data).toBe(projectionChanges);
+		return response;
+	} finally {
+		unsubscribe();
+	}
+}
+
 describe('engine command envelope', () => {
 	it('bounds story-scoped chapter candidate discovery before dispatch', async () => {
 		const find = vi.fn(async () => ({ chaptersScanned: 8, created: 1 }));
@@ -208,7 +236,7 @@ describe('engine command envelope', () => {
 			apiKeyRef: 'env:OPENAI_API_KEY',
 			metadata: {},
 		};
-		const listed = await executeEngineCommand({
+		const listed = await expectSuccessEvents({
 			command: 'settings.llm.list',
 			storyId: '__app__',
 			clientCommandId: 'cmd_llm_list',
@@ -219,7 +247,7 @@ describe('engine command envelope', () => {
 				return [setting];
 			},
 		});
-		const saved = await executeEngineCommand({
+		const saved = await expectSuccessEvents({
 			command: 'settings.llm.save',
 			storyId: '__app__',
 			clientCommandId: 'cmd_llm_save',
@@ -232,7 +260,7 @@ describe('engine command envelope', () => {
 				calls.push({ kind: 'save', input });
 				return [setting];
 			},
-		});
+		}, '__app__');
 
 		expect(listed.status).toBe('succeeded');
 		expect(listed.result).toEqual({ settings: [setting] });
@@ -1040,7 +1068,7 @@ describe('engine command envelope', () => {
 		}]);
 	});
 
-	it('routes orchestrator runs through the shared backend command surface', async () => {
+	it('fails a stale orchestrator.run request closed without calling a handler or publishing success', async () => {
 		const orchestratorCalls: unknown[] = [];
 		const result = await executeEngineCommand({
 			command: 'orchestrator.run',
@@ -1051,51 +1079,20 @@ describe('engine command envelope', () => {
 				goal: 'Prepare the next text RPG response.',
 				playerText: 'I ask who benefits from the marriage.',
 				clientTurnId: 'turn_1',
-				execute: false,
+				execute: true,
 			},
 		}, {
-			runOrchestrator: async (input) => {
+			runOrchestrator: async (input: unknown) => {
 				orchestratorCalls.push(input);
-				return {
-					runId: 'orch_1',
-					storyId: input.storyId,
-					mode: 'turn',
-					goal: 'Prepare the next text RPG response.',
-					executed: false,
-					roles: [{ id: 'dm_narrator', name: 'DM / Narrator Agent', responsibilities: [] }],
-					steps: [{ id: 'situation', title: 'Situation', focus: 'Prepare bounded turn context.', toolCallIds: ['tool_1'] }],
-					toolCalls: [{ id: 'tool_1', agentRole: 'dm_narrator', command: 'turn.prepare', args: {}, reason: 'Prepare bounded turn context.' }],
-					toolResults: [],
-					warnings: [],
-					createdAt: '2026-06-06T00:00:00.000Z',
-				};
+				throw new Error('Retired orchestrator must not run.');
 			},
-		});
+		} as never);
 
-		expect(result.status).toBe('succeeded');
-		expect(result.result).toEqual(expect.objectContaining({
-			runId: 'orch_1',
-			executed: false,
-		}));
-		expect(result.projectionChanges).toEqual({
-			orchestrator: {
-				runId: 'orch_1',
-				mode: 'turn',
-				roleCount: 1,
-				stepCount: 1,
-				toolCallCount: 1,
-				toolResultCount: 0,
-				executed: false,
-			},
-		});
-		expect(orchestratorCalls).toEqual([expect.objectContaining({
-			storyId: 'story_alpha',
-			mode: 'turn',
-			goal: 'Prepare the next text RPG response.',
-			playerText: 'I ask who benefits from the marriage.',
-			clientTurnId: 'turn_1',
-			execute: false,
-		})]);
+		expect(result.status).toBe('failed');
+		expect(result.error).toBe('Unknown engine command: orchestrator.run');
+		expect(result.result).toBeNull();
+		expect(result.projectionChanges).toEqual({});
+		expect(orchestratorCalls).toEqual([]);
 	});
 
 	it('routes campaign vault page reads through the shared backend command surface', async () => {
@@ -2331,9 +2328,21 @@ describe('engine command envelope', () => {
 		});
 	});
 
+	it.each(['story_alpha', '', undefined])('routes patch state for returned story %j while success stays on the request', async (storyId) => {
+		const result = { ...(storyId === undefined ? {} : { storyId }), record: { name: 'private result' } };
+		const response = await expectSuccessEvents({
+			command: 'world.record.patch', storyId: '__app__', clientCommandId: 'cmd_patch_target',
+			args: { type: 'characters', recordId: 'npc_mira', updates: { name: 'Mira' }, reason: 'Manual explorer edit.' },
+		}, { patchWorldRecord: async () => result }, storyId ?? '__app__');
+		expect(response.result).toBe(result);
+		expect(response.projectionChanges).toStrictEqual({
+			worldRecord: { type: 'characters', recordId: 'npc_mira', storyId: storyId ?? null, patchId: null, serverVersion: null },
+		});
+	});
+
 	it('routes sync pull and push through the shared command surface', async () => {
 		const change = { table: 'story_entries', id: 'entry_1', version: 12, op: 'upsert' as const, row: { id: 'entry_1' } };
-		const pull = await executeEngineCommand({
+		const pull = await expectSuccessEvents({
 			command: 'sync.pull',
 			storyId: 'story_alpha',
 			clientCommandId: 'cmd_pull',
@@ -2346,7 +2355,7 @@ describe('engine command envelope', () => {
 			}),
 		});
 
-		const push = await executeEngineCommand({
+		const push = await expectSuccessEvents({
 			command: 'sync.push',
 			storyId: 'story_alpha',
 			clientCommandId: 'cmd_push',
@@ -2372,6 +2381,10 @@ describe('engine command envelope', () => {
 			}),
 		});
 
+		expect(pull.projectionChanges).toStrictEqual({ sync: { serverVersion: 12, changeCount: 1 } });
+		expect(push.projectionChanges).toStrictEqual({
+			sync: { serverVersion: 12, changeCount: 1, appliedOpCount: 1, rejectedCount: 0 },
+		});
 		expect(pull.status).toBe('succeeded');
 		expect(pull.result).toEqual(expect.objectContaining({ serverVersion: 12, changes: [change] }));
 		expect(push.status).toBe('succeeded');
@@ -3480,7 +3493,7 @@ describe('World Chronicle commands', () => {
 	});
 });
 
-describe('model connection probe and helper commands', () => {
+describe('model connection probe commands and retired browser helpers', () => {
 	const captureEvents = () => {
 		resetEngineEventsForTest();
 		const events: Array<{ type: string; data: unknown }> = [];
@@ -3540,28 +3553,33 @@ describe('model connection probe and helper commands', () => {
 		expect(JSON.stringify(events)).not.toContain('sk-typed-probe-key');
 	});
 
-	it('routes ai.helper.generate through the injected handler and publishes only the task', async () => {
+	it('keeps an ordinary settings command working alongside the retired helper path', async () => {
 		const { events, unsubscribe } = captureEvents();
-		const generated = { text: 'Open the sealed door.', model: 'z-ai/glm-5.3-flash', providerType: 'openrouter', system: 'Suggest actions.', temperature: 0.8, maxTokens: 2048, durationMs: 40 };
-		const runHelperGeneration = vi.fn(async () => generated);
-		const response = await executeEngineCommand({ command: 'ai.helper.generate', storyId: '__app__', clientCommandId: 'cmd_helper',
-			args: { taskId: 'suggestions', system: 'Suggest actions.', prompt: 'Private player transcript text.' } }, { runHelperGeneration });
+		const probe = { ok: true, reachable: true, authVerified: true, models: ['z-ai/glm-5'], message: 'Connected.', latencyMs: 5, keySource: 'typed' as const };
+		const probeModelConnection = vi.fn(async () => probe);
+		const response = await executeEngineCommand({ command: 'settings.models.probe', storyId: '__app__', clientCommandId: 'cmd_normal_probe',
+			args: { providerType: 'openrouter', secret: '«redacted:sk-…»' } }, { probeModelConnection });
 		unsubscribe();
 		expect(response.status).toBe('succeeded');
-		expect(response.result).toEqual(generated);
-		expect(response.projectionChanges).toEqual({ helpers: { taskId: 'suggestions' } });
-		expect(runHelperGeneration).toHaveBeenCalledExactlyOnceWith({ taskId: 'suggestions', system: 'Suggest actions.', instructions: '', prompt: 'Private player transcript text.', messages: [] });
+		expect(response.result).toEqual({ probe });
+		expect(probeModelConnection).toHaveBeenCalledTimes(1);
 		expect(events.map(event => event.type)).toEqual(['command.received', 'command.running', 'command.succeeded']);
-		const published = JSON.stringify(events);
-		for (const text of ['Private player transcript text.', 'Suggest actions.', 'Open the sealed door.']) expect(published).not.toContain(text);
 	});
 
-	it('refuses helper tasks outside the allowlist and browser-chosen models', async () => {
+	it('refuses a stale ai.helper.generate request without generating anything or publishing success', async () => {
+		const { events, unsubscribe } = captureEvents();
 		const runHelperGeneration = vi.fn();
-		for (const args of [{ taskId: 'narrative', system: '', prompt: 'x' }, { taskId: 'suggestions', system: '', prompt: 'x', model: 'gpt-5' }]) {
-			const response = await executeEngineCommand({ command: 'ai.helper.generate', storyId: '__app__', args }, { runHelperGeneration });
-			expect(response.status).toBe('failed');
-		}
+		const response = await executeEngineCommand({ command: 'ai.helper.generate', storyId: '__app__', clientCommandId: 'cmd_helper',
+			args: { taskId: 'suggestions', system: 'Suggest actions.', prompt: 'Private player transcript text.' } },
+			{ runHelperGeneration } as never);
+		unsubscribe();
+		expect(response.status).toBe('failed');
+		expect(response.error).toBe('Unknown engine command: ai.helper.generate');
+		expect(response.result).toBeNull();
+		expect(response.projectionChanges).toEqual({});
 		expect(runHelperGeneration).not.toHaveBeenCalled();
+		expect(events.map(event => event.type)).toEqual(['command.received', 'command.running', 'command.failed']);
+		const published = JSON.stringify(events);
+		for (const text of ['Private player transcript text.', 'Suggest actions.']) expect(published).not.toContain(text);
 	});
 });

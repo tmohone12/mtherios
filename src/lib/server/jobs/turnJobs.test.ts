@@ -44,6 +44,31 @@ describe('turn jobs', () => {
 		expect(calls.every(call => call.scope.storyId === 'story_1')).toBe(true);
 	});
 
+	it('waits for the latest memory pass when another kick arrives during world work', async () => {
+		let finishWorld!: () => void, finishMemory!: () => void;
+		const firstWorld = new Promise<void>(resolve => { finishWorld = resolve; });
+		const secondMemory = new Promise<void>(resolve => { finishMemory = resolve; });
+		const order: string[] = [];
+		const { jobs } = harness({ runDue: async (_worker, _limit, _scope, types) => {
+			const memory = types === memoryJobTypes;
+			order.push(memory ? 'memory' : 'world');
+			if (memory && order.length > 1) await secondMemory;
+			if (!memory) await firstWorld;
+			return { claimed: 0 };
+		} });
+		jobs.kick({ storyId: 'story_1' });
+		await settle();
+		expect(order).toEqual(['memory', 'world']);
+		jobs.kick({ storyId: 'story_1' });
+		finishWorld();
+		await settle();
+		const beforeRelease = [...order];
+		finishMemory();
+		await settle();
+		expect(beforeRelease).toEqual(['memory', 'world', 'memory']);
+		expect(order).toEqual(['memory', 'world', 'memory', 'world']);
+	});
+
 	it('lets a turn wait for memory without waiting for world jobs', async () => {
 		let releaseWorld!: () => void;
 		const world = new Promise<void>(resolve => { releaseWorld = resolve; });
@@ -110,7 +135,10 @@ describe('turn jobs', () => {
 		await settle();
 		await settle();
 		expect(calls[0]).toEqual({ scope: { projectId: 'project_1' }, group: 'project' });
+		// Phase 1 keeps claiming leftover assistant_batch_child rows so the retired handler can drain them; removal is phase 2 only after live PG shows no open rows.
 		expect(projectJobTypes).toContain('assistant_batch_child');
+		expect(projectJobTypes).toContain('validate_agent_settings');
+		expect(projectJobTypes).toContain('generate_image');
 	});
 
 	it('does nothing when turn jobs are off', async () => {

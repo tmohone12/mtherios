@@ -6,6 +6,7 @@ import { getMtheriosAppConfig, type MtheriosAppConfig } from '$lib/server/app/co
 import { getDb } from '$lib/server/db/client';
 import { campaignFiles, storyEntries } from '$lib/server/db/schema';
 import type { CampaignVaultStatus } from '$lib/contracts/engine';
+import { nowIso } from '$lib/server/values';
 
 type JsonRecord = Record<string, unknown>;
 
@@ -170,10 +171,6 @@ const PAGE_KIND_FILE_KINDS: Record<string, CampaignFileKind> = {
 	memory: 'memory_page',
 	memory_page: 'memory_page',
 };
-
-function nowIso(): string {
-	return new Date().toISOString();
-}
 
 function hashText(value: string): string {
 	return createHash('sha256').update(value).digest('hex');

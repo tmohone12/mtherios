@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { ARRIVAL_TOP_MARGIN, SCROLL_FOLLOW_THRESHOLD, TAB_BAR_ALLOWANCE, arrivalScrollTop, firstNewEntryId, nextTuckState, pickReadingAnchor, readingAnchorShift, type TuckState } from './readerScroll';
+import { ARRIVAL_TOP_MARGIN, SCROLL_FOLLOW_THRESHOLD, TAB_BAR_ALLOWANCE, arrivalScrollTop, firstNewEntryId, nextTuckState, pickReadingAnchor, readingAnchorShift, turnEndShouldScroll, type TuckState } from './readerScroll';
 
 describe('nextTuckState', () => {
 	const shown: TuckState = { tucked: false, distance: 0 };
@@ -76,6 +76,26 @@ describe('arrivalScrollTop', () => {
 	it('never scrolls outside the transcript', () => {
 		expect(arrivalScrollTop({ clientHeight: 600, scrollHeight: 400, firstNewOffsetTop: 4 })).toBe(0);
 		expect(arrivalScrollTop({ clientHeight: 600, scrollHeight: 4400, firstNewOffsetTop: -40 })).toBe(0);
+	});
+});
+
+describe('turnEndShouldScroll', () => {
+	it('scrolls to a turn recovered after a relaunch, which has no origin on this page', () => {
+		expect(turnEndShouldScroll({ wasStreamed: false, originStoryId: '', currentStoryId: 'story-a' })).toBe(true);
+	});
+
+	it('scrolls when the same story that started the turn is still open', () => {
+		expect(turnEndShouldScroll({ wasStreamed: false, originStoryId: 'story-a', currentStoryId: 'story-a' })).toBe(true);
+	});
+
+	it('does not move the reader of another story', () => {
+		expect(turnEndShouldScroll({ wasStreamed: false, originStoryId: 'story-a', currentStoryId: 'story-b' })).toBe(false);
+		expect(turnEndShouldScroll({ wasStreamed: false, originStoryId: 'story-a', currentStoryId: undefined })).toBe(false);
+	});
+
+	it('does not add a scroll after a streamed turn, which was already followed live', () => {
+		expect(turnEndShouldScroll({ wasStreamed: true, originStoryId: 'story-a', currentStoryId: 'story-a' })).toBe(false);
+		expect(turnEndShouldScroll({ wasStreamed: true, originStoryId: '', currentStoryId: 'story-a' })).toBe(false);
 	});
 });
 

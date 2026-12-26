@@ -120,6 +120,10 @@ function asArray<T = unknown>(value: unknown): T[] {
 	return Array.isArray(value) ? value as T[] : [];
 }
 
+function mapValidRows<R, T extends object>(rows: readonly R[], convert: (row: R) => T | null): T[] {
+	return rows.map(convert).filter((v): v is T => Boolean(v));
+}
+
 function emptyEngineStreamStatus(): EngineStreamStatus {
 	return {
 		connected: false,
@@ -479,9 +483,7 @@ class StoryStore {
 				this._projectionVersion = asNumber(asRecord(bootstrap.projection.story).serverVersion, bootstrap.serverVersion);
 			}
 			const projectionEntryRows = bootstrap.projection?.entries?.length ? bootstrap.projection.entries : bootstrap.entries;
-			const entries = projectionEntryRows
-				.map((row) => this.serverEntryToLocal(row))
-				.filter((entry): entry is StoryEntry => Boolean(entry));
+			const entries = mapValidRows(projectionEntryRows, (row) => this.serverEntryToLocal(row));
 			await bulkPutStoryEntries(entries);
 			if (!this.isCurrentLoad(localStory.id, generation)) return;
 
@@ -494,52 +496,30 @@ class StoryStore {
 			const storyRow = asRecord(bootstrap.story);
 			const currentLocationId = asNullableString(storyRow.currentLocationId);
 			const entityRows = (bootstrap.projection?.entities?.length ? bootstrap.projection.entities : bootstrap.entities).map(asRecord);
-			this.lorebookEntries = entityRows
-				.map((row) => this.serverEntityToLorebookEntry(row))
-				.filter((entry): entry is Entry => Boolean(entry));
-			this.characters = entityRows
-				.map((row) => this.serverEntityToCharacter(row))
-				.filter((character): character is Character => Boolean(character));
-			this.locations = entityRows
-				.map((row) => this.serverEntityToLocation(row, currentLocationId))
-				.filter((location): location is Location => Boolean(location));
-			this.items = entityRows
-				.map((row) => this.serverEntityToItem(row))
-				.filter((item): item is Item => Boolean(item));
-			this.agreements = bootstrap.agreements
-				.map((row) => this.serverAgreementToLocal(row))
-				.filter((agreement): agreement is Agreement => Boolean(agreement));
+			this.lorebookEntries = mapValidRows(entityRows, (row) => this.serverEntityToLorebookEntry(row));
+			this.characters = mapValidRows(entityRows, (row) => this.serverEntityToCharacter(row));
+			this.locations = mapValidRows(entityRows, (row) => this.serverEntityToLocation(row, currentLocationId));
+			this.items = mapValidRows(entityRows, (row) => this.serverEntityToItem(row));
+			this.agreements = mapValidRows(bootstrap.agreements, (row) => this.serverAgreementToLocal(row));
 			this.worldEvents = bootstrap.recentEvents.map((row) => this.serverEventToLocal(row));
 			const memoryRows = bootstrap.memoryNodes.map((row) => asRecord(row));
 			const beliefRows = bootstrap.npcBeliefs.map((row) => asRecord(row));
 			const conversationById = new Map<string, ConversationMemoryEntry>();
-			for (const memory of memoryRows
-				.map((row) => this.serverMemoryNodeToConversation(row))
-				.filter((memory): memory is ConversationMemoryEntry => Boolean(memory))) {
+			for (const memory of mapValidRows(memoryRows, (row) => this.serverMemoryNodeToConversation(row))) {
 				conversationById.set(memory.id, memory);
 			}
-			for (const memory of beliefRows
-				.map((row) => this.serverNpcBeliefToConversation(row))
-				.filter((memory): memory is ConversationMemoryEntry => Boolean(memory))) {
+			for (const memory of mapValidRows(beliefRows, (row) => this.serverNpcBeliefToConversation(row))) {
 				conversationById.set(memory.id, memory);
 			}
 			this.conversationMemories = [...conversationById.values()].sort((a, b) => a.createdAt - b.createdAt);
-			this.factionActions = memoryRows
-				.map((row) => this.serverMemoryNodeToFactionAction(row))
-				.filter((action): action is FactionActionRecord => Boolean(action))
+			this.factionActions = mapValidRows(memoryRows, (row) => this.serverMemoryNodeToFactionAction(row))
 				.sort((a, b) => a.createdAt - b.createdAt);
-			this.rumors = memoryRows
-				.map((row) => this.serverMemoryNodeToRumor(row))
-				.filter((rumor): rumor is RumorRecord => Boolean(rumor))
+			this.rumors = mapValidRows(memoryRows, (row) => this.serverMemoryNodeToRumor(row))
 				.sort((a, b) => a.createdAt - b.createdAt);
-			this.schemes = memoryRows
-				.map((row) => this.serverMemoryNodeToScheme(row))
-				.filter((scheme): scheme is Scheme => Boolean(scheme))
+			this.schemes = mapValidRows(memoryRows, (row) => this.serverMemoryNodeToScheme(row))
 				.sort((a, b) => a.createdAt - b.createdAt);
 			this.entryRelationships = [];
-			const localThreads = bootstrap.threads
-				.map((row) => this.serverThreadToLocal(row))
-				.filter((thread): thread is StoryThread => Boolean(thread));
+			const localThreads = mapValidRows(bootstrap.threads, (row) => this.serverThreadToLocal(row));
 			await Promise.all([
 				bulkPutLorebookEntries(this.lorebookEntries),
 				bulkPutCharacters(this.characters),
@@ -554,17 +534,11 @@ class StoryStore {
 				bulkPutStoryThreads(localThreads),
 			]);
 
-			const localChapters = bootstrap.chapters
-				.map((row) => this.serverChapterToLocal(asRecord(row)))
-				.filter((chapter): chapter is Chapter => Boolean(chapter));
+			const localChapters = mapValidRows(bootstrap.chapters, (row) => this.serverChapterToLocal(asRecord(row)));
 
-			const localArcs = bootstrap.arcs
-				.map((row) => this.serverArcToLocal(asRecord(row)))
-				.filter((arc): arc is Arc => Boolean(arc));
+			const localArcs = mapValidRows(bootstrap.arcs, (row) => this.serverArcToLocal(asRecord(row)));
 
-			const localSagas = bootstrap.sagas
-				.map((row) => this.serverSagaToLocal(asRecord(row)))
-				.filter((saga): saga is Saga => Boolean(saga));
+			const localSagas = mapValidRows(bootstrap.sagas, (row) => this.serverSagaToLocal(asRecord(row)));
 			// Bootstrap is the first visible projection after a reload. Reconcile it,
 			// rather than only adding rows, so stale browser summaries cannot remain
 			// visible after the terminal database rebuilds them for the GM.
@@ -631,9 +605,7 @@ class StoryStore {
 		const serverStoryId = this.currentStory.serverStoryId;
 		const stillOpen = (): boolean => this.currentStory?.id === storyId && this.currentStory.serverStoryId === serverStoryId;
 		this.campaignProjection = projection;
-		const entries = projection.entries
-			.map((row) => this.serverEntryToLocal(row))
-			.filter((entry): entry is StoryEntry => Boolean(entry));
+		const entries = mapValidRows(projection.entries, (row) => this.serverEntryToLocal(row));
 		await bulkPutStoryEntries(entries);
 		if (!stillOpen()) return false;
 		// Passages deleted on another device (or taken back by a rewrite there) leave this one too.
@@ -655,18 +627,10 @@ class StoryStore {
 		const currentLocationId = asNullableString(storyRow.currentLocationId);
 		const entityRows = projection.entities.map(asRecord);
 		if (entityRows.length > 0) {
-			const projectedLoreEntries = entityRows
-				.map((row) => this.serverEntityToLorebookEntry(row))
-				.filter((entry): entry is Entry => Boolean(entry));
-			const projectedCharacters = entityRows
-				.map((row) => this.serverEntityToCharacter(row))
-				.filter((character): character is Character => Boolean(character));
-			const projectedLocations = entityRows
-				.map((row) => this.serverEntityToLocation(row, currentLocationId))
-				.filter((location): location is Location => Boolean(location));
-			const projectedItems = entityRows
-				.map((row) => this.serverEntityToItem(row))
-				.filter((item): item is Item => Boolean(item));
+			const projectedLoreEntries = mapValidRows(entityRows, (row) => this.serverEntityToLorebookEntry(row));
+			const projectedCharacters = mapValidRows(entityRows, (row) => this.serverEntityToCharacter(row));
+			const projectedLocations = mapValidRows(entityRows, (row) => this.serverEntityToLocation(row, currentLocationId));
+			const projectedItems = mapValidRows(entityRows, (row) => this.serverEntityToItem(row));
 			await Promise.all([
 				bulkPutLorebookEntries(projectedLoreEntries),
 				bulkPutCharacters(projectedCharacters),
@@ -680,15 +644,9 @@ class StoryStore {
 			this.locations = mergeProjectedById(this.locations, projectedLocations);
 			this.items = mergeProjectedById(this.items, projectedItems);
 		}
-		const chapters = projection.chapters
-			.map((row) => this.serverChapterToLocal(row))
-			.filter((chapter): chapter is Chapter => Boolean(chapter));
-		const arcs = projection.arcs
-			.map((row) => this.serverArcToLocal(row))
-			.filter((arc): arc is Arc => Boolean(arc));
-		const sagas = projection.sagas
-			.map((row) => this.serverSagaToLocal(row))
-			.filter((saga): saga is Saga => Boolean(saga));
+		const chapters = mapValidRows(projection.chapters, (row) => this.serverChapterToLocal(row));
+		const arcs = mapValidRows(projection.arcs, (row) => this.serverArcToLocal(row));
+		const sagas = mapValidRows(projection.sagas, (row) => this.serverSagaToLocal(row));
 		const [localChapters, localArcs, localSagas] = await Promise.all([
 			getChapters(storyId),
 			getArcs(storyId),
@@ -1593,9 +1551,7 @@ class StoryStore {
 					});
 					if (!this.currentStory || this.currentStory.id !== storyId) return;
 
-					older = page.entries
-						.map((row) => this.serverEntryToLocal(asRecord(row)))
-						.filter((entry): entry is StoryEntry => Boolean(entry));
+					older = mapValidRows(page.entries, (row) => this.serverEntryToLocal(asRecord(row)));
 					for (const entry of older) await putStoryEntry(entry);
 					backendEntryCount = page.entryCount;
 					backendHasMore = page.hasMore;
@@ -1755,9 +1711,7 @@ class StoryStore {
 
 	async mirrorBackendEntries(rows: Array<Record<string, unknown>>): Promise<StoryEntry[]> {
 		if (!this.currentStory || rows.length === 0) return [];
-		const entries = rows
-			.map((row) => this.serverEntryToLocal(row))
-			.filter((entry): entry is StoryEntry => Boolean(entry));
+		const entries = mapValidRows(rows, (row) => this.serverEntryToLocal(row));
 		if (entries.length === 0) return [];
 
 		if (this.currentStory.serverStoryId) {

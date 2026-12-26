@@ -386,6 +386,37 @@ describe('applyValidatedTurnUpdate', () => {
 		expect(mock.insertCalls.filter(call => call.table === entities)).toHaveLength(0);
 		expect(mock.insertCalls.some(call => call.table === patchProposals)).toBe(true);
 	});
+	for (const [id, metadata] of [
+		['veil_scratch_watch', {}], ['seed', { scratchSeed: true }], ['past', { historical: true }],
+		['old', { historical: 'true' }], ['linked', {}],
+	] as const) {
+		it.each([false, true])(`excludes reference faction ${id} before affiliation matching (live duplicate: %s)`, async live => {
+			const reference = { ...factionRows[0], id, entityId: 'reference_watch', metadata, memberEntityIds: [] };
+			const mock = createDbMock({ persistEntities: true, sceneSourceEntries: [source], membershipRows: [],
+				entityRows: [...entityRows, { id: 'reference_watch', storyId: 'story_1', type: 'faction', name: 'Reference', state: {}, metadata: { scratchSeed: id === 'linked' } }],
+				factionRows: live ? [reference, { ...factionRows[0] }] : [reference] });
+			dbMocks.getDb.mockReturnValue(mock.db);
+			const result = await autoCreate();
+			const memberships = mock.insertCalls.filter(c => c.table === factionMemberships).map(c => c.value);
+			expect(memberships).toMatchObject(live ? [{ factionId: 'faction_watch' }] : []);
+			expect(reference.memberEntityIds).toEqual([]);
+			expect(mock.updateCalls.filter(c => c.table === factions)).toHaveLength(live ? 1 : 0);
+			expect(mock.updateCalls.some(c => c.table === entities && (c.value.state as any)?.factionTags?.includes('The Watch'))).toBe(live);
+			expect(result.warnings.filter(w => w.startsWith('Faction affiliation'))).toHaveLength(live ? 0 : 1);
+		});
+	}
+	it('keeps unpromoted generated character-tag factions eligible for affiliations', async () => {
+		const generatedTag = { ...factionRows[0], id: 'faction_tag_watch', metadata: { sourceType: 'character_faction_tag' }, memberEntityIds: [] as string[] };
+		const mock = createDbMock({ persistEntities: true, sceneSourceEntries: [source], membershipRows: [], factionRows: [generatedTag] });
+		dbMocks.getDb.mockReturnValue(mock.db);
+		const result = await autoCreate();
+		const memberships = mock.insertCalls.filter(c => c.table === factionMemberships).map(c => c.value);
+		expect(memberships).toMatchObject([{ factionId: 'faction_tag_watch' }]);
+		expect(generatedTag.memberEntityIds).toHaveLength(1);
+		expect(mock.updateCalls.filter(c => c.table === factions)).toHaveLength(1);
+		expect(mock.updateCalls.some(c => c.table === entities && (c.value.state as any)?.factionTags?.includes('The Watch'))).toBe(true);
+		expect(result.warnings.filter(w => w.startsWith('Faction affiliation'))).toHaveLength(0);
+	});
 	it('saves the character but withholds unsupported and ambiguous affiliations', async () => {
 		const mock = createDbMock({ persistEntities: true, sceneSourceEntries: [source], factionRows: [
 			...factionRows, { ...factionRows[0], id: 'duplicate_watch' },

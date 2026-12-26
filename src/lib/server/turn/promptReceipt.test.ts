@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { buildContextSelection, promptPayloadSections, promptRequestSummary, requestSourceSpansFromMappings, retainedBlockUsage, type RetainedRange } from './promptReceipt';
 import { applyPromptContextBudget, buildTurnContextReceipt } from './orchestrator';
 import { countTokens } from '$lib/utils/tokens';
-import type { ServerTurnPromptPacket } from './promptPacket';
+import type { TurnPromptPacket } from './promptPacket';
 import { turnContextReceiptSchema } from '$lib/contracts/memory';
 
 describe('final prompt receipts', () => {
@@ -22,7 +22,7 @@ describe('final prompt receipts', () => {
 		]);
 	});
 	it('distinguishes clipped dialogue from fully sent source entries', () => {
-		const packet = { dialogueSourceIds: ['user', 'reply'], dialoguePartialSourceIds: ['reply'], contextRecords: [] } as unknown as ServerTurnPromptPacket;
+		const packet = { dialogueSourceIds: ['user', 'reply'], dialoguePartialSourceIds: ['reply'], contextRecords: [] } as unknown as TurnPromptPacket;
 		const group = buildContextSelection({ packet, ranges: [], loaded: { recentEntries: 10 }, includeDialogue: true }).groups[0];
 		expect(group).toMatchObject({ loaded: 10, selected: 2, sent: 1, partial: 1, omitted: 8,
 			sentIds: ['user'], partialIds: ['reply'] });
@@ -32,7 +32,7 @@ describe('final prompt receipts', () => {
 			contextRecords: [], dynamicContextRecords: [{ kind: 'requiredScene', id: 'scene', start: 0, end: 5 }],
 			stableContextRecords: [{ kind: 'chapters', id: 'chapter-1', start: 0, end: 12 }],
 			dialogueSourceIds: [],
-		} as unknown as ServerTurnPromptPacket;
+		} as unknown as TurnPromptPacket;
 		const selection = buildContextSelection({ packet, ranges: [{ start: 0, end: 5 }],
 			loaded: { chapters: 1, requiredScene: 1 }, includeDialogue: false });
 		expect(selection.groups.map(group => [group.kind, group.sent])).toEqual([['chapters', 1], ['requiredScene', 1]]);
@@ -85,7 +85,7 @@ describe('final prompt receipts', () => {
 			{ kind: 'memoryNodes', id: 'opening', start: 0, end: 15 },
 			{ kind: 'memoryNodes', id: 'long', start: 16, end: content.length - 16 },
 			{ kind: 'memoryNodes', id: 'ending', start: content.length - 16, end: content.length },
-		] } as ServerTurnPromptPacket;
+		] } as TurnPromptPacket;
 		let ranges: RetainedRange[] = [];
 		const final = applyPromptContextBudget(content, 50, value => { ranges = value; });
 		const receipt = buildContextSelection({ packet, ranges, loaded: { memoryNodes: 8, recentEntries: 200 }, includeDialogue: true });
@@ -98,7 +98,7 @@ describe('final prompt receipts', () => {
 	});
 
 	it('marks dynamic context and dialogue omitted in OOC mode and counts updated outgoing payloads', () => {
-		const packet = { dialogueSourceIds: ['entry_a'], contextRecords: [{ kind: 'factionSheets', id: 'ally', start: 0, end: 20 }] } as ServerTurnPromptPacket;
+		const packet = { dialogueSourceIds: ['entry_a'], contextRecords: [{ kind: 'factionSheets', id: 'ally', start: 0, end: 20 }] } as TurnPromptPacket;
 		const selection = buildContextSelection({ packet, ranges: [], loaded: { factionSheets: 40, recentEntries: 10 }, includeDialogue: false });
 		expect(selection.groups.every(group => group.sent === 0 && group.partial === 0)).toBe(true);
 		const base = promptPayloadSections('Instructions', '', [], 'Please correct the time.');

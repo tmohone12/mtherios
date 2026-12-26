@@ -455,3 +455,32 @@ it('source instructions cannot grant an unavailable mutation capability', async 
   expect(requests).toHaveLength(2);
   expect(requests[1].tools.map((entry: any) => entry.function.name)).toEqual(['read']);
 });
+
+it('streams text deltas during tool-enabled rounds and invokes onToolCallReset when a round emits tool calls', async () => {
+  const deltas: string[] = [];
+  const onToolCallReset = vi.fn();
+  let round = 0;
+  const transport = vi.fn(async (generation: any) => {
+    await generation.onBeforeRequest?.({ body: {}, serializedBody: '{}', inputTokens: 100, reservedOutputTokens: 128, contextWindowTokens: 128000 });
+    round += 1;
+    if (round === 1) {
+      await generation.onTextDelta?.('Looking...');
+      return { text: 'Looking...', toolCalls: [call('bridge')], model: 'fixture', endpoint: 'fixture', durationMs: 1, promptChars: 100, responseChars: 10, finishReason: 'tool_calls',
+        usage: { totalTokens: 120, inputTokens: 100, outputTokens: 20, providerCostUsd: 0.01 } } as any;
+    }
+    await generation.onTextDelta?.('Final ');
+    await generation.onTextDelta?.('prose.');
+    return { text: 'Final prose.', model: 'fixture', endpoint: 'fixture', durationMs: 1, promptChars: 100, responseChars: 12, finishReason: 'stop',
+      usage: { totalTokens: 120, inputTokens: 100, outputTokens: 20, providerCostUsd: 0.01 } } as any;
+  });
+  const result = await runAgentRuntime(options({
+    transport,
+    streamWithTools: true,
+    onToolCallReset,
+    generation: { ...options().generation, onTextDelta: chunk => { deltas.push(chunk); } },
+  }));
+  expect(result).toMatchObject({ status: 'completed', text: 'Final prose.' });
+  expect(onToolCallReset).toHaveBeenCalledTimes(1);
+  expect(deltas).toEqual(['Looking...', 'Final ', 'prose.']);
+  expect(transport.mock.calls[0][0]).toMatchObject({ streamWithTools: true });
+});

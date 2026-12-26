@@ -1,3 +1,5 @@
+import { asRecord } from '$lib/server/values';
+
 export interface ReplayScenario {
 	id: string;
 	storyFixture: string;
@@ -75,10 +77,6 @@ export interface ReplayScore {
 		timeToFirstTokenMs: number | null;
 		totalLatencyMs: number | null;
 	};
-}
-
-function asRecord(value: unknown): Record<string, unknown> {
-	return value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {};
 }
 
 function stringArray(value: unknown, key: string, source: string): string[] {

@@ -35,6 +35,7 @@ import { catalogApiKeyRef, normalizeApiKeyRef } from '$lib/contracts/providerKey
 import { PROVIDERS } from '$lib/services/ai/sdk/providers/config';
 import type { ProviderType } from '$lib/types';
 import { apiKeyRefSource, environmentServiceSetting, listConfiguredKeyRefNames, resolveApiKeyRef, saveLocalApiKeyRefs } from './llmEnvironment';
+import { asRecord } from '$lib/server/values';
 
 /**
  * One owner for model configuration. Resolution is read-only: it never inserts,
@@ -71,7 +72,7 @@ export interface ResolvedModelTask {
 	profile: ProviderProfile | null;
 	generation: ResolvedTaskGeneration;
 	systemPromptOverride: string | null;
-	/** Task-level operational settings (dialogue mode, batch budget, agent budget). */
+	/** Task-level operational settings (batch budget, agent budget, decision mode). */
 	metadata: Record<string, unknown>;
 	/** Explicitly configured fallbacks, in order; never another role implicitly. */
 	fallbacks: Array<{ profileId: string; profile: ProviderProfile; generation: ResolvedTaskGeneration }>;
@@ -80,10 +81,6 @@ export interface ResolvedModelTask {
 }
 
 const MODEL_SETTINGS_LOCK = 'model-settings';
-
-function asRecord(value: unknown): Record<string, unknown> {
-	return value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {};
-}
 
 /** JSON with sorted keys and without undefined members, so equal rows always serialize alike. */
 function stableJson(value: unknown): string {
@@ -622,7 +619,7 @@ export function planLegacyServicePatches(patches: LlmServiceSettingPatch[], snap
 		}
 		const enabled = patch.enabled === undefined ? existing?.enabled ?? null : patch.enabled === task.defaultEnabled ? null : patch.enabled;
 		const taskMetadata: Record<string, unknown> = { ...(existing?.metadata ?? {}) };
-		for (const name of ['dialogueMode', 'batchBudget', 'agentBudget', 'decisionMode'] as const) if (metadata[name] !== undefined) taskMetadata[name] = metadata[name];
+		for (const name of ['agentBudget', 'decisionMode'] as const) if (metadata[name] !== undefined) taskMetadata[name] = metadata[name];
 		const next = modelTaskOverrideSchema.parse({
 			...(existing ?? { taskId: task.id }),
 			profileId: taskProfileId,

@@ -20,6 +20,7 @@ import {
 import type { getDb } from '$lib/server/db/client';
 import { entities, entityAliases, gameplayEffects, stories } from '$lib/server/db/schema';
 import type { WorldStateUpdate } from '$lib/services/ai/tools/schemas';
+import { asRecord } from '$lib/server/values';
 
 /**
  * The one place gameplay consequences change canonical state. Extraction proposes typed effects
@@ -68,16 +69,17 @@ export function hasGameplayEffects(update: Pick<WorldStateUpdate, 'effects' | 'm
 	return (update.effects?.length ?? 0) > 0 || (update.meter_changes?.length ?? 0) > 0;
 }
 
-export async function applyGameplayEffects(db: Db, input: ApplyGameplayEffectsInput): Promise<{ receipts: GameplayEffectReceipt[]; warnings: string[] }> {
+export async function applyGameplayEffects(db: Db, input: ApplyGameplayEffectsInput): Promise<{ receipts: GameplayEffectReceipt[]; warnings: string[]; participants: string[] }> {
 	const receipts: GameplayEffectReceipt[] = [];
 	const warnings: string[] = [];
+	const participants = new Set<string>();
 	const proposals: Array<{ effect: Record<string, unknown>; legacyMeter: boolean }> = [
 		...input.effects.map(effect => ({ effect: effect as unknown as Record<string, unknown>, legacyMeter: false })),
 		...(input.meterChanges ?? []).map(meter => ({ legacyMeter: true, effect: {
 			op: 'meter_change', scope: 'campaign', resource: meter.name, delta: meter.delta, initial: meter.initial, max: meter.max,
 			visible: meter.visible, reason: meter.reason ?? null } as Record<string, unknown> })),
 	];
-	if (!proposals.length) return { receipts, warnings };
+	if (!proposals.length) return { receipts, warnings, participants: [] };
 
 	// Applied keys from an earlier run settle the passage: a different reading of it cannot add more.
 	const settled = await db.select({ effectKey: gameplayEffects.effectKey, runId: gameplayEffects.runId, id: gameplayEffects.id,
@@ -90,6 +92,9 @@ export async function applyGameplayEffects(db: Db, input: ApplyGameplayEffectsIn
 		const effectKey = gameplayEffectKey(input.storyId, input.source.id, effect);
 		const op = String(effect.op) as GameplayEffectReceipt['op'];
 		const record = async (outcome: Outcome) => {
+			// Resolved participants of an accepted effect are evidence for other guards (e.g. off-screen
+			// preparation). Rejected/unresolved proposals and raw target references are not.
+			if (outcome.status === 'applied' || outcome.status === 'no_change') for (const id of outcome.participants ?? []) participants.add(id);
 			const receipt: GameplayEffectReceipt = { effectId: `effect_${effectKey.slice(0, 24)}_${createHash('sha256').update(`${input.runId}:${index}`).digest('hex').slice(0, 10)}`,
 				effectKey, op, status: outcome.status, targetKind: outcome.targetKind ?? null, targetId: outcome.targetId ?? null,
 				targetName: outcome.targetName ?? null, subject: outcome.subject ?? null, before: outcome.before ?? null,
@@ -129,7 +134,7 @@ export async function applyGameplayEffects(db: Db, input: ApplyGameplayEffectsIn
 			.filter(receipt => receipt.status === 'rejected' || receipt.status === 'unresolved').slice(0, 4)
 			.map(receipt => `${receipt.op}${receipt.targetName ? ` ${receipt.targetName}` : ''}: ${receipt.reason}`).join('; ')}`);
 	}
-	return { receipts, warnings };
+	return { receipts, warnings, participants: [...participants] };
 }
 
 interface Outcome {
@@ -143,6 +148,13 @@ interface Outcome {
 	revision?: number | null;
 	reason?: string | null;
 	metadata?: Record<string, unknown>;
+	/** Resolved character IDs on accepted branches; never a raw proposal reference. */
+	participants?: string[];
+}
+
+function withParticipants(outcome: Outcome, ...ids: Array<string | null | undefined>): Outcome {
+	if (outcome.status !== 'applied' && outcome.status !== 'no_change') return outcome;
+	return { ...outcome, participants: [...new Set([...(outcome.participants ?? []), ...ids.filter((id): id is string => Boolean(id))])] };
 }
 
 function sourceRefusal(source: GameplayEffectSource, effect: Record<string, unknown>, legacyMeter: boolean, earlierRun: string | null): string | null {
@@ -166,9 +178,9 @@ async function adjudicate(db: Db, input: ApplyGameplayEffectsInput, effect: Reco
 	const target = character.row;
 	if (!input.source.primaryScene && isPlayerCharacter(target)) return { status: 'rejected', targetKind: 'character', targetId: target.id, targetName: target.name,
 		reason: 'A parallel-POV scene cannot change the player character.' };
-	if (op === 'resource_delta' || op === 'resource_set') return applyCharacterResource(db, input, target, effect);
-	if (op.startsWith('condition_')) return applyCondition(db, input, target, effect);
-	return applyItem(db, input, target, effect);
+	if (op === 'resource_delta' || op === 'resource_set') return withParticipants(await applyCharacterResource(db, input, target, effect), target.id);
+	if (op.startsWith('condition_')) return withParticipants(await applyCondition(db, input, target, effect), target.id);
+	return withParticipants(await applyItem(db, input, target, effect), target.id);
 }
 
 async function laterChange(db: Db, input: ApplyGameplayEffectsInput, targetId: string, subject: string): Promise<string | null> {
@@ -355,9 +367,10 @@ async function applyItem(db: Db, input: ApplyGameplayEffectsInput, owner: Entity
 	if (recipientStacks.length > 1) return { ...ref, status: 'unresolved', before, reason: `${recipient.row.name} has several "${stack.name}" stacks.` };
 	const whole = moved === null || moved === stored;
 	const metadata = { recipientId: recipient.row.id, recipientName: recipient.row.name, moved };
+	const handoff = [owner.id, recipient.row.id];
 	if (whole && !recipientStacks.length) {
 		const revision = await writeItemState(db, input, stack, { ...state, ...heldBy(recipient.row.id, recipientIsPlayer), quantity: stored, equipped: false });
-		return { ...ref, status: 'applied', before, after: { ownerId: recipient.row.id, quantity: stored, equipped: false }, revision, metadata };
+		return { ...ref, status: 'applied', before, after: { ownerId: recipient.row.id, quantity: stored, equipped: false }, revision, metadata, participants: handoff };
 	}
 	const remaining = whole ? 0 : stored! - moved!;
 	const revision = await writeItemState(db, input, stack, { ...state, ownerId: owner.id, quantity: remaining, equipped: remaining === 0 ? false : state.equipped === true });
@@ -366,10 +379,10 @@ async function applyItem(db: Db, input: ApplyGameplayEffectsInput, owner: Entity
 		const receivingQuantity = itemQuantity(receiving, recipientId);
 		await writeItemState(db, input, receiving, { ...asRecord(receiving.state), ownerId: recipient.row.id,
 			quantity: receivingQuantity === null || moved === null ? null : receivingQuantity + moved });
-		return { ...ref, status: 'applied', before, after: { ...before, quantity: remaining }, revision, metadata: { ...metadata, recipientItemId: receiving.id } };
+		return { ...ref, status: 'applied', before, after: { ...before, quantity: remaining }, revision, metadata: { ...metadata, recipientItemId: receiving.id }, participants: handoff };
 	}
 	const created = await createItem(db, input, recipient.row, stack.name, moved, stack.description ?? null, recipientIsPlayer);
-	return { ...ref, status: 'applied', before, after: { ...before, quantity: remaining }, revision, metadata: { ...metadata, recipientItemId: created.id } };
+	return { ...ref, status: 'applied', before, after: { ...before, quantity: remaining }, revision, metadata: { ...metadata, recipientItemId: created.id }, participants: handoff };
 }
 
 async function applyCampaignMeter(db: Db, input: ApplyGameplayEffectsInput, effect: Record<string, unknown>, legacyMeter: boolean): Promise<Outcome> {
@@ -523,8 +536,4 @@ function signed(value: number): string {
 
 function stringValue(value: unknown): string | undefined {
 	return typeof value === 'string' && value.trim() ? value.trim() : undefined;
-}
-
-function asRecord(value: unknown): Record<string, unknown> {
-	return value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {};
 }

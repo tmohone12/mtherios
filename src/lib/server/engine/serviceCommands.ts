@@ -36,13 +36,14 @@ import { filterClosedStrategicCards } from '$lib/services/ai/context/strategicFr
 import { strategicWorldFrameSchema } from '$lib/services/ai/sdk/schemas/strategicWorldBrain';
 import { applyPlotBrainReconciliationPlan, buildPlotBrainReconciliationPlan, frameStoryThreadIds, retirePlotBrainFrame, type PlotBrainApplyResult, type PlotBrainReconciliationInput, type PlotBrainReconciliationPlan } from '$lib/server/plotBrain/reconciler';
 import { planStrategicWorldFrameWithTerminal } from '$lib/server/plotBrain/planner';
-import { isWorldSimEligibleFaction } from '$lib/server/factions/autonomy';
+import { isWorldSimEligibleFaction } from '$lib/services/ai/context/factionEligibility';
 import { isNarrativeTimelineEvent } from '$lib/server/events/timeline';
 import { filterNarrativeContextEntries, loadCanonicalCharacters, NARRATOR_RECENT_ENTRY_LIMIT } from '$lib/server/turn/context';
 import { containsSceneActorMention } from '$lib/services/ai/context/sceneActorMention';
 import { readCampaignMeters } from '$lib/contracts/gameplayEffects';
 import type { Agreement, Arc, Chapter, Entry, FactionActionRecord, FactionGoal, POV, RumorRecord, Scheme, Story, StoryEntry, StoryMode, StoryThread, StrategicBrainTrigger, StrategicWorldFrame, Tense, WorldEvent } from '$lib/types';
 import { and, asc, desc, eq, inArray, or, sql } from 'drizzle-orm';
+import { asRecord } from '$lib/server/values';
 
 type JsonRecord = Record<string, unknown>;
 type ServiceDb = ReturnType<typeof getDb>;
@@ -95,10 +96,6 @@ export interface RollupArcJobCommandInput extends EngineRollupArcJobArgs {
 
 export interface StoryVaultSyncJobCommandInput extends EngineStoryVaultSyncJobArgs {
 	storyId?: string | null;
-}
-
-function asRecord(value: unknown): JsonRecord {
-	return value && typeof value === 'object' && !Array.isArray(value) ? value as JsonRecord : {};
 }
 
 function optionalString(value: unknown): string | undefined {

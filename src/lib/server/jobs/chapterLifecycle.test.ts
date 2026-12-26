@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { arcs, backendJobs, chapters, memoryNodes, stories, storyEntries } from '$lib/server/db/schema';
+import { arcs, backendJobs, chapters, memoryNodes, stories, storyEntries, storyThreads } from '$lib/server/db/schema';
 
 const mocks = vi.hoisted(() => ({ getDb: vi.fn(), generate: vi.fn(), windows: [] as Array<Record<string, unknown>> }));
 vi.mock('$lib/server/db/client', () => ({ getDb: mocks.getDb }));
@@ -275,13 +275,18 @@ describe('chapter sources after an existing boundary', () => {
 	});
 });
 
-it('refreshes arc coverage and numbers under the story lock after a competing job wins the first batch', async () => {
-	const sourceChapters = Array.from({ length: 20 }, (_, index) => ({
+const chapterEdits = ['metadata', 'sceneOutcome', 'sourceEntryIds', 'sourceEventIds'] as const;
+
+async function arcFixture(change: 'coverage' | typeof chapterEdits[number] | 'second batch' | 'closed' | 'open') {
+	const threads = [{ id: 'thread_a', status: 'open' }, { id: 'thread_b', status: 'open' }];
+	const reads: boolean[] = [];
+	const nodes: Record<string, unknown>[] = [];
+	const sourceChapters = Array.from({ length: change === 'closed' || change === 'open' ? 10 : 20 }, (_, index) => ({
 		id: `chapter-${index + 1}`, storyId: 'story', number: index + 1, title: `Chapter ${index + 1}`,
 		sceneOutcome: `Distinct events in chapter ${index + 1}.`, serverVersion: 1,
 		sourceEntryIds: [`entry-${index + 1}`], sourceEventIds: [], openThreads: [],
 		irreversibleChanges: [], npcKnowledgeChanges: [], promisesDebtsOaths: [], discoveredClues: [], relationshipChanges: [], factionChanges: [],
-		metadata: { startPosition: index * 40, endPosition: (index + 1) * 40, projectionFingerprint: `source-${index + 1}` },
+		metadata: { openThreadIds: threads.map(thread => thread.id), startPosition: index * 40, endPosition: (index + 1) * 40, projectionFingerprint: `source-${index + 1}` },
 	}));
 	const savedArcs: Array<{ id: string; number: number; chapterIds: string[] }> = [];
 	const firstIds = sourceChapters.slice(0, 10).map(chapter => chapter.id);
@@ -289,6 +294,7 @@ it('refreshes arc coverage and numbers under the story lock after a competing jo
 	let inTransaction = false;
 	let storyLocked = false;
 	let coverageReads = 0;
+	let bumps = 0;
 	const insertedArcs: Array<Record<string, unknown>> = [];
 	const db = {
 		transaction: async (callback: (tx: unknown) => Promise<unknown>) => {
@@ -300,18 +306,28 @@ it('refreshes arc coverage and numbers under the story lock after a competing jo
 			const query = {
 				from: (value: unknown) => { table = value; return query; }, where: () => query,
 				orderBy: () => query, limit: () => query,
-				for: () => { if (table === stories) storyLocked = true; return query; },
+				for: (mode: string) => {
+					if (table === stories && inTransaction && mode === 'update') storyLocked = true;
+					return query;
+				},
 				then: (resolve: (value: unknown[]) => unknown) => {
+					if (table === chapters && activeSourceIds) expect(inTransaction && storyLocked).toBe(true);
 					if (table === arcs && inTransaction) { expect(storyLocked).toBe(true); coverageReads++; }
-					const rows = table === chapters ? sourceChapters.filter(chapter => !activeSourceIds || activeSourceIds.includes(chapter.id))
+					if (table === storyThreads) reads.push(inTransaction && storyLocked);
+					const rows = table === storyThreads ? threads : table === chapters ? sourceChapters.filter(chapter => !activeSourceIds || activeSourceIds.includes(chapter.id))
 						: table === arcs ? savedArcs : table === stories ? [{ id: 'story', serverVersion: 2 }] : [];
 					return Promise.resolve(structuredClone(rows)).then(resolve);
 				},
 			};
 			return query;
 		},
-		update: () => ({ set: () => ({ where: () => ({ returning: async () => [{ serverVersion: 2 }] }) }) }),
+		update: (table: unknown) => {
+			expect(table).toBe(stories);
+			expect(inTransaction && storyLocked).toBe(true);
+			return { set: () => ({ where: () => ({ returning: async () => [{ serverVersion: 1 + ++bumps }] }) }) };
+		},
 		insert: (table: unknown) => ({ values: (value: Record<string, unknown>) => {
+			if (table === memoryNodes) nodes.push(value);
 			const conflict = table === arcs && savedArcs.some(arc => arc.id === value.id);
 			if (table === arcs && !conflict) {
 				expect(inTransaction && storyLocked).toBe(true);
@@ -326,7 +342,12 @@ it('refreshes arc coverage and numbers under the story lock after a competing jo
 	mocks.getDb.mockReturnValue(db);
 	mocks.generate.mockImplementation(async ({ sources }: { sources: Array<{ id: string; text: string }> }) => {
 		activeSourceIds = sources.map(source => source.id);
-		if (savedArcs.length === 0) savedArcs.push({ id: stableId('arc', [firstIds[0], firstIds[9]]), number: 1, chapterIds: firstIds });
+		if (change === 'closed') threads[0].status = 'closed';
+		if (change === 'metadata') sourceChapters[0].metadata.projectionFingerprint = 'rewritten';
+		if (change === 'sceneOutcome') sourceChapters[0].sceneOutcome = 'Revised outcome';
+		if (change === 'sourceEntryIds' || change === 'sourceEventIds') Object.assign(sourceChapters[0], { [change]: ['revised'] });
+		if (change === 'second batch' && savedArcs.length) sourceChapters[10].serverVersion++;
+		if (change === 'coverage' && !savedArcs.length) savedArcs.push({ id: stableId('arc', [firstIds[0], firstIds[9]]), number: 1, chapterIds: firstIds });
 		return {
 			title: 'Ten chapter progression', narrative: 'The ten chapters form one continuous progression, with each decision changing the pressure that follows.', model: 'fixture', accounts: sources.map(source => ({ sourceId: source.id, summary: source.text })),
 			characters: [], openThreads: [], locations: [], keywords: [],
@@ -334,6 +355,39 @@ it('refreshes arc coverage and numbers under the story lock after a competing jo
 	});
 	const job = { id: 'arc-job', storyId: 'story', payload: {}, type: 'rollup_arc' } as Parameters<typeof rollupArc>[0];
 	const result = await rollupArc(job, undefined, { enqueuePlotBrain: false });
+	return { result, coverageReads, bumps, insertedArcs, savedArcs, sourceChapters, reads, nodes };
+}
+
+it.each(['closed', 'open'] as const)('projects threads under lock when one is %s after generation', async status => {
+	mocks.generate.mockClear();
+	const { result, insertedArcs, bumps, reads, nodes } = await arcFixture(status);
+	const expected = status === 'closed' ? ['thread_b'] : ['thread_a', 'thread_b'];
+	expect(result).toMatchObject({ created: true });
+	expect(mocks.generate).toHaveBeenCalledTimes(1);
+	expect(bumps).toBe(1);
+	expect(insertedArcs[0].openThreadIds).toEqual(expected);
+	expect(nodes[0].threadIds).toEqual(expected);
+	expect(reads).toEqual([true]);
+});
+
+it.each(chapterEdits)('rejects a chapter %s edit without a version bump', async change => {
+	const { result, insertedArcs, bumps } = await arcFixture(change);
+	expect(result).toMatchObject({ created: false, reason: 'projection_dependencies_changed', arcCount: 0, arcs: [] });
+	expect(insertedArcs).toHaveLength(0);
+	expect(bumps).toBe(0);
+});
+
+it('reports the committed arc when the next batch changes', async () => {
+	const { result, insertedArcs, bumps } = await arcFixture('second batch');
+	expect(insertedArcs).toHaveLength(1);
+	expect(bumps).toBe(1);
+	expect(result).toMatchObject({ created: true, reason: 'projection_dependencies_changed', arcCount: 1,
+		arcs: [{ arcId: insertedArcs[0].id, number: 1, chapterCount: 10, sagaJobId: expect.any(String) }] });
+});
+
+it('refreshes arc coverage and numbers under the story lock after a competing job wins the first batch', async () => {
+	const { result, coverageReads, bumps, insertedArcs, savedArcs, sourceChapters } = await arcFixture('coverage');
+	expect(bumps).toBe(1);
 	expect(result).toMatchObject({ created: true, arcCount: 1, number: 2 });
 	expect(coverageReads).toBe(2);
 	expect(insertedArcs).toHaveLength(1);

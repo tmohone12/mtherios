@@ -25,7 +25,7 @@ const character = { name: 'Iris', type: 'character', description: 'PRIVATE histo
 	visualDescriptors: { distinguishing: 'forked crest', secret: 'PRIVATE' }, gmNotes: 'PRIVATE',
 } };
 const place = { name: 'Bell Arch', type: 'location', description: 'Red brick above green water.', state: { atmosphere: 'mist', secrets: 'PRIVATE' } };
-let cast: { name: string; type: string; state: Record<string, unknown>; description: string; alias_conflict?: boolean }[] = [character, place];
+let cast: { name: string; type: string; state: Record<string, unknown>; description: string; alias_conflict?: boolean; metadata?: Record<string, unknown> }[] = [character, place];
 let passage = '';
 const execute = vi.fn((statement: SQL) => {
 	const query = new PgDialect().sqlToQuery(statement);
@@ -385,26 +385,61 @@ it.each([' GM ONLY — Backstory.', ' **GM-only notes:** Backstory.', ' (GM only
 	} finally { place.description = original; }
 });
 
-it.each([portrait, scene])('recovers public biography anatomy once without history or private notes for %o', async target => {
+it('lets the image model choose a natural portrait pose instead of repeating a fixed angle', async () => {
+	const initial = await run('get');
+	if (!('defaults' in initial)) throw new Error('Expected defaults');
+	expect(initial.defaults.portrait).not.toMatch(/three-quarter|instant of a turn/i);
+	expect(initial.defaults.portrait).toMatch(/pose/i);
+	const prompt = await local(portrait);
+	expect(prompt).not.toMatch(/three-quarter|instant of a turn/i);
+});
+
+it('includes public about, bio and full appearance in portrait prompts without leaking private notes', async () => {
+	const about = 'Twenty-three-year-old pureblood scion and sole surviving head of House Zaldaerys. Tall, lean-muscled, with pale silver-gold hair and deep amethyst eyes. [secret] Hidden lineage secret.';
+	const bio = 'Born ~275 AC at the Eastern Residency guarding the Saffron Straits, drilled in classical Freehold blade-craft. [gm-only] Secret prophecy.';
+	const appearance = 'Pale silver-gold hair worn clean of Essosi dyes, deep amethyst eyes flecked with pale gold, aristocratic bone structure, calloused sword-hand, uncanny tolerance for fierce heat, and a scar hidden beneath his collar.';
+	cast = [{
+		name: 'Aureon Zaldaerys', type: 'character', description: about,
+		metadata: { notes: 'PRIVATE' },
+		state: { bio, appearance, presentation: 'Sovereign Valyrian attire in the Hall of a Thousand Thrones', background: 'PRIVATE background' },
+	}];
+	for (const input of await draftInputs(portrait)) {
+		expect.soft(input).toContain('Twenty-three-year-old pureblood scion');
+		expect.soft(input).toContain('Born ~275 AC at the Eastern Residency');
+		expect.soft(input).toContain('scar hidden beneath his collar');
+		expect.soft(input).toContain('Sovereign Valyrian attire');
+		expect.soft(input).not.toMatch(/Hidden lineage secret|Secret prophecy|PRIVATE|Nest the focal point/);
+		expect.soft(input.length).toBeLessThanOrEqual(1800);
+	}
+	// Deduplicates when description and state.bio are identical, and supports metadata.appearance fallback.
+	const shared = 'Second royal daughter of God-Empress Khiara IV and younger sister to Crown Princess Mhea';
+	cast = [{ name: 'Aruari', type: 'character', description: `${shared}.`, metadata: { appearance: 'Six feet nine inches tall with burnished-teak skin and an opal on her forehead.' }, state: { bio: `${shared}.` } }];
+	for (const input of await draftInputs(portrait)) {
+		expect.soft(input.split(shared)).toHaveLength(2);
+		expect.soft(input).toContain('opal on her forehead');
+	}
+});
+
+it('recovers public biography anatomy once without history or private notes for scene enrichment', async () => {
 	const anatomy = 'A copper dragon with four legs and enormous wings';
 	const bio = `Ember once hunted a silver dragon. ${anatomy}. Born at the citadel.\\n[gm-only] A black dragon with ivory horns.`;
 	passage = 'Ember dives over the pier.';
 	for (const source of ['both', 'description', 'bio']) {
 		cast = [{ name: 'Ember', type: 'character', description: source === 'bio' ? '' : bio,
 			state: { bio: source === 'description' ? undefined : bio, background: 'A green dragon with golden scales.' } }];
-		for (const input of await draftInputs(target)) {
+		for (const input of await draftInputs(scene)) {
 			expect.soft(input.split(anatomy)).toHaveLength(2);
 			expect.soft(input).not.toMatch(/hunted|citadel|ivory horns|golden scales/);
 		}
 	}
 	cast[0].state.appearance = { legs: 'six legs', wings: 'opal wings' };
-	for (const input of await draftInputs(target)) {
+	for (const input of await draftInputs(scene)) {
 		expect(input).toContain('opal wings');
 		expect(input).not.toMatch(/copper dragon|four legs|enormous wings/);
 	}
 });
 
-it.each([portrait, scene])('keeps wardrobe independent of public anatomy for %o', async target => {
+it('keeps wardrobe independent of public anatomy for scene enrichment', async () => {
 	passage = 'Ember dives over the pier.';
 	const anatomy = 'A copper dragon with four legs and enormous wings';
 	const sash = { presentation: 'linen sash' };
@@ -424,7 +459,7 @@ it.each([portrait, scene])('keeps wardrobe independent of public anatomy for %o'
 	for (const { fields, expected, fallback, text } of cases) {
 		const bio = `${text ?? `${anatomy}.`} [private] A black dragon with ivory horns.`;
 		cast = [{ name: 'Ember', type: 'character', description: bio, state: { bio, ...fields } }];
-		for (const input of await draftInputs(target)) {
+		for (const input of await draftInputs(scene)) {
 			for (const fact of expected) expect.soft(input).toContain(fact);
 			if (fallback) expect.soft(input.split(anatomy), expected.join(', ')).toHaveLength(2);
 			else expect.soft(input).not.toMatch(/copper dragon|four legs|enormous wings/);
@@ -433,9 +468,10 @@ it.each([portrait, scene])('keeps wardrobe independent of public anatomy for %o'
 	}
 });
 
-it('does not attribute a companion or a past encounter to the portrait subject', async () => {
+it('does not attribute a companion or a past encounter to a scene character without structured appearance', async () => {
+	passage = 'Iris dives over the pier.';
 	cast = [{ ...character, state: { bio: 'Mira has silver eyes. Iris rescued a red fox. Iris has amber eyes.' } }];
-	for (const input of await draftInputs(portrait)) {
+	for (const input of await draftInputs(scene)) {
 		expect.soft(input).not.toMatch(/Mira|silver eyes|red fox/);
 		expect.soft(input).toContain('amber eyes');
 	}

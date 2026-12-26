@@ -44,7 +44,7 @@ vi.mock('$lib/server/engine/canonicalSearch', () => ({
 }));
 
 import { getCampaignProjection } from '$lib/server/engine/projections';
-import { assertSyncOpReplayMatches, getBootstrap, listBackendShelves, listBackendStories, normalizeBootstrapOptions, restoreBackendStory, revertToContextCheckpoint, updateBackendShelf, upsertBackendArcFromLocal, upsertBackendChapterFromLocal, upsertBackendEntityFromEntry } from './canonical';
+import { assertSyncOpReplayMatches, deleteBackendArc, deleteBackendChapter, getBootstrap, listBackendShelves, listBackendStories, normalizeBootstrapOptions, restoreBackendStory, revertToContextCheckpoint, updateBackendShelf, upsertBackendArcFromLocal, upsertBackendChapterFromLocal, upsertBackendEntityFromEntry } from './canonical';
 import { readableMemorySummary, summarizeMtheriosMemoryForRollup } from '$lib/services/ai/context/mtheriosSummaryFormat';
 
 type PatchProposalRow = typeof patchProposals.$inferSelect;
@@ -136,6 +136,7 @@ function createDbMock(options: {
 					return chain;
 				}),
 				where: vi.fn(() => chain),
+				for: vi.fn(() => chain),
 				orderBy: vi.fn(() => chain),
 				limit: vi.fn(() => Promise.resolve(rowsFor(selectedTable))),
 				then: (resolve: (rows: unknown[]) => unknown, reject: (error: unknown) => unknown) => Promise.resolve(rowsFor(selectedTable)).then(resolve, reject),
@@ -167,11 +168,15 @@ function createDbMock(options: {
 			})),
 		})),
 		delete: vi.fn(() => ({
-			where: vi.fn().mockResolvedValue(undefined),
+			where: vi.fn(() => ({ returning: vi.fn().mockResolvedValue([]) })),
 		})),
 	};
 
-	return { db, insertCalls, updateCalls };
+	return {
+		db: { ...db, transaction: vi.fn(async (run: (tx: typeof db) => Promise<unknown>) => run(db)) },
+		insertCalls,
+		updateCalls,
+	};
 }
 
 beforeEach(() => {
@@ -540,11 +545,35 @@ describe('backend chapter character references', () => {
 		]));
 	});
 
+	it.each([
+		['Chapter', deleteBackendChapter],
+		['Arc', deleteBackendArc],
+	] as const)('reports a missing %s even if another delete won after the read', async (kind, remove) => {
+		for (const rows of [[], [{ id: 'gone' }]]) {
+			const { db } = createDbMock({ chapterRows: rows, arcRows: rows, storyUpdateReturning: rows.length ? [{ serverVersion: 2 }] : [] });
+			dbMocks.getDb.mockReturnValue(db);
+			await expect(remove('story_1', 'gone')).rejects.toThrow(`${kind} not found: gone`);
+			expect(db.update).toHaveBeenCalledTimes(rows.length);
+			expect(db.delete).toHaveBeenCalledTimes(rows.length);
+			expect(dbMocks.enqueueStoryVaultSyncJob).not.toHaveBeenCalled();
+		}
+	});
+
+	it('takes the story lock before reading manual arc coverage', async () => {
+		const { db } = createDbMock({ storyUpdateReturning: [] });
+		dbMocks.getDb.mockReturnValue(db);
+		await expect(upsertBackendArcFromLocal('gone', { title: 'Season', summary: 'Winter.', chapterIds: ['c'] }))
+			.rejects.toThrow('Story not found: gone');
+		expect(db.select).not.toHaveBeenCalled();
+		expect(dbMocks.enqueueStoryVaultSyncJob).not.toHaveBeenCalled();
+	});
+
 	it('accepts a hand-written arc only over saved chapters that no other arc covers', async () => {
 		const write = async (options: Parameters<typeof createDbMock>[0], chapterIds: string[], id = 'arc_new') => {
 			const { db, insertCalls } = createDbMock(options);
 			dbMocks.getDb.mockReturnValue(db);
 			await upsertBackendArcFromLocal('story_1', { id, title: 'Season', summary: 'The court shifts.', chapterIds });
+			expect(db.transaction).toHaveBeenCalledTimes(1);
 			return insertCalls.filter((call) => call.table === arcs).map((call) => call.value);
 		};
 		const saved = [{ id: 'ch_1' }, { id: 'ch_2' }, { id: 'ch_3' }];
@@ -559,7 +588,7 @@ describe('backend chapter character references', () => {
 
 	it('keeps the stored chapter account when an edit sends back its unchanged display summary', async () => {
 		const stored = '[CHECKPOINT = Chapter 12 checkpoint.]\n[SOURCE COVERAGE =\n- positions 1-40\n]\n[RECENT STORY STATE =\n- Aurion dines with Xanda beneath lapis-blue seals.\n]\n[CHARACTER STATE =\nXanda [entity_xanda]:\n- watches the Golden Dragon title.\n]';
-		const existing = { id: 'chapter_yin_dinner', storyId: 'story_1', number: 12, title: 'Dinner', sceneOutcome: stored, metadata: {}, sourceEntryIds: [], sourceEventIds: [] };
+		const existing = { id: 'chapter_yin_dinner', storyId: 'story_1', number: 12, title: 'Dinner', sceneOutcome: stored, metadata: { pinned: true, rewrite: { previousTitle: 'Old' } }, sourceEntryIds: [], sourceEventIds: [] };
 		for (const [summary, expected] of [
 			[summarizeMtheriosMemoryForRollup(stored), stored],
 			[readableMemorySummary(stored), stored],
@@ -567,9 +596,13 @@ describe('backend chapter character references', () => {
 		]) {
 			const { db, insertCalls } = createDbMock({ chapterRows: [existing] });
 			dbMocks.getDb.mockReturnValue(db);
-			await upsertBackendChapterFromLocal('story_1', { id: 'chapter_yin_dinner', number: 12, title: 'Dinner in Yin', summary, characters: [] });
-			const chapterWrite = insertCalls.find((call) => call.table === chapters)!.value as { sceneOutcome: string; title: string };
-			expect(chapterWrite).toMatchObject({ sceneOutcome: expected, title: 'Dinner in Yin' });
+			await upsertBackendChapterFromLocal('story_1', {
+				id: 'chapter_yin_dinner', number: 12, title: 'Dinner in Yin', summary, characters: [],
+				expectedServerVersion: -1, metadata: { pinned: false, rewrite: { previousTitle: 'Forged' } },
+			});
+			expect(db.transaction).toHaveBeenCalledTimes(1);
+			const chapterWrite = insertCalls.find((call) => call.table === chapters)?.value;
+			expect(chapterWrite).toMatchObject({ sceneOutcome: expected, title: 'Dinner in Yin', metadata: existing.metadata });
 		}
 	});
 
@@ -703,6 +736,7 @@ describe('context checkpoint restore', () => {
 			delete: vi.fn(() => ({
 				where: vi.fn().mockResolvedValue(undefined),
 			})),
+			execute: vi.fn().mockResolvedValue([]),
 			insert: vi.fn((table: unknown) => ({
 				values: vi.fn((value: unknown) => {
 					const rows = Array.isArray(value) ? value : [value];

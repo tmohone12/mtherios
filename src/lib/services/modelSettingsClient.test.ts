@@ -2,7 +2,6 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { MODEL_ROLES, activeModelTasks, modelRoleIds, type ModelSettingsView } from '$lib/contracts/modelTasks';
 import {
 	getModelSettings,
-	helperGenerate,
 	loadRecentCalls,
 	lookupServiceTiers,
 	probeConnection,
@@ -14,15 +13,15 @@ import type { ModelSettingsIntent } from './modelRolePlanner';
 
 const CONFLICT = 'Model settings changed since they were loaded. Reload and apply the change again.';
 
-function view(revision: string, suggestionsEnabled: boolean | null = null): ModelSettingsView {
+function view(revision: string, characterUpdateEnabled: boolean | null = null): ModelSettingsView {
 	return {
 		revision,
 		profiles: [],
 		roles: modelRoleIds.map(role => ({ ...MODEL_ROLES[role], setting: null })),
 		tasks: activeModelTasks().map(definition => ({
 			definition,
-			override: definition.id === 'suggestions' && suggestionsEnabled !== null
-				? { taskId: 'suggestions', profileId: null, enabled: suggestionsEnabled, parameters: {}, systemPromptOverride: null, fallbackProfileIds: [], budget: {}, metadata: {}, revision: 1 }
+			override: definition.id === 'characterUpdate' && characterUpdateEnabled !== null
+				? { taskId: 'characterUpdate', profileId: null, enabled: characterUpdateEnabled, parameters: {}, systemPromptOverride: null, fallbackProfileIds: [], budget: {}, metadata: {}, revision: 1 }
 				: null,
 			provenance: {
 				taskId: definition.id, role: definition.role, source: 'none', profileId: null, profileRevision: null, providerType: null, model: null,
@@ -51,7 +50,7 @@ function stubCommands(replies: Reply[]) {
 	return requests;
 }
 
-const turnSuggestionsOff: ModelSettingsIntent = { kind: 'taskOverride', taskId: 'suggestions', patch: { enabled: false } };
+const turnCharacterUpdateOff: ModelSettingsIntent = { kind: 'taskOverride', taskId: 'characterUpdate', patch: { enabled: false } };
 
 afterEach(() => {
 	vi.unstubAllGlobals();
@@ -73,11 +72,11 @@ describe('model settings client', () => {
 		const requests = stubCommands([{ status: 'succeeded', result: view('r2', false) }]);
 		let current = view('r1');
 		const refreshMirror = vi.fn(async () => { throw new Error('mirror down'); });
-		const outcome = await saveIntent(() => current, next => { current = next; }, turnSuggestionsOff, 'Suggestions off', { refreshMirror });
+		const outcome = await saveIntent(() => current, next => { current = next; }, turnCharacterUpdateOff, 'Character continuity off', { refreshMirror });
 		expect(outcome).toMatchObject({ status: 'saved', replanned: false });
 		expect(current.revision).toBe('r2');
 		expect(refreshMirror).toHaveBeenCalledOnce();
-		expect(requests[0]).toMatchObject({ command: 'settings.models.save', args: { expectedRevision: 'r1', tasks: [expect.objectContaining({ taskId: 'suggestions', enabled: false })] } });
+		expect(requests[0]).toMatchObject({ command: 'settings.models.save', args: { expectedRevision: 'r1', tasks: [expect.objectContaining({ taskId: 'characterUpdate', enabled: false })] } });
 	});
 
 	it('re-plans the same intent once from fresh settings after a conflict', async () => {
@@ -87,7 +86,7 @@ describe('model settings client', () => {
 			{ status: 'succeeded', result: view('r6', false) },
 		]);
 		let current = view('r1');
-		const outcome = await saveIntent(() => current, next => { current = next; }, turnSuggestionsOff, 'Suggestions off', { refreshMirror: async () => {} });
+		const outcome = await saveIntent(() => current, next => { current = next; }, turnCharacterUpdateOff, 'Character continuity off', { refreshMirror: async () => {} });
 		expect(outcome).toMatchObject({ status: 'saved', replanned: true });
 		expect(requests.map(request => request.command)).toEqual(['settings.models.save', 'settings.models.get', 'settings.models.save']);
 		expect(requests[2].args.expectedRevision).toBe('r5');
@@ -102,15 +101,15 @@ describe('model settings client', () => {
 			{ status: 'succeeded', result: view('r7') },
 		]);
 		let current = view('r1');
-		const outcome = await saveIntent(() => current, next => { current = next; }, turnSuggestionsOff, 'Suggestions off', { refreshMirror: async () => {} });
-		expect(outcome).toEqual({ status: 'conflict', summary: 'Suggestions off', intent: turnSuggestionsOff });
+		const outcome = await saveIntent(() => current, next => { current = next; }, turnCharacterUpdateOff, 'Character continuity off', { refreshMirror: async () => {} });
+		expect(outcome).toEqual({ status: 'conflict', summary: 'Character continuity off', intent: turnCharacterUpdateOff });
 		expect(current.revision).toBe('r7');
 	});
 
 	it('never re-sends an intent that carries a key', async () => {
 		const requests = stubCommands([{ status: 'failed', error: CONFLICT }, { status: 'succeeded', result: view('r5') }]);
 		let current = view('r1');
-		const intent: ModelSettingsIntent = { ...turnSuggestionsOff, secrets: [{ ref: 'env:OPENAI_API_KEY', value: 'sk-test' }] };
+		const intent: ModelSettingsIntent = { ...turnCharacterUpdateOff, secrets: [{ ref: 'env:OPENAI_API_KEY', value: 'sk-test' }] };
 		const outcome = await saveIntent(() => current, next => { current = next; }, intent, 'Provider key', { refreshMirror: async () => {} });
 		expect(outcome.status).toBe('conflict');
 		expect(requests.filter(request => request.command === 'settings.models.save')).toHaveLength(1);
@@ -131,22 +130,20 @@ describe('model settings client', () => {
 	it('does nothing for a no-op and throws other errors', async () => {
 		const requests = stubCommands([{ status: 'failed', error: 'Decisions needs a supported decision model.' }]);
 		let current = view('r1', false);
-		const outcome = await saveIntent(() => current, next => { current = next; }, turnSuggestionsOff, 'noop', { refreshMirror: async () => {} });
+		const outcome = await saveIntent(() => current, next => { current = next; }, turnCharacterUpdateOff, 'noop', { refreshMirror: async () => {} });
 		expect(outcome).toEqual({ status: 'unchanged' });
 		expect(requests).toHaveLength(0);
 		current = view('r1');
-		await expect(saveIntent(() => current, next => { current = next; }, turnSuggestionsOff, 'x', { refreshMirror: async () => {} }))
+		await expect(saveIntent(() => current, next => { current = next; }, turnCharacterUpdateOff, 'x', { refreshMirror: async () => {} }))
 			.rejects.toThrow('Decisions needs a supported decision model.');
 		expect(current.revision).toBe('r1');
 	});
 
-	it('probes a connection and runs a helper on the server', async () => {
+	it('probes a connection on the server', async () => {
 		const probe = { ok: true, reachable: true, authVerified: null, models: ['a', 'b'], message: 'Reached OpenRouter (2 models); the key was not checked.', latencyMs: 12, keySource: 'config_file' };
-		const helper = { text: 'Go north.', model: 'z-ai/glm-5.3-flash', providerType: 'openrouter', system: 'S', temperature: 0.8, maxTokens: 2048, durationMs: 900 };
-		const requests = stubCommands([{ status: 'succeeded', result: { probe } }, { status: 'succeeded', result: helper }]);
+		const requests = stubCommands([{ status: 'succeeded', result: { probe } }]);
 		expect(await probeConnection({ providerType: 'openrouter', apiKeyRef: 'env:OPENROUTER_API_KEY' })).toEqual(probe);
-		expect(await helperGenerate({ taskId: 'suggestions', system: 'S', prompt: 'P' })).toEqual(helper);
-		expect(requests.map(request => request.command)).toEqual(['settings.models.probe', 'ai.helper.generate']);
+		expect(requests.map(request => request.command)).toEqual(['settings.models.probe']);
 	});
 
 	it('looks up the OpenRouter service tiers of a model on the server', async () => {

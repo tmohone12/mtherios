@@ -360,55 +360,6 @@ const legacyTools = [
 		},
 	},
 	{
-		name: 'mtherios_orchestrator_run',
-		description: 'Run the terminal-owned staged GM planner. Turn runs use situation, dialogue, location, and plot steps; independent tools within a step execute in parallel.',
-		inputSchema: {
-			type: 'object',
-			required: ['storyId', 'goal'],
-			properties: {
-				storyId: { type: 'string', minLength: 1 },
-				mode: { type: 'string', enum: ['turn', 'world_tick', 'audit', 'memory', 'lore_curation', 'custom'], default: 'turn' },
-				goal: { type: 'string', minLength: 1 },
-				playerText: { type: 'string', minLength: 1 },
-				clientTurnId: { type: 'string', minLength: 1 },
-				context: {
-					type: 'object',
-					properties: {
-						locationId: { type: ['string', 'null'] },
-						sceneEntityIds: { type: 'array', items: { type: 'string' } },
-						presentNpcIds: { type: 'array', items: { type: 'string' } },
-						threadIds: { type: 'array', items: { type: 'string' } },
-						currentFactionId: { type: ['string', 'null'] },
-						memoryTokenBudget: { type: 'integer', minimum: 0, maximum: 100000 },
-						contextBudget: { type: 'integer', minimum: 1, maximum: 1000000 },
-						includeSecret: { type: 'boolean', default: false },
-						currentTurn: { type: 'integer', minimum: 0 },
-						currentWorldTime: { type: ['string', 'null'] },
-						entryLimit: { type: 'integer', minimum: 1, maximum: 200 },
-					},
-					additionalProperties: false,
-					default: {
-						sceneEntityIds: [],
-						presentNpcIds: [],
-						threadIds: [],
-						includeSecret: false,
-					},
-				},
-				roles: {
-					type: 'array',
-					items: {
-						type: 'string',
-						enum: ['dm_narrator', 'rules_referee', 'state_scribe', 'lorekeeper', 'lore_curator', 'faction_simulator', 'npc_memory', 'continuity_auditor'],
-					},
-				},
-				execute: { type: 'boolean', default: false },
-				maxToolCalls: { type: 'integer', minimum: 1, maximum: 20, default: 8 },
-				clientCommandId: { type: 'string', minLength: 1 },
-			},
-			additionalProperties: false,
-		},
-	},
-	{
 		name: 'mtherios_timeline_brief',
 		description: 'Query the GM timeline through the engine command envelope, including due, recent, scheduled, and NPC-linked events.',
 		inputSchema: {
@@ -862,6 +813,7 @@ export async function callTool(name, args = {}, options = {}) {
 	}
 	if (name === 'mtherios_engine_command') {
 		const command = requiredString(args.command, 'command');
+		if (command === 'world.delivery' || command === 'world.rival') throw new Error('Local author required.');
 		const response = await requestJson('/api/engine/command', {
 			method: 'POST',
 			body: JSON.stringify({
@@ -967,22 +919,6 @@ export async function callTool(name, args = {}, options = {}) {
 				fear: optionalString(args.fear),
 				faction: optionalString(args.faction),
 				location: optionalString(args.location),
-			})),
-			timeoutMs: 180_000,
-		});
-	}
-	if (name === 'mtherios_orchestrator_run') {
-		return requestJson('/api/engine/command', {
-			method: 'POST',
-			body: JSON.stringify(engineCommandPayload(args, 'orchestrator.run', {
-				mode: optionalString(args.mode),
-				goal: requiredString(args.goal, 'goal'),
-				playerText: optionalString(args.playerText),
-				clientTurnId: optionalString(args.clientTurnId),
-				context: optionalRecord(args.context),
-				roles: stringArray(args.roles),
-				execute: typeof args.execute === 'boolean' ? args.execute : undefined,
-				maxToolCalls: optionalPositiveInteger(args.maxToolCalls),
 			})),
 			timeoutMs: 180_000,
 		});

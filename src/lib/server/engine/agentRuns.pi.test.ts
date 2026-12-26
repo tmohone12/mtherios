@@ -7,7 +7,7 @@ import { shippedAgentSettings } from '$lib/contracts/agentTools';
 const mocks = vi.hoisted(() => ({ db: { execute: vi.fn(), transaction: vi.fn() }, provider: vi.fn(), prepare: vi.fn(), process: vi.fn(), settings: vi.fn(), sources: vi.fn(), command: vi.fn(), resolveService: vi.fn(), logs: vi.fn() }));
 vi.mock('$lib/server/db/client', () => ({ getDb: () => mocks.db }));
 vi.mock('$lib/server/turn/provider', async original => ({ ...await original<typeof import('$lib/server/turn/provider')>(), generateServerTextWithMetrics: mocks.provider }));
-vi.mock('$lib/server/turn/orchestrator', async original => ({ ...await original<typeof import('$lib/server/turn/orchestrator')>(), prepareServerTurnContext: mocks.prepare, processServerTurn: mocks.process }));
+vi.mock('$lib/server/turn/orchestrator', async original => ({ ...await original<typeof import('$lib/server/turn/orchestrator')>(), prepareTurnContext: mocks.prepare, processTurn: mocks.process }));
 vi.mock('./agentSettings', () => ({ getAgentSettings: mocks.settings }));
 vi.mock('./localNpcNames', async original => {
   const module = await original<typeof import('./localNpcNames')>();
@@ -22,7 +22,7 @@ import { boundedGmToolResult, cancelAgentRun, getAgentRun, gmCampaignStatus, gmT
 import { validateToolArguments } from '@earendil-works/pi-ai';
 import { createAgentRuntimeBudget, DEFAULT_AGENT_RUNTIME_LIMITS } from './agentRuntime';
 import { OOC_CONTROL_SYSTEM, narrationGenerationOptions, narratorChangesInstruction, renderNarrationSpecialistContext } from '$lib/server/turn/orchestrator';
-// The turn's final message as processServerTurn builds it: the action, specialist blocks, then the change-list request.
+// The turn's final message as processTurn builds it: the action, specialist blocks, then the change-list request.
 const narrationPrompt = (...parts: string[]) => [...parts, narratorChangesInstruction({ oocMode: false })].filter(Boolean).join('\n\n');
 import { agentRunHash } from './agentRunHash';
 import { subscribeEngineEvents } from './events';
@@ -30,6 +30,7 @@ import { generateLocalNpcName } from './localNpcNames';
 import { recordGenerationApiCalls } from './generationAccounting';
 import { embedMemoryText } from '$lib/server/memory/embeddings';
 import { countTokens } from '$lib/utils/tokens';
+import { MutationError } from './mutationSafety';
 
 type Row = Record<string, any>;
 const GM_INSTRUCTION_START = 'You are the GameMaster handling this player action.';
@@ -116,9 +117,15 @@ beforeEach(() => {
     }
     if (query.startsWith('update agent_tool_calls')) {
       const tool = tools.find(value => value.call_id === params.at(-1));
-      if (tool) { tool.status = 'completed'; tool.result = JSON.parse(String(params[0])); }
+      if (tool) {
+        tool.status = query.includes("status='failed'") ? 'failed' : 'completed';
+        tool.result = JSON.parse(String(params[0]));
+        if (query.includes('error=')) tool.error = params[1];
+      }
       return [];
     }
+    if (query.includes('select exists(select 1 from content_items')) return [{ available: true }];
+    if (query.startsWith('select * from agent_tool_calls') && query.includes("status='reserved'") && query.includes('limit 1')) return structuredClone(tools.filter(value => value.status === 'reserved').slice(0, 1));
     if (query.startsWith('select * from agent_tool_calls') || query.startsWith('select status,result,error from agent_tool_calls')) return structuredClone(tools.filter(value => value.call_id === params[1]));
     if (query.startsWith('select status from agent_tool_calls')) return structuredClone(tools.filter(value => value.call_id === params[1]));
     if (query.startsWith('select tool,call_id')) return structuredClone(tools);
@@ -326,7 +333,7 @@ describe('durable production GM Pi owner with scripted transport', () => {
     mocks.command.mockImplementation(async () => ({ status: 'succeeded', result: { nodes: [{ id: 'memory:promise', content: 'The keeper swore the bridge promise.' }] } }));
     scripted(response('The keeper remembers the promise.'));
     mocks.process.mockImplementation(async (_request: unknown, options: Row) => {
-      // processServerTurn's narration prompt: the prepared prompt, then the specialist blocks.
+      // processTurn's narration prompt: the prepared prompt, then the specialist blocks.
       const prompt = narrationPrompt(turn.playerText, renderNarrationSpecialistContext(options.narrationSpecialists, options.agentRunObservations));
       const generated = await options.generateNarration({ ...narration, system: 'GM fixture', systemDynamic: '', prompt });
       expect(generated.accounting).toMatchObject({ kind: 'reuse', sourceOperation: 'turn.pi.investigation' });
@@ -450,6 +457,27 @@ describe('durable production GM Pi owner with scripted transport', () => {
     expect((await startAgentRun({ turn }, 'game')).id).toBe(completed.id);
     expect(canonicalCommits).toBe(1);
   });
+  it('rejects a stale mounted source list call in a Pi run without executing a source read', async () => {
+    scripted(response('', [call('stale-list', 'list', { kind: 'source', sourceKind: 'mounted', mountId: 'old-mount', path: 'lore' })]),
+      response('Ready.'), response('The scene continues.'));
+    const completed = await startAgentRun({ turn }, 'game');
+    expect(completed.status, String(completed.error)).toBe('completed');
+    expect(mocks.sources).not.toHaveBeenCalled();
+    expect(tools.find(tool => tool.call_id === 'stale-list')).toBeUndefined();
+    const second = mocks.provider.mock.calls[1][0] as ServerGenerationOptions;
+    expect(second.messages?.some(message => message.role === 'tool' && message.toolCallId === 'stale-list' && String(message.content).length > 0)).toBe(true);
+  });
+  it('fails closed a stale mounted source read in a Pi run and finishes with a failed receipt', async () => {
+    mocks.sources.mockRejectedValueOnce(new MutationError('SOURCE_UNAVAILABLE', 'External source folders are retired. This source is unavailable.'));
+    scripted(response('', [call('stale-read', 'read', { kind: 'source', sourceRef: 'mount:old-mount:lore%2Fpromise.md' })]),
+      response('Ready.'), response('The scene continues.'));
+    const completed = await startAgentRun({ turn }, 'game');
+    expect(completed.status, String(completed.error)).toBe('completed');
+    expect(mocks.sources).toHaveBeenCalledTimes(1);
+    expect(tools.find(tool => tool.call_id === 'stale-read')).toMatchObject({ status: 'failed', result: { status: 'failed', error: 'SOURCE_UNAVAILABLE' } });
+    const second = mocks.provider.mock.calls[1][0] as ServerGenerationOptions;
+    expect(JSON.stringify(second.messages?.find(message => message.role === 'tool' && message.toolCallId === 'stale-read'))).toMatch(/SOURCE_UNAVAILABLE|source folders are retired/i);
+  });
   it.each([
     ['anthropic', 'claude-opus-5-5', true],
     ['openai', 'scripted-gm', false],
@@ -464,7 +492,7 @@ describe('durable production GM Pi owner with scripted transport', () => {
     expect(completed.status, String(completed.error)).toBe('completed');
     const investigationTools = mocks.provider.mock.calls[0][0].tools;
     expect(investigationTools.length).toBeGreaterThan(0);
-    // processServerTurn trims the final scene by these tokens; a provider that drops the tools reserves none.
+    // processTurn trims the final scene by these tokens; a provider that drops the tools reserves none.
     expect(mocks.process.mock.calls[0][1].narrationToolTokens).toBe(sent ? countTokens(JSON.stringify(investigationTools)) : 0);
     expect(mocks.provider.mock.calls.at(-1)![0]).toMatchObject({ toolChoice: 'none', tools: investigationTools });
   });
@@ -604,6 +632,112 @@ describe('durable production GM Pi owner with scripted transport', () => {
     const pending = await startAgentRun({ turn: { ...turn, clientTurnId: 'rollback' }, wait: false }, 'game');
     expect(pending.continuation).toMatchObject({ runtime: 'pi-v1' });
   });
+  it('does not offer or execute the retired name helper on the helper-model path', async () => {
+    mocks.settings.mockImplementation(async () => ({ effective: { ...shippedAgentSettings, gmLed: false, gmInvestigation: true, gmNames: true }, sources: {} }));
+    scripted(response('', [call('search-1', 'search', { kind: 'source', query: 'promise' })]), response('Ready.'), response('The bridge keeper honors the promise.'));
+    const completed = await startAgentRun({ turn }, 'game');
+    expect(completed.status, String(completed.error)).toBe('completed');
+    const first = mocks.provider.mock.calls[0][0] as ServerGenerationOptions;
+    const offered = (first.tools ?? []).map(tool => tool.name);
+    // The surviving search tool is still offered and executed, but no name tool is offered or mentioned.
+    expect(offered).toContain('search');
+    expect(offered).not.toContain('generateNames');
+    expect(String(first.system)).not.toContain('Generated names are candidates only.');
+    expect(String(first.system)).not.toMatch(/name generator/i);
+    expect(mocks.sources).toHaveBeenCalledTimes(1);
+    expect(mocks.provider.mock.calls.length).toBe(3);
+    expect(mocks.resolveService.mock.calls.flat()).not.toContain('nameGeneration');
+    expect(mocks.logs.mock.calls.map(([row]) => row.serviceId)).not.toContain('nameGeneration');
+  });
+  it('rejects a stale saved name-helper planner decision without a provider call or mutation and keeps the legacy run moving', async () => {
+    savedRun(); run!.continuation = [];
+    const ask = { tool: 'askUserQuestion', callId: 'ask-after-names', args: { prompt: 'Cross the bridge?', options: [{ id: 'yes', label: 'Cross' }] } };
+    run!.pending_decision = { kind: 'tools', calls: [{ tool: 'generateNames', callId: 'names-stale', args: { count: 3, intent: 'character' } }, ask] };
+    const result = await recovered();
+    expect(result.status, String(result.error)).toBe('awaiting_input');
+    expect(tools.find(tool => tool.call_id === 'names-stale')).toMatchObject({ tool: 'generateNames', status: 'completed', result: { status: 'unavailable', reason: expect.stringMatching(/retired/i) } });
+    // The next surviving tool in the saved batch still runs and pauses for the player.
+    expect(interactions).toHaveLength(1);
+    expect(interactions[0]).toMatchObject({ kind: 'question', call_id: 'ask-after-names', status: 'pending' });
+    expect(mocks.provider).not.toHaveBeenCalled();
+    expect(mocks.resolveService.mock.calls.flat()).not.toContain('nameGeneration');
+    expect(mocks.logs).not.toHaveBeenCalled();
+    expect(canonicalCommits).toBe(0);
+  });
+  it('rejects stale saved mounted-source planner decisions without file access and keeps the legacy run moving', async () => {
+    savedRun(); run!.continuation = [];
+    const ask = { tool: 'askUserQuestion', callId: 'ask-after-mount', args: { prompt: 'Continue?', options: [{ id: 'yes', label: 'Yes' }] } };
+    run!.pending_decision = { kind: 'tools', calls: [
+      { tool: 'list', callId: 'mount-list', args: { kind: 'source', sourceKind: 'mounted', mountId: 'old-mount', path: 'lore' } },
+      { tool: 'search', callId: 'mount-search', args: { kind: 'source', sourceKind: 'mounts', query: 'promise' } },
+      { tool: 'read', callId: 'mount-read', args: { kind: 'source', sourceRef: 'mount:old-mount:lore%2Fpromise.md' } },
+      ask,
+    ] };
+    const result = await recovered();
+    expect(result.status, String(result.error)).toBe('awaiting_input');
+    for (const callId of ['mount-list', 'mount-search', 'mount-read']) {
+      expect(tools.find(tool => tool.call_id === callId), callId).toMatchObject({ status: 'completed', result: { status: 'unavailable', reason: expect.stringMatching(/source folders are retired/i) } });
+    }
+    expect(mocks.sources).not.toHaveBeenCalled();
+    expect(interactions).toHaveLength(1);
+    expect(interactions[0]).toMatchObject({ kind: 'question', call_id: 'ask-after-mount', status: 'pending' });
+    expect(mocks.provider).not.toHaveBeenCalled();
+    expect(canonicalCommits).toBe(0);
+  });
+  it('rejects a malformed saved non-mount tool call at decision parse before earlier calls run', async () => {
+    savedRun(); run!.continuation = [];
+    const valid = { tool: 'read', callId: 'read-before-malformed', args: { kind: 'source', sourceRef: 'content:promise' } };
+    const malformed = { tool: 'read', callId: 'malformed-read', args: { kind: 'source', sourceKind: 'content' } };
+    run!.pending_decision = { kind: 'tools', calls: [valid, malformed] };
+    const result = await recovered();
+    expect(result.status).toBe('failed');
+    expect(tools).toHaveLength(0);
+    expect(mocks.sources).not.toHaveBeenCalled();
+    expect(interactions).toHaveLength(0);
+    expect(mocks.provider).not.toHaveBeenCalled();
+    expect(canonicalCommits).toBe(0);
+  });
+  it('rejects a stale reserved mounted-source ledger row without file access or blocking the saved batch', async () => {
+    savedRun(); run!.continuation = [];
+    const stale = { tool: 'search', callId: 'mount-reserved', args: { kind: 'source', sourceKind: 'mounted', mountId: 'old-mount', query: 'promise' } };
+    tools.push({ run_id: 'saved', call_id: stale.callId, tool: stale.tool, args: stale.args, args_hash: 'stale-hash', status: 'reserved' });
+    run!.pending_decision = { kind: 'tools', calls: [{ tool: 'askUserQuestion', callId: 'ask-after-reserved-mount', args: { prompt: 'Enter?', options: [{ id: 'yes', label: 'Enter' }] } }] };
+    const result = await recovered();
+    expect(result.status, String(result.error)).toBe('awaiting_input');
+    expect(tools.find(tool => tool.call_id === 'mount-reserved')).toMatchObject({ status: 'completed', result: { status: 'unavailable', reason: expect.stringMatching(/source folders are retired/i) } });
+    expect(mocks.sources).not.toHaveBeenCalled();
+    expect(interactions).toHaveLength(1);
+    expect(interactions[0]).toMatchObject({ kind: 'question', call_id: 'ask-after-reserved-mount', status: 'pending' });
+    expect(mocks.provider).not.toHaveBeenCalled();
+    expect(canonicalCommits).toBe(0);
+  });
+  it('rejects a stale reserved name-helper ledger row without executing it or blocking the saved batch', async () => {
+    savedRun(); run!.continuation = [];
+    const stale = { tool: 'generateNames', callId: 'names-reserved', args: { count: 2, intent: 'place' } };
+    tools.push({ run_id: 'saved', call_id: stale.callId, tool: stale.tool, args: stale.args, args_hash: 'stale-hash', status: 'reserved' });
+    run!.pending_decision = { kind: 'tools', calls: [{ tool: 'askUserQuestion', callId: 'ask-after-reserved', args: { prompt: 'Enter?', options: [{ id: 'yes', label: 'Enter' }] } }] };
+    const result = await recovered();
+    expect(result.status, String(result.error)).toBe('awaiting_input');
+    expect(tools.find(tool => tool.call_id === 'names-reserved')).toMatchObject({ status: 'completed', result: { status: 'unavailable', reason: expect.stringMatching(/retired/i) } });
+    expect(interactions).toHaveLength(1);
+    expect(interactions[0]).toMatchObject({ kind: 'question', call_id: 'ask-after-reserved', status: 'pending' });
+    expect(mocks.provider).not.toHaveBeenCalled();
+    expect(mocks.resolveService.mock.calls.flat()).not.toContain('nameGeneration');
+    expect(mocks.logs).not.toHaveBeenCalled();
+    expect(canonicalCommits).toBe(0);
+  });
+  it('keeps saved name-helper receipts and observations readable in run history', async () => {
+    savedRun(); run!.status = 'completed'; run!.result = { turn: { narration: 'Done.' } };
+    tools.push({ run_id: 'saved', call_id: 'names-old', tool: 'generateNames', args: { count: 2, intent: 'place' }, args_hash: 'old-hash', status: 'completed',
+      result: { status: 'ok', intent: 'place', names: ['Veyrholm', 'Qamar Vale'], note: 'Old candidates.' } });
+    events.push({ seq: 1, event_type: 'tool.completed', data: { callId: 'names-old', tool: 'generateNames', result: { status: 'ok', names: ['Veyrholm', 'Qamar Vale'] } } });
+    const history = await getAgentRun({ runId: 'saved', storyId: 'game' });
+    expect(history.status).toBe('completed');
+    expect(history.result).toMatchObject({ turn: { narration: 'Done.' } });
+    expect(history.activity).toEqual(expect.arrayContaining([
+      expect.objectContaining({ event_type: 'tool.completed', data: expect.objectContaining({ tool: 'generateNames', callId: 'names-old' }) }),
+    ]));
+  });
 });
 
 describe('narrator prompt cache across the investigation and narration passes', () => {
@@ -639,7 +773,7 @@ describe('narrator prompt cache across the investigation and narration passes', 
     });
     prepared.prompt.messages = [{ role: 'user', content: 'Earlier action.' }, { role: 'assistant', content: 'Earlier narration.' }];
     mocks.prepare.mockResolvedValue(prepared);
-    // The orchestrator's narration request, as processServerTurn builds it, through the run's narration pass.
+    // The orchestrator's narration request, as processTurn builds it, through the run's narration pass.
     mocks.process.mockImplementation(async (_request: unknown, options: Row) => {
       const generated = await options.generateNarration(narrationGenerationOptions(prepared, { systemDynamic: prepared.narrativeSystemDynamic,
         prompt: `${prepared.narrativePrompt}\n\n<agent_tool_observations>\n${options.agentRunObservations}\n</agent_tool_observations>` }));
@@ -708,6 +842,21 @@ describe('GM tool argument repair', () => {
   });
   it('leaves an unrepairable call invalid', () => {
     expect(() => valid('search', {})).toThrow();
+  });
+  it('keeps stale mounted source requests invalid instead of falling through to record search', () => {
+    expect(repairGmToolArguments('search', { query: 'promise', mountId: 'old-mount' }))
+      .toMatchObject({ kind: 'source', mountId: 'old-mount', query: 'promise' });
+    expect(() => valid('search', { query: 'promise', mountId: 'old-mount' })).toThrow();
+    expect(() => valid('search', { query: 'promise', sourceKind: 'mounted', mountId: 'old-mount' })).toThrow();
+    expect(() => valid('search', { kind: 'mounts', query: 'promise' })).toThrow();
+    expect(() => valid('list', { kind: 'source', sourceKind: 'mounts' })).toThrow();
+    expect(() => valid('list', { kind: 'source', sourceKind: 'mounted', mountId: 'old-mount' })).toThrow();
+    expect(() => valid('read', { kind: 'source', sourceRef: 'content:rule', mountId: 'old-mount' })).toThrow();
+    expect(valid('search', { kind: 'source', sourceKind: 'content', query: 'promise' })).toMatchObject({ kind: 'source', sourceKind: 'content', query: 'promise' });
+    expect(valid('list', { kind: 'source', sourceKind: 'canonical' })).toMatchObject({ kind: 'source', sourceKind: 'canonical' });
+    for (const description of [gmToolDefinitions.read.description, gmToolDefinitions.list.description, gmToolDefinitions.search.description]) {
+      expect(description).not.toMatch(/mount/i);
+    }
   });
 });
 
@@ -1000,7 +1149,10 @@ describe('GM-led turns', () => {
     expect(offered).toEqual(expect.arrayContaining(['search', 'read', 'recall', 'bash', 'gmRollDice']));
     expect(offered).not.toContain('update');
     expect(offered).not.toContain('askJev');
+    expect(offered).not.toContain('generateNames');
+    expect(Object.keys(gmToolDefinitions)).not.toContain('generateNames');
     expect(String((mocks.provider.mock.calls[0][0] as ServerGenerationOptions).system)).toContain('Look something up');
+    expect(String((mocks.provider.mock.calls[0][0] as ServerGenerationOptions).system)).not.toMatch(/name generator/i);
     expect(mocks.command).toHaveBeenCalledWith(expect.objectContaining({ command: 'world.search' }));
     expect(completed.result).toMatchObject({ turn: { narration: passage } });
     // An empty block is a turn that changed nothing: it is the update, and no extraction net runs for it.

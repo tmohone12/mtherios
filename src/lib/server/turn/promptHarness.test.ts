@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import type { GmTimelineBrief, MemoryNode, RetrievedMemoryPacket } from '$lib/contracts/memory';
 import type { TurnContext } from './context';
 import { buildPromptHarnessReport, evaluatePromptHarness } from './promptHarness';
-import { buildServerNarrativeSystemPrompt, buildServerTurnPrompt, buildStateExtractionPrompt, dialogueRhythmGuidance, shouldUseStrategicFrame } from './promptPacket';
+import { buildServerNarrativeSystemPrompt, buildTurnPrompt, buildStateExtractionPrompt, dialogueRhythmGuidance, shouldUseStrategicFrame } from './promptPacket';
 import { resolveLocationLore } from '$lib/server/memory/locationLore';
 import { applyNarrativePromptOverride } from '$lib/services/ai/context/gmAuthority';
 import { countTokens } from '$lib/utils/tokens';
@@ -204,26 +204,53 @@ it('sends city authority and scoped access rules with a sublocation scene and ex
 			type: 'identity', status: 'active', visibility: 'player_known', sourceEntryIds: ['entry_rule'], sourceEventIds: [], sourcePatchIds: [],
 			metadata: { locationLore: { version: 1, category: 'access', scope: 'descendants', origin: 'campaign', salience: 'core' } } }],
 	});
-	const result = buildServerTurnPrompt(ctx, packet('I ask the servant for an audience.', []), 'current');
+	const result = buildTurnPrompt(ctx, packet('I ask the servant for an audience.', []), 'current');
 	const rule = result.contextRecords.find(record => record.kind === 'locationLore' && record.id === 'sponsorship');
 	const retained = rule ? result.prompt.slice(rule.start, rule.end) : '';
-		expect(retained).toContain('Inherited from Volantis');
-		expect(retained).toContain('unless explicitly invited.');
-		expect(retained).toContain('entry_rule');
-		expect(result.prompt).toContain('politicalForm: Archonate');
-		expect(result.compiledPrompt.dynamicTail[0].sourceIds).toContain('sponsorship');
+	expect(retained).toContain('Inherited from Volantis');
+	expect(retained).toContain('unless explicitly invited.');
+	expect(retained).toContain('entry_rule');
+	expect(result.prompt).toContain('politicalForm: Archonate');
+	expect(result.compiledPrompt.dynamicTail[0].sourceIds).toContain('sponsorship');
+});
+
+it('keeps ordinary GM lore retrieval with an allowed fact while withholding a secret fact', () => {
+	const ctx = baseContext();
+	const city = entity('volantis', 'location', 'Volantis', 'A river port with a distinct civic culture.', { locationKind: 'city', politicalForm: 'Archonate' });
+	const secretParent = { ...entity('secret_estate', 'location', 'Secret Estate', 'Never expose this.'), visibility: 'secret' as const };
+	const loreFact = (id: string, statement: string, visibility: 'player_known' | 'secret') => ({
+		id, storyId: ctx.story.id, subjectEntityId: city.id, title: id, statement,
+		type: 'identity' as const, status: 'active' as const, visibility, sourceEntryIds: [`source_${id}`], sourceEventIds: [], sourcePatchIds: [],
+		metadata: { locationLore: { version: 1, category: 'access', scope: 'descendants', origin: 'campaign', salience: 'core' } },
+	});
+	ctx.locationLore = resolveLocationLore({ storyId: ctx.story.id, locationId: 'loc_crimson_spire', atTurn: 20,
+		places: [...ctx.entities, city, secretParent],
+		relationships: [
+			{ id: 'manse_in_city', storyId: ctx.story.id, sourceEntityId: 'loc_crimson_spire', targetEntityId: city.id, type: 'part-of', bidirectional: false, metadata: {} },
+		],
+		facts: [
+			loreFact('sponsorship', 'Visitors need sponsorship unless explicitly invited.', 'player_known'),
+			loreFact('hidden_rule', 'The vault below the spire opens only to blood.', 'secret'),
+		],
+	});
+	const result = buildTurnPrompt(ctx, packet('I ask the servant for an audience.', []), 'current');
+	expect(result.contextRecords.some(record => record.kind === 'locationLore' && record.id === 'sponsorship')).toBe(true);
+	expect(result.contextRecords.some(record => record.kind === 'locationLore' && record.id === 'hidden_rule')).toBe(false);
+	expect(result.prompt).toContain('Visitors need sponsorship unless explicitly invited.');
+	expect(result.prompt).not.toContain('The vault below the spire opens only to blood.');
+	expect(result.prompt).not.toContain('Never expose this.');
 });
 
 it('sends the latest scene once when dialogue retains it and restores an excerpt when dialogue clips it', () => {
 	const ctx = baseContext();
 	ctx.recentEntries[1].content = 'The porter puts away the red ledger and opens the gate.';
-	const full = buildServerTurnPrompt(ctx, packet('I thank the porter.', []), 'current');
+	const full = buildTurnPrompt(ctx, packet('I thank the porter.', []), 'current');
 	expect(full.messages.at(-1)?.content).toBe(ctx.recentEntries[1].content);
 	expect(full.prompt).not.toContain(ctx.recentEntries[1].content);
 	expect(full.prompt).toContain('Current scene: continue from the latest narrator message in recent dialogue.');
 
 	ctx.recentEntries[1].content = `${'The hall is quiet. '.repeat(250)}\n\nThe porter puts away the red ledger and opens the gate.`;
-	const clipped = buildServerTurnPrompt(ctx, packet('I thank the porter.', []), 'current', { recentDialogueTokens: 512 });
+	const clipped = buildTurnPrompt(ctx, packet('I thank the porter.', []), 'current', { recentDialogueTokens: 512 });
 	expect(clipped.dialoguePartialSourceIds).toContain(ctx.recentEntries[1].id);
 	expect(clipped.prompt).toContain('Current scene from latest narration:');
 	expect(clipped.prompt).toContain('The porter puts away the red ledger and opens the gate.');
@@ -294,14 +321,14 @@ describe('turn prompt harness', () => {
 				body: 'The council authorized a new dock fee.', turnsUntilDue: 0, worldTime: null,
 				npcEntityIds: [], factionIds: [], locationIds: [], visibility: 'player_known' }],
 			recentEvents: [], scheduledEvents: [], npcEvents: [] };
-		const selected = buildServerTurnPrompt(ctx, packet('I buy passage.', []), 'current', { playerAction: 'I buy passage.' });
+		const selected = buildTurnPrompt(ctx, packet('I buy passage.', []), 'current', { playerAction: 'I buy passage.' });
 		expect(selected.factionCueSelection?.sourceKey).toBe('world_event:event_tariff');
 		expect(selected.prompt).toContain('Council tariff order');
-		const quiet = buildServerTurnPrompt(ctx, packet('I eat breakfast.', []), 'current', { playerAction: 'I eat breakfast.' });
+		const quiet = buildTurnPrompt(ctx, packet('I eat breakfast.', []), 'current', { playerAction: 'I eat breakfast.' });
 		expect(quiet.prompt).not.toContain('Council tariff order');
 		ctx.gmBrief = { ...ctx.gmBrief, dueEvents: [], scheduledEvents: [{
 			...ctx.gmBrief.dueEvents[0], status: 'scheduled', turnsUntilDue: 3 } ] };
-		const future = buildServerTurnPrompt(ctx, packet('I buy passage.', []), 'current', { playerAction: 'I buy passage.' });
+		const future = buildTurnPrompt(ctx, packet('I buy passage.', []), 'current', { playerAction: 'I buy passage.' });
 		expect(future.factionCueSelection).toBeUndefined();
 		expect(future.prompt).not.toContain('Council tariff order');
 	});
@@ -745,16 +772,16 @@ describe('turn prompt harness', () => {
 		const chapter = row({ id: 'chapter_1', storyId: 'story_balaerys', number: 1,
 			title: 'The Harbor', sceneOutcome: 'The harbor gate opens under seal.', openThreads: [] });
 		const ctx = baseContext({ chapters: [chapter] } as unknown as Partial<TurnContext>);
-		const first = buildServerTurnPrompt(ctx, packet('Ask Vaelar about the gate.', []), 'current',
+		const first = buildTurnPrompt(ctx, packet('Ask Vaelar about the gate.', []), 'current',
 			{ playerAction: 'Ask Vaelar about the gate.', sceneEntityIds: ['npc_vaelar'] });
-		const next = buildServerTurnPrompt(ctx, packet('Leave the gallery.', []), 'current',
+		const next = buildTurnPrompt(ctx, packet('Leave the gallery.', []), 'current',
 			{ playerAction: 'Leave the gallery.', sceneEntityIds: [] });
 		expect(next.stableContext).toBe(first.stableContext);
 		expect(next.dynamicPrompt).not.toBe(first.dynamicPrompt);
 		expect(first.stableContext).toContain('The harbor gate opens under seal.');
 		expect(first.dynamicPrompt).not.toContain('The harbor gate opens under seal.');
 		expect(first.stableContextRecords.map(record => record.id)).toContain('chapter_1');
-		const corrected = buildServerTurnPrompt(baseContext({ chapters: [{ ...chapter, sceneOutcome: 'The gate remains closed.' }] } as unknown as Partial<TurnContext>),
+		const corrected = buildTurnPrompt(baseContext({ chapters: [{ ...chapter, sceneOutcome: 'The gate remains closed.' }] } as unknown as Partial<TurnContext>),
 			packet('Leave the gallery.', []), 'current');
 		expect(corrected.stableContext).toContain('The gate remains closed.');
 		expect(corrected.stableContext).not.toBe(first.stableContext);
@@ -767,17 +794,17 @@ describe('turn prompt harness', () => {
 			id: 'content:economy@1', title: 'Economy', mode: 'partial' as const,
 			text: 'Gold is scarce outside major trade.', tokens: 8,
 		}] };
-		const first = buildServerTurnPrompt(ctx, packet('Look around.', []), 'current', { authoredContext });
+		const first = buildTurnPrompt(ctx, packet('Look around.', []), 'current', { authoredContext });
 		const changed = baseContext();
 		changed.entities[1].state = { present: true, relationship: { status: 'self', level: 100 }, currentAction: 'waiting at the harbor' };
-		const second = buildServerTurnPrompt(changed, packet('Walk to the harbor.', []), 'current', { authoredContext });
+		const second = buildTurnPrompt(changed, packet('Walk to the harbor.', []), 'current', { authoredContext });
 		expect(second.stableHistoryContext).toBe(first.stableHistoryContext);
 		expect(first.stableHistoryContext).toContain('The watched young heir of House Balaerys.');
 		expect(first.stableHistoryContext).toContain('Gold is scarce outside major trade.');
 		expect(first.dynamicPrompt).not.toContain('Gold is scarce outside major trade.');
 		expect(second.dynamicPrompt).toContain('waiting at the harbor');
 		changed.entities[1].description = 'The heir has a newly established scar.';
-		const edited = buildServerTurnPrompt(changed, packet('Walk to the harbor.', []), 'current', { authoredContext });
+		const edited = buildTurnPrompt(changed, packet('Walk to the harbor.', []), 'current', { authoredContext });
 		expect(edited.stableHistoryContext).not.toBe(first.stableHistoryContext);
 	});
 
@@ -786,12 +813,12 @@ describe('turn prompt harness', () => {
 		ctx.entities[1].state = { present: true, relationship: { status: 'self', level: 100 } };
 		const authoredContext = { fingerprint: 'project-lore', records: [{ id: 'lore@1', title: 'Setting rules',
 			mode: 'pinned' as const, text: 'Stable project setting reference.', tokens: 8 }] };
-		const first = buildServerTurnPrompt(ctx, packet('Listen.', []), 'current', { authoredContext });
+		const first = buildTurnPrompt(ctx, packet('Listen.', []), 'current', { authoredContext });
 		const chapter = row({ id: 'chapter_new', storyId: ctx.story.id, number: 1, title: 'A new chapter',
 			sceneOutcome: 'The bridge opens.', openThreads: [], irreversibleChanges: [], npcKnowledgeChanges: [],
 			promisesDebtsOaths: [], discoveredClues: [], relationshipChanges: [], factionChanges: [],
 			sourceEntryIds: [], sourceEventIds: [], metadata: {} });
-		const next = buildServerTurnPrompt({ ...ctx, chapters: [chapter], entities: ctx.entities.map(entity => entity.id === 'pc_balaerys'
+		const next = buildTurnPrompt({ ...ctx, chapters: [chapter], entities: ctx.entities.map(entity => entity.id === 'pc_balaerys'
 			? { ...entity, state: { ...entity.state as object, developments: ['Learned the new bridge signal.'] } } : entity) },
 			packet('Enter.', []), 'current', { authoredContext });
 		expect(next.stableReferenceContext).toBe(first.stableReferenceContext);
@@ -813,8 +840,8 @@ describe('turn prompt harness', () => {
 			factions: [faction('faction_crown', 'The Crown', { entityId: 'entity_faction_crown' })],
 			factionMemberships: [],
 		});
-		const first = buildServerTurnPrompt(withCrown('King Tommen reigns.'), packet('Wait.', []), 'current');
-		const edited = buildServerTurnPrompt(withCrown('King Tommen is dead; the throne is empty.'), packet('Wait.', []), 'current');
+		const first = buildTurnPrompt(withCrown('King Tommen reigns.'), packet('Wait.', []), 'current');
+		const edited = buildTurnPrompt(withCrown('King Tommen is dead; the throne is empty.'), packet('Wait.', []), 'current');
 		expect(first.stableReferenceContext).not.toContain('World state');
 		expect(first.stableTimelineContext).toContain('The bridge opens.');
 		expect(first.stableTimelineContext).not.toContain('World state');
@@ -838,15 +865,15 @@ describe('turn prompt harness', () => {
 		};
 		const memory = () => packet('Look around.', [memoryNode('memory_old', 'An old oath', 'The heir once swore an oath on the river stair.')]);
 		const capFor = (ctx: TurnContext, extraChars: number) => {
-			const open = buildServerTurnPrompt(ctx, memory(), 'current', { appendOnlyDialogue: true });
+			const open = buildTurnPrompt(ctx, memory(), 'current', { appendOnlyDialogue: true });
 			const fixed = open.system.length + open.stableContext.length;
 			return { capTokens: Math.ceil((fixed + extraChars) / 4), charsPerToken: 4, reservedChars: 0 };
 		};
 
 		it('reports and changes nothing when the request fits', () => {
 			const ctx = longWindow(12);
-			const open = buildServerTurnPrompt(ctx, memory(), 'current', { appendOnlyDialogue: true });
-			const capped = buildServerTurnPrompt(ctx, memory(), 'current', { appendOnlyDialogue: true,
+			const open = buildTurnPrompt(ctx, memory(), 'current', { appendOnlyDialogue: true });
+			const capped = buildTurnPrompt(ctx, memory(), 'current', { appendOnlyDialogue: true,
 				inputCap: { capTokens: 200_000, charsPerToken: 4, reservedChars: 0 } });
 			expect(open.inputCap).toBeUndefined();
 			expect(capped.messages).toEqual(open.messages);
@@ -856,9 +883,9 @@ describe('turn prompt harness', () => {
 
 		it('drops the oldest dialogue in steps first and keeps the cached prefix and the latest exchanges', () => {
 			const ctx = longWindow(12);
-			const open = buildServerTurnPrompt(ctx, memory(), 'current', { appendOnlyDialogue: true });
+			const open = buildTurnPrompt(ctx, memory(), 'current', { appendOnlyDialogue: true });
 			// Room for the turn context's promised share and about half the window.
-			const capped = buildServerTurnPrompt(ctx, memory(), 'current', { appendOnlyDialogue: true, inputCap: capFor(ctx, 16_000 + 13_000) });
+			const capped = buildTurnPrompt(ctx, memory(), 'current', { appendOnlyDialogue: true, inputCap: capFor(ctx, 16_000 + 13_000) });
 			expect(capped.inputCap?.dialogueExchangesDropped).toBe(8);
 			expect(capped.messages.length).toBe(8);
 			expect(capped.messages[0].content).toBe('I take step 8 along the gallery.');
@@ -873,10 +900,10 @@ describe('turn prompt harness', () => {
 		it('then drops optional context blocks in order, never the player, the scene, retrieved memory or the cached prefix, and says when it is still over', () => {
 			const ctx = longWindow(12);
 			const wikiContextMarkdown = ['# Wiki Context', '', '## [1] The Crimson Spire', 'A red tower inside the Black Walls.'].join('\n');
-			const open = buildServerTurnPrompt(ctx, memory(), 'current', { appendOnlyDialogue: true, wikiContextMarkdown });
+			const open = buildTurnPrompt(ctx, memory(), 'current', { appendOnlyDialogue: true, wikiContextMarkdown });
 			expect(open.dynamicPrompt).toContain('Retrieved temporal/canonical memory:');
 			expect(open.dynamicPrompt).toContain('Terminal wiki context:');
-			const capped = buildServerTurnPrompt(ctx, memory(), 'current', { appendOnlyDialogue: true, wikiContextMarkdown, inputCap: capFor(ctx, 0) });
+			const capped = buildTurnPrompt(ctx, memory(), 'current', { appendOnlyDialogue: true, wikiContextMarkdown, inputCap: capFor(ctx, 0) });
 			const report = capped.inputCap!;
 			expect(report.dialogueExchangesDropped).toBe(8);
 			expect(report.contextBlocksDropped).toEqual(['wiki']);
@@ -910,15 +937,15 @@ describe('turn prompt harness', () => {
 	it('keeps searched wiki context out of stable campaign history even for scene-only searches', () => {
 		const ctx = baseContext();
 		const options = { wikiContextMarkdown: 'Stable harbor geography.' };
-		const first = buildServerTurnPrompt(ctx, packet('Look around.', []), 'current', options);
-		const second = buildServerTurnPrompt(ctx, packet('Walk to the gate.', []), 'current', options);
+		const first = buildTurnPrompt(ctx, packet('Look around.', []), 'current', options);
+		const second = buildTurnPrompt(ctx, packet('Walk to the gate.', []), 'current', options);
 		expect(first.stableContext).toBe(second.stableContext);
 		expect(first.stableContext).not.toContain('Stable harbor geography.');
 		expect(first.dynamicPrompt).toContain('Stable harbor geography.');
 		expect(first.dynamicContextRecords).toEqual(expect.arrayContaining([
 			expect.objectContaining({ kind: 'wikiBlocks', id: 'terminal_wiki_context' }),
 		]));
-		const changed = buildServerTurnPrompt(ctx, packet('Look around.', []), 'current',
+		const changed = buildTurnPrompt(ctx, packet('Look around.', []), 'current',
 			{ ...options, wikiContextMarkdown: 'A newly refreshed description.' });
 		expect(changed.stableContext).toBe(first.stableContext);
 		expect(changed.dynamicPrompt).toContain('A newly refreshed description.');
@@ -3348,7 +3375,7 @@ describe('cache guard: slash commands and moves leave the cached prefix alone', 
 		const improviseText = slashTurnText('/improvise a storm rolls in')!;
 		const ctx = baseContext();
 		const build = (context: TurnContext, playerAction: string) =>
-			buildServerTurnPrompt(context, packet(playerAction, []), 'current', { playerAction, sceneEntityIds: ['npc_vaelar'] });
+			buildTurnPrompt(context, packet(playerAction, []), 'current', { playerAction, sceneEntityIds: ['npc_vaelar'] });
 		const action = build(ctx, 'I watch who arrives first.');
 		const moved = baseContext({
 			entities: ctx.entities.map(item => item.id === 'npc_vaelar'

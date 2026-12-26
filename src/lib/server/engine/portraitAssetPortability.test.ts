@@ -8,7 +8,6 @@ import { closeDb, getDb } from '$lib/server/db/client';
 import { importWorldDatabaseBundle } from '$lib/server/db/worldDatabaseImport';
 import { exportBackendStory } from '$lib/server/memory/canonical';
 import { readImageAsset, storeImageAsset } from './imageAssets';
-import { migrateGame } from './gameMigration';
 import { collectPortraitAssetIds, pictureAssetSources, portraitAssetUrl, remapPortraitAssetUrls } from './portraitAssetPortability';
 import { locationPictureUrl } from '$lib/contracts/locationLore';
 import { saveLocationWorkspace } from './locationRecords';
@@ -156,42 +155,59 @@ integration('exports a generated portrait and remaps current and historical URLs
   }
 });
 
-integration('moving a game rewrites its portrait URL and keeps the asset readable in the destination project', async () => {
+integration('keeps an already-moved save portrait and location picture readable and portable in its destination project', async () => {
   const db = getDb();
-  const sourceProject = `shelf_portrait_move_${randomUUID()}`;
-  const targetProject = `shelf_portrait_move_${randomUUID()}`;
-  const gameId = `story_portrait_move_${randomUUID()}`;
+  const destinationProject = `shelf_portrait_moved_${randomUUID()}`;
+  const gameId = `story_portrait_moved_${randomUUID()}`;
   const characterId = randomUUID();
-  let storageKey: string | null = null;
+  const locationId = randomUUID();
+  const keys: string[] = [];
+  let copiedProjectId: string | null = null;
   try {
-    await db.execute(sql`insert into shelves(id,name,slug) values(${sourceProject},'Portrait source',${sourceProject}),(${targetProject},'Portrait target',${targetProject})`);
-    await db.execute(sql`insert into stories(id,shelf_id,title) values(${gameId},${sourceProject},'Portrait move game')`);
+    await db.execute(sql`insert into shelves(id,name,slug) values(${destinationProject},'Portrait moved',${destinationProject})`);
+    await db.execute(sql`insert into stories(id,shelf_id,title) values(${gameId},${destinationProject},'Portrait moved game')`);
     await db.execute(sql`insert into entities(id,story_id,type,name,visibility) values(${characterId},${gameId},'character','Mira','public')`);
-    const asset = await storeImageAsset({ projectId: sourceProject, gameId, bytes: png, visibility: 'public' });
-    storageKey = asset.storage_key;
-    const oldUrl = portraitAssetUrl(asset.id, { projectId: sourceProject, gameId });
-    const locationId = randomUUID();
-    await db.execute(sql`insert into entities(id,story_id,type,name,visibility,state) values(${locationId},${gameId},'location','Storm Harbor','public',${JSON.stringify({ picture: oldUrl })}::jsonb)`);
+    await db.execute(sql`insert into entities(id,story_id,type,name,visibility) values(${locationId},${gameId},'location','Storm Harbor','public')`);
+    const portrait = await storeImageAsset({ projectId: destinationProject, gameId, bytes: png, visibility: 'public' });
+    keys.push(portrait.storage_key);
+    const picture = await storeImageAsset({ projectId: destinationProject, gameId, bytes: png, visibility: 'public' });
+    keys.push(picture.storage_key);
+    const portraitUrl = portraitAssetUrl(portrait.id, { projectId: destinationProject, gameId });
+    const pictureUrl = portraitAssetUrl(picture.id, { projectId: destinationProject, gameId });
     await patchWorldRecord(gameId, 'characters', characterId,
-      { updates: { state: { portrait: oldUrl } }, expectedVersion: 1, jsonMode: 'merge', reason: 'Fixture portrait' },
+      { updates: { state: { portrait: portraitUrl } }, expectedVersion: 1, jsonMode: 'merge', reason: 'Fixture portrait' },
       { role: 'client', id: 'portability-test' });
-    const preview = await migrateGame({ projectId: sourceProject, gameId, destinationProjectId: targetProject }, true);
-    expect(preview.compatible).toBe(true);
-    const moved = await migrateGame({ projectId: sourceProject, gameId, destinationProjectId: targetProject,
-      expectedSnapshot: preview.expectedSnapshot });
-    expect(moved).toMatchObject({ moved: true });
+    await db.execute(sql`update entities set state=${JSON.stringify({ picture: pictureUrl })}::jsonb where id=${locationId}`);
+    // A save that crossed shelves before the move command was retired keeps its receipt and destination-scoped addresses.
+    await db.execute(sql`insert into sync_ops(id,story_id,type,payload,client_version,status)
+      values(${randomUUID()},${gameId},'project_migration',${JSON.stringify({ sourceProjectId: `shelf_source_${randomUUID()}`, destinationProjectId: destinationProject })}::jsonb,2,'applied')`);
     const [entity] = await db.execute(sql`select state from entities where id=${characterId}`);
-    const newUrl = portraitAssetUrl(asset.id, { projectId: targetProject, gameId });
-    expect((entity.state as Record<string, unknown>).portrait).toBe(newUrl);
+    expect((entity.state as Record<string, unknown>).portrait).toBe(portraitUrl);
     const [place] = await db.execute(sql`select state from entities where id=${locationId}`);
-    expect(locationPictureUrl(place)).toBe(newUrl);
-    expect(Buffer.from((await readImageAsset({ projectId: targetProject, gameId, assetId: asset.id })).bytes)).toEqual(png);
-    const [patch] = await db.execute(sql`select operations from state_patches where story_id=${gameId} and reason='Fixture portrait'`);
-    expect(JSON.stringify(patch.operations)).toContain(newUrl);
-    expect(JSON.stringify(patch.operations)).not.toContain(oldUrl);
+    expect(locationPictureUrl(place)).toBe(pictureUrl);
+    for (const [assetId, url] of [[portrait.id, portraitUrl], [picture.id, pictureUrl]] as const) {
+      expect(Buffer.from((await readImageAsset({ projectId: destinationProject, gameId, assetId })).bytes)).toEqual(png);
+      expect(url).toContain(`projectId=${destinationProject}`);
+    }
+    const bundle = await exportBackendStory(gameId);
+    expect(new Set(bundle.portraitAssets?.map(image => image.id))).toEqual(new Set([portrait.id, picture.id]));
+    const copied = await importWorldDatabaseBundle({ bundle, options: { preserveIds: false, replaceExisting: false, syncWiki: false } });
+    const [copyProject] = await db.execute(sql`select shelf_id from stories where id=${copied.storyId}`);
+    copiedProjectId = String(copyProject.shelf_id);
+    const [copy] = await db.execute(sql`select state from entities where story_id=${copied.storyId} and type='character' and name='Mira'`);
+    const copyAssets = await db.execute(sql`select id,storage_key from assets where project_id=${copiedProjectId} and game_id=${copied.storyId}`);
+    expect(copyAssets).toHaveLength(2);
+    const copyUrl = String((copy.state as Record<string, unknown>).portrait);
+    expect(copyAssets.map(image => portraitAssetUrl(String(image.id), { projectId: copiedProjectId!, gameId: copied.storyId }))).toContain(copyUrl);
+    for (const image of copyAssets) {
+      keys.push(String(image.storage_key));
+      expect(Buffer.from((await readImageAsset({ projectId: copiedProjectId, gameId: copied.storyId, assetId: String(image.id) })).bytes)).toEqual(png);
+    }
+    const [receipt] = await db.execute(sql`select type,status from sync_ops where story_id=${gameId} and type='project_migration'`);
+    expect(receipt).toMatchObject({ type: 'project_migration', status: 'applied' });
   } finally {
-    await db.execute(sql`delete from shelves where id in (${sourceProject},${targetProject})`);
-    if (storageKey) await unlink(path.join(getMtheriosAppConfig().dataRoot, 'uploads', 'assets', storageKey)).catch(() => undefined);
+    await db.execute(sql`delete from shelves where id in (${destinationProject},${copiedProjectId ?? destinationProject})`);
+    for (const key of keys) await unlink(path.join(getMtheriosAppConfig().dataRoot, 'uploads', 'assets', key)).catch(() => undefined);
   }
 });
 

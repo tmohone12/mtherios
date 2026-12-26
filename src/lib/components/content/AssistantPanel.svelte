@@ -46,6 +46,7 @@
 	import { onMount } from 'svelte';
 	import { ArrowUp, Check, ChevronDown, MessageCircle, Play, Plus, RotateCcw, Sparkles, Square, X } from 'lucide-svelte';
 	import { postEngineCommand } from '$lib/services/backendMemory';
+	import { isRetiredMountSourceRef, retiredSourceMountMessage } from '$lib/contracts/sourceFiles';
 	import ChatgptConnection from './ChatgptConnection.svelte';
 	import type {AssistantConnection,AssistantConnectionState} from '$lib/contracts/assistantConnection';
 	import PrivateImagePreview from './PrivateImagePreview.svelte';
@@ -324,6 +325,7 @@
 
 	async function openSource(source: Source) {
 		const key = scopeKey;
+		if (isRetiredMountSourceRef(source.sourceRef)) { error = retiredSourceMountMessage; return; }
 		try {
 			const result = await command('source.file.read', { ...args(), runId: source.runId, sourceRef: source.sourceRef,
 				startLine: source.startLine, lineCount: Number(source.endLine) - Number(source.startLine) + 1,
@@ -404,7 +406,7 @@
 						<ul class="source-list">
 							{#each message.source_refs as source, index (index)}
 								{@const url = sourceUrl(source)}
-								<li>{#if url}<a class="ui-link" href={url} data-sveltekit-reload>{source.id} · revision {source.revision}</a>{:else if source.kind === 'file'}<button type="button" class="ui-link source-link" onclick={() => openSource(source)}>Open {source.id} · lines {source.startLine}–{source.endLine} · revision {source.revision}</button>{:else if source.kind === 'story_entry' && onOpenStoryEntry}<button type="button" class="ui-link source-link" onclick={() => onOpenStoryEntry?.(source.id)}>Open story source {source.id} · version {source.revision}</button>{:else}<span>{source.id} · version {source.revision}</span>{/if}</li>
+								<li>{#if url}<a class="ui-link" href={url} data-sveltekit-reload>{source.id} · revision {source.revision}</a>{:else if source.kind === 'file' && isRetiredMountSourceRef(source.sourceRef)}<span>{source.id} · revision {source.revision} · unavailable — external source folders are retired</span>{:else if source.kind === 'file'}<button type="button" class="ui-link source-link" onclick={() => openSource(source)}>Open {source.id} · lines {source.startLine}–{source.endLine} · revision {source.revision}</button>{:else if source.kind === 'story_entry' && onOpenStoryEntry}<button type="button" class="ui-link source-link" onclick={() => onOpenStoryEntry?.(source.id)}>Open story source {source.id} · version {source.revision}</button>{:else}<span>{source.id} · version {source.revision}</span>{/if}</li>
 							{/each}
 						</ul>
 					</Disclosure>

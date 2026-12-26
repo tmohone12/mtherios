@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import {afterEach,expect,test,vi} from 'vitest';
 import {runHandoffQualification,handoffFixture,handoffCaps,handoffMarkers,type HandoffProfiles} from './fixtures/handoffQualification';
 import {generateServerTextWithMetrics} from '$lib/server/turn/provider';
-import {buildServerTurnPrompt} from '$lib/server/turn/promptPacket';
+import {buildTurnPrompt} from '$lib/server/turn/promptPacket';
 
 const profile=(providerType:string,baseUrl:string)=>({providerType,baseUrl,apiKey:'synthetic-readiness-key',customModels:[],fetchedModels:[],reasoningModels:[],hiddenModels:[],favoriteModels:[]});
 const profiles:HandoffProfiles={background:{profile:profile('nanogpt','https://nano-gpt.com/api/v1'),model:'z-ai/glm-5.3',reasoningEffort:'high'},decision:{profile:profile('openrouter','https://openrouter.ai/api/v1'),model:'typesafe/jev-1.13'},gm:{profile:profile('openrouter','https://openrouter.ai/api/v1'),model:'z-ai/glm-5.3-flash'}};
@@ -60,7 +60,7 @@ test.each([Infinity,NaN,-1])('nonfinite/negative stock %s cannot become a spenda
  const fixture=handoffFixture();fixture.resources[0].amount=amount;
  expect(()=>fixture.packet()).toThrow('Unsupported resource reservation.');
  const action='I ask Maera what help is available.';
- const prompt=buildServerTurnPrompt(fixture.ctx,{storyId:fixture.id,query:action,packet:'',nodes:[],tokenEstimate:0,retrievalDebug:[],retrievalTrace:[]} as any,'corrupt-stock',{playerAction:action,presentNpcIds:[fixture.actor]});
+ const prompt=buildTurnPrompt(fixture.ctx,{storyId:fixture.id,query:action,packet:'',nodes:[],tokenEstimate:0,retrievalDebug:[],retrievalTrace:[]} as any,'corrupt-stock',{playerAction:action,presentNpcIds:[fixture.actor]});
  expect(prompt.dynamicPrompt).toContain('Relief grain (availability unknown; no commitment permitted)');
  expect(prompt.dynamicPrompt).not.toMatch(/Relief grain=(?:Infinity|NaN|-1)/);
 });

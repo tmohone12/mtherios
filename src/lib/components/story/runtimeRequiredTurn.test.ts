@@ -14,12 +14,12 @@ describe('server-only turn submission', () => {
 			"story.addEntry('user_action'", "story.addEntry('narration'", 'queueOfflineBackendTurn']) {
 			expect(source, retired).not.toContain(retired);
 		}
-		expect(source).toContain('startServerTurn<BackendAgentRun>');
+		expect(source).toContain('startTurn<BackendAgentRun>');
 		expect(source).toContain('story.prepareBackendAgentTurn()');
 	});
 
 	it('asks a browser-only save to be imported before play and keeps its draft', () => {
-		const submit = block('async function handleSubmit', 'async function submitServerTurn');
+		const submit = block('async function handleSubmit', 'async function submitTurn');
 		expect(source).toMatch(/const sendBlocked = \$derived\(!online \|\| localOnlyStory/);
 		expect(submit.indexOf('sendBlocked) return')).toBeLessThan(submit.indexOf("setInputDraft('')"));
 		expect(source).toContain('story.importCurrentStoryToServer()');
@@ -33,7 +33,7 @@ describe('server-only turn submission', () => {
 	});
 
 	it('keeps failed sends out of the story transcript', () => {
-		const serverTurn = block('async function submitServerTurn', 'function openModeSheet');
+		const serverTurn = block('async function submitTurn', 'function openModeSheet');
 		expect(serverTurn).toContain('turnError =');
 		expect(serverTurn).not.toContain('story.addEntry');
 		expect(source).not.toContain('submitPlayerPlan');
@@ -44,7 +44,7 @@ describe('server-only turn submission', () => {
 		const helperSource = readFileSync(resolve('src/lib/components/story/actionInput.ts'), 'utf8');
 		expect(helperSource).toContain('isNarrativeControlInput(rawInput)');
 		expect(source).toContain("if (turnActionTypeForInput(rawInput, selectedActionType) === 'ooc' || isCreativeMode) return rawInput;");
-		expect(block('async function submitServerTurn', 'function openModeSheet'))
+		expect(block('async function submitTurn', 'function openModeSheet'))
 			.toContain('actionType: turnActionTypeForInput(submittedInput, submittedActionType)');
 	});
 
@@ -53,10 +53,10 @@ describe('server-only turn submission', () => {
 		const failed = accept.slice(accept.indexOf("snapshot.status === 'failed' || snapshot.status === 'cancelled'"));
 		expect(failed).toContain('pendingSubmission?.runId === snapshot.id');
 		expect(failed).toContain('await restoreSubmittedDraft(submission.storyId, submission.revision, submission.text, submission.actionType)');
-		expect(block('async function submitServerTurn', 'function openModeSheet')).toContain('pendingSubmission = { runId: outcome.run.id');
+		expect(block('async function submitTurn', 'function openModeSheet')).toContain('pendingSubmission = { runId: outcome.run.id');
 	});
 
-	it('runs post-turn suggestions and images when a run started here completes', () => {
+	it('hands a completed run back for post-turn scroll and images when a run started here completes', () => {
 		const accept = block('async function acceptAgentRun', '$effect(() => {\n\t\tconst snapshot = agentRun;');
 		expect(accept).toContain('followedAgentRunId === snapshot.id');
 		expect(accept).toContain('onTurnEnd?.(turn.narration)');

@@ -195,19 +195,20 @@ export function supersededSourceIds(rows: readonly { metadata?: unknown }[]) {
 
 // Effectiveness is independent of disclosure: a private revision may veto an
 // obsolete source, while a scheduled or off-branch revision cannot do so.
-export function effectiveHistoryFlags(meta: Record<string, unknown>, turn: number): boolean {
-	return !meta.retracted && !meta.retired && !meta.branchId && !meta.branch_id
+export function effectiveHistoryFlags(meta: Record<string, unknown>, turn: number, explicitMain = false): boolean {
+	const primary = (value: unknown) => explicitMain ? value == null || value === 'main' : !value;
+	return !meta.retracted && !meta.retired && primary(meta.branchId) && primary(meta.branch_id)
 		&& (!meta.status || ['active', 'committed', 'accepted'].includes(String(meta.status)))
 		&& ![meta.actionType, meta.action_type].some(value => String(value).toLowerCase() === 'think')
 		&& !(Number(meta.validFromTurn) > turn) && (meta.validToTurn == null || Number(meta.validToTurn) > turn)
 		&& isNarrativeTimelineEvent({ status: 'committed', metadata: meta })
-		&& (!meta.originalMetadata || effectiveHistoryFlags(meta.originalMetadata as Record<string, unknown>, turn));
+		&& (!meta.originalMetadata || effectiveHistoryFlags(meta.originalMetadata as Record<string, unknown>, turn, explicitMain));
 }
 
 type HistoryEvent = Pick<TurnContext['events'][number], 'type' | 'status' | 'createdTurn' | 'occurredTurn' | 'metadata'>;
-export function effectiveHistoryEvent(event: HistoryEvent, turn: number) {
+export function effectiveHistoryEvent(event: HistoryEvent, turn: number, explicitMain = false) {
 	return event.status === 'committed' && !(event.createdTurn > turn || (event.occurredTurn ?? 0) > turn)
-		&& isNarrativeTimelineEvent(event) && effectiveHistoryFlags(event.metadata ?? {}, turn);
+		&& isNarrativeTimelineEvent(event) && effectiveHistoryFlags(event.metadata ?? {}, turn, explicitMain);
 }
 
 export function historyRetractions(ctx: TurnContext, packet?: RetrievedMemoryPacket) {

@@ -3,6 +3,7 @@ import { and, asc, eq, inArray, isNull, lt, lte, sql } from 'drizzle-orm';
 import { getDb } from '$lib/server/db/client';
 import { backendJobs, stories, storyEntries } from '$lib/server/db/schema';
 import { classifyBackendJobFailure, describeBackendJobError, manualRetryBlockCause } from './failureClassification';
+import { nowIso } from '$lib/server/values';
 
 export const backendJobTypes = [
 	'validate_agent_settings',
@@ -83,6 +84,7 @@ export const memoryJobTypes = [
 export const projectJobTypes = [
 	'validate_agent_settings',
 	'generate_image',
+	// Phase 1 retirement keeps leftovers claimable; remove only in phase 2 after live PG has no open rows.
 	'assistant_batch_child',
 ] as const satisfies readonly BackendJobType[];
 
@@ -208,7 +210,7 @@ export type ClaimedBackendJob = Pick<
 	'id' | 'attemptCount' | 'maxAttempts' | 'lockedAt' | 'lockedBy'
 >;
 
-export type EnqueueBackendJobInput = ({ storyId: string; projectId?: string; type: Exclude<BackendJobType, 'validate_agent_settings' | 'generate_image' | 'assistant_batch_child'> } | { projectId: string; storyId?: string | null; type: 'validate_agent_settings' | 'generate_image' | 'assistant_batch_child' }) & {
+export type EnqueueBackendJobInput = ({ storyId: string; projectId?: string; type: Exclude<BackendJobType, 'validate_agent_settings' | 'generate_image'> } | { projectId: string; storyId?: string | null; type: 'validate_agent_settings' | 'generate_image' }) & {
 	payload?: Record<string, unknown>;
 	dedupeKey?: string;
 	requeueExisting?: boolean;
@@ -222,10 +224,6 @@ type OutboxTx = Parameters<Parameters<OutboxDb['transaction']>[0]>[0];
 
 const DEFAULT_STALE_LOCK_MS = 30 * 60_000;
 const DEFAULT_TURN_STORY_VAULT_SYNC_EVERY = 5;
-
-function nowIso(): string {
-	return new Date().toISOString();
-}
 
 function staleLockMs(): number {
 	const parsed = Number(process.env.MTHERIOS_JOB_STALE_LOCK_MS ?? DEFAULT_STALE_LOCK_MS);
@@ -264,7 +262,9 @@ export async function enqueueBackendJob(
 	input: EnqueueBackendJobInput,
 	db: Pick<OutboxDb, 'insert'> = getDb(),
 ): Promise<string> {
-	if (input.type === 'validate_agent_settings' || input.type === 'assistant_batch_child' ? (!input.projectId || !!input.storyId) : input.type === 'generate_image' ? !input.projectId : !input.storyId) throw new Error('Invalid project/game scope for job type.');
+	// Phase 1 retirement: leftover assistant_batch_child rows remain claimable, but nothing may enqueue new work.
+	if ((input.type as string) === 'assistant_batch_child') throw new Error('Batch authoring is retired; assistant_batch_child jobs can only be drained, not enqueued.');
+	if (input.type === 'validate_agent_settings' ? (!input.projectId || !!input.storyId) : input.type === 'generate_image' ? !input.projectId : !input.storyId) throw new Error('Invalid project/game scope for job type.');
 	const createdAt = nowIso();
 	const jobId = input.dedupeKey ? stableJobId(input.storyId ?? `project:${input.projectId}`, input.type, input.dedupeKey) : id('job');
 	const insert = db.insert(backendJobs).values({
@@ -315,13 +315,18 @@ function kickAfterEnqueue(input: EnqueueBackendJobInput): void {
 	void import('./turnJobs').then(jobs => jobs.scheduleJobKick(scope), () => undefined);
 }
 
+// Timers and startup discovery include future jobs. Only claims require a due time.
+function backendJobWaitingWhere(dueAt?: string) {
+	return and(
+		inArray(backendJobs.status, ['queued', 'retry']),
+		sql`coalesce(${backendJobs.payload}->>'execution','') <> 'api'`,
+		dueAt === undefined ? undefined : lte(backendJobs.runAfter, dueAt),
+	)!;
+}
+
 /** Earliest run time (ms) among a story's or project's waiting jobs of these types. */
 export async function nextBackendJobDueAt(scope: { storyId?: string; projectId?: string }, types: readonly BackendJobType[]): Promise<number | null> {
-	const filters = [
-		inArray(backendJobs.status, ['queued', 'retry']),
-		inArray(backendJobs.type, [...types]),
-		sql`coalesce(${backendJobs.payload}->>'execution','') <> 'api'`,
-	];
+	const filters = [backendJobWaitingWhere(), inArray(backendJobs.type, [...types])];
 	if (scope.storyId) filters.push(eq(backendJobs.storyId, scope.storyId));
 	if (scope.projectId) filters.push(eq(backendJobs.projectId, scope.projectId));
 	const [row] = await getDb()
@@ -378,11 +383,7 @@ export async function listBackendJobScopesQueued(): Promise<Array<{ storyId: str
 	const rows = await getDb()
 		.selectDistinct({ storyId: backendJobs.storyId, projectId: backendJobs.projectId })
 		.from(backendJobs)
-		.where(and(
-			inArray(backendJobs.status, ['queued', 'retry']),
-			sql`coalesce(${backendJobs.payload}->>'execution','') <> 'api'`,
-			lt(backendJobs.attemptCount, backendJobs.maxAttempts),
-		));
+		.where(and(backendJobWaitingWhere(), lt(backendJobs.attemptCount, backendJobs.maxAttempts)));
 	return rows;
 }
 
@@ -651,7 +652,6 @@ export async function enqueuePlotBrainJob(input: {
 	storyId: string;
 	trigger: 'scheduled_refresh' | 'chapter_committed' | 'arc_created' | 'faction_shock';
 	scopeId: string;
-	skipIfPlanned?: boolean;
 }, db: OutboxDb | OutboxTx = getDb()): Promise<string> {
 	const [story] = input.trigger === 'scheduled_refresh'
 		? await db.select({ currentTurn: stories.currentTurn, metadata: stories.metadata }).from(stories).where(eq(stories.id, input.storyId)).limit(1)
@@ -668,8 +668,6 @@ export async function enqueuePlotBrainJob(input: {
 		dedupeKey: `plot-brain-${input.trigger}-${scopeId}`,
 		payload: {
 			trigger: input.trigger,
-			execute: true,
-			skipIfPlanned: input.skipIfPlanned === true,
 			...(story ? { scheduledForTurn: Math.max(0, Math.floor(story.currentTurn)) } : {}),
 		},
 		requeueExisting: false,
@@ -808,15 +806,34 @@ export async function enqueueImportProjectionJobs(input: {
 	]);
 }
 
+function backendJobClaimSet(workerId: string, claimedAt: string) {
+	return {
+		status: 'running' as const, attemptCount: sql`${backendJobs.attemptCount} + 1`,
+		lockedAt: claimedAt, lockedBy: workerId, updatedAt: claimedAt,
+	};
+}
+
+export function backendJobManualClaimWhere(jobId: string, claimedAt: string) {
+	return and(
+		eq(backendJobs.id, jobId), backendJobWaitingWhere(claimedAt),
+		lt(backendJobs.attemptCount, backendJobs.maxAttempts),
+		isNull(backendJobs.lockedAt), isNull(backendJobs.lockedBy),
+	)!;
+}
+
+export async function claimBackendJob(jobId: string, workerId: string) {
+	const claimedAt = nowIso();
+	const [job] = await getDb().update(backendJobs).set(backendJobClaimSet(workerId, claimedAt))
+		.where(backendJobManualClaimWhere(jobId, claimedAt)).returning();
+	return job ?? null;
+}
+
 export async function claimBackendJobs(workerId: string, limit = 10, storyId?: string | null, projectId?: string, types?: readonly BackendJobType[]) {
 	const db = getDb();
 	const claimedAt = nowIso();
 	await recoverStaleBackendJobs(staleLockMs(), storyId, types);
-	const filters = [
-		inArray(backendJobs.status, ['queued', 'retry']),
-		sql`coalesce(${backendJobs.payload}->>'execution','') <> 'api'`,
-		lte(backendJobs.runAfter, claimedAt),
-	];
+	const waiting = backendJobWaitingWhere(claimedAt);
+	const filters = [waiting];
 	if (storyId) filters.push(eq(backendJobs.storyId, storyId));
 	if (projectId) filters.push(eq(backendJobs.projectId, projectId));
 	if (types) filters.push(inArray(backendJobs.type, [...types]));
@@ -828,17 +845,8 @@ export async function claimBackendJobs(workerId: string, limit = 10, storyId?: s
 		.limit(limit);
 	const ids = candidates.map((job) => job.id);
 	if (ids.length === 0) return [];
-	const claimed = await db.update(backendJobs).set({
-		status: 'running',
-		attemptCount: sql`${backendJobs.attemptCount} + 1`,
-		lockedAt: claimedAt,
-		lockedBy: workerId,
-		updatedAt: claimedAt,
-	}).where(and(
-		inArray(backendJobs.id, ids),
-		inArray(backendJobs.status, ['queued', 'retry']),
-		sql`coalesce(${backendJobs.payload}->>'execution','') <> 'api'`,
-		lte(backendJobs.runAfter, claimedAt),
+	const claimed = await db.update(backendJobs).set(backendJobClaimSet(workerId, claimedAt)).where(and(
+		inArray(backendJobs.id, ids), waiting,
 		types ? inArray(backendJobs.type, [...types]) : undefined,
 	)).returning();
 	return orderClaimedBackendJobs(claimed, ids);
@@ -849,7 +857,7 @@ export function orderClaimedBackendJobs<T extends { id: string }>(jobs: T[], ord
 	return [...jobs].sort((left, right) => (order.get(left.id) ?? orderedIds.length) - (order.get(right.id) ?? orderedIds.length));
 }
 
-function claimedBackendJobWhere(job: Pick<ClaimedBackendJob, 'id' | 'lockedAt' | 'lockedBy'>) {
+export function claimedBackendJobWhere(job: Pick<ClaimedBackendJob, 'id' | 'lockedAt' | 'lockedBy'>) {
 	return and(
 		eq(backendJobs.id, job.id),
 		eq(backendJobs.status, 'running'),
@@ -905,16 +913,17 @@ export async function recoverStaleBackendJobs(staleMs = staleLockMs(), storyId?:
 	return rows.length;
 }
 
-export async function markBackendJobComplete(job: ClaimedBackendJob, metadataPatch?: Record<string, unknown>): Promise<void> {
+export async function markBackendJobComplete(job: ClaimedBackendJob, metadataPatch?: Record<string, unknown>): Promise<boolean> {
 	const completedAt = nowIso();
-	await getDb().update(backendJobs).set({
+	const [updated] = await getDb().update(backendJobs).set({
 		status: 'complete',
 		lockedAt: null,
 		lockedBy: null,
 		lastError: null,
 		...(metadataPatch ? { metadata: sql`${backendJobs.metadata} || ${JSON.stringify(metadataPatch)}::jsonb` } : {}),
 		updatedAt: completedAt,
-	}).where(claimedBackendJobWhere(job));
+	}).where(claimedBackendJobWhere(job)).returning({ id: backendJobs.id });
+	return !!updated;
 }
 
 const BACKEND_JOB_CONTENTION_DELAY_MS = 10_000;
@@ -951,25 +960,30 @@ export async function deferClaimedBackendJob(job: ClaimedBackendJob, reason: str
 	return { status: 'deferred' as const, attemptCount: updated.attemptCount };
 }
 
-export async function markBackendJobFailed(job: ClaimedBackendJob, error: unknown): Promise<void> {
-	const failedAt = nowIso();
+export function backendJobFailure(job: Pick<ClaimedBackendJob, 'attemptCount' | 'maxAttempts'>, error: unknown) {
 	const retryable = backendJobFailureIsRetryable(error);
-	const exhausted = !retryable
-		|| job.attemptCount >= job.maxAttempts;
+	const status = retryable && job.attemptCount < job.maxAttempts ? 'retry' : 'failed';
+	return { retryable, status } as const;
+}
+
+export async function markBackendJobFailed(job: ClaimedBackendJob, error: unknown) {
+	const failedAt = nowIso();
+	const { retryable, status } = backendJobFailure(job, error);
 	const providerDelayMs = error && typeof error === 'object' && 'result' in error
 		? Number((error as { result?: { retryAfterMs?: unknown } }).result?.retryAfterMs) : 0;
 	const delayMs = Math.max(Math.min(60_000, 1000 * Math.max(1, job.attemptCount) ** 2),
 		Number.isFinite(providerDelayMs) ? Math.max(0, providerDelayMs) : 0);
-	await getDb().update(backendJobs).set({
-		status: exhausted ? 'failed' : 'retry',
+	const [updated] = await getDb().update(backendJobs).set({
+		status,
 		runAfter: new Date(Date.now() + delayMs).toISOString(),
 		lockedAt: null,
 		lockedBy: null,
 		lastError: describeBackendJobError(error),
 		metadata: sql`${backendJobs.metadata} || ${JSON.stringify({ lastFailure: {
-			kind: !retryable ? 'non_retryable' : exhausted ? 'attempts_exhausted' : 'retry_scheduled',
+			kind: !retryable ? 'non_retryable' : status === 'failed' ? 'attempts_exhausted' : 'retry_scheduled',
 			failedAt, retryable, attemptCount: job.attemptCount, maxAttempts: job.maxAttempts,
 		} })}::jsonb`,
 		updatedAt: failedAt,
-	}).where(claimedBackendJobWhere(job));
+	}).where(claimedBackendJobWhere(job)).returning({ id: backendJobs.id });
+	return updated ? status : null;
 }

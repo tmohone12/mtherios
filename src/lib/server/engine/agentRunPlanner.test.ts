@@ -42,7 +42,7 @@ describe('GM planner tool budget', () => {
 			.map(call => call.callId)).toEqual(['scene']);
 	});
 	it('stops a batch at a player interaction or state change and ignores repeated calls', () => {
-		const tools = ['read', 'askUserQuestion', 'update', 'search', 'generateNames'] as const;
+		const tools = ['read', 'askUserQuestion', 'update', 'search'] as const;
 		const calls = [
 			{ tool: 'read', callId: 'prior', args: {} },
 			{ tool: 'read', callId: 'scene', args: {} },
@@ -53,10 +53,9 @@ describe('GM planner tool budget', () => {
 		expect(selectPlannerToolCalls([
 			{ tool: 'update', callId: 'edit', args: {} }, { tool: 'search', callId: 'stale-after-edit', args: {} },
 		], tools, []).map(call => call.callId)).toEqual(['edit']);
-		expect(selectPlannerToolCalls([
-			{ tool: 'generateNames', callId: 'names-1', args: {} }, { tool: 'generateNames', callId: 'names-2', args: {} },
-			{ tool: 'generateImage', callId: 'image-1', args: {} }, { tool: 'generateImage', callId: 'image-2', args: {} },
-		], tools, []).map(call => call.callId)).toEqual(['names-1']);
+		// A retired tool name arriving in a provider batch is never selected, while an enabled sibling still is.
+		const retired = { tool: 'generateNames', callId: 'names-1', args: {} } as never;
+		expect(selectPlannerToolCalls([retired, { tool: 'read', callId: 'scene', args: {} }], tools, []).map(call => call.callId)).toEqual(['scene']);
 	});
 	it('does not reuse an answer for a different question with the same option IDs', () => {
 		const first = { prompt: 'Open the gate?', options: [{ id: 'yes', label: 'Open it' }, { id: 'no', label: 'Leave it shut' }], allowCustom: false };

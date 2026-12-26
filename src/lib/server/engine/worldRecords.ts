@@ -10,6 +10,7 @@ import type { RecordPatchRequest } from '$lib/contracts/engine';
 import { memoryImportanceSchema, memoryNodeTypeSchema, memoryVisibilitySchema } from '$lib/contracts/memory';
 import { playerCapabilitiesSchema, playerCapabilitiesUpdateSchema, readPlayerCapabilities } from '$lib/contracts/playerCapabilities';
 import { isLivePlace, placementIndex, placementWriteTouches, playerCharacterId, playerPlacementState, settleCharacterPlacement, type PlacementIndex } from '$lib/contracts/characterPlacement';
+import { nowIso } from '$lib/server/values';
 
 type JsonRecord = Record<string, unknown>;
 function asObject(value: unknown): JsonRecord {
@@ -618,10 +619,6 @@ export const WORLD_RECORD_TYPES: Record<string, RecordSpec> = {
 		jsonColumns: jsonColumns('metadata'),
 	},
 };
-
-function nowIso(): string {
-	return new Date().toISOString();
-}
 
 function id(prefix = 'patch'): string {
 	return `${prefix}_${globalThis.crypto?.randomUUID?.() ?? `${Date.now()}_${Math.random().toString(36).slice(2)}`}`;

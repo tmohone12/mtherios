@@ -240,7 +240,7 @@ try {
 		: values['jev-inline-trial'] ? `Opt-in Jev inline replay: synthetic narration, real Decisions API, ${spendCapUsd} USD reported-spend cap.`
 			: 'Deterministic replay: real turn pipeline, synthetic provider responses, no model calls.');
 	process.env.REPLAY_API_KEY = modelConfig?.apiKey ?? (values['jev-inline-trial'] ? process.env.REPLAY_JEV_API_KEY : 'synthetic-only');
-	const { processServerTurn } = await load('turn/orchestrator');
+	const { processTurn } = await load('turn/orchestrator');
 	const { promptRequestSummary } = await load('turn/promptReceipt');
 	function verifyNarrationReceipt(body, summary) {
 		const systemChars = summary.sections.find((section) => section.id === 'system').chars;
@@ -335,7 +335,7 @@ try {
 		const request = { storyId, clientTurnId: `replay_turn_${index}`, playerText: scenario.playerAction, actionType: 'do', localVersion: 0,
 			clientContext: { deferStateExtraction: false, contextBudget: 12000, chapterThreshold: 200, postChapterBuffer: 100 } };
 		const start = performance.now();
-		const response = await processServerTurn(request);
+		const response = await processTurn(request);
 		const totalLatencyMs = performance.now() - start;
 		assert.equal(forbiddenRequests.length, 0, 'Turn attempted an unapproved external service');
 		assert(requests.some((item) => !item.response_format), 'Narration provider was not exercised');
@@ -379,7 +379,7 @@ try {
 		const snapshot = () => Promise.all([schema.storyEntries, schema.relationships, schema.statePatches, schema.backendJobs].map(async (table) => (await db.select({ id: table.id }).from(table).where(eq(table.storyId, storyId))).map((row) => row.id).sort()));
 		const before = await snapshot();
 		const requestCount = requests.length;
-		const repeat = await processServerTurn(request);
+		const repeat = await processTurn(request);
 		assert.equal(repeat.narration, response.narration, 'Idempotent replay returned different narration');
 		assert.deepEqual(repeat.contextReceipt, response.contextReceipt, 'Idempotent replay lost the saved context receipt');
 		assert.equal(requests.length, requestCount, 'Idempotent replay generated again');
@@ -497,7 +497,7 @@ try {
 					costUsd: forwarded.costUsd, latencyMs: Math.round(performance.now() - started) });
 				return forwarded.response;
 			};
-			const response = await processServerTurn({ storyId, clientTurnId: `quiet_model_${index}`, playerText,
+			const response = await processTurn({ storyId, clientTurnId: `quiet_model_${index}`, playerText,
 				actionType: 'do', localVersion: index, clientContext: { deferStateExtraction: true,
 					contextBudget: 12000, chapterThreshold: 200, postChapterBuffer: 100 } });
 			const [entry] = await db.select().from(schema.storyEntries).where(eq(schema.storyEntries.id, response.assistantEntryId));
@@ -520,7 +520,7 @@ try {
 		console.log(`${passed ? 'PASS' : 'FAIL'} quiet-prose-model-001: quiet breakfast, relevant booking, two ordinary follow-ups, local danger`);
 	}
 	if (values['agent-loop']) {
-		// Separate classifier and dialogue fixtures explicitly select helper-model mode.
+		// Separate classifier fixtures explicitly select helper-model mode.
 		await db.execute(sql`update shelves set settings=settings || jsonb_build_object('agentTools',jsonb_build_object('schemaVersion',1,'revision',1,'overrides',jsonb_build_object('gmLed',false)))`);
 		results.push(await runMemoryHealthFault({ db, schema, load }));
 		results.push(await runPiAgentLoop({ root: process.env.MYTHENGINE_REPLAY_SOURCE_PARENT || root, db, schema, load }));
@@ -565,7 +565,7 @@ try {
 		const priorityToolCalls = [];
 		const priorityEngine = await load('engine/command');
 		const priorityOrchestrator = await load('turn/orchestrator');
-		const priorityTurn = await processServerTurn({ storyId: priorityStoryId, clientTurnId: 'priority_turn',
+		const priorityTurn = await processTurn({ storyId: priorityStoryId, clientTurnId: 'priority_turn',
 			playerText: 'I ask Mara about the jammed hall door.', actionType: 'say', localVersion: 1,
 			clientContext: { deferStateExtraction: true, contextBudget: 600, chapterThreshold: 200, postChapterBuffer: 100,
 				sceneEntityIds: [priorityData.ids.mara] } }, {
@@ -603,9 +603,6 @@ try {
 			description: 'A harbor scout.', state: { present: true, bio: 'Serra secretly knows the southern tunnel.', speechStyle: 'Brisk and direct.' } });
 		data.entities.find(entity => entity.id === data.ids.mara).state = {
 			present: true, bio: 'Mara secretly carries the northern key.', speechStyle: 'Careful and measured.' };
-		await upsertLlmServiceSettings([{ serviceId: 'dialogue', providerType: 'openai',
-			baseUrl: 'http://replay.invalid/v1', model: 'replay-dialogue', apiKeyRef: 'REPLAY_API_KEY',
-			contextBudget: 12000, maxTokens: 2048, temperature: 0, enabled: true }]);
 		await db.insert(schema.stories).values(data.story);
 		await db.insert(schema.entities).values(data.entities);
 		await db.insert(schema.storyEntries).values(data.entries);
@@ -627,7 +624,6 @@ try {
 		];
 		let toolCalls = 0;
 		const plannerPackets = [];
-		const dialoguePackets = [];
 		const agentProviderRequests = [];
 		const agentResults = [];
 		for (let turnIndex = 0; turnIndex < 3; turnIndex++) {
@@ -636,8 +632,8 @@ try {
 				const url = input instanceof Request ? input.url : String(input);
 				if (url !== 'http://replay.invalid/v1/chat/completions') throw new Error(`Agent replay forbids external request: ${url}`);
 				const body = JSON.parse(init.body);
-				agentProviderRequests.push({ turnIndex,
-					role: plannerRequest(body) ? 'planner' : body.model === 'replay-dialogue' ? 'dialogue' : body.response_format ? 'classifier' : 'narrator',
+				agentProviderRequests.push({ turnIndex, model: body.model,
+					role: plannerRequest(body) ? 'planner' : body.response_format ? 'classifier' : 'narrator',
 					promptChars: JSON.stringify(body.messages ?? []).length, promptTokens: 100, completionTokens: 40 });
 				let message;
 				if (plannerRequest(body)) {
@@ -650,11 +646,6 @@ try {
 							function: { name: call.name, arguments: JSON.stringify(call.args) } })) : [];
 					toolCalls += calls.length;
 					message = calls.length ? { role: 'assistant', content: null, tool_calls: calls } : { role: 'assistant', content: '{"kind":"final","text":"done"}' };
-				} else if (body.model === 'replay-dialogue') {
-					const packet = JSON.parse(body.messages.at(-1).content);
-					dialoguePackets.push({ turnIndex, packet });
-					message = { role: 'assistant', content: turnIndex === 0 ? 'invalid dialogue JSON' : JSON.stringify({ lines:
-						packet.utterances.map(utterance => ({ index: utterance.index, text: utterance.speech })) }) };
 				} else if (body.response_format) {
 					message = { role: 'assistant', content: JSON.stringify({ update: {}, dueEventFeedback: turnIndex === 0
 						? [{ id: dueId, outcome: 'deferred', evidenceSpan: '' }]
@@ -671,7 +662,8 @@ try {
 			assert.equal(run.status, 'completed', `Agent turn ${turnIndex} failed: ${run.error ?? 'unknown'}`);
 			assert.equal((await startAgentRun({ turn }, storyId)).id, run.id, 'Same-run restart created a duplicate turn');
 			agentResults.push(run);
-			if (turnIndex === 0) assert.equal(run.result?.turn?.gmTurnReceipt?.steps?.find(step => step.id === 'dialogue')?.status, 'failed', 'Invalid dialogue did not fall back to the GM draft');
+			assert(!run.result?.turn?.gmTurnReceipt?.steps?.some(step => step.id === 'dialogue'),
+				'Retired dialogue step returned to the GM receipt');
 			const [due] = await db.select().from(schema.storyEvents).where(eq(schema.storyEvents.id, dueId));
 			assert.equal(due.status, turnIndex === 0 ? 'due' : 'committed');
 			if (turnIndex === 1) assert(due.sourceEntryIds.includes(`narration_agent_loop_${turnIndex}`));
@@ -691,20 +683,11 @@ try {
 		assert.deepEqual(JSON.parse(plannerReceipt.serializedBody), acceptancePlan, 'Planner receipt does not describe the actual request');
 		assert(plannerReceipt.historySourceIds.includes('narration_agent_loop_0'),
 			'Planner receipt lost the prior offer source ID');
-		const thirdTurnDialogue = dialoguePackets.filter(item => item.turnIndex === 2);
-		assert.equal(thirdTurnDialogue.length, 2, `Multiple NPC speakers were not given separate dialogue requests: ${JSON.stringify(thirdTurnDialogue.map(item => item.packet.utterances.map(utterance => [utterance.speakerId, utterance.speakerName])))}`);
-		const maraPacket = thirdTurnDialogue.find(item => item.packet.utterances[0]?.speakerName === 'Mara')?.packet;
-		const serraPacket = thirdTurnDialogue.find(item => item.packet.utterances[0]?.speakerName === 'Serra')?.packet;
-		assert(maraPacket && serraPacket, 'Dialogue speaker identity was lost');
-		assert(!JSON.stringify(maraPacket.actorContext).includes('southern tunnel'), 'Serra private card leaked into Mara dialogue');
-		assert(!JSON.stringify(serraPacket.actorContext).includes('northern key'), 'Mara private card leaked into Serra dialogue');
+		assert(!agentProviderRequests.some(request => request.model === 'replay-dialogue'),
+			'Retired dialogue pass requested a model');
 		const [thirdEntry] = await db.select().from(schema.storyEntries).where(eq(schema.storyEntries.id, 'narration_agent_loop_2'));
-		const dialogueReceipts = thirdEntry.metadata.dialoguePass?.requests ?? [];
-		assert.equal(dialogueReceipts.length, 2, 'Saved dialogue receipt lost per-speaker request identity');
-		assert(dialogueReceipts.every(receipt => receipt.contextHash && receipt.requestTokens > 0),
-			'Saved dialogue receipt did not measure the actual request');
-		assert(dialogueReceipts.find(receipt => receipt.speakerId === data.ids.mara)?.omittedSourceIds.includes(`requiredActors:${storyId}_serra`),
-			'Mara receipt did not record the omitted Serra card');
+		assert.equal(thirdEntry.content, narrations[2], 'Accepted multi-speaker narration changed after the dialogue pass retired');
+		assert(!('dialoguePass' in thirdEntry.metadata), 'Retired dialogue metadata returned to the saved entry');
 		const laggedExtraction = (await db.select().from(schema.backendJobs).where(eq(schema.backendJobs.storyId, storyId)))
 			.find(job => job.type === 'extract_turn_state' && job.payload.assistantEntryId === 'narration_agent_loop_0');
 		assert(laggedExtraction && laggedExtraction.status === 'queued', 'Deferred feedback job was not left pending during later turns');
@@ -884,9 +867,9 @@ try {
 			const url = input instanceof Request ? input.url : String(input);
 			if (url !== 'http://replay.invalid/v1/chat/completions') throw new Error(`Causal replay forbids external request: ${url}`);
 			const body = JSON.parse(init.body);
-			const role = plannerRequest(body) ? 'planner' : body.model === 'replay-dialogue' ? 'dialogue' : body.response_format ? 'classifier' : 'narrator';
-			agentProviderRequests.push({ turnIndex: 3, role, promptChars: JSON.stringify(body.messages ?? []).length,
-				promptTokens: 100, completionTokens: 40 });
+			const role = plannerRequest(body) ? 'planner' : body.response_format ? 'classifier' : 'narrator';
+			agentProviderRequests.push({ turnIndex: 3, model: body.model, role,
+				promptChars: JSON.stringify(body.messages ?? []).length, promptTokens: 100, completionTokens: 40 });
 			let message;
 			if (role === 'planner') {
 				const calls = fourthPlannerRound++ === 0 ? ['campaign.status', 'plot.thread.board'].map((command, index) => ({
@@ -894,10 +877,6 @@ try {
 				})) : [];
 				toolCalls += calls.length;
 				message = calls.length ? { role: 'assistant', content: null, tool_calls: calls } : { role: 'assistant', content: '{"kind":"final","text":"done"}' };
-			} else if (role === 'dialogue') {
-				const packet = JSON.parse(body.messages.at(-1).content);
-				dialoguePackets.push({ turnIndex: 3, packet });
-				message = { role: 'assistant', content: JSON.stringify({ lines: packet.utterances.map(utterance => ({ index: utterance.index, text: utterance.speech })) }) };
 			} else if (role === 'classifier') {
 				message = { role: 'assistant', content: JSON.stringify({ update: {}, dueEventFeedback: [
 					{ id: signalId, outcome: 'realized', evidenceSpan: signal.body },
@@ -920,15 +899,13 @@ try {
 		assert(fourthNarratorText.includes('River bargain'), 'The next GM request lost Director pressure from the faction move');
 		assert(!fourthNarratorText.includes('Old blockade returns'), 'The next GM request replayed closed pressure');
 		assert(!fourthNarratorText.includes('"tool":"read"'), 'Raw GM state reads bypassed selected scene guidance');
-		const serraDialogue = dialoguePackets.find(item => item.turnIndex === 3 && item.packet.utterances[0]?.speakerName === 'Serra')?.packet;
-		assert(serraDialogue && JSON.stringify(serraDialogue.actorContext).includes('Ash Court prices, contracts'),
-			'Serra did not receive her source-linked observation');
-		const [fourthDialogueEntry] = await db.select().from(schema.storyEntries).where(eq(schema.storyEntries.id, 'narration_agent_loop_3'));
-		assert(fourthDialogueEntry.metadata.dialoguePass?.requests?.some(receipt =>
-			receipt.speakerId === `${storyId}_serra` && receipt.sourceIds.includes(`beliefs:${storyId}_serra_signal`)),
-			'Serra dialogue receipt lost the event-linked belief ID');
-		const [realizedSignal] = await db.select().from(schema.storyEvents).where(eq(schema.storyEvents.id, signalId));
+		assert(!agentProviderRequests.some(request => request.model === 'replay-dialogue'),
+			'Retired dialogue pass requested a model during the causal turn');
 		const [fourthEntry] = await db.select().from(schema.storyEntries).where(eq(schema.storyEntries.id, 'narration_agent_loop_3'));
+		assert.equal(fourthEntry.content, `${signal.body} Serra says “The harbor prices changed at dawn.”`,
+			'Accepted causal narration changed after the dialogue pass retired');
+		assert(!('dialoguePass' in fourthEntry.metadata), 'Retired dialogue metadata returned to the causal turn');
+		const [realizedSignal] = await db.select().from(schema.storyEvents).where(eq(schema.storyEvents.id, signalId));
 		assert.equal(realizedSignal.status, 'committed', `Final narration did not realize the public faction signal: ${JSON.stringify({
 			feedback: fourthEntry?.metadata?.dueEventFeedbackReceipt, candidates: fourthEntry?.metadata?.dueEventCandidates,
 			classifierRequests: agentProviderRequests.filter(request => request.turnIndex === 3 && request.role === 'classifier').length,
@@ -941,15 +918,15 @@ try {
 		const fifthTurn = { storyId, clientTurnId: 'agent_loop_4', playerText: 'Wait and watch the harbor.',
 			actionType: 'do', localVersion: 4, clientContext: { deferStateExtraction: false, contextBudget: 12000,
 				chapterThreshold: 200, postChapterBuffer: 100, presentNpcIds: [`${storyId}_serra`] } };
-		const { prepareServerTurnContext } = await load('turn/orchestrator');
-		const fifthPrepared = await prepareServerTurnContext(fifthTurn, { inspection: true });
+		const { prepareTurnContext } = await load('turn/orchestrator');
+		const fifthPrepared = await prepareTurnContext(fifthTurn, { inspection: true });
 		assert(!fifthPrepared.gmBrief.dueEvents.some(event => event.id === signalId), 'Realized signal returned as a fresh due beat');
 		globalThis.fetch = async (input, init) => {
 			const url = input instanceof Request ? input.url : String(input);
 			if (url !== 'http://replay.invalid/v1/chat/completions') throw new Error(`Follow-up replay forbids external request: ${url}`);
 			const body = JSON.parse(init.body);
-			const role = plannerRequest(body) ? 'planner' : body.model === 'replay-dialogue' ? 'dialogue' : body.response_format ? 'classifier' : 'narrator';
-			agentProviderRequests.push({ turnIndex: 4, role, promptChars: JSON.stringify(body.messages ?? []).length,
+			const role = plannerRequest(body) ? 'planner' : body.response_format ? 'classifier' : 'narrator';
+			agentProviderRequests.push({ turnIndex: 4, model: body.model, role, promptChars: JSON.stringify(body.messages ?? []).length,
 				promptTokens: 100, completionTokens: 40 });
 			const message = { role: 'assistant', content: role === 'planner' ? '{"kind":"final","text":"done"}'
 				: role === 'classifier' ? JSON.stringify({ update: {}, dueEventFeedback: [] })
@@ -986,7 +963,7 @@ try {
 		await db.insert(schema.storyEvents).values({ id: parallelEventId, storyId, type: 'secret_plan',
 			status: 'due', title: 'Other viewpoint secret', body: 'The unseen envoy opens the sealed gate.', visibility: 'secret',
 			createdTurn: 1, scheduledTurn: 2 });
-		const otherPov = await prepareServerTurnContext({ storyId, clientTurnId: 'agent_loop_other_pov_preview',
+		const otherPov = await prepareTurnContext({ storyId, clientTurnId: 'agent_loop_other_pov_preview',
 			playerText: '/pov Serra watches the harbor', actionType: 'do', localVersion: 5,
 			clientContext: { deferStateExtraction: false, contextBudget: 12000 } }, { inspection: true });
 		assert(!JSON.stringify({ prompt: otherPov.prompt, brief: otherPov.gmBrief }).includes('The unseen envoy opens the sealed gate.'),
@@ -1066,36 +1043,6 @@ try {
 			'surfaced', 'Delayed cue retry changed its result');
 		const [afterLateRetry] = await db.select().from(schema.stories).where(eq(schema.stories.id, storyId));
 		assert.equal(afterLateRetry.serverVersion, afterLate.serverVersion, 'Delayed cue retry wrote twice');
-		const dialogueStoryId = 'replay_selective_dialogue';
-		const dialogueData = fixture(dialogueStoryId);
-		dialogueData.entities.push({ id: `${dialogueStoryId}_serra`, storyId: dialogueStoryId,
-			type: 'character', name: 'Serra', description: 'A harbor scout.', state: { present: true } });
-		await db.insert(schema.stories).values(dialogueData.story);
-		await db.insert(schema.entities).values(dialogueData.entities);
-		await db.insert(schema.storyEntries).values(dialogueData.entries);
-		await upsertLlmServiceSettings([{ serviceId: 'dialogue', metadata: { dialogueMode: 'important' } }]);
-		const selectiveRequests = [];
-		const selectiveDraft = 'Mara says “Hello.” Serra says “The river passage is ready.”';
-		globalThis.fetch = async (input, init) => {
-			const url = input instanceof Request ? input.url : String(input);
-			if (url !== 'http://replay.invalid/v1/chat/completions') throw new Error(`Selective dialogue replay forbids external request: ${url}`);
-			const body = JSON.parse(init.body);
-			selectiveRequests.push(body);
-			const content = body.model === 'replay-dialogue'
-				? JSON.stringify({ lines: JSON.parse(body.messages.at(-1).content).utterances.map(utterance => ({
-					index: utterance.index, text: 'The river passage is ready.' })) })
-				: body.response_format ? JSON.stringify({ update: {}, dueEventFeedback: [] }) : selectiveDraft;
-			return Response.json({ id: 'selective_dialogue_fake', model: body.model,
-				choices: [{ message: { role: 'assistant', content }, finish_reason: 'stop' }],
-				usage: { prompt_tokens: 100, completion_tokens: 40, total_tokens: 140, cost: 0.0001 } });
-		};
-		const selectiveTurn = await processServerTurn({ storyId: dialogueStoryId, clientTurnId: 'selective_dialogue_turn',
-			playerText: 'Hi.', actionType: 'do', localVersion: 0,
-			clientContext: { contextBudget: 12000, chapterThreshold: 200, postChapterBuffer: 100,
-				presentNpcIds: [dialogueData.ids.mara, `${dialogueStoryId}_serra`] } });
-		assert.equal(selectiveRequests.filter(request => request.model === 'replay-dialogue').length, 1,
-			'Selective mode did not save the routine greeting request');
-		assert.equal(selectiveTurn.narration, selectiveDraft, 'Selective dialogue changed skipped or unselected speech');
 		const repairStoryId = 'replay_length_repair';
 		const repairData = fixture(repairStoryId);
 		await db.insert(schema.stories).values(repairData.story);
@@ -1116,7 +1063,7 @@ try {
 				usage: { prompt_tokens: 100, completion_tokens: firstEmpty ? 2048 : 40,
 					total_tokens: firstEmpty ? 2148 : 140, cost: 0.0001 } });
 		};
-		const repairTurn = await processServerTurn({ storyId: repairStoryId, clientTurnId: 'length_repair_turn',
+		const repairTurn = await processTurn({ storyId: repairStoryId, clientTurnId: 'length_repair_turn',
 			playerText: 'Wait quietly.', actionType: 'do', localVersion: 0,
 			clientContext: { deferStateExtraction: false, contextBudget: 12000,
 				chapterThreshold: 200, postChapterBuffer: 100, presentNpcIds: [] } });
@@ -1140,7 +1087,7 @@ try {
 				choices: [{ message: { role: 'assistant', content: 'Mara waits at the harbor.' }, finish_reason: 'stop' }],
 				usage: { prompt_tokens: 100, completion_tokens: 40, total_tokens: 140, cost: 0.0001 } });
 		};
-		const deferredTurn = await processServerTurn({ storyId: deferredStoryId, clientTurnId: 'deferred_repair_turn',
+		const deferredTurn = await processTurn({ storyId: deferredStoryId, clientTurnId: 'deferred_repair_turn',
 			playerText: 'Wait quietly.', actionType: 'do', localVersion: 0,
 			clientContext: { deferStateExtraction: true, contextBudget: 12000,
 				chapterThreshold: 200, postChapterBuffer: 100, presentNpcIds: [] } });
@@ -1189,7 +1136,6 @@ try {
 		let interactionPlannerRound = 0;
 		let interactionDecisionInput = null;
 		let directNarratorOfferSent = false;
-		let directDialogueOfferSent = false;
 		globalThis.fetch = async (input, init) => {
 			const url = input instanceof Request ? input.url : String(input);
 			if (url === 'https://openrouter.ai/api/alpha/decisions') {
@@ -1221,7 +1167,7 @@ try {
 			}
 			if (url !== 'http://replay.invalid/v1/chat/completions') throw new Error(`Jev handoff replay forbids external request: ${url}`);
 			const body = JSON.parse(init.body);
-			if (!plannerRequest(body) && !body.response_format && body.model !== 'replay-dialogue')
+			if (!plannerRequest(body) && !body.response_format)
 				jevNarratorRequests.push(body);
 			let message;
 			if (plannerRequest(body)) {
@@ -1246,17 +1192,12 @@ try {
 								{ id: 'refuse', description: 'Refuse passage despite the prior offer.' }] }) } }] }
 					: { role: 'assistant', content: '{"kind":"final","text":"done"}' };
 			} else {
-				if (body.model === 'replay-dialogue') {
-					const packet = JSON.parse(body.messages.at(-1).content);
-					if (packet.playerAction === 'I accept.') directDialogueOfferSent = packet.speakerDecision?.recentOffer?.speech === 'I offer the river path.';
-				} else if (!body.response_format && JSON.stringify(body.messages).includes('I accept.')) {
+				if (!body.response_format && JSON.stringify(body.messages).includes('I accept.')) {
 					directNarratorOfferSent = JSON.stringify(body.messages).includes('recentOffer')
 						&& JSON.stringify(body.messages).includes('I offer the river path.');
 				}
-				message = { role: 'assistant', content: body.model === 'replay-dialogue'
-					? JSON.stringify({ lines: JSON.parse(body.messages.at(-1).content).utterances.map(utterance => ({ index: utterance.index, text: utterance.speech })) })
-					: body.response_format ? JSON.stringify({ update: {}, dueEventFeedback: [] })
-						: 'Mara says “Your passage is arranged.”' };
+				message = { role: 'assistant', content: body.response_format ? JSON.stringify({ update: {}, dueEventFeedback: [] })
+					: 'Mara says “Your passage is arranged.”' };
 			}
 			return Response.json({ id: 'jev_handoff_fake', model: body.model,
 				choices: [{ message, finish_reason: message.tool_calls ? 'tool_calls' : 'stop' }],
@@ -1442,7 +1383,7 @@ try {
 		await db.insert(schema.stories).values(directAcceptData.story);
 		await db.insert(schema.entities).values(directAcceptData.entities);
 		await db.insert(schema.storyEntries).values(directAcceptData.entries);
-		const directAccept = await processServerTurn({ ...jevTurn, storyId: directAcceptId,
+		const directAccept = await processTurn({ ...jevTurn, storyId: directAcceptId,
 			clientTurnId: 'jev_direct_accept', playerText: 'I accept.',
 			clientContext: { ...jevTurn.clientContext, presentNpcIds: [directAcceptData.ids.mara, bystanderId] } });
 		assert.equal(jevRequestCount, decisionsBeforeAnswer + 2, 'Direct short acceptance did not request one actor-scoped Jev decision');
@@ -1450,8 +1391,8 @@ try {
 			[[directAcceptData.ids.mara, 'proposed']], 'Direct acceptance selected a bystander or lost its actor decision');
 		assert(directAccept.gmTurnReceipt.actorDecisions[0].knowledgeSourceIds.includes(directAcceptData.entries[0].id),
 			'Direct actor decision lost the offer source entry');
-		assert(directNarratorOfferSent && directDialogueOfferSent,
-			`The exact offer did not reach both narrator and dialogue requests: ${JSON.stringify({ directNarratorOfferSent, directDialogueOfferSent })}`);
+		assert(directNarratorOfferSent,
+			`The exact offer did not reach the narrator request: ${JSON.stringify({ directNarratorOfferSent })}`);
 		const priorJevFetch = globalThis.fetch;
 		globalThis.fetch = async (url) => {
 			assert.equal(String(url), 'https://openrouter.ai/api/alpha/decisions');
@@ -1510,9 +1451,7 @@ try {
 							question: 'How does Mara answer?', purpose: 'immediate_response', options: [
 								{ id: 'answer', description: 'Answer the question.' }, { id: 'wait', description: 'Wait.' }] }) } }] }
 					: { role: 'assistant', content: '{"kind":"final","text":"done"}' }
-				: { role: 'assistant', content: body.model === 'replay-dialogue'
-					? JSON.stringify({ lines: JSON.parse(body.messages.at(-1).content).utterances.map(utterance => ({ index: utterance.index, text: utterance.speech })) })
-					: body.response_format ? JSON.stringify({ update: {}, dueEventFeedback: [] }) : 'Mara gives a careful answer.' };
+				: { role: 'assistant', content: body.response_format ? JSON.stringify({ update: {}, dueEventFeedback: [] }) : 'Mara gives a careful answer.' };
 			return Response.json({ id: 'jev_failure_fake', model: body.model,
 				choices: [{ message, finish_reason: message.tool_calls ? 'tool_calls' : 'stop' }],
 				usage: { prompt_tokens: 100, completion_tokens: 40, total_tokens: 140, cost: 0.0001 } });
@@ -1592,7 +1531,7 @@ try {
 		const { selectStrategicSceneCue } = await vite.ssrLoadModule('/src/lib/services/ai/context/strategicFramePromptCard.ts');
 		assert.equal(selectStrategicSceneCue(npcDirector.frame, { playerAction: 'I continue my quiet conversation.', locationId: 'harbor' }), null,
 			'An off-scene NPC attempt became an automatic foreground hook');
-		const requestsByRole = Object.fromEntries(['planner', 'narrator', 'dialogue', 'classifier'].map(role => [role, {
+		const requestsByRole = Object.fromEntries(['planner', 'narrator', 'classifier'].map(role => [role, {
 			requests: agentProviderRequests.filter(request => request.role === role).length,
 			promptTokens: agentProviderRequests.filter(request => request.role === role).reduce((sum, request) => sum + request.promptTokens, 0),
 			completionTokens: agentProviderRequests.filter(request => request.role === role).reduce((sum, request) => sum + request.completionTokens, 0),
@@ -1600,8 +1539,7 @@ try {
 		}]));
 		results.push({ id: 'agent-loop-001', passed: true, turns: agentResults.length, toolCalls, factionMoves: moveIds.length,
 			chapterClosure: { closedThreadId: oldThreadId, linkedFutureCancelled: true, unrelatedFuturePreserved: true, repeatedClosureSafe: true },
-			dialogue: { speakerRequests: dialoguePackets.length, distinctSpeakerIsolation: true, fallbackTurns: 1,
-				selectiveRequests: selectiveRequests.filter(request => request.model === 'replay-dialogue').length },
+			dialogue: { retired: true, requests: agentProviderRequests.filter(request => request.model === 'replay-dialogue').length },
 			jev: { decisionRequests: jevRequestCount, failedDecisionRequests: failedJevRequests, plannerDecisionReused: true,
 				backgroundDecisionRequests, backgroundStatus: 'held', acceptedNpcConsequence: true, backgroundRetrySkipped: true, directorSawNpcAttempt, npcAttemptStayedQuiet: true },
 			verification: { continuityReviewRequests: reviewRequests, legacyReviewRetired: true },
@@ -1683,7 +1621,7 @@ try {
 		await db.insert(schema.storyEvents).values(quietCards.map(card => ({ id: `${quietStoryId}_${card.id}`,
 			storyId: quietStoryId, type: 'faction_signal', status: 'committed', title: card.title,
 			body: card.logline, visibility: 'player_known', createdTurn: 0, occurredTurn: 0 })));
-		const { prepareServerTurnContext: prepareQuietTurn } = await load('turn/orchestrator');
+		const { prepareTurnContext: prepareQuietTurn } = await load('turn/orchestrator');
 		const staleCueTurn = { storyId: quietStoryId, clientTurnId: 'quiet_prepared_stale',
 			playerText: 'I book passage.', actionType: 'do', localVersion: 0,
 			clientContext: { deferStateExtraction: true, contextBudget: 12000 } };
@@ -1745,7 +1683,7 @@ try {
 					choices: [{ message: { role: 'assistant', content }, finish_reason: 'stop' }],
 					usage: { prompt_tokens: 100, completion_tokens: 40, total_tokens: 140, cost: 0.0001 } });
 			};
-			const response = await processServerTurn({ storyId: quietStoryId, clientTurnId: `quiet_faction_${index}`,
+			const response = await processTurn({ storyId: quietStoryId, clientTurnId: `quiet_faction_${index}`,
 				playerText, actionType: 'do', localVersion: index,
 				clientContext: { deferStateExtraction: true, contextBudget: 12000,
 					chapterThreshold: 200, postChapterBuffer: 100 } });
@@ -1847,8 +1785,8 @@ try {
 		const checkpointTurn = { storyId: checkpointStoryId, clientTurnId: 'checkpoint_refresh_0',
 			playerText: 'Ask the harbor master about the promise.', actionType: 'do', localVersion: 0,
 			clientContext: { deferStateExtraction: false, contextBudget: 12000, chapterThreshold: 200, postChapterBuffer: 100 } };
-		const { prepareServerTurn, normalizeGmToolArgs } = await load('turn/orchestrator');
-		await prepareServerTurn(checkpointTurn);
+		const { prepareTurnRequest, normalizeGmToolArgs } = await load('turn/orchestrator');
+		await prepareTurnRequest(checkpointTurn);
 		const [beforeCheckpointRefresh] = await db.select().from(schema.stories).where(eq(schema.stories.id, checkpointStoryId));
 		await db.update(schema.storyEntries).set({ content: '[Great Hall]\nThe harbor master promised the new route would stay open.' })
 			.where(eq(schema.storyEntries.id, `${checkpointStoryId}_scene_1`));
@@ -1895,7 +1833,7 @@ try {
 			if (response.status !== 'succeeded') throw new Error(response.error ?? `${call.command} failed`);
 			return response.result;
 		};
-		const checkpointResponse = await processServerTurn(checkpointTurn, {
+		const checkpointResponse = await processTurn(checkpointTurn, {
 			agentRunObservations: Array.from({ length: 226 }, (_, index) =>
 				`Verified ledger observation ${index + 1}: harbor access and route permissions remain subject to the current scene.`).join('\n'),
 			runGmTool: runCheckpointTool,
@@ -2012,11 +1950,21 @@ try {
 				models: npcLoreRequests.map(request => request.model),
 				tools: directNpcLoreTurn.gmTurnReceipt?.tools?.map(tool => ({ command: tool.command, ok: tool.ok, sourceIds: tool.sourceIds })),
 				truncated: directNpcLoreTurn.contextReceipt?.truncated })}`);
-		await upsertLlmServiceSettings([{ serviceId: 'activeRecall', providerType: 'openai',
-			baseUrl: 'http://replay.invalid/v1', model: 'replay-active-recall', apiKeyRef: 'REPLAY_API_KEY',
-			contextBudget: 12000, maxTokens: 900, temperature: 0.1, enabled: true }]);
+		// Seed a saved Active Recall model override and profile as pre-retirement builds left them.
+		// The retired task stays readable and clearable, but resolves no model and never plans a turn.
+		await db.insert(schema.modelProfiles).values({ id: 'replay_active_recall_profile', name: 'Legacy adaptive research model',
+			providerType: 'openai', baseUrl: 'http://replay.invalid/v1', apiKeyRef: 'REPLAY_API_KEY',
+			model: 'replay-active-recall', contextWindowTokens: 12000, generation: { temperature: 0.1, maxTokens: 900 } });
+		await db.insert(schema.modelTaskOverrides).values({ taskId: 'activeRecall', profileId: 'replay_active_recall_profile', enabled: true,
+			parameters: { temperature: 0.1, maxTokens: 900 }, systemPromptOverride: 'OLD_ACTIVE_RECALL_PROMPT', metadata: { source: 'frontend_settings' } });
 		const inheritedResearch = await getAgentSettings({ projectId: afterCheckpointRefresh.shelfId, gameId: checkpointStoryId });
-		assert.equal(inheritedResearch.sources.gmAdaptiveResearch, 'legacy', 'Retired Active Recall preference was not inherited');
+		assert.equal(inheritedResearch.effective.gmAdaptiveResearch, false, 'Retired Active Recall preference was still inherited');
+		assert.equal(inheritedResearch.sources.gmAdaptiveResearch, 'default');
+		assert(!inheritedResearch.profiles.some(profile => profile.service_id === 'activeRecall'),
+			'Retired Active Recall was still exposed as a configured profile');
+		const savedAdaptive = await saveAgentSettings({ projectId: afterCheckpointRefresh.shelfId, gameId: checkpointStoryId,
+			expectedRevision: inheritedResearch.game?.revision ?? 0, changes: { gmAdaptiveResearch: true } });
+		assert.equal(savedAdaptive.effective.gmAdaptiveResearch, true, 'Saved gmAdaptiveResearch key did not stay readable');
 		const requestsBeforeOpening = checkpointRequests.length;
 		const openingTurn = await executeTurnSubmitCommand({ ...checkpointTurn,
 			clientTurnId: 'checkpoint_opening_research_70', playerText: 'What happened at the start of the story?', localVersion: 70 });
@@ -2026,25 +1974,23 @@ try {
 		assert(JSON.stringify(openingRequests.filter(request => !request.response_format).at(-1)?.messages ?? [])
 			.includes('The harbor master promised the new route would stay open.'), 'Opening evidence was absent from the narrator request');
 		assert(!openingRequests.some(request => request.messages.some(message => String(message.content).includes('bounded, read-only recall planner'))),
-			'Opening research made a redundant adaptive planner request');
+			'Opening research made a retired adaptive planner request');
 		const requestsBeforeResearch = checkpointRequests.length;
-		// Only the direct orchestrator still owns the legacy adaptive planner.
-		// Pi has already investigated on the command and streaming paths.
-		const adaptiveTurn = await processServerTurn({ ...checkpointTurn,
+		// The retired adaptive planner no longer runs for direct CLI/script turns; determinism-only research remains.
+		const adaptiveTurn = await processTurn({ ...checkpointTurn,
 			clientTurnId: 'checkpoint_adaptive_research_7', playerText: 'What can I discover about an unrecorded salt rite?', localVersion: 7 },
 			{ runGmTool: runCheckpointTool });
 		const adaptiveRequests = checkpointRequests.slice(requestsBeforeResearch);
-		assert(adaptiveRequests.some(request => request.messages.some(message => String(message.content).includes('bounded, read-only recall planner'))),
-			`Open-ended direct GM research did not call the bounded planner: ${JSON.stringify({ receipt: adaptiveTurn.gmTurnReceipt?.activeRecall, tools: adaptiveTurn.gmTurnReceipt?.tools?.map(tool => tool.command), requests: adaptiveRequests.map(request => request.model) })}`);
-		assert.equal(adaptiveRequests.filter(request => request.model === 'replay-active-recall'
-			&& request.messages.some(message => String(message.content).includes('bounded, read-only recall planner'))).length, 1,
-			'Legacy rollback did not make exactly one plan through its explicitly saved Active Recall profile');
-		assert(adaptiveTurn.generationTimings?.some(timing => timing.serviceId === 'activeRecall'
-			&& timing.operation.includes('gm_research.plan')), 'Legacy research planner was not attributed to its saved service');
-		await saveAgentSettings({ projectId: afterCheckpointRefresh.shelfId,
-			expectedRevision: inheritedResearch.project.revision, changes: { gmAdaptiveResearch: false } });
+		assert(!adaptiveRequests.some(request => request.messages.some(message => String(message.content).includes('bounded, read-only recall planner'))),
+			`Retired adaptive GM research still called a planner: ${JSON.stringify({ receipt: adaptiveTurn.gmTurnReceipt?.activeRecall, requests: adaptiveRequests.map(request => request.model) })}`);
+		assert(!adaptiveRequests.some(request => request.model === 'replay-active-recall'), 'Retired Active Recall model was still dispatched');
+		assert.equal(adaptiveTurn.gmTurnReceipt?.activeRecall?.status, 'disabled', 'Old adaptive preference did not use the planner-off receipt');
+		assert.equal(adaptiveTurn.gmTurnReceipt?.activeRecall?.model, null, 'Retired planner receipt named a model');
+		assert(!adaptiveTurn.generationTimings?.some(timing => timing.serviceId === 'activeRecall'), 'Retired planner was timed as a call');
+		await saveAgentSettings({ projectId: afterCheckpointRefresh.shelfId, gameId: checkpointStoryId,
+			expectedRevision: savedAdaptive.game?.revision ?? 0, changes: { gmAdaptiveResearch: false } });
 		const requestsBeforeDisabled = checkpointRequests.length;
-		await processServerTurn({ ...checkpointTurn,
+		await processTurn({ ...checkpointTurn,
 			clientTurnId: 'checkpoint_adaptive_disabled_8', playerText: 'What can I discover about an unrecorded salt rite?', localVersion: 8 },
 			{ runGmTool: runCheckpointTool });
 		assert(!checkpointRequests.slice(requestsBeforeDisabled).some(request => request.messages.some(message => String(message.content).includes('bounded, read-only recall planner'))),
@@ -2173,8 +2119,8 @@ try {
 			secondCheckpointId: secondCheckpoint.checkpointId, serverVersionUnchanged: true,
 			oldNoteExcluded: true, newNoteSent: true, finalRequestRebudgeted: true,
 			finalRequestTokens: checkpointSummary.totalTokens, retainedSourceSpans: checkpointSummary.sourceSpans.length,
-			commitStageRecovery: true, directWikiPageRead: true, legacyAdaptiveResearchUsesSavedProfile: true, legacyActiveRecallRequests: 1,
-			explicitAdaptiveDisablePreserved: true, researchOffSseCompleted: true, emptyInlineMemorySkippedClassifier: true,
+			commitStageRecovery: true, directWikiPageRead: true, legacyAdaptiveResearchUsesSavedProfile: false, legacyActiveRecallRequests: 0,
+			retiredAdaptiveResearchReceiptDisabled: true, explicitAdaptiveDisablePreserved: true, researchOffSseCompleted: true, emptyInlineMemorySkippedClassifier: true,
 			inlineBeliefAndPromiseSkippedClassifier: true, inlineOfferRetainedClassifier: true });
 		console.log('PASS checkpoint-refresh-001: fresh checkpoint, observation-heavy request, persisted commit recovery');
 		if (values['jev-inline-trial']) {

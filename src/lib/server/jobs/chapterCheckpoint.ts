@@ -19,7 +19,7 @@ import { CHAPTER_WINDOW_EXTRACTION_WAITS, CHAPTER_WINDOW_LEASE_RENEW_MS, CHAPTER
 	type ChapterWindowAttempt } from './chapterWindows';
 import {
 	CHAPTER_PROJECTION_COMPILER, CHARACTER_CONTEXT_AUTO_APPLY_CHAPTER_INTERVAL, asNumber, asRecord, asStringArray, autoApplyChapterCharacterContextUpdates,
-	chapterMemoryEntityIds, chapterMemoryInput, createChapterCharacterContextUpdateProposals, createChapterCharacterReferenceProposals,
+	chapterMemoryEntityIds, chapterMemoryInput, createChapterCharacterContextWindow, createChapterCharacterReferenceProposals,
 	isNarrativeChapterEvent, lastChapterBoundary, loadEntriesAfter, loadEventsForEntries, nowIso, persistChapterThreadPlan, projectionFingerprint,
 	requirePayloadString, shouldAutoApplyChapterCharacterContext, stableId, storedChapterMemoryDigest, summarizeChapterMemoryFromInput, timePhase,
 	uniqueStrings, upsertChapterMemoryNode, type BackendJobRow, type ChapterMemoryDigest, type ChapterRow, type StoryEntryRow, type StoryEventRow,
@@ -416,7 +416,7 @@ export async function applyChapterThreadFollowUp(job: BackendJobRow, recorder?: 
 			const plotBrainJobId = await enqueuePlotBrainJob({
 				// A new chapter changes the Director's current situation: not gated by the 8-turn refresh, and keyed
 				// by chapter so it cannot collide with the turn's own scheduled job.
-				storyId: job.storyId, trigger: 'chapter_committed', scopeId: chapter.id, skipIfPlanned: true,
+				storyId: job.storyId, trigger: 'chapter_committed', scopeId: chapter.id,
 			}, tx);
 			const result = { applied: true, chapterId: chapter.id, chapterNumber: chapter.number, ...applied, plotBrainJobId: plotBrainJobId || null, appliedAt: now };
 			// The receipt commits with the thread writes; a retry after an unrecorded
@@ -447,10 +447,10 @@ export async function applyChapterCharacterFollowUp(job: BackendJobRow, recorder
 	const [previousChapter] = chapter.number > 1 && shouldAutoApplyChapterCharacterContext(chapter.number)
 		? await getDb().select().from(chapters).where(and(eq(chapters.storyId, job.storyId), eq(chapters.number, chapter.number - 1))).limit(1)
 		: [];
-	const previousCharacterContextUpdates = previousChapter
+	const previous = previousChapter
 		? await timePhase(recorder, 'job.chapter_characters.previous_character_context_updates', {
 			chapterNumber: previousChapter.number,
-		}, async () => createChapterCharacterContextUpdateProposals({
+		}, async () => ({
 			storyId: job.storyId,
 			chapter: previousChapter,
 			digest: storedChapterMemoryDigest(previousChapter),
@@ -459,12 +459,14 @@ export async function applyChapterCharacterFollowUp(job: BackendJobRow, recorder
 			serverVersion: chapter.serverVersion,
 			now,
 		}))
-		: { candidates: 0, created: 0, updated: 0, skipped: 0, deferred: true };
-	const characterContextUpdates = await timePhase(recorder, 'job.chapter_characters.character_context_updates', {
+		: undefined;
+	const context = await timePhase(recorder, 'job.chapter_characters.character_context_updates', {
 		events: events.length,
-	}, () => createChapterCharacterContextUpdateProposals({
+	}, () => createChapterCharacterContextWindow({
 		storyId: job.storyId, chapter, digest, events, sourceEntryIds, serverVersion: chapter.serverVersion, now,
-	}));
+	}, previous));
+	const previousCharacterContextUpdates = context.previous ?? { candidates: 0, created: 0, updated: 0, skipped: 0, deferred: true };
+	const characterContextUpdates = context.current;
 	const automaticCharacterContextUpdates = await timePhase(recorder, 'job.chapter_characters.auto_apply_character_context', {
 		chapterNumber: chapter.number,
 		cadence: CHARACTER_CONTEXT_AUTO_APPLY_CHAPTER_INTERVAL,

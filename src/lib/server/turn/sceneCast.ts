@@ -1,6 +1,7 @@
 import { containsSceneActorMention } from '$lib/services/ai/context/sceneActorMention';
 import { characterAliases } from '$lib/utils/characterState';
 import { sameScenePlace } from '$lib/utils/scenePlace';
+import { asRecord } from '$lib/server/values';
 
 // The place rule is shared with the story reader's scene strip, which cannot import server code.
 export { sameScenePlace };
@@ -32,8 +33,6 @@ export interface SceneCast {
 	elsewhere: Set<string>;
 }
 
-const asRecord = (value: unknown): Record<string, unknown> =>
-	value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {};
 const normalize = (text: string): string => text.toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
 /** Milliseconds for a Date, an ISO string or a database timestamp ("2026-11-15 16:36:27.594+00"); NaN when unreadable. */
 function timestamp(value: string | Date | null | undefined): number {

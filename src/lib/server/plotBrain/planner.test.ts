@@ -78,6 +78,52 @@ describe('planStrategicWorldFrameWithTerminal', () => {
 		mocks.recordApiCallLog.mockResolvedValue({ id: 'log' });
 	});
 
+	it.each([null, '  Custom strategic prompt.  '])('serializes fast planning instructions with override %s', async (override) => {
+		const provider = await vi.importActual<typeof import('$lib/server/turn/provider')>('$lib/server/turn/provider');
+		const offline = { ...profile, providerType: 'openai-compatible', baseUrl: 'http://127.0.0.1:1/v1' };
+		mocks.resolveServiceGeneration.mockResolvedValueOnce({
+			profile: offline, generation: { model: 'plot-model', maxTokens: 9000 }, systemPromptOverride: override,
+		});
+		mocks.requireResolvedServiceProfile.mockReturnValueOnce(offline);
+		mocks.generateServerTextWithMetrics.mockImplementationOnce(provider.generateServerTextWithMetrics);
+		const transport = vi.fn(async (_url: string, _init: RequestInit) =>
+			Response.json({ choices: [{ message: { content: '{}' }, finish_reason: 'stop' }] }));
+		vi.stubGlobal('fetch', transport);
+		try {
+			await planStrategicWorldFrameWithTerminal({ ...input, recentEntries: [{
+				id: 'entry_treaty', storyId: input.story.id, type: 'narration', content: 'The treaty is signed.',
+				position: 1, createdAt: 1, parentId: null, branchId: null, metadata: null, reasoning: 'Private draft rationale.',
+			}] });
+		} finally {
+			vi.unstubAllGlobals();
+		}
+		expect(transport).toHaveBeenCalledTimes(1);
+		const body = String(transport.mock.calls[0][1].body);
+		const { messages } = JSON.parse(body) as { messages: Array<{ role: string; content: string }> };
+		expect(messages.map(message => message.role)).toEqual(['system', 'user']);
+		const [{ content: system }, { content: user }] = messages;
+		if (override) {
+			expect(system.startsWith('Custom strategic prompt.\n\nFAST PLOT DIRECTOR DRAFT:')).toBe(true);
+			expect(system).not.toContain('You are the Plot Director');
+		} else {
+			expect(system.startsWith('You are the Plot Director for a living-world roleplay engine.')).toBe(true);
+			expect(system).toContain('an antagonist is optional');
+			expect(system).toContain('Never force player actions, feelings, travel, capture, loyalty, or outcomes.');
+			expect(system).toContain('Use supplied source ids when available and keep secret information secret.');
+		}
+		expect(system).toContain('FAST PLOT DIRECTOR DRAFT:');
+		expect(system).toContain('A quiet frame with empty plots, antagonists, cards, and activation lists is valid');
+		expect(system).toContain('Never rename and replay it to pull the scene backward.');
+		expect(system).toContain('copy the exact id into storyThreadId');
+		expect(user).toContain('[entry_treaty; narration] The treaty is signed.');
+		expect(user).toContain('FAST DRAFT OUTPUT');
+		expect(user).toContain('Zero is valid for a quiet frame.');
+		expect(user).toContain('Preserve player agency');
+		expect(user).toContain('never schedule a renamed replay');
+		expect(body).not.toContain('Private draft rationale.');
+		expect(body).not.toContain('WAR DOCTRINE');
+	});
+
 	it('uses terminal settings, validates JSON, and records the provider call', async () => {
 		const frame = await planStrategicWorldFrameWithTerminal(input);
 

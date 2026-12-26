@@ -48,8 +48,10 @@ import { applyWorldTimeChange, formatWorldTime, loadWorldClock, minutesPerDay, W
 import { buildNpcEventLinksForEvent, storyEventNarrativeCanonCondition } from '$lib/server/events/timeline';
 import { classifyBackendJobFailure } from './failureClassification';
 import { SummaryGenerationError, summaryFingerprint, withSummaryCheckpoint, type SummaryCheckpointInput } from './summaryCheckpoints';
+import { nowIso, asRecord } from '$lib/server/values';
 
 type JsonRecord = Record<string, unknown>;
+import { creditRival, preparationMinutes, rivalAtBoundary } from '../events/rivalPreparation';
 type ChronicleDb = ReturnType<typeof getDb>;
 type ChronicleTx = Parameters<Parameters<ChronicleDb['transaction']>[0]>[0];
 type StoryEventInsert = typeof storyEvents.$inferInsert;
@@ -76,7 +78,7 @@ const COUNT_RANGES: Record<WorldChronicleSpan, Record<WorldChronicleEventfulness
 /** Largest share of a batch that may be new rather than grown from a listed seed. */
 const NEW_SHARE: Record<WorldChronicleCreativity, number> = { grounded: 0, balanced: 0.25, wild: 0.5 };
 const SECTION_BUDGETS = Object.freeze({ premise: 600, facts: 1500, threads: 2500, factions: 3000, agendas: 1800, forecasts: 800, events: 2500, drafts: 900, places: 600 });
-/** Named characters whose agendas are offered as seeds; the most recently updated first. */
+/** Prepared reviewed agenda first; otherwise most recent update and stable id. */
 const AGENDA_SEED_LIMIT = 12;
 const OPEN_THREAD_STATUSES = ['open', 'active', 'imminent', 'stalled'];
 const CLOSED_GOAL_STATUSES = new Set(['completed', 'complete', 'achieved', 'abandoned', 'failed', 'cancelled', 'canceled', 'resolved', 'deleted']);
@@ -85,14 +87,12 @@ const INACTIVE_ENTITY_STATUSES = new Set(['inactive', 'archived', 'deleted', 'me
 const GRAVE_WORDS = /\b(?:die[ds]?|dead|deaths?|dying|killed|kills?|slain|slew|murder(?:ed|s)?|executed|execution|assassinat\w*|beheaded|hanged|war|wars|invad\w*|invasion|sacked|razed|massacre\w*|overthrown|deposed|usurp\w*)\b/i;
 const TITLE_WORDS = new Set(['sir', 'lady', 'lord', 'king', 'queen', 'prince', 'princess', 'master', 'mistress', 'the', 'of', 'ser', 'dame', 'captain', 'father', 'mother', 'brother', 'sister']);
 
-const asRecord = (value: unknown): JsonRecord => value && typeof value === 'object' && !Array.isArray(value) ? value as JsonRecord : {};
 const asStringArray = (value: unknown): string[] => Array.isArray(value) ? value.filter((item): item is string => typeof item === 'string' && item.trim().length > 0).map(item => item.trim()) : [];
 const lower = (value: unknown) => typeof value === 'string' ? value.trim().toLowerCase().replace(/[\s-]+/g, '_') : value;
 const compact = (value: string | null | undefined, max: number): string => {
 	const text = (value ?? '').replace(/\s+/g, ' ').trim();
 	return text.length > max ? `${text.slice(0, Math.max(0, max - 1)).trimEnd()}…` : text;
 };
-const nowIso = () => new Date().toISOString();
 
 export function normalizeChronicleName(value: string): string {
 	return value.normalize('NFKC').toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim().replace(/^the /, '');
@@ -423,6 +423,8 @@ function resolvePlayer(story: typeof stories.$inferSelect, characters: EntityRow
 }
 
 export interface LoadedWorldChronicle {
+	/** Private snapshot, excluded from the prompt and job receipt. */
+	preparation?: { generation: string; scene: string; ready: boolean };
 	context: WorldChronicleContext;
 	playerId: string | null;
 	playerNames: string[];
@@ -455,6 +457,8 @@ export async function loadWorldChronicleContext(storyId: string, payload: WorldC
 	const characters = usable.filter(row => row.type === 'character');
 	const locations = usable.filter(row => row.type === 'location');
 	const player = resolvePlayer(story, characters, aliasesByEntity);
+	const rival = await rivalAtBoundary(db, storyId);
+	const prepared = rival && await preparationMinutes(db, storyId, rival.generation) === 1440 ? rival.entity_id : null;
 	const spanDays = WORLD_CHRONICLE_SPAN_DAYS[payload.span];
 	const goalsByFaction = new Map<string, typeof goalRows>();
 	for (const goal of goalRows.filter(row => !CLOSED_GOAL_STATUSES.has(row.status.toLowerCase()))) goalsByFaction.set(goal.factionId, [...(goalsByFaction.get(goal.factionId) ?? []), goal]);
@@ -472,6 +476,7 @@ export async function loadWorldChronicleContext(storyId: string, payload: WorldC
 		: [];
 	const currentLocation = story.currentLocationId ? usable.find(row => row.id === story.currentLocationId)?.name ?? null : null;
 	return {
+		...(rival ? { preparation: { generation: rival.generation, scene: rival.scene, ready: prepared !== null } } : {}),
 		playerId: player.id,
 		playerNames: player.names,
 		context: {
@@ -487,7 +492,8 @@ export async function loadWorldChronicleContext(storyId: string, payload: WorldC
 				.filter(row => row.id !== player.id)
 				.map(row => ({ row, agency: readNpcAgency(asRecord(row.state), asRecord(row.metadata)) }))
 				.filter(({ agency }) => agency.currentGoal || agency.currentPlan)
-				.sort((a, b) => String(b.row.updatedAt).localeCompare(String(a.row.updatedAt)))
+				.sort((a, b) => Number(b.row.id === prepared) - Number(a.row.id === prepared)
+					|| String(b.row.updatedAt).localeCompare(String(a.row.updatedAt)) || a.row.id.localeCompare(b.row.id))
 				.slice(0, AGENDA_SEED_LIMIT)
 				.map(({ row, agency }) => ({ id: row.id, name: row.name, goal: agency.currentGoal ?? null, plan: agency.currentPlan ?? null,
 					opportunity: agency.nextOpportunity ?? null, constraint: agency.constraint ?? null })),
@@ -563,6 +569,7 @@ export interface GenerateWorldChronicleInput {
 	storyId: string;
 	jobId: string;
 	payload: WorldChronicleJobPayload;
+	preparation?: LoadedWorldChronicle['preparation'];
 	clockMinutes: number;
 	system: string;
 	prompt: string;
@@ -588,6 +595,7 @@ export async function generateWorldChronicle(input: GenerateWorldChronicleInput)
 				failureFingerprint: summaryFingerprint({ ...base, attempt, prompt: input.prompt }),
 				fingerprint: summaryFingerprint({ ...base, prompt: request }) };
 			try {
+				if (input.preparation?.ready) await checkPreparedSeed(getDb(), input.storyId, input.preparation);
 				return await chronicleRequest(input, service, identity, request, validateStored);
 			} catch (error) {
 				const failure = chronicleFailure(error);
@@ -600,6 +608,16 @@ export async function generateWorldChronicle(input: GenerateWorldChronicleInput)
 	const messages = failures.map(failure => failure.message);
 	throw new SummaryGenerationError(`World chronicle generation failed. ${messages.join(' | ') || 'No World planning model is configured.'}`, 'chronicle_exhausted',
 		failures.some(failure => failure.retryable), failures.some(failure => failure.responseReceived));
+}
+
+async function checkPreparedSeed(db: Pick<ChronicleDb, 'select' | 'execute'>, storyId: string, snapshot: LoadedWorldChronicle['preparation'], lock = false) {
+	if (!snapshot) return null;
+	const current = await rivalAtBoundary(db, storyId, lock);
+	const matching = current?.generation === snapshot.generation && current.scene === snapshot.scene;
+	if (snapshot.ready && (!matching || await preparationMinutes(db, storyId, snapshot.generation) < 1440)) {
+		throw new SummaryGenerationError('Agenda selection changed. Refresh the Chronicle.', 'summary_interrupted');
+	}
+	return matching ? current : null;
 }
 
 async function chronicleRequest(input: GenerateWorldChronicleInput, service: ChronicleService, identity: SummaryCheckpointInput, prompt: string,
@@ -843,6 +861,7 @@ export interface WorldChronicleJobResult extends JsonRecord {
 const CHRONICLE_RECEIPT_VERSION = 1;
 
 async function persistWorldChronicle(input: {
+	preparation?: LoadedWorldChronicle['preparation'];
 	storyId: string; jobId: string; payload: WorldChronicleJobPayload; batch: WorldChronicleBatch; happenings: WorldHappeningDraft[]; playerId: string | null;
 	dropped: RejectedHappening[];
 }): Promise<WorldChronicleJobResult & { clockLabel: string | null; clockStatus: string; dueEventIds: string[]; serverVersion: number }> {
@@ -893,6 +912,7 @@ async function persistWorldChronicle(input: {
 				.flatMap(row => npcLinksFor({ id: row.id!, storyId: row.storyId, actorEntityIds: row.actorEntityIds ?? [], visibility: row.visibility ?? 'player_known', serverVersion }, now));
 			if (links.length) await tx.insert(npcEventLinks).values(links).onConflictDoNothing();
 		}
+		const rival = await checkPreparedSeed(tx, input.storyId, input.preparation, true);
 		const agendaUpdates = fresh.length
 			? await applyChronicleAgendaUpdates(tx, { storyId: input.storyId, rows: fresh.map(row => ({ id: row.id!, status: row.status ?? 'proposed', title: row.title, worldTime: row.worldTime ?? null, metadata: row.metadata ?? {} })),
 				playerId: input.playerId, serverVersion, now })
@@ -908,6 +928,9 @@ async function persistWorldChronicle(input: {
 			metadata: { span: input.payload.span, days: Math.round(advance / minutesPerDay(clock.calendar)) },
 			storyLabel: story.currentWorldTime, serverVersion,
 		});
+		if (rival && !fresh.some(row => row.status === 'committed' && row.actorEntityIds?.includes(rival.entity_id))) {
+			await creditRival(tx, input.storyId, rival, change);
+		}
 		await tx.update(stories).set({
 			serverVersion,
 			metadata: { ...asRecord(story.metadata), worldChronicle: { ...asRecord(asRecord(story.metadata).worldChronicle),
@@ -949,9 +972,9 @@ export async function simulateWorldHappenings(job: { id: string; storyId: string
 	if (receipt.version === CHRONICLE_RECEIPT_VERSION) return { ...receipt, replayed: true, span: payload.span };
 	const loaded = await loadWorldChronicleContext(job.storyId, payload);
 	const { system, prompt, stats } = buildWorldChroniclePrompt(loaded.context);
-	const batch = await generateWorldChronicle({ storyId: job.storyId, jobId: job.id, payload, clockMinutes: loaded.context.clock.minutes, system, prompt });
+	const batch = await generateWorldChronicle({ storyId: job.storyId, jobId: job.id, preparation: loaded.preparation, payload, clockMinutes: loaded.context.clock.minutes, system, prompt });
 	const { kept, dropped } = dropPlayerMentions(batch.happenings, loaded.playerNames);
-	const persisted = await persistWorldChronicle({ storyId: job.storyId, jobId: job.id, payload, batch, happenings: kept, playerId: loaded.playerId,
+	const persisted = await persistWorldChronicle({ storyId: job.storyId, jobId: job.id, preparation: loaded.preparation, payload, batch, happenings: kept, playerId: loaded.playerId,
 		dropped: [...batch.rejected, ...dropped] });
 	return { ...persisted, span: payload.span, eventfulness: payload.eventfulness, creativity: payload.creativity,
 		promptChars: stats.promptChars, timelineOmitted: stats.timelineOmitted };

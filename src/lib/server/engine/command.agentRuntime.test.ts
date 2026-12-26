@@ -5,7 +5,7 @@ const owners = vi.hoisted(() => ({ submit: vi.fn(), start: vi.fn(), resume: vi.f
 vi.mock('./agentRuns', () => ({ submitAgentTurn: owners.submit, startAgentRun: owners.start,
   getAgentRun: vi.fn(), getCurrentAgentRun: vi.fn(), getAgentRunHistory: vi.fn(), respondAgentRun: vi.fn(), cancelAgentRun: vi.fn(), retryFailedAgentRun: vi.fn() }));
 vi.mock('./assistantConversations', () => ({ resumeAssistantRun: owners.resume, answerAssistantQuestion: vi.fn(), cancelAssistantConversationBatch: vi.fn(), cancelAssistantRun: vi.fn(), createAssistantConversation: vi.fn(), listAssistantConversations: vi.fn(), readAssistantConversation: vi.fn(), reviewAssistantApproval: vi.fn(), sendAssistantMessage: vi.fn() }));
-vi.mock('./sourceFiles', () => ({ readRunSourceFile: owners.source, sourceMountsCommand: vi.fn() }));
+vi.mock('./sourceFiles', () => ({ readRunSourceFile: owners.source }));
 import { executeEngineCommand } from './command';
 import { executeTurnSubmitCommand } from './turnFacade';
 import { POST as legacyTurn } from '../../../routes/api/turn/+server';
@@ -40,5 +40,14 @@ describe('shared durable admission', () => {
     expect(owners.source).toHaveBeenCalledWith(args);
     await executeEngineCommand({ storyId: 'other', command: 'assistant.run.resume', args: { projectId: 'project', gameId: 'other', conversationId: 'conversation', runId: 'run' } });
     expect(owners.resume).toHaveBeenCalledOnce();
+  });
+  it('rejects stale source mount management commands before any handler', async () => {
+    for (const name of ['source.mounts.list', 'source.mounts.save', 'source.mounts.remove']) {
+      for (const storyId of ['__app__', 'game']) {
+        const response = await executeEngineCommand({ storyId, command: name, args: { projectId: 'project' } });
+        expect(response, `${name}@${storyId}`).toMatchObject({ status: 'failed', error: `Unknown engine command: ${name}` });
+      }
+    }
+    expect(owners.source).not.toHaveBeenCalled();
   });
 });

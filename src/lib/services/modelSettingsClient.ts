@@ -1,15 +1,12 @@
 import type { z } from 'zod';
 import {
-	aiHelperGenerateCommandResultSchema,
 	modelServiceTiersCommandResultSchema,
 	modelSettingsProbeCommandResultSchema,
-	type AiHelperGenerateCommandResult,
 	type ModelServiceTiersCommandResult,
 } from '$lib/contracts/engine';
 import type {
 	ModelConnectionProbeResult,
 	ModelSettingsView,
-	helperGenerateArgsSchema,
 	modelConnectionProbeArgsSchema,
 } from '$lib/contracts/modelTasks';
 import {
@@ -22,8 +19,8 @@ import {
 } from './modelRolePlanner';
 
 /**
- * Browser access to the server's model settings: settings.models.get/save/probe/serviceTiers,
- * ai.helper.generate and the recent-call health lines. Every request is one engine command
+ * Browser access to the server's model settings: settings.models.get/save/probe/serviceTiers
+ * and the recent-call health lines. Every request is one engine command
  * for storyId '__app__'. A save is never retried by transport, so a key is sent at most once;
  * a revision conflict re-plans the same intent from fresh settings, never resends a plan.
  */
@@ -31,7 +28,6 @@ import {
 export type { ModelSettingsView } from '$lib/contracts/modelTasks';
 
 export type ModelConnectionProbeInput = z.input<typeof modelConnectionProbeArgsSchema>;
-export type HelperGenerateInput = z.input<typeof helperGenerateArgsSchema>;
 export type ModelSettingsSaveRequest = ModelSettingsPlan & { expectedRevision?: string };
 
 const APP_STORY_ID = '__app__';
@@ -139,11 +135,6 @@ export type { ModelServiceTierOffer, ModelServiceTiersCommandResult } from '$lib
  */
 export async function lookupServiceTiers(model: string): Promise<ModelServiceTiersCommandResult> {
 	return modelServiceTiersCommandResultSchema.parse(await runAppCommand('settings.models.serviceTiers', { model }));
-}
-
-/** Player suggestions and story setup assist, run by the server with its own model and key. */
-export async function helperGenerate(args: HelperGenerateInput): Promise<AiHelperGenerateCommandResult> {
-	return aiHelperGenerateCommandResultSchema.parse(await runAppCommand('ai.helper.generate', args));
 }
 
 /** Tasks that write api_call_logs rows, one per role row that shows a recent-calls line. */

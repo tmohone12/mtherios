@@ -42,6 +42,7 @@ import {
 	entityAliases,
 	worldTimeChanges,
 } from '$lib/server/db/schema';
+import { asRecord } from '$lib/server/values';
 
 export const NARRATOR_RECENT_ENTRY_LIMIT = 200;
 export const TURN_CONTEXT_ENTITY_LIMIT = 1000;
@@ -91,10 +92,6 @@ export interface TurnContext {
 	sceneAfter?: string;
 	/** Set when an earlier turn's gameplay state is still pending or failed (see unsettledStateNotice). */
 	gameplayNotice?: string | null;
-}
-
-function asRecord(value: unknown): Record<string, unknown> {
-	return value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {};
 }
 
 export function filterNarrativeContextEntries(

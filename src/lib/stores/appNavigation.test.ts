@@ -197,9 +197,9 @@ describe('app view navigation', () => {
 	it('opens Lore inside the open story without leaving it, by local or server id', async () => {
 		browser('http://localhost/?story=story-b&tab=play');
 		await app.init();
-		expect(app.openLore({ storyId: 'server-b', section: 'jobs' })).toBe(true);
+		expect(app.openLore({ storyId: 'server-b', section: 'characters' })).toBe(true);
 		expect([app.currentStoryId, app.storyTab]).toEqual(['story-b', 'lore']);
-		expect(app.loreTarget).toEqual({ storyId: 'server-b', section: 'jobs' });
+		expect(app.loreTarget).toEqual({ storyId: 'server-b', section: 'characters' });
 		app.selectStoryTab('play');
 		expect(app.openLore({ storyId: 'story-b' })).toBe(true);
 		expect([app.currentStoryId, app.storyTab]).toEqual(['story-b', 'lore']);

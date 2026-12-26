@@ -143,7 +143,7 @@ describe('formatNarrative speaker portraits', () => {
 
 		expect(count(html, 'data-speaker="Ned Stark"')).toBe(2);
 		expect(count(html, 'src="/api/assets/ned.png"')).toBe(2);
-		expect(html).toContain('<img src="/api/assets/ned.png" alt="Ned Stark" width="28" height="28" loading="lazy" decoding="async"/></span>&#8288;<span class="dialogue" data-speaker="Ned Stark" title="Ned Stark">&ldquo;Hold.&rdquo;');
+		expect(html).toContain('<img src="/api/assets/ned.png" alt="Ned Stark" width="56" height="56" loading="lazy" decoding="async"/></span>&#8288;<span class="dialogue" data-speaker="Ned Stark" title="Ned Stark">&ldquo;Hold.&rdquo;');
 		expect(html).toContain('</span>&#8288;<span class="dialogue" data-speaker="Ned Stark" title="Ned Stark">&ldquo;Not today.&rdquo;</span></p>');
 		expect(html).toContain('</span>&#8288;<span class="dialogue" data-speaker="Arya Stark" title="Arya Stark">&ldquo;Stick them,&rdquo;</span> Arya answered.</p>');
 	});

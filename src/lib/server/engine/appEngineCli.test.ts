@@ -223,47 +223,45 @@ describe('app-engine CLI payload builder', () => {
 		});
 	});
 
-	it('builds orchestrator runs through the shared engine command envelope', () => {
-		const payload = buildEngineCommandPayload([
-			'orchestrate',
+	it('leaves retired orchestrator aliases as literal unknown commands instead of mapping elsewhere', () => {
+		for (const alias of ['orchestrate', 'orchestrator', 'orchestrator:run']) {
+			const payload = buildEngineCommandPayload([
+				alias,
+				'--story',
+				'story_alpha',
+				'--client-command-id',
+				'cmd_orchestrate',
+				'--mode',
+				'turn',
+				'--goal',
+				'Prepare the next text RPG response.',
+				'--execute',
+				'I ask who benefits from the marriage.',
+			]);
+			expect(payload.requestPath).toBe('/api/engine/command');
+			expect(payload.body).toEqual({
+				storyId: 'story_alpha',
+				command: alias,
+				clientCommandId: 'cmd_orchestrate',
+				args: {},
+			});
+		}
+		const explicit = buildEngineCommandPayload([
+			'command',
 			'--story',
 			'story_alpha',
-			'--client-command-id',
-			'cmd_orchestrate',
-			'--mode',
-			'turn',
-			'--goal',
-			'Prepare the next text RPG response.',
-			'--present-npc-ids',
-			'npc_mira',
-			'--scene-entity-ids',
-			'npc_mira,faction_harbor',
-			'--memory-token-budget',
-			'640',
-			'--context-budget',
-			'8000',
-			'--execute',
-			'I ask who benefits from the marriage.',
+			'--command',
+			'orchestrator.run',
+			'--args',
+			'{"goal":"Prepare the next text RPG response."}',
 		]);
-
-		expect(payload.body).toEqual({
-			storyId: 'story_alpha',
-			command: 'orchestrator.run',
-			clientCommandId: 'cmd_orchestrate',
-			args: {
-				mode: 'turn',
-				goal: 'Prepare the next text RPG response.',
-				playerText: 'I ask who benefits from the marriage.',
-				clientTurnId: 'cmd_orchestrate',
-				execute: true,
-				context: {
-					sceneEntityIds: ['npc_mira', 'faction_harbor'],
-					presentNpcIds: ['npc_mira'],
-					memoryTokenBudget: 640,
-					contextBudget: 8000,
-				},
-			},
-		});
+		expect(explicit.body.command).toBe('orchestrator.run');
+		// An omitted command still means the documented campaign.status default, never a retired command.
+		expect(buildEngineCommandPayload(['--story', 'story_alpha']).body.command).toBe('campaign.status');
+		const help = formatEngineHelp();
+		expect(help).not.toMatch(/orchestrat/i);
+		expect(help).toContain('npm run app:engine -- prepare --story <storyId>');
+		expect(help).toContain('npm run app:engine -- turn --story <storyId>');
 	});
 
 	it('supports arbitrary engine commands with JSON args', () => {

@@ -71,6 +71,17 @@ export function arrivalScrollTop(input: { clientHeight: number; scrollHeight: nu
 export type TurnStartMark = { lastEntryId: string | null } | null;
 
 /**
+ * Whether a finished turn moves the reader. A streamed turn was already followed live. When this page started the
+ * turn (`originStoryId` set) the reader must still be on that story; a turn recovered after a relaunch has no
+ * origin on this page and still scrolls to its end or shows the latest pill.
+ */
+export function turnEndShouldScroll(input: { wasStreamed: boolean; originStoryId: string; currentStoryId: string | undefined }): boolean {
+	if (input.wasStreamed) return false;
+	if (!input.originStoryId) return true;
+	return input.currentStoryId === input.originStoryId;
+}
+
+/**
  * The first entry a finished turn added, or null when it cannot be told. With no mark the answer is unknown, not
  * "the first loaded entry": the reader then goes to the end (`arrivalScrollTop` with a null offset) instead of to
  * the oldest loaded passage. Only a story that was empty at send time starts its turn at the first entry.

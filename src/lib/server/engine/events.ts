@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { nowIso } from '$lib/server/values';
 
 export type EngineEventType =
 	| 'engine.connected'
@@ -14,11 +15,12 @@ export type EngineEventType =
 	| 'timeline.brief'
 	| 'timeline.eventScheduled'
 	| 'timeline.eventsDue'
-	| 'orchestrator.completed'
 	| 'job.status'
 	| 'state.changed'
 	| 'gm.activity'
-	| 'narration.chunk';
+	| 'narration.chunk'
+	| 'narration.done'
+	| 'narration.reset';
 
 export interface EngineEventInput {
 	storyId?: string | null;
@@ -37,13 +39,10 @@ export interface EngineEvent {
 type EngineEventListener = (event: EngineEvent) => void;
 
 const MAX_RECENT_EVENTS = 500;
+const EPHEMERAL_EVENT_TYPES = new Set<string>(['narration.chunk', 'narration.done', 'narration.reset']);
 const listeners = new Map<number, { storyId: string | null; listener: EngineEventListener }>();
 const recentEvents: EngineEvent[] = [];
 let listenerSequence = 0;
-
-function nowIso(): string {
-	return new Date().toISOString();
-}
 
 function eventId(): string {
 	return `engine_evt_${randomUUID()}`;
@@ -61,9 +60,11 @@ export function publishEngineEvent(input: EngineEventInput): EngineEvent {
 		data: input.data ?? {},
 		createdAt: nowIso(),
 	};
-	recentEvents.push(event);
-	if (recentEvents.length > MAX_RECENT_EVENTS) {
-		recentEvents.splice(0, recentEvents.length - MAX_RECENT_EVENTS);
+	if (!EPHEMERAL_EVENT_TYPES.has(event.type)) {
+		recentEvents.push(event);
+		if (recentEvents.length > MAX_RECENT_EVENTS) {
+			recentEvents.splice(0, recentEvents.length - MAX_RECENT_EVENTS);
+		}
 	}
 	for (const subscription of listeners.values()) {
 		if (!shouldDeliver(subscription.storyId, event.storyId)) continue;

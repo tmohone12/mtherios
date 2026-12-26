@@ -8,7 +8,7 @@ vi.mock('$env/dynamic/private', () => ({ env: process.env }));
 
 import { closeDb, getDb } from '$lib/server/db/client';
 import { modelProfiles, modelRoles, modelTaskOverrides } from '$lib/server/db/schema';
-import { loadModelSettings, resolveModelTask, saveModelSettings } from './modelSettings';
+import { describeModelSettings, loadModelSettings, resolveModelTask, saveModelSettings } from './modelSettings';
 import { resolveServiceGeneration } from './llmSettings';
 
 const databaseUrl = process.env.MODEL_SETTINGS_TEST_DATABASE_URL;
@@ -59,17 +59,17 @@ integration('model settings in disposable PostgreSQL', () => {
 			const first = await saveModelSettings({
 				profiles: [profile('shared_gm', 'gm-v1'), profile('nano', 'nano-v1')],
 				roles: [{ role: 'gameMaster', profileId: 'shared_gm', fallbackProfileIds: [], metadata: {} }],
-				tasks: [{ taskId: 'storySetupAssist', profileId: 'nano', enabled: null, parameters: { temperature: 0.9 }, systemPromptOverride: null, fallbackProfileIds: [], budget: {}, metadata: {} }],
+				tasks: [{ taskId: 'characterUpdate', profileId: 'nano', enabled: null, parameters: { temperature: 0.9 }, systemPromptOverride: null, fallbackProfileIds: [], budget: {}, metadata: {} }],
 			});
-			expect((await resolveModelTask('smallBrain')).generation.model).toBe('gm-v1');
+			expect((await resolveModelTask('narrative')).generation.model).toBe('gm-v1');
 			await saveModelSettings({ expectedRevision: first.revision, profiles: [profile('shared_gm', 'gm-v2')] });
 			// A fresh load is the reload; nothing is cached between saves.
 			const reloaded = await loadModelSettings();
 			expect(reloaded.profiles.get('shared_gm')).toMatchObject({ model: 'gm-v2', revision: 2 });
-			for (const taskId of ['narrative', 'smallBrain', 'suggestions', 'strategicWorldBrain']) {
+			for (const taskId of ['narrative', 'activeRecall', 'strategicWorldBrain']) {
 				expect((await resolveModelTask(taskId)).provenance).toMatchObject({ model: 'gm-v2', source: 'role', profileRevision: 2 });
 			}
-			const explicit = await resolveModelTask('storySetupAssist');
+			const explicit = await resolveModelTask('characterUpdate');
 			expect(explicit.generation).toMatchObject({ model: 'nano-v1', temperature: 0.9 });
 			expect(explicit.provenance.source).toBe('task_override');
 			await expect(saveModelSettings({ expectedRevision: first.revision, profiles: [profile('shared_gm', 'gm-v3')] })).rejects.toThrow(/changed since they were loaded/);
@@ -86,6 +86,47 @@ integration('model settings in disposable PostgreSQL', () => {
 			}
 			expect(await counts()).toEqual(before);
 			expect((await resolveModelTask('actorDecision')).provenance).toMatchObject({ enabled: false, status: 'disabled' });
+		});
+	}, 30_000);
+
+	it('clears old browser helper overrides and deletes the profile they alone referenced', async () => {
+		await isolatedModelTables(async () => {
+			await saveModelSettings({
+				profiles: [profile('flash', 'flash-v1')],
+				tasks: [
+					{ taskId: 'storySetupAssist', profileId: 'flash', enabled: true, parameters: { temperature: 0.8 }, systemPromptOverride: null, fallbackProfileIds: [], budget: {}, metadata: {} },
+					{ taskId: 'suggestions', profileId: 'flash', enabled: true, parameters: { maxTokens: 2048 }, systemPromptOverride: null, fallbackProfileIds: [], budget: {}, metadata: {} },
+				],
+			});
+			const saved = await describeModelSettings();
+			expect(saved.tasks.some(task => ['storySetupAssist', 'suggestions'].includes(task.definition.id))).toBe(false);
+			expect(saved.retiredOverrides.map(row => row.taskId).sort()).toEqual(['storySetupAssist', 'suggestions']);
+			expect((await resolveModelTask('suggestions')).profile).toBeNull();
+			const cleared = await saveModelSettings({ expectedRevision: saved.revision, clearTaskIds: ['storySetupAssist', 'suggestions'], deleteProfileIds: ['flash'] });
+			expect(cleared.retiredOverrides).toEqual([]);
+			expect(cleared.profiles).toEqual([]);
+			expect((await resolveModelTask('storySetupAssist')).provenance).toMatchObject({ status: 'retired', enabled: false });
+		});
+	}, 30_000);
+
+	it('clears a retired Lore Master override and deletes the profile it alone referenced', async () => {
+		await isolatedModelTables(async () => {
+			await saveModelSettings({
+				profiles: [profile('gm', 'gm-v1'), profile('flash', 'flash-v1')],
+				roles: [{ role: 'gameMaster', profileId: 'gm', fallbackProfileIds: [], metadata: {} }],
+				tasks: [{ taskId: 'smallBrain', profileId: 'flash', enabled: true, parameters: { temperature: 0.3 }, systemPromptOverride: 'Old lore prompt.', fallbackProfileIds: [], budget: {}, metadata: {} }],
+			});
+			const saved = await describeModelSettings();
+			expect(saved.tasks.some(task => task.definition.id === 'smallBrain')).toBe(false);
+			expect(saved.retiredOverrides.map(row => row.taskId)).toEqual(['smallBrain']);
+			const old = await resolveModelTask('smallBrain');
+			expect(old.profile).toBeNull();
+			expect(old.generation).toEqual({});
+			expect(old.provenance).toMatchObject({ status: 'retired', enabled: false });
+			expect((await resolveModelTask('narrative')).generation.model).toBe('gm-v1');
+			const cleared = await saveModelSettings({ expectedRevision: saved.revision, clearTaskIds: ['smallBrain'], deleteProfileIds: ['flash'] });
+			expect(cleared.retiredOverrides).toEqual([]);
+			expect(cleared.profiles.map(row => row.id)).toEqual(['gm']);
 		});
 	}, 30_000);
 });

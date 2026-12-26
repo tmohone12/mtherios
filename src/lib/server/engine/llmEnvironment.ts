@@ -5,15 +5,12 @@ import { resolveRuntimeOptions } from '../../../../scripts/runtime-config.mjs';
 import { llmServiceSettingSchema, type LlmServiceSetting } from '$lib/contracts/engine';
 import { PROVIDERS, type ProviderServices } from '$lib/services/ai/sdk/providers/config';
 import type { ProviderType } from '$lib/types';
+import { asRecord } from '$lib/server/values';
 
 /** Local config file, environment and provider defaults. Never reads or writes PostgreSQL. */
 
 function configPath(): string {
 	return resolveRuntimeOptions([], { env }).configPath;
-}
-
-function asRecord(value: unknown): Record<string, unknown> {
-	return value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {};
 }
 
 function readConfig(): Record<string, unknown> {
@@ -164,7 +161,7 @@ export function defaultApiKeyRef(providerType: ProviderType, explicit?: string |
 }
 
 export function serviceDefaultKey(serviceId: string): keyof ProviderServices {
-	if (serviceId === 'classifier' || serviceId === 'characterUpdate' || serviceId === 'worldSimulation' || serviceId === 'smallBrain' || serviceId === 'activeRecall' || serviceId === 'actorDecision' || serviceId === 'continuityReview') return 'classification';
+	if (serviceId === 'classifier' || serviceId === 'characterUpdate' || serviceId === 'worldSimulation' || serviceId === 'actorDecision' || serviceId === 'continuityReview') return 'classification';
 	return 'narrative';
 }
 
@@ -174,7 +171,7 @@ export function providerServiceDefaults(providerType: ProviderType, serviceId: s
 }
 
 function fallbackTemperature(serviceId: string): number {
-	return serviceId === 'classifier' || serviceId === 'characterUpdate' || serviceId === 'smallBrain' || serviceId === 'activeRecall' || serviceId === 'actorDecision' || serviceId === 'continuityReview' ? 0.2 : 1;
+	return serviceId === 'classifier' || serviceId === 'characterUpdate' || serviceId === 'actorDecision' || serviceId === 'continuityReview' ? 0.2 : 1;
 }
 
 function serviceConfigFromFile(serviceId: string): {

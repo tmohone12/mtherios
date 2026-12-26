@@ -4,7 +4,7 @@ import { getDb } from '$lib/server/db/client';
 import { entities, factions, factionGoals, factionMemberships, factionResources, factionProjects, npcEventLinks, stories, storyEvents } from '$lib/server/db/schema';
 import { patchWorldRecord } from '$lib/server/engine/worldRecords';
 import { record, fingerprint } from './intentions';
-import {isWorldSimEligibleFaction} from './autonomy';
+import {isWorldSimEligibleFaction} from '$lib/services/ai/context/factionEligibility';
 import { resolveDecisionAuthority, factionKnowledgeActors } from './decisionContext';
 import { reliefAdapter, grainPool } from './reliefAdapter';
 import { reliefExecutionGrantSchema, reliefExecutionProofSchema } from './projectLifecycle';

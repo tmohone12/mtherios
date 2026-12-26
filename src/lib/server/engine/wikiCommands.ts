@@ -29,6 +29,7 @@ import {
 	materializeStoryVault,
 	type MaterializeStoryVaultInput,
 } from '$lib/server/wiki/storyVault';
+import { asRecord } from '$lib/server/values';
 
 export type WikiCoreAction =
 	| 'brief'
@@ -43,10 +44,6 @@ export type WikiCoreAction =
 	| 'write';
 
 type JsonRecord = Record<string, unknown>;
-
-function asRecord(value: unknown): JsonRecord {
-	return value && typeof value === 'object' && !Array.isArray(value) ? value as JsonRecord : {};
-}
 
 function storyScopedInput(storyId: string, input: unknown): JsonRecord {
 	const record = asRecord(input);

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { TURN_CHECK_TIMEOUT_MS, UNCONFIRMED_ERROR_LIMIT, agentActivityLabel, buildActionContent, decodeActionDraft, decodeUnconfirmedTurn, draftAfterDiscardedMove, encodeActionDraft, encodeUnconfirmedTurn, failedDraftRestoreTarget, nextUnconfirmedErrorCount, oneAtATime, resolveUnconfirmedTurn, runPollDelayMs, stackComposerNotices, startServerTurn, turnActionTypeForInput, turnStatusKind } from './actionInput';
+import { TURN_CHECK_TIMEOUT_MS, UNCONFIRMED_ERROR_LIMIT, agentActivityLabel, buildActionContent, decodeActionDraft, decodeUnconfirmedTurn, draftAfterDiscardedMove, encodeActionDraft, encodeUnconfirmedTurn, failedDraftRestoreTarget, nextUnconfirmedErrorCount, oneAtATime, resolveUnconfirmedTurn, runPollDelayMs, stackComposerNotices, startTurn, turnActionTypeForInput, turnStatusKind } from './actionInput';
 
 describe('action input helpers', () => {
 	it('sends /continue and /improvise as Story-direction turns with their fixed wording, whatever mode is selected', () => {
@@ -61,10 +61,10 @@ describe('server turn start', () => {
 	type Run = { id: string; gameId: string; clientTurnId: string; status: string };
 	const run = (status: string, clientTurnId = 'turn_1'): Run => ({ id: 'run_1', gameId: 'game_a', clientTurnId, status });
 
-	function harness(overrides: Partial<Parameters<typeof startServerTurn<Run>>[0]> = {}) {
+	function harness(overrides: Partial<Parameters<typeof startTurn<Run>>[0]> = {}) {
 		let selected = true;
 		const calls = { start: [] as unknown[], current: [] as string[] };
-		const input: Parameters<typeof startServerTurn<Run>>[0] = {
+		const input: Parameters<typeof startTurn<Run>>[0] = {
 			serverStoryId: 'game_a',
 			clientTurnId: 'turn_1',
 			stillSelected: () => selected,
@@ -78,19 +78,19 @@ describe('server turn start', () => {
 
 	it('starts one run against the prepared server version', async () => {
 		const { input, calls } = harness();
-		await expect(startServerTurn(input)).resolves.toEqual({ kind: 'run', run: run('running'), restoreDraft: false, storyChanged: false });
+		await expect(startTurn(input)).resolves.toEqual({ kind: 'run', run: run('running'), restoreDraft: false, storyChanged: false });
 		expect(calls.start).toEqual([{ storyId: 'game_a', localVersion: 12, clientTurnId: 'turn_1' }]);
 	});
 
 	it('restores the draft when the server rejects the run immediately', async () => {
 		const { input } = harness({ start: async () => run('failed') });
-		await expect(startServerTurn(input)).resolves.toMatchObject({ kind: 'run', restoreDraft: true });
+		await expect(startTurn(input)).resolves.toMatchObject({ kind: 'run', restoreDraft: true });
 	});
 
 	it('reports a story switch so the run is not shown in another story', async () => {
 		const h = harness();
 		h.input.start = async () => { h.deselect(); return run('running'); };
-		await expect(startServerTurn(h.input)).resolves.toMatchObject({ kind: 'run', storyChanged: true, restoreDraft: false });
+		await expect(startTurn(h.input)).resolves.toMatchObject({ kind: 'run', storyChanged: true, restoreDraft: false });
 	});
 
 	it('recovers an accepted run by client turn ID instead of sending the move again', async () => {
@@ -98,37 +98,37 @@ describe('server turn start', () => {
 			start: async request => { h.calls.start.push(request); throw new Error('connection reset'); },
 			current: async () => run('running'),
 		});
-		await expect(startServerTurn(h.input)).resolves.toMatchObject({ kind: 'run', run: { clientTurnId: 'turn_1' }, restoreDraft: false });
+		await expect(startTurn(h.input)).resolves.toMatchObject({ kind: 'run', run: { clientTurnId: 'turn_1' }, restoreDraft: false });
 		expect(h.calls.start).toHaveLength(1);
 	});
 
 	it('fails without adopting another turn that happens to be active', async () => {
 		const error = new Error('connection reset');
 		const { input } = harness({ start: async () => { throw error; }, current: async () => run('running', 'other_turn') });
-		await expect(startServerTurn(input)).resolves.toEqual({ kind: 'failed', error, storyChanged: false, unconfirmed: false });
+		await expect(startTurn(input)).resolves.toEqual({ kind: 'failed', error, storyChanged: false, unconfirmed: false });
 	});
 
 	it('does not start a run when pending edits cannot be synced first', async () => {
 		const error = new Error('Resolve backend sync conflicts before submitting another backend turn.');
 		const { input, calls } = harness({ prepare: async () => { throw error; } });
-		await expect(startServerTurn(input)).resolves.toEqual({ kind: 'failed', error, storyChanged: false, unconfirmed: false });
+		await expect(startTurn(input)).resolves.toEqual({ kind: 'failed', error, storyChanged: false, unconfirmed: false });
 		expect(calls.start).toEqual([]);
 	});
 
 	it('keeps the original failure when the recovery lookup also fails', async () => {
 		const error = new Error('Terminal request failed: 503');
 		const { input } = harness({ start: async () => { throw error; }, current: async () => { throw new Error('offline'); } });
-		await expect(startServerTurn(input)).resolves.toMatchObject({ kind: 'failed', error, storyChanged: false });
+		await expect(startTurn(input)).resolves.toMatchObject({ kind: 'failed', error, storyChanged: false });
 	});
 
 	it('marks the move unconfirmed when it was sent and the server could not be asked whether it arrived', async () => {
 		const { input } = harness({ start: async () => { throw new TypeError('Load failed'); }, current: async () => { throw new TypeError('Load failed'); } });
-		await expect(startServerTurn(input)).resolves.toMatchObject({ kind: 'failed', unconfirmed: true });
+		await expect(startTurn(input)).resolves.toMatchObject({ kind: 'failed', unconfirmed: true });
 	});
 
 	it('knows the move did not arrive when the server answers without it', async () => {
 		const { input } = harness({ start: async () => { throw new TypeError('Load failed'); }, current: async () => null });
-		await expect(startServerTurn(input)).resolves.toMatchObject({ kind: 'failed', unconfirmed: false });
+		await expect(startTurn(input)).resolves.toMatchObject({ kind: 'failed', unconfirmed: false });
 	});
 });
 
