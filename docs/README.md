@@ -10,7 +10,6 @@ The two documents an agent or contributor starts with are at the repository root
 | [reference](reference) | Outside material kept for comparison | Not a description of this project |
 | [evidence](evidence) | JSON receipts written by qualification scripts | Historical; some scripts still read and write these paths, so do not move them |
 | [history](history) | Dated plans, reports and release notes, oldest from mid-2026 | Historical; each describes one past run |
-| [history/legacy](history/legacy) | Notes and prompts from the browser-first Mtherios era | Superseded |
 
 ## Guides
 

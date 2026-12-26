@@ -1,6 +1,6 @@
 # Deep Research Implementation Plan
 
-Source: `deep-research-report.md`
+Source: [Archived research report](https://github.com/tmohone12/mtherios/blob/5996e6707c27c044a3e216a709a2844ec2eaac41/docs/history/legacy/deep-research-report.md)
 
 This plan implements the report's architectural direction while leaving out the numeric target tables. The focus is on code ownership, data flow, canon authority, memory quality, and safe migration.
 
