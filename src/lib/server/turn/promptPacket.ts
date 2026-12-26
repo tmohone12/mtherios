@@ -9,7 +9,7 @@ import { playerCapabilityLines, readPlayerCapabilities } from '$lib/contracts/pl
 import { isPlayerCharacterRecord, isUnplacedItem, readCampaignMeters, readCharacterConditions, readCharacterResource, readCharacterSheet, readItemHolding } from '$lib/contracts/gameplayEffects';
 import { NPC_AGENCY_FIELDS, NPC_AGENCY_EXTRACTION_INSTRUCTION, readNpcAgency } from '$lib/contracts/npcAgency';
 import { factionStandingLabel, readFactionStanding, renderFactionStandingLine } from '$lib/contracts/factionStanding';
-import { formatFactionHoldings, isLegacyScoreRow, readFactionHoldings, summarizeFactionHoldings } from '$lib/contracts/factionHoldings';
+import { formatFactionHoldings, isLegacyScoreRow, readFactionHoldings } from '$lib/contracts/factionHoldings';
 import { createHash } from 'node:crypto';
 import { CHARACTER_IDENTITY_FIELDS, readCharacterDevelopments } from '$lib/contracts/automaticCharacterUpdate';
 import type { TurnContext } from './context';
@@ -17,7 +17,8 @@ import type { GmTimelineBrief, GmTimelineBriefEvent, RetrievedMemoryPacket } fro
 import { summarizeMtheriosMemoryForContext } from '$lib/services/ai/context/mtheriosSummaryFormat';
 import { appliedStrategicFrameForStory, buildStrategicNarratorBlock, normalizeStrategicFrameActivations, selectStrategicSceneCue } from '$lib/services/ai/context/strategicFramePromptCard';
 import { projectPovProfile } from './povEvidence';
-import { isParallelPovEntry, latestNarrationForPov, renderParallelPovDirective } from '$lib/services/ai/context/parallelPov';
+import { isEligibleNarrativeSource, projectPovScene } from './sceneProjection';
+import { isOpenParallelPov, isParallelPovEntry, latestNarrationForPov, parseParallelPovCommand, renderParallelPovDirective } from '$lib/services/ai/context/parallelPov';
 import { isNarrativeCommandInput, isNarrativeControlInput } from '$lib/services/ai/context/controlInput';
 import { containsSceneActorMention } from '$lib/services/ai/context/sceneActorMention';
 import { isPlotBrainFrameFresh, PLOT_BRAIN_STALE_AFTER_TURNS } from '$lib/server/plotBrain/lifecycle';
@@ -39,7 +40,9 @@ import { selectCompletedChapterTurns } from '$lib/services/chapterCadence';
 import { renderLocationLore } from '$lib/server/memory/locationLore';
 import type { SceneCheckpointSelection } from '$lib/contracts/sceneCheckpoint';
 import type { DueEventCandidate } from '$lib/server/events/dueEventFeedback';
-import { BUILT_IN_NARRATIVE_PRESET, compactNarrativeSystem, compileNarrativePreset } from './narrativePreset';
+import { applyNarrativePromptOverride, GM_OUTCOME_AUTHORITY_BLOCK, GM_TURN_WORKFLOW_BLOCK } from '$lib/services/ai/context/gmAuthority';
+import type { PreparedTurnContext } from './turnContext';
+import { BUILT_IN_NARRATIVE_PRESET, DICE_ROLL_INSTRUCTION, compactNarrativeSystem, compileNarrativePreset, narrativePresetContentHash } from './narrativePreset';
 import { localRuleIds, renderSituationalRulesBlock, selectSituationalRules, type SituationalRule } from './situationalRules';
 import { chooseCampaignFacts, directedQuestion, excerpt, excludedHistory, heldPages, MAX_DIALOGUE_TOKENS, ORDINARY_INPUT_TOKENS, sceneBonds, renderExchanges, sceneEvidence, sceneHistory, sceneRank, viewpointEntries, type WindowReceipt } from './continuityWindow';
 import { renderNarratorChangesForExtraction } from './narratorChanges';
@@ -123,6 +126,8 @@ export interface TurnPromptPacket {
 	handoffHint?: string;
 	questionHint?: string;
 	system: string;
+	/** Alternate generated instructions for the Pi GM when the player's check is settled upstream. */
+	decidedCheckSystem?: string;
 	/** Preset sections with a trigger; the orchestrator sends the ones whose moment has come with the turn's context. */
 	situationalRules: SituationalRule[];
 	prompt: string;
@@ -164,7 +169,6 @@ const FACTION_PROJECT_LIMIT = 2;
 const FACTION_MEMBER_LIMIT = 5;
 const FACTION_RESOURCE_LIMIT = 5;
 const FACTION_BACKGROUND_CHAR_LIMIT = 360;
-const WORLD_STATE_FACTION_CHAR_LIMIT = 420;
 const FACTION_CARD_CHAR_LIMIT = 1000;
 const BELIEF_LIMIT = 8;
 /** Scene-relevant threads sent in one turn. */
@@ -173,8 +177,7 @@ const AGREEMENT_LIMIT = 8;
 const EVENT_LIMIT = 8;
 const GM_EVENT_SECTION_LIMIT = 4;
 const GM_NPC_EVENT_LIMIT = 4;
-// The canon timeline sends every saga, every arc outside a saga and every chapter outside an
-// arc whole; only a chapter's supplementary change lists are bounded.
+// Limits for supplementary change lists in the full timeline renderer.
 const CHAPTER_DETAIL_CONTEXT_CHAR_LIMIT = 280;
 const CHAPTER_DETAIL_CONTEXT_LIMIT = 10;
 const CANON_TIMELINE_INSTRUCTION = [
@@ -422,6 +425,7 @@ const PLAYER_STANDING_LIMIT = 8;
 
 /** Factions with a recorded standing toward the player, strongest feeling first, then most recent. */
 function renderPlayerFactionStandings(ctx: TurnContext): string[] {
+	const seenFactionEntities = new Set<string>();
 	return ctx.factions
 		.map((faction) => ({ faction, standing: readFactionStanding(faction.metadata) }))
 		.filter((item): item is { faction: TurnContext['factions'][number]; standing: NonNullable<ReturnType<typeof readFactionStanding>> } => item.standing !== null)
@@ -1475,18 +1479,13 @@ function arcLiveThreads(arc: TurnContext['arcs'][number], summary: string, threa
 	return arcOpenThreads(arc.openThreadIds.filter(Boolean), threads).filter(thread => !summary.includes(thread));
 }
 
-/**
- * One arc of the campaign's history. `openThreadsInline: false` leaves its open threads out: they change as threads
- * close, long after the arc was written, and the canon timeline lists them after its entries so the entries stay as
- * they were (a prompt cache reads a history only up to its first changed character).
- */
-export function renderArcMemory(arc: TurnContext['arcs'][number], chapters: Array<{ id: string; number: number }> = [], threads?: TurnContext['threads'], openThreadsInline = true): string {
-	const summary = threads ? withoutOpenThreadList(readableChapterOutcome(arc.summary)) : readableChapterOutcome(arc.summary);
-	const covered = chapterRange(arc.chapterIds.flatMap(id => chapters.find(chapter => chapter.id === id)?.number ?? []));
+function arcCharacterHistory(arc: TurnContext['arcs'][number], chapters: Array<{ id: string; number: number }>, limited = false): string[] {
 	const metadata = asRecord(arc.metadata);
-	const characterLines = (Array.isArray(metadata.characterArcs) ? metadata.characterArcs : []).map(asRecord)
+	return (Array.isArray(metadata.characterArcs) ? metadata.characterArcs : []).map(asRecord)
 		.filter(item => typeof item.name === 'string' && typeof item.development === 'string')
-		.map(item => {
+		.flatMap(item => {
+			const development = limited ? historyExcerpt(String(item.development), 360) : item.development;
+			if (limited && !development) return [];
 			const sourceIds = asStringArray(item.sourceChapterIds);
 			// Keep human-readable chapter references; canonical IDs remain on the arc.
 			const numbers = sourceIds.flatMap(id => {
@@ -1496,8 +1495,69 @@ export function renderArcMemory(arc: TurnContext['arcs'][number], chapters: Arra
 			const unresolved = sourceIds.length - numbers.length;
 			const references = [numbers.length ? `source chapters: ${numbers.join(',')}` : '',
 				unresolved ? `${unresolved} unresolved source references` : ''].filter(Boolean).join('; ');
-			return `    - ${item.name}: ${item.development}${references ? ` [${references}]` : ''}`;
+			return `    - ${item.name}: ${development}${references ? ` [${references}]` : ''}`;
 		});
+}
+
+// Select complete prose units. Never clip a structured row or leave a sentence fragment.
+function historyExcerpt(text: string, limit: number, fromEnd = false): string {
+	const paragraphs = text.trim().split(/\r?\n\s*\r?\n/);
+	const paragraph = (fromEnd ? paragraphs.at(-1) : paragraphs[0])?.trim() ?? '';
+	if (paragraph.length <= limit) return paragraph;
+	const sentences = new Intl.Segmenter('en', { granularity: 'sentence' }).segment(paragraph);
+	if (fromEnd) {
+		let start = paragraph.length;
+		for (const sentence of [...sentences].reverse()) {
+			if (paragraph.length - sentence.index > limit) break;
+			start = sentence.index;
+		}
+		return paragraph.slice(start);
+	}
+	let end = 0;
+	for (const sentence of sentences) {
+		const boundary = sentence.index + sentence.segment.trimEnd().length;
+		if (boundary > limit) break;
+		end = boundary;
+	}
+	return paragraph.slice(0, end);
+}
+
+function spineSaga(saga: TurnContext['sagas'][number], summary: string): string {
+	const metadata = asRecord(saga.metadata);
+	const consequence = typeof metadata.consequence === 'string' ? metadata.consequence
+		: /^Saga consequence:\s*([^\r\n]+)/im.exec(summary)?.[1];
+	const period = typeof metadata.period === 'string' ? metadata.period : /^Period:[ \t]*([^\r\n]+)/im.exec(summary)?.[1];
+	const outcome = historyExcerpt(consequence ?? summary, 520);
+	return [period && period.length <= 160 ? `Period: ${period}` : '', outcome && consequence ? `Saga consequence: ${outcome}` : outcome,
+		...asStringArray(metadata.continuity).filter(note => note.length <= 360).slice(0, 3).map(note => `  - ${note}`),
+	].filter(Boolean).join('\n');
+}
+
+function spineChapter(chapter: TurnContext['chapters'][number], recent: boolean): string {
+	const summary = recent ? withoutOpenThreadList(readableChapterOutcome(chapter.sceneOutcome)) : '';
+	const outcome = historyExcerpt(summary, 900);
+	const ending = outcome === summary ? '' : historyExcerpt(summary, 380, true);
+	const knowledge = recent ? (chapter.npcKnowledgeChanges ?? []).map(change => JSON.stringify(change)) : [];
+	const continuity = uniqueStrings([...(chapter.irreversibleChanges ?? []), ...(chapter.promisesDebtsOaths ?? [])])
+		.filter(note => note.length <= 360 && !outcome.includes(note)).slice(0, recent ? 4 : 2);
+	return [
+		`- Chapter ${chapter.number}${chapter.title ? `: ${chapter.title}` : ''}`,
+		outcome ? `  outcome: ${outcome}` : '',
+		ending && (outcome.length + ending.length <= summary.length) && !outcome.includes(ending) ? `  later outcome: ${ending}` : '',
+		...continuity.map(note => `    - ${note}`),
+		...knowledge.filter(note => note.length <= 360 && !outcome.includes(note)).slice(0, 3).map(note => `    - Actor knowledge: ${note}`),
+	].filter(Boolean).join('\n');
+}
+
+/**
+ * One arc of the campaign's history. `openThreadsInline: false` leaves its open threads out: they change as threads
+ * close, long after the arc was written, and the canon timeline lists them after its entries so the entries stay as
+ * they were (a prompt cache reads a history only up to its first changed character).
+ */
+export function renderArcMemory(arc: TurnContext['arcs'][number], chapters: Array<{ id: string; number: number }> = [], threads?: TurnContext['threads'], openThreadsInline = true): string {
+	const summary = threads ? withoutOpenThreadList(readableChapterOutcome(arc.summary)) : readableChapterOutcome(arc.summary);
+	const covered = chapterRange(arc.chapterIds.flatMap(id => chapters.find(chapter => chapter.id === id)?.number ?? []));
+	const characterLines = arcCharacterHistory(arc, chapters);
 	const openThreads = openThreadsInline ? arcLiveThreads(arc, summary, threads) : [];
 	return [
 		`- Arc ${arc.number}: ${arc.title}${covered ? ` (${covered})` : ''}`,
@@ -1507,6 +1567,8 @@ export function renderArcMemory(arc: TurnContext['arcs'][number], chapters: Arra
 	].filter(Boolean).join('\n');
 }
 
+type TimelineContext = Pick<TurnContext, 'sagas' | 'arcs' | 'chapters'> & { threads?: TurnContext['threads'] };
+
 /**
  * The campaign's history as one chronological block: every saga, every arc outside a saga and
  * every chapter outside an arc, each whole. Each period appears once, at the most detailed level
@@ -1514,7 +1576,11 @@ export function renderArcMemory(arc: TurnContext['arcs'][number], chapters: Arra
  * are not model-written, or that name a missing or already covered arc, do not stand in for
  * anything, so their arcs stay. The recent dialogue continues after the last chapter.
  */
-export function renderCanonTimeline(ctx: Pick<TurnContext, 'sagas' | 'arcs' | 'chapters'> & { threads?: TurnContext['threads'] }, capture?: CapturePromptRecord): string {
+export function renderCanonTimeline(ctx: TimelineContext, capture?: CapturePromptRecord): string {
+	return renderTimeline(ctx, capture);
+}
+
+function renderTimeline(ctx: TimelineContext, capture?: CapturePromptRecord, spine = false): string {
 	const byNumber = <T extends { number: number }>(a: T, b: T) => a.number - b.number;
 	const chapterNumbers = new Map(ctx.chapters.map(chapter => [chapter.id, chapter.number]));
 	const arcById = new Map(ctx.arcs.map(arc => [arc.id, arc]));
@@ -1533,21 +1599,34 @@ export function renderCanonTimeline(ctx: Pick<TurnContext, 'sagas' | 'arcs' | 'c
 		const arcNumbers = arcs.map(arc => arc.number);
 		const chapters = arcs.flatMap(arcChapterNumbers);
 		const covered = [`arc${arcNumbers.length > 1 ? `s ${arcNumbers[0]}-${arcNumbers.at(-1)}` : ` ${arcNumbers[0]}`}`, chapterRange(chapters)].filter(Boolean).join(', ');
-		const text = `- Saga ${saga.number}: ${saga.title.replace(/^Saga \d+:\s*/i, '')} (${covered})\n${withoutOpenThreadList(readableChapterOutcome(saga.summary))}`;
+		const summary = withoutOpenThreadList(readableChapterOutcome(saga.summary));
+		const text = `- Saga ${saga.number}: ${saga.title.replace(/^Saga \d+:\s*/i, '')} (${covered})\n${spine ? spineSaga(saga, summary) : summary}`;
 		items.push({ start: chapters.length ? Math.min(...chapters) : null, text: capture?.('sagas', saga.id, text) ?? text });
 	}
 	const arcThreadLines: string[] = [];
 	for (const arc of [...ctx.arcs].sort(byNumber).filter(arc => !sagaArcs.has(arc.id))) {
 		const chapters = arcChapterNumbers(arc);
-		const text = renderArcMemory(arc, ctx.chapters, ctx.threads, false);
+		const summary = withoutOpenThreadList(readableChapterOutcome(arc.summary));
+		const developments = spine ? arcCharacterHistory(arc, ctx.chapters, true).slice(0, 4) : [];
+		// Generated arcs also print the same developments under Character movement.
+		// Use the overview for the spine and the attributed, source-linked version for actors.
+		const overview = summary.replace(/^Arc overview:\s*/i, '').split(/^Character movement:\s*$/im, 1)[0];
+		const arcOutcome = spine ? historyExcerpt(overview, 640) : '';
+		const text = spine ? [
+			`- Arc ${arc.number}: ${arc.title}${chapters.length ? ` (${chapterRange(chapters)})` : ''}`,
+			arcOutcome ? `  summary: ${arcOutcome}` : '',
+			developments.length ? `  Character history (knowledge belongs to the named actor):\n${developments.join('\n')}` : '',
+		].filter(Boolean).join('\n') : renderArcMemory(arc, ctx.chapters, ctx.threads, false);
 		items.push({ start: chapters.length ? Math.min(...chapters) : null, text: capture?.('arcs', arc.id, text) ?? text });
-		const summary = ctx.threads ? withoutOpenThreadList(readableChapterOutcome(arc.summary)) : readableChapterOutcome(arc.summary);
-		const open = arcLiveThreads(arc, summary, ctx.threads);
-		if (open.length) arcThreadLines.push(`- Arc ${arc.number}: ${open.join('; ')}`);
+		if (!spine) {
+			const open = arcLiveThreads(arc, ctx.threads ? summary : readableChapterOutcome(arc.summary), ctx.threads);
+			if (open.length) arcThreadLines.push(`- Arc ${arc.number}: ${open.join('; ')}`);
+		}
 	}
-	// The chapters after the last arc have no other account; every one goes in whole.
-	for (const chapter of [...ctx.chapters].sort(byNumber).filter(chapter => !arcChapters.has(chapter.id))) {
-		const text = renderChapterMemory(chapter);
+	const looseChapters = [...ctx.chapters].sort(byNumber).filter(chapter => !arcChapters.has(chapter.id));
+	const recent = new Set([...ctx.chapters].sort(byNumber).slice(-2).map(chapter => chapter.id));
+	for (const chapter of looseChapters) {
+		const text = spine ? spineChapter(chapter, recent.has(chapter.id)) : renderChapterMemory(chapter);
 		items.push({ start: chapter.number, text: capture?.('chapters', chapter.id, text) ?? text });
 	}
 	if (!items.length) return '';
@@ -1561,6 +1640,7 @@ export function renderCanonTimeline(ctx: Pick<TurnContext, 'sagas' | 'arcs' | 'c
 	return [
 		'<canon_timeline>',
 		CANON_TIMELINE_INSTRUCTION,
+		spine ? 'Historical spine: selected outcomes and durable changes, not a complete account.' : '',
 		...ordered.map(item => item.text),
 		// What still changes after an entry is written follows the entries: an arc's threads close one by one.
 		arcThreadLines.length ? `Threads from these arcs that are still open:\n${arcThreadLines.join('\n')}` : '',
@@ -1576,7 +1656,7 @@ function selectRelevantFactions(
 	options: TurnPromptOptions,
 ) {
 	const tokens = queryTokens(retrieved.query);
-	const sceneText = latestSceneText(ctx);
+	const sceneText = ctx.scenePov ? latestNarrationExcerpt(ctx) : latestSceneText(ctx);
 	const sceneEntityIds = new Set([...(options.sceneEntityIds ?? []), ...presentEntityIds]);
 	const sceneEntities = ctx.entities.filter((entity) => sceneEntityIds.has(entity.id));
 	const sceneReferences = new Set(sceneEntities.flatMap((entity) => [
@@ -1592,8 +1672,9 @@ function selectRelevantFactions(
 	}).map(normalizeLookup));
 	const locations = ctx.entities.filter((entity) => entity.type === 'location' && isUsableEntity(entity));
 	const namedLocations = locations.filter((entity) => lookupMentionsEntity(sceneText, entity));
-	const localReferences = new Set((namedLocations.length ? namedLocations : locations
-		.filter((entity) => entity.id === ctx.story.currentLocationId || asRecord(entity.state).current === true))
+	const localReferences = new Set((ctx.scenePov ? locations.filter(entity => entity.id === ctx.sceneLocationId || ctx.locationLore?.chain.some(place => place.id === entity.id))
+		: namedLocations.length ? namedLocations : locations
+			.filter((entity) => entity.id === (ctx.sceneLocationId ?? ctx.story.currentLocationId) || asRecord(entity.state).current === true))
 		.flatMap((entity) => [entity.id, entity.name, ...asStringArray(asRecord(entity.state).aliases)])
 		.map(normalizeLookup));
 	const entityById = new Map(ctx.entities.map((entity) => [entity.id, entity]));
@@ -1609,12 +1690,13 @@ function selectRelevantFactions(
 		membershipByFaction.set(membership.factionId, set);
 	}
 
+	const seenFactionEntities = new Set<string>();
 	return ctx.factions
 		.filter((faction) => {
 			const entity = entityById.get(faction.entityId ?? '');
-			return entity?.visibility !== 'secret'
+			return (!faction.entityId || Boolean(entity && isUsableEntity(entity))) && entity?.visibility !== 'secret'
 				&& [metadataWithOriginal(faction), metadataWithOriginal(entity ?? {})].every((metadata) =>
-					metadata.visibility !== 'secret' && metadata.nonCanon !== true && metadata.superseded !== true
+					metadata.visibility !== 'secret' && metadata.historical !== true && metadata.nonCanon !== true && metadata.superseded !== true
 					&& !(typeof metadata.supersededByFactionId === 'string' && metadata.supersededByFactionId.trim()));
 		})
 		.map((faction, index) => {
@@ -1658,6 +1740,12 @@ function selectRelevantFactions(
 		})
 		.filter((item) => item.relevance > 0)
 		.sort((a, b) => (b.relevance - a.relevance) || (a.index - b.index))
+		.filter(({ faction }) => {
+			if (!faction.entityId || entityById.get(faction.entityId)?.type === 'character') return true;
+			if (seenFactionEntities.has(faction.entityId)) return false;
+			seenFactionEntities.add(faction.entityId);
+			return true;
+		})
 		.slice(0, Math.max(1, options.maxFactions ?? DEFAULT_FACTION_LIMIT))
 		.map((item) => item.faction);
 }
@@ -1688,6 +1776,62 @@ export function buildServerSituationalRules(
 	return compileNarrativePreset(preset?.document ?? BUILT_IN_NARRATIVE_PRESET, story).situationalRules;
 }
 
+type NarratorRulesMode = 'parallel' | 'decidedCheck';
+
+function withoutLegacyRollAuthority(text: string): string {
+	return text.replace(GM_OUTCOME_AUTHORITY_BLOCK, GM_OUTCOME_AUTHORITY_BLOCK.replace(
+		'Adjudicate visibly: established unopposed attempts may work; uncertain ones roll; impossible or unestablished ones fail without a roll and show why.',
+		'Adjudicate visibly: let established unopposed attempts work and show why impossible or unestablished ones fail.'));
+}
+
+function withoutToolWorkflow(text: string): string {
+	return text.replace(GM_TURN_WORKFLOW_BLOCK, GM_TURN_WORKFLOW_BLOCK.split('\n').slice(1, -1).join('\n'));
+}
+
+function turnRuleSystems(story: TurnContext['story'], document: PromptPresetDocument, compactScene: string | undefined, parallel: boolean) {
+	const compiled = compileNarrativePreset(document, story);
+	const stockCompact = compactScene !== undefined && (document === BUILT_IN_NARRATIVE_PRESET
+		|| narrativePresetContentHash(document) === narrativePresetContentHash(BUILT_IN_NARRATIVE_PRESET));
+	const system = stockCompact ? compactNarrativeSystem(story, document, compactScene!) : compiled.system;
+	let restricted: string;
+	if (stockCompact) {
+		// This generated composition ends in the dice block. The opening three blocks
+		// are generated too; everything between them and the dice block is left intact.
+		const blocks = system.split('\n\n');
+		if (blocks.at(-1) === DICE_ROLL_INSTRUCTION) blocks.pop();
+		blocks[1] = withoutLegacyRollAuthority(blocks[1]);
+		if (parallel) blocks[2] = blocks[2].replace(' Check material gaps with enabled tools before inventing details.', '');
+		restricted = blocks.join('\n\n');
+	} else {
+		restricted = compiled.sections.filter(section => section.included && !section.trigger && section.engineBlock !== 'diceRolls')
+			.map(section => section.engineBlock ? withoutToolWorkflow(withoutLegacyRollAuthority(section.text)) : section.text).join('\n\n');
+	}
+	return { system: parallel ? restricted : system, decidedCheckSystem: parallel ? undefined : restricted, situationalRules: compiled.situationalRules };
+}
+
+/** Apply request-specific rules to the generated prefix, not to authored text or context. */
+export function preparedNarratorRules<T extends Pick<PreparedTurnContext, 'prompt' | 'oocMode' | 'narrativePresetUse' | 'narrativeService'
+	| 'narrativeSystem' | 'narrativeSystemCacheBoundary' | 'narrativeSystemCacheBoundaries' | 'narrativeSystemHistory'>>(
+	prepared: T, mode: NarratorRulesMode | null,
+): T {
+	if (!mode || prepared.oocMode) return prepared;
+	const { prompt, narrativeSystem, narrativeSystemHistory } = prepared;
+	const override = !prepared.narrativePresetUse && prepared.narrativeService.systemPromptOverride?.trim();
+	const prefix = override ? applyNarrativePromptOverride('', override) : prompt.system;
+	const replacement = override
+		? override + withoutToolWorkflow(withoutLegacyRollAuthority(prefix.slice(override.length)))
+		: mode === 'decidedCheck' ? prompt.decidedCheckSystem : undefined;
+	if (!replacement || replacement === prefix || !narrativeSystem.startsWith(prefix)) return prepared;
+	// All cache/history boundaries are at or after the end of the instructions.
+	const shift = replacement.length - prefix.length;
+	return { ...prepared, narrativeSystem: replacement + narrativeSystem.slice(prefix.length),
+		narrativeSystemCacheBoundary: prepared.narrativeSystemCacheBoundary == null ? null : prepared.narrativeSystemCacheBoundary + shift,
+		narrativeSystemCacheBoundaries: prepared.narrativeSystemCacheBoundaries.map(offset => offset + shift),
+		narrativeSystemHistory: narrativeSystemHistory ? { start: narrativeSystemHistory.start + shift, end: narrativeSystemHistory.end + shift,
+			splits: narrativeSystemHistory.splits.map(offset => offset + shift) } : narrativeSystemHistory,
+	};
+}
+
 export function buildTurnPrompt(
 	ctx: TurnContext,
 	retrieved: RetrievedMemoryPacket,
@@ -1697,15 +1841,17 @@ export function buildTurnPrompt(
 	let inputRoom = options.continuityInputRoom;
 	if (options.inputCap) inputRoom = Math.min(inputRoom ?? options.inputCap.capTokens, options.inputCap.capTokens);
 	const target = options.continuityTarget && Math.max(1, Math.min(options.continuityTarget, inputRoom ?? options.continuityTarget));
-	const cutaway = Boolean(target && ctx.scenePov);
+	const cutaway = Boolean(ctx.scenePov);
 	const question = Boolean(target && !cutaway && directedQuestion(options.playerAction ?? '', options.playerActionType));
-	if (target) {
+	if (target || cutaway) {
 		if (ctx.sceneAfter && !cutaway) {
 			const cutoff = Date.parse(ctx.sceneAfter);
 			ctx = { ...ctx, recentEntries: ctx.recentEntries.filter(row => Date.parse(row.createdAt) > cutoff),
 				sceneCheckpoint: ctx.sceneCheckpoint?.sceneAfter === ctx.sceneAfter ? ctx.sceneCheckpoint : null };
 		}
-		const history = viewpointEntries(ctx);
+		const retired = new Set(ctx.retractedSourceIds);
+		const povCtx = cutaway ? { ...ctx, recentEntries: ctx.recentEntries.filter(row => isEligibleNarrativeSource(row, retired)) } : ctx;
+		const history = viewpointEntries(povCtx);
 		const otherPov = new Set(cutaway ? ctx.recentEntries.filter(row => isParallelPovEntry(row) && !history.includes(row)).map(row => row.id) : []);
 		ctx = { ...ctx, recentEntries: !question ? history : history.filter(entry => {
 			const meta = entryMetadata(entry);
@@ -1714,19 +1860,28 @@ export function buildTurnPrompt(
 		}),
 			entities: ctx.entities.filter(row => row.status !== 'deleted' && (!row.storyId || row.storyId === ctx.story.id)) };
 		if (cutaway) {
-			// Browser cast, satchel and control messages belong to the primary scene.
-			options = { ...options, sceneEntityIds: ctx.sceneActorId ? [ctx.sceneActorId] : [], presentNpcIds: [], wikiContextMarkdown: '' };
+			const scene = projectPovScene(povCtx, history[0]);
+			const protagonistId = selectProtagonistEntity(ctx.entities)?.id ?? null;
+			ctx = { ...ctx, recentEntries: scene.entries, sceneActorId: scene.actor?.id ?? null, sceneLocationId: scene.location?.id ?? null,
+				locationLore: scene.location && ctx.locationLore?.locationId === scene.location.id
+					? ctx.locationLore : undefined,
+				entities: ctx.entities.filter(row => row.type !== 'item' || !protagonistId || readItemHolding(row.state, protagonistId).ownerId !== protagonistId),
+				timeSkip: undefined };
+			// Browser cast, cached pages, satchel and control messages belong to the primary scene.
+			options = { ...options, sceneEntityIds: scene.actor ? [scene.actor.id] : [], presentNpcIds: [], currentFactionId: null,
+				wikiContextMarkdown: '', contextCarry: undefined };
+			// Only a resolved Compact cutaway retrieves with an actor audience.
+			if (!target || !scene.actor) retrieved = { ...retrieved, packet: '', nodes: [], renderedItems: [] };
 			// A matching name or topic in the player's ledger is not an
 			// audience grant. Personal recollections come from scoped claims.
 			// Public events can still change what happens at the actor's location.
 			// Do not reintroduce an excluded handoff or superseded account via a second event projection.
-			const retired = new Set(ctx.retractedSourceIds);
 			const withheld = new Set(ctx.events.filter(row => row.type === 'correction' || retired.has(row.id)
 				|| row.sourceEntryIds?.some(id => otherPov.has(id) || retired.has(id))).map(row => row.id));
 			const published = (row: { visibility: string; id?: string; eventIds?: string[] }) => row.visibility === 'public'
 				&& !(row.id && withheld.has(row.id)) && !row.eventIds?.some(id => withheld.has(id));
 			const brief = ctx.gmBrief;
-			const actor = ctx.entities.find(row => row.id === ctx.sceneActorId);
+			const actor = scene.actor;
 			if (actor) {
 				const projected = projectPovProfile(actor, ctx.entities, ctx.povReferences);
 				if (projected.warning) ctx = { ...ctx, entities: projected.entities, povEvidence: [projected.warning, ...ctx.povEvidence ?? []] };
@@ -1802,11 +1957,12 @@ export function buildTurnPrompt(
 	for (const item of locationLore.records) capture(item.kind, item.id, item.text);
 	const protagonist = selectProtagonistEntity(ctx.entities);
 	const playerCharacter = cutaway ? { identity: '', current: '' } : renderPlayerCharacter(ctx, protagonist, playerReputation, Boolean(target));
-	const activeEntities = ctx.entities.filter((entity) => isUsableEntity(entity) && !isReferencePlaceholder(entity));
-	const sceneLocationId = ctx.sceneLocationId === undefined ? ctx.story.currentLocationId : ctx.sceneLocationId;
+	const activeEntities = ctx.entities.filter((entity) => isUsableEntity(entity) && !isReferencePlaceholder(entity)
+		&& (!cutaway || entity.visibility !== 'secret'));
+	const sceneLocationId = cutaway ? ctx.sceneLocationId ?? null : ctx.sceneLocationId === undefined ? ctx.story.currentLocationId : ctx.sceneLocationId;
 	const currentLocation = activeEntities.find((entity) => entity.type === 'location' && entity.id === sceneLocationId)
 		?? (ctx.scenePov ? undefined : activeEntities.find((entity) => entity.type === 'location' && (entity.state as Record<string, unknown> | null)?.current === true));
-	const sceneText = latestSceneText(ctx);
+	const sceneText = cutaway ? latestNarrationExcerpt(ctx) : latestSceneText(ctx);
 	const exclusiveScene = sceneIsExclusive(sceneText);
 	const currentScene = renderCurrentScene(ctx);
 	// Who is in the scene, from the latest narrations and from where the records place each character.
@@ -1817,7 +1973,7 @@ export function buildTurnPrompt(
 	const sceneCast = detectSceneCast({
 		characters: activeEntities.filter(entity => entity.type === 'character' && entity.id !== protagonist?.id),
 		locationNames,
-		scenePlace: sceneRun.place || currentLocation?.name || '',
+		scenePlace: (cutaway ? currentLocation?.name || sceneRun.place : sceneRun.place || currentLocation?.name) || '',
 		sceneTexts: sceneRun.narrations.slice(0, SCENE_CAST_NARRATIONS).map(entry => sceneEvidenceExcerpt(entry.content, SCENE_CAST_TEXT_CHARS)),
 		// A parallel point of view has its own place and cast; only its own narration counts.
 		sceneStartedAt: ctx.scenePov ? null : sceneRun.startedAt,
@@ -1831,6 +1987,10 @@ export function buildTurnPrompt(
 		cast: sceneCast,
 		locationNames,
 	});
+	if (cutaway) {
+		if (protagonist) sceneEntityIds.delete(protagonist.id);
+		if (ctx.sceneActorId && ctx.sceneActorId !== protagonist?.id) sceneEntityIds.add(ctx.sceneActorId);
+	}
 	const bonds = target ? sceneBonds(ctx, sceneEntityIds, retrieved.query, protagonist?.id) : [];
 	const ties = bonds.length ? ['Relationships (GM evidence only, no transfer of knowledge):',
 		...bonds.map(({ edge, text }) => capture('relationships', edge.id, text))].join('\n') : '';
@@ -1862,13 +2022,15 @@ export function buildTurnPrompt(
 	const sceneCandidates = activeEntities
 		.map((entity, index) => {
 			const state = entity.state as Record<string, unknown> | null;
+			if (cutaway && entity.id === protagonist?.id) return { entity, index, isIncluded: false, rank: 7 };
 			const matchesScene = entityMatchesScene(entity, sceneText, locationNames);
 			const isNamedInScene = entity.type === 'character' && (sceneTextMentionsEntity(sceneText, entity) || sceneCast.named.has(entity.id));
 			const isProtagonist = entity.id === protagonist?.id;
-			const excludedByExclusiveScene = exclusiveScene && entity.type === 'character' && !isProtagonist && !isNamedInScene;
+			const excludedByExclusiveScene = exclusiveScene && entity.type === 'character' && !isProtagonist && !isNamedInScene
+				&& entity.id !== ctx.sceneActorId;
 			// A companion the records place somewhere else is not in this scene and gets no card for it.
 			const isPartyMember = !cutaway && state?.partyMember === true && !sceneCast.elsewhere.has(entity.id);
-			const isCurrentLocation = entity.id === currentLocation?.id && matchesScene;
+			const isCurrentLocation = entity.id === currentLocation?.id && (cutaway || matchesScene);
 			const isSceneEntity = sceneEntityIds.has(entity.id);
 			// A stale present flag does not outweigh a record that places the character somewhere else.
 			const recordedElsewhere = entity.type === 'character' && sceneCast.elsewhere.has(entity.id) && !isNamedInScene;
@@ -1897,37 +2059,6 @@ export function buildTurnPrompt(
 		presentNpcIds: [],
 	});
 
-	// The realm at a glance, rebuilt from the faction records every turn so it follows a time skip or a
-	// record edit without a hand-written header section going stale. It sits in the cached prefix and
-	// changes only when a faction record does; scene-relevant detail stays in "Faction canon" below.
-	const worldStateEntityIds = new Set<string>();
-	const worldStateFactionIds = new Set<string>();
-	const worldStateLines = (target ? relevantFactions : ctx.factions)
-		.flatMap((faction) => {
-			// A retired row is skipped before it can claim a record that a live row shares.
-			if (asRecord(faction.metadata).historical === true) return [];
-			const factionEntity = activeEntities.find((entity) => entity.id === faction.entityId);
-			if (faction.entityId && !factionEntity) return [];
-			// Two faction rows can share one record (an import plus an extracted copy); list the record once.
-			if (faction.entityId) {
-				if (worldStateEntityIds.has(faction.entityId)) return [];
-				worldStateEntityIds.add(faction.entityId);
-			}
-			// A character link is an older leader save, not the faction's record; its biography is not the faction's.
-			if (factionEntity?.type === 'character') return [];
-			const description = compact((factionEntity?.description ?? '').trim(), WORLD_STATE_FACTION_CHAR_LIMIT);
-			if (!description) return [];
-			const territory = [...new Set(asStringArray(faction.territoryIds))].slice(0, 3).map((id) => entityNameById.get(id) ?? id).join(', ');
-			// Only a description the World state carries whole stands in for the per-turn copy.
-			if ((factionEntity?.description ?? '').trim().length <= WORLD_STATE_FACTION_CHAR_LIMIT) worldStateFactionIds.add(faction.id);
-			const strength = summarizeFactionHoldings(readFactionHoldings(ctx.factionResources
-				.filter((resource) => resource.factionId === faction.id && resource.visibility !== 'secret' && asRecord(resource.metadata).holding === true)));
-			return [`- ${faction.name}${territory ? ` (holds ${compact(territory, 100)})` : ''}: ${description}${strength ? ` Strength: ${strength}.` : ''}`];
-		})
-		.sort((a, b) => a.localeCompare(b));
-	const worldState = worldStateLines.length
-		? `World state — the powers of the world as their records stand now (current scene, clock and newer canon take precedence):\n${worldStateLines.join('\n')}`
-		: '';
 	const factionLines = relevantFactions.map((faction) => {
 		const factionEntity = activeEntities.find((entity) => entity.id === faction.entityId);
 		const action = ` ${normalizeLookup(options.playerAction ?? '')} `;
@@ -1935,10 +2066,10 @@ export function buildTurnPrompt(
 		const playerEngagedFaction = factionName.length >= 4 && action.includes(` ${factionName} `)
 			|| Boolean(factionEntity && lookupMentionsEntity(options.playerAction ?? '', factionEntity));
 		const factionState = asRecord(factionEntity?.state);
-		const backgroundSource = factionEntity ? factionState : metadataWithOriginal(faction);
+		const backgroundSource = factionEntity && factionEntity.type !== 'character' ? factionState : metadataWithOriginal(faction);
 		const background = compact([...new Set([
-			// The World state line in the cached prefix already carries this description and its territory.
-			worldStateFactionIds.has(faction.id) ? '' : factionEntity ? factionEntity.description ?? '' : typeof backgroundSource.description === 'string' ? backgroundSource.description : '',
+			factionEntity ? factionEntity.type !== 'character' ? factionEntity.description ?? '' : ''
+				: typeof backgroundSource.description === 'string' ? backgroundSource.description : '',
 			typeof backgroundSource.identity === 'string' ? backgroundSource.identity : '',
 			typeof backgroundSource.background === 'string' ? backgroundSource.background : '',
 		].map((part) => part.trim()).filter(Boolean))].join(' '), FACTION_BACKGROUND_CHAR_LIMIT);
@@ -1994,17 +2125,21 @@ export function buildTurnPrompt(
 			.join(', ');
 		const resources = normalizedResources || (strength || legacyScores ? '' : compact(fallbackResources, 160));
 		const standing = readFactionStanding(faction.metadata);
+		const totals = strength ? `strength: ${strength}` : legacyScores ? `capacity scores: ${legacyScores}` : '';
 		const details = [
 			background ? `background: ${background}` : '',
-			territory && !worldStateFactionIds.has(faction.id) ? `territory: ${compact(territory, 120)}` : '',
+			territory ? `territory: ${compact(territory, 120)}` : '',
 			goals ? `goals: ${goals}` : '',
-			standing ? `stance toward the player: ${factionStandingLabel(standing.tier)}${standing.reason ? ` (${compact(standing.reason, 100)})` : ''}` : '',
+			!cutaway && standing ? `stance toward the player: ${factionStandingLabel(standing.tier)}${standing.reason ? ` (${compact(standing.reason, 100)})` : ''}` : '',
 			activeProjects ? `projects: ${activeProjects}` : '',
 			members ? `members: ${members}` : '',
-			strength ? `strength: ${strength}` : legacyScores ? `capacity scores: ${legacyScores}` : '',
 			resources ? `resources: ${resources}` : '',
 		].filter(Boolean);
-		return capture('factionSheets', faction.id, compact(`- ${faction.name}: ${details.join('; ')}`, FACTION_CARD_CHAR_LIMIT));
+		const fields = totals ? [totals] : [];
+		for (const detail of details) {
+			if (faction.name.length + 4 + [...fields, detail].join('; ').length <= FACTION_CARD_CHAR_LIMIT) fields.push(detail);
+		}
+		return capture('factionSheets', faction.id, `- ${faction.name}${fields.length ? `: ${fields.join('; ')}` : ''}`);
 	});
 
 	const characters = activeEntities.filter(entity => entity.type === 'character');
@@ -2016,14 +2151,16 @@ export function buildTurnPrompt(
 	const focus = target && !cutaway ? compactSpeakerFocus(characters, sceneCandidates, sceneCast,
 		options.playerAction ?? '', speech,
 		distinctiveCharacterParts, exclusiveScene, protagonist?.id) : null;
-	const characterBlockEntities = focus?.ordered ?? selectCharacterBlockEntities({
-		activeEntities,
-		presentEntities,
-		retrieved,
-		sceneEntityIds,
-		excludeEntityId: protagonist?.id,
-		distinctiveParts: distinctiveCharacterParts,
-	});
+	const characterBlockEntities = cutaway
+		? sceneCandidates.filter(entity => entity.type === 'character')
+		: focus?.ordered ?? selectCharacterBlockEntities({
+			activeEntities,
+			presentEntities,
+			retrieved,
+			sceneEntityIds,
+			excludeEntityId: protagonist?.id,
+			distinctiveParts: distinctiveCharacterParts,
+		});
 	const addressedActors = focus?.addressed ?? characterBlockEntities.filter(entity => queryMentionsCharacter(retrieved.query, entity, distinctiveCharacterParts));
 	const actorSceneIds = focus ? sceneEntityIds : new Set([...sceneEntityIds, ...addressedActors.map(entity => entity.id)]);
 	const selectedBeliefs = selectPresentNpcBeliefs(ctx,
@@ -2039,7 +2176,7 @@ export function buildTurnPrompt(
 		locationIds,
 		sceneEntityIds,
 		sceneNames: activeEntities.filter(entity => entity.type === 'character' && entity.id !== protagonist?.id && sceneEntityIds.has(entity.id)).map(entity => entity.name),
-		scenePlace: sceneRun.place || currentLocation?.name || '',
+		scenePlace: (cutaway ? currentLocation?.name || sceneRun.place : sceneRun.place || currentLocation?.name) || '',
 		playerAction: options.playerAction ?? '',
 	}, LIVE_THREAD_LIMIT).filter(({ relevance }) => relevance > 0);
 	const selectedThreadIds = new Set(selectedThreads.map(({ thread }) => thread.id));
@@ -2047,8 +2184,10 @@ export function buildTurnPrompt(
 		capture('threads', thread.id, `- ${thread.status}/${thread.significance}: ${compact(thread.description, 170)}`)
 	);
 
-	const agreementLines = selectRelevantAgreements(narratorCtx, sceneEntityIds, cutaway ? undefined : protagonist?.id, retrieved.query).filter(row => !cutaway || row.parties.some(party =>
-		characterBlockEntities.some(actor => actor.id === party || normalizeLookup(actor.name) === normalizeLookup(party)))).map((agreement) =>
+	const agreementCtx = cutaway ? { ...narratorCtx, agreements: narratorCtx.agreements.filter(row => row.parties.some(party =>
+		ctx.entities.some(actor => actor.type === 'character' && sceneEntityIds.has(actor.id)
+			&& [actor.id, actor.name, ...characterAliases(actor)].some(label => normalizeLookup(label) === normalizeLookup(party))))) } : narratorCtx;
+	const agreementLines = selectRelevantAgreements(agreementCtx, sceneEntityIds, cutaway ? undefined : protagonist?.id, retrieved.query).map((agreement) =>
 		capture('agreements', agreement.id, `- ${target ? `[${agreement.id}${agreement.secrecy === 'secret' ? ' GM secret' : ''}] ` : ''}${agreement.status} ${agreement.category}: ${agreement.parties.join(' + ')} - ${compact(agreement.terms, 160)}`)
 	);
 
@@ -2070,13 +2209,14 @@ export function buildTurnPrompt(
 		renderGmEventSection('Due events', narratorBrief.dueEvents, capture, DEFAULT_DUE_LIMIT),
 	].filter(Boolean).join('\n') : '';
 	const gmTimelineBrief = renderGmTimelineBrief(narratorBrief ? { ...narratorBrief, dueEvents: [] } : null, capture);
-	const canonTimeline = rank
+	const canonTimeline = cutaway ? '' : rank
 		? sceneHistory(ctx, rank, capture, text => withoutOpenThreadList(readableChapterOutcome(text)), retrieved)
-		: renderCanonTimeline(ctx, capture);
+		: renderTimeline(ctx, capture, true);
 
 	const portrayalMode = presentEntities.length > 6 ? 'compact' : 'rich';
 	// Bring a directly addressed person into the four available slots even in a crowd.
-	const orderedCharacters = target && !focus && addressedActors.length
+	const povActor = cutaway ? characterBlockEntities.find(entity => entity.id === ctx.sceneActorId) : undefined;
+	const orderedCharacters = povActor ? uniqueEntities([povActor, ...characterBlockEntities]) : target && !focus && addressedActors.length
 		? uniqueEntities([...addressedActors, ...characterBlockEntities]) : characterBlockEntities;
 	const cardEntities = orderedCharacters
 		.filter(entity => isUsableEntity(entity) && entity.type === 'character' && entity.id !== protagonist?.id)
@@ -2102,8 +2242,11 @@ export function buildTurnPrompt(
 		renderCharacterBlocks(narratorCtx, [entity], protagonist?.id, retrieved.query, { tier: cardTier(entity.id), view: 'narrator', presence: cardPresence(entity) })]));
 	const actionActors = dialogueActorCards.filter(actor => addressedIds.has(actor.id) || actor.id === focus?.continuing);
 	const narratorActorIds = new Set((actionActors.length ? actionActors : dialogueActorCards).map(actor => actor.id));
+	if (povActor) narratorActorIds.add(povActor.id);
 	const cardedEntityIds = new Set(orderedCharacters.slice(0, CHARACTER_BLOCK_LIMIT).map(entity => entity.id));
-	const entityLines = presentEntities.filter((entity) => entity.id !== protagonist?.id).map((entity) =>
+	const factionEntityIds = new Set(relevantFactions.map(faction => faction.entityId));
+	const entityLines = presentEntities.filter((entity) => entity.id !== protagonist?.id
+		&& entity.type !== 'faction' && (entity.type === 'character' || !factionEntityIds.has(entity.id))).map((entity) =>
 		`- ${entity.type}: ${entity.name}${target && narratorActorIds.has(entity.id) ? '' : renderEntityPortrayal(entity.state, cardedEntityIds.has(entity.id) ? 'compact' : portrayalMode)}${entity.description && !cardedEntityIds.has(entity.id) ? ` - ${compact(entity.description, portrayalMode === 'compact' ? 120 : entity.type === 'character' ? CHARACTER_DESCRIPTION_CHAR_LIMIT : 260)}` : ''}`
 	);
 	const beliefLines = selectedBeliefs.filter(belief => narratorActorIds.has(belief.believerEntityId)).map(belief => {
@@ -2119,7 +2262,7 @@ export function buildTurnPrompt(
 		.map(actor => capture('requiredActors', actor.id, narratorCardText.get(actor.id) ?? actor.text));
 	// Player inventory alone cannot explain a handoff. Keep current physical state
 	// on the GM side only, including for a silent witness who holds the object.
-	if (target) for (const actor of cardEntities) {
+	if (target || cutaway) for (const actor of cardEntities) {
 		const mechanics = mechanicalStateLines(asRecord(actor.state), metadataWithOriginal(actor));
 		const inventory = heldItemLines(activeEntities, actor.id, protagonist?.id ?? null);
 		const lines = [
@@ -2175,13 +2318,15 @@ export function buildTurnPrompt(
 
 	const latestSceneEntry = latestNarrationForPov(narratorHistoryEntries(ctx), ctx.scenePov, ctx.recentEntries);
 	const compactScene = [(options.playerAction ?? retrieved.query), ctx.timeSkip ? '' : latestSceneEntry?.content.slice(-1200)].filter(Boolean).join('\n');
-	const system = target
-		? compactNarrativeSystem(ctx.story, options.narrativePreset?.document ?? BUILT_IN_NARRATIVE_PRESET, compactScene)
-		: buildServerNarrativeSystemPrompt(ctx.story, options.narrativePreset);
-	const situationalRules = buildServerSituationalRules(ctx.story, options.narrativePreset);
+	const parallel = Boolean(parseParallelPovCommand(options.playerAction ?? retrieved.query));
+	const { system, decidedCheckSystem, situationalRules } = turnRuleSystems(ctx.story,
+		options.narrativePreset?.document ?? BUILT_IN_NARRATIVE_PRESET, target ? compactScene : undefined, parallel);
 
-	const parallelWriteCommand = [renderParallelWriteCommand(retrieved.query), ...(cutaway && ctx.povEvidence?.length
-		? ['GM only, not actor knowledge. Leave conflicting reports unresolved.', ...ctx.povEvidence] : [])].filter(Boolean).join('\n');
+	const parallelWriteCommand = [renderParallelWriteCommand(options.playerAction ?? retrieved.query),
+		cutaway && !ctx.sceneActorId && !isOpenParallelPov(ctx.scenePov)
+			? 'The requested viewpoint does not resolve to one canonical character. Do not assume an existing identity, location, or private knowledge.' : '',
+		...(cutaway && ctx.sceneActorId && ctx.povEvidence?.length
+			? ['GM only, not actor knowledge. Leave conflicting reports unresolved.', ...ctx.povEvidence] : [])].filter(Boolean).join('\n');
 	const recentCorrections = (ctx.recentControlEntries ?? [])
 		.filter(isPlayerCorrectionEntry).slice(-6)
 		.map(entry => capture('playerCorrections', entry.id,
@@ -2234,14 +2379,14 @@ export function buildTurnPrompt(
 	const handoffHint = target && !cutaway && protagonist && options.playerActionType === 'do' && options.playerAction
 		? playerHandoffHint(ctx, options.playerAction, protagonist.id, activeEntities, presentEntityIds) : undefined;
 	const reserved = target ? countTokens([options.playerAction ?? retrieved.query,
-		gmLedInstruction({ tools: ['gmRollDice', 'askPlayerToRoll'], compactScene }),
+		parallel ? '' : gmLedInstruction({ tools: ['gmRollDice', 'askPlayerToRoll'], compactScene }),
 		renderSituationalRulesBlock(selectSituationalRules(situationalRules, localRuleIds(situationalRules, compactScene))),
 	].join('\n\n')) + 850 + (handoffHint ? countTokens(handoffHint) : 0) + (questionHint ? countTokens(questionHint) : 0) + (options.extraReserveTokens ?? 0) : 0;
 	const timeSkipNoticeDraft = ctx.timeSkip ? renderTimeSkipNotice(ctx.timeSkip, ctx.events) : '';
 	// The time-skip notice is mandatory evidence: reserve its room before dialogue borrows any.
 	const mandatory = target ? countTokens([
 		system, premise, authoredReference, playerCharacter.identity, playerCharacter.current, canonTimeline,
-		worldState, campaignStateStable, campaignStateRecent, parallelWriteCommand, ...recentCorrections,
+		campaignStateStable, campaignStateRecent, parallelWriteCommand, ...recentCorrections,
 		dueTimelineBrief, strategicPlotPressure, ...characterBlocks, ...agencyLines, ...beliefLines, ...agreementLines, ties,
 		retrievedMemory, pendingChapterNotice, timeSkipNoticeDraft,
 	].filter(Boolean).join('\n\n')) : 0;
@@ -2267,13 +2412,11 @@ export function buildTurnPrompt(
 	const windowMessages = target || checkpointCoversOlderDialogue
 		? compactMessages
 		: renderEntries(ctx, currentEntryId, configuredDialogueTokens, configuredDialogueTurns, options.appendOnlyDialogue, options.contextCarry);
-	// Authored reference and the player's identity change least, accepted history changes per chapter, and the
-	// World state and settled facts change when a record does. They are cached in that order, so a faction edit
-	// or a replaced fact re-sends only itself and the dialogue, never the instructions or the history
-	// (The Black Walls, 2026-11-23: a faction edit ahead of the history rewrote the whole 50k-token prefix).
+	// Cache authored reference and player identity before accepted history and settled facts.
+	// Factions are chosen per scene/action and live only in the dynamic tail.
 	const stableReferenceContext = [premise, authoredReference, playerCharacter.identity].filter(Boolean).join('\n\n');
 	const stableTimelineContext = [stableReferenceContext, canonTimeline].filter(Boolean).join('\n\n');
-	const stableHistoryContext = [stableTimelineContext, worldState, campaignStateStable].filter(Boolean).join('\n\n');
+	const stableHistoryContext = [stableTimelineContext, campaignStateStable].filter(Boolean).join('\n\n');
 	// Search results are derived scene evidence, including location-only searches.
 	// Never let a refreshed page or a search miss invalidate accepted history.
 	const stableContext = stableHistoryContext;
@@ -2300,7 +2443,7 @@ export function buildTurnPrompt(
 	const verifiedHeader = handoff?.sourceEntryId === latestSceneEntry?.id && handoff?.turn === ctx.story.currentTurn
 		&& (!handoff?.clock || handoff.clock === clock) ? handoff : undefined;
 	const spot = ctx.scenePov ? '' : ctx.story.currentLocationSpot;
-	const requiredScene = target ? [
+	const requiredScene = target || cutaway ? [
 		`Now · Turn ${ctx.story.currentTurn}${typeof clock === 'string' && clock ? ' · ' + compact(clock, 100) : ''}${currentLocation ? ' · ' + currentLocation.name : ''}${spot ? ' · ' + compact(spot, 100) : ''}`,
 		verifiedHeader?.weather && !sceneAlreadyInDialogue && latestSceneEntry?.content.includes(verifiedHeader.weather)
 			? `Last weather [entry:${verifiedHeader.sourceEntryId}]: ${verifiedHeader.weather}` : '',
@@ -2357,7 +2500,6 @@ export function buildTurnPrompt(
 		{ carry: 'campaignRecent', text: campaignStateRecent },
 		{ drop: 'openCampaignThreads', text: openCampaignThreads },
 		{ stable: premise },
-		{ stable: worldState },
 		{ stable: capture('requiredPlayer', protagonist?.id ?? ctx.story.id, playerCharacter.identity) },
 		{ carry: 'player', text: capture('requiredPlayer', protagonist?.id ?? ctx.story.id, playerCharacter.current) },
 		timeSkipNotice,
@@ -2501,6 +2643,7 @@ export function buildTurnPrompt(
 
 	return {
 		system,
+		...(decidedCheckSystem !== undefined ? { decidedCheckSystem } : {}),
 		situationalRules,
 		...(continuity ? { continuity, compactScene, handoffHint, questionHint } : {}),
 		prompt,

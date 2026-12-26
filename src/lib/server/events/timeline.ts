@@ -8,8 +8,9 @@ import type {
 	StoryEventStatus,
 	StoryEventType,
 } from '$lib/contracts/memory';
+import { AGREEMENT_ACTION_STATUS } from '$lib/contracts/agreements';
 import { getDb } from '$lib/server/db/client';
-import { entities, entityAliases, npcEventLinks, stories, storyEvents } from '$lib/server/db/schema';
+import { agreements, entities, entityAliases, npcEventLinks, stories, storyEvents } from '$lib/server/db/schema';
 import { loadWorldClock } from './worldClock';
 
 export type StoryEventRow = typeof storyEvents.$inferSelect;
@@ -434,6 +435,7 @@ export async function loadGmTimelineBrief(input: {
 	const includeSecret = input.includeSecret ?? false;
 	const eventVisibilityCondition = storyEventVisibilityCondition(includeSecret);
 	const eventCanonCondition = storyEventNarrativeCanonCondition();
+	const pendingAgreementCondition = gmTimelinePendingAgreementCondition();
 	const linkVisibilityCondition = npcEventLinkVisibilityCondition(includeSecret);
 	const recentTurnExpression = storyEventRecentTurnExpression();
 	const sceneLocationId = story.currentLocationId;
@@ -448,6 +450,7 @@ export async function loadGmTimelineBrief(input: {
 				eq(storyEvents.storyId, input.storyId),
 				eventVisibilityCondition,
 				eventCanonCondition,
+				pendingAgreementCondition,
 				sql`(${storyEvents.status} = 'due' OR (${storyEvents.status} = 'scheduled' AND ${storyEvents.scheduledTurn} <= ${currentTurn}))`,
 				// Lapsed due events (dueEventHasLapsed) are no longer offered.
 				sql`((${storyEvents.scheduledTurn} is null and ${storyEvents.metadata} ? 'dueWorldMinutes') or coalesce(${storyEvents.scheduledTurn}, ${storyEvents.createdTurn}, ${currentTurn}) >= ${currentTurn - DUE_EVENT_LAPSE_TURNS})`,
@@ -480,6 +483,7 @@ export async function loadGmTimelineBrief(input: {
 				eq(storyEvents.storyId, input.storyId),
 				eventVisibilityCondition,
 				eventCanonCondition,
+				pendingAgreementCondition,
 				eq(storyEvents.status, 'scheduled'),
 				sql`${storyEvents.scheduledTurn} > ${currentTurn}`,
 			))
@@ -502,6 +506,7 @@ export async function loadGmTimelineBrief(input: {
 					eq(npcEventLinks.storyId, input.storyId),
 					eq(npcEventLinks.npcEntityId, npcEntityId),
 					eventCanonCondition,
+					pendingAgreementCondition,
 					linkVisibilityCondition,
 					eventVisibilityCondition,
 				))
@@ -542,6 +547,7 @@ export async function loadGmTimelineBrief(input: {
 			.where(and(
 				eq(storyEvents.storyId, input.storyId),
 				eventCanonCondition,
+				pendingAgreementCondition,
 				eventVisibilityCondition,
 				inArray(storyEvents.id, linkedEventIds),
 			))
@@ -741,6 +747,7 @@ async function loadTextMatchedNpcEventRows(input: {
 
 	const eventVisibilityCondition = storyEventVisibilityCondition(input.includeSecret);
 	const eventCanonCondition = storyEventNarrativeCanonCondition();
+	const pendingAgreementCondition = gmTimelinePendingAgreementCondition();
 	const recentTurnExpression = storyEventRecentTurnExpression();
 	const rows = await Promise.all(candidates.map((candidate) => {
 		if (candidate.terms.length === 0) return Promise.resolve([] as StoryEventRow[]);
@@ -749,6 +756,7 @@ async function loadTextMatchedNpcEventRows(input: {
 				eq(storyEvents.storyId, input.storyId),
 				eventVisibilityCondition,
 				eventCanonCondition,
+				pendingAgreementCondition,
 				storyEventTextMatchCondition(candidate.terms),
 			))
 			.orderBy(
@@ -989,6 +997,18 @@ function normalizeLimit(value: number | undefined, fallback: number): number {
 
 function storyEventVisibilityCondition(includeSecret: boolean) {
 	return includeSecret ? undefined : inArray(storyEvents.visibility, PUBLIC_VISIBILITY_VALUES);
+}
+
+// GM projection only: keep committed history, and do not infer links for older, unlinked events.
+function gmTimelinePendingAgreementCondition() {
+	return sql`not exists (
+		select 1 from ${agreements}
+		where ${agreements.storyId} = ${storyEvents.storyId}
+		and ${storyEvents.status} in ('due', 'scheduled')
+		and jsonb_typeof(${storyEvents.metadata}->'agreementId') = 'string'
+		and ${agreements.id} = ${storyEvents.metadata}->>'agreementId'
+		and ${inArray(agreements.status, Object.values(AGREEMENT_ACTION_STATUS))}
+	)`;
 }
 
 export function storyEventNarrativeCanonCondition() {

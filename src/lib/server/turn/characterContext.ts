@@ -1,3 +1,4 @@
+import { compactPortrayalMarkdown, hasPortrayalMarkdown } from '$lib/utils/characterMarkdown';
 import { characterStateView } from '$lib/utils/characterState';
 import { durableCharacterEventMemoryList, durableCharacterKnownFactList } from './characterEventMemory';
 import { asRecord } from '$lib/server/values';
@@ -58,10 +59,13 @@ export function durableIdentityText(value: string): string {
 }
 
 /** First non-empty value among aliases, recording which stored key supplied it. */
-function pick(provenance: Record<string, string>, field: string, sources: Array<[string, unknown]>): string {
+function pick(provenance: Record<string, string>, field: string, sources: Array<[string, unknown]>, preserveMarkdown = false): string {
 	for (const [key, value] of sources) {
 		const text = typeof value === 'string' ? whitespace(value) : Array.isArray(value) ? strings(value).join('; ') : '';
-		if (text) { provenance[field] = key; return text; }
+		if (text) {
+			provenance[field] = key;
+			return preserveMarkdown && typeof value === 'string' && hasPortrayalMarkdown(value) ? value : text;
+		}
 	}
 	return '';
 }
@@ -149,13 +153,13 @@ export function normalizeCharacterCard(input: CharacterCardInput): CharacterCard
 			culture: pick(provenance, 'identity.culture', [['state.culture', state.culture], ['metadata.culture', metadata.culture]]),
 		},
 		personality: {
-			summary: pick(provenance, 'personality.summary', [['state.personality', view.personality], ['metadata.personality', metadata.personality]]),
+			summary: pick(provenance, 'personality.summary', [['state.personality', view.personality], ['metadata.personality', metadata.personality]], true),
 			descriptors: list(provenance, 'personality.descriptors', [['state.personalityDescriptors', state.personalityDescriptors], ['metadata.personalityDescriptors', metadata.personalityDescriptors]]),
 			motives: list(provenance, 'personality.motives', [['state.motivations', state.motivations], ['metadata.motivations', metadata.motivations]]),
 			goals: list(provenance, 'personality.goals', [['state.goals', state.goals], ['metadata.goals', metadata.goals], ['state.goal', state.goal], ['metadata.goal', metadata.goal]]),
 		},
 		voice: {
-			guidance: pick(provenance, 'voice.guidance', [['state.speechStyle', state.speechStyle], ['state.speech_style', state.speech_style], ['state.voice', state.voice], ['metadata.speechStyle', metadata.speechStyle], ['metadata.speech_style', metadata.speech_style], ['metadata.voice', metadata.voice]]),
+			guidance: pick(provenance, 'voice.guidance', [['state.speechStyle', state.speechStyle], ['state.speech_style', state.speech_style], ['state.voice', state.voice], ['metadata.speechStyle', metadata.speechStyle], ['metadata.speech_style', metadata.speech_style], ['metadata.voice', metadata.voice]], true),
 			mannerisms: list(provenance, 'voice.mannerisms', [['state.mannerisms', state.mannerisms], ['metadata.mannerisms', metadata.mannerisms]]),
 			examples: list(provenance, 'voice.examples', [['state.dialogueExamples', state.dialogueExamples], ['state.exampleDialogue', state.exampleDialogue], ['metadata.dialogueExamples', metadata.dialogueExamples], ['metadata.exampleDialogue', metadata.exampleDialogue]]),
 		},
@@ -225,7 +229,7 @@ function playCue(personality: string, goals: string[], scene: string[]): string 
 	if (personality) {
 		const beat = goals.length ? 'how would they press the point or let it lie?'
 			: pressure ? 'let the pressure color what they say or sidestep.' : 'shape how they answer, disagree or stay quiet.';
-		return `${anchor(personality, 'Personality')} — ${beat}`;
+		return `Use the personality above: ${beat}`;
 	}
 	if (goals.length) return `${anchor(goals[0], 'Goals')} — let the want guide the reply without naming it.`;
 	const mood = signal('emotional state');
@@ -235,6 +239,31 @@ function playCue(personality: string, goals: string[], scene: string[]): string 
 	if (pressure) return `${anchor(pressure, 'Pressure')} — what might they leave unsaid?`;
 	const bond = signal('relationship');
 	return bond ? `${anchor(bond, 'Relationship')} — let familiarity or distance shape the wording.` : '';
+}
+
+function portrayalSections(card: CharacterCardV1, tier: CharacterCardTier) {
+	const limits = TIERS[tier];
+	const personality = card.personality.summary || card.personality.descriptors.join('; ');
+	const markdownPersonality = hasPortrayalMarkdown(card.personality.summary);
+	const markdownVoice = hasPortrayalMarkdown(card.voice.guidance);
+	const mannerisms = tier === 'addressed' && card.voice.mannerisms.length ? `mannerisms: ${card.voice.mannerisms.join('; ')}` : '';
+	let voice = [card.voice.guidance, mannerisms].filter(Boolean).join(' | ');
+	if (markdownVoice) {
+		voice = compactPortrayalMarkdown(card.voice.guidance, limits.voice);
+		if (mannerisms && voice.length + mannerisms.length + 3 <= limits.voice) voice += ` | ${mannerisms}`;
+	} else voice = capped(voice, limits.voice);
+	return { personality, markdownPersonality, sections: [
+		// "." marks a personality that has not been recorded on a full card.
+		{ id: 'Personality', priority: 1, required: true, text: `[Personality]: ${markdownPersonality ? compactPortrayalMarkdown(personality, limits.personality) : personality ? capped(personality, limits.personality) : '.'}` },
+		{ id: 'Voice', priority: 2, required: true, text: voice ? `[Voice]: ${voice}` : '' },
+	] };
+}
+
+/** Use the same authored cues and caps as a scene card, without state, history or Play suggestions. */
+export function renderCharacterPortrayal(card: CharacterCardV1): string {
+	const { personality, sections } = portrayalSections(card, 'scene');
+	const cues = sections.filter(section => section.text && (section.id !== 'Personality' || personality));
+	return cues.length ? [`Character ${card.entityId} / ${card.name}`, ...cues.map(section => section.text)].join('\n') : '';
 }
 
 export interface RenderedCharacterCard {
@@ -265,8 +294,7 @@ export function renderCharacterCard(card: CharacterCardV1, options: { tier: Char
 		.map(memory => `${'secret' in memory && memory.secret ? '[secret narrator-only] ' : ''}${memory.kind}: ${memory.text}`);
 	const continuity = [facts[0] ? `known fact: ${facts[0]}` : '', history ? `relationship history: ${history}` : '', ...memories, facts[1] ? `known fact: ${facts[1]}` : '']
 		.filter(Boolean).slice(0, limits.continuityLines).map(line => capped(line, limits.continuityLine));
-	const personality = card.personality.summary || card.personality.descriptors.join('; ');
-	const voice = [card.voice.guidance, options.tier === 'addressed' && card.voice.mannerisms.length ? `mannerisms: ${card.voice.mannerisms.join('; ')}` : ''].filter(Boolean).join(' | ');
+	const { personality, markdownPersonality, sections: portrayal } = portrayalSections(card, options.tier);
 	// Durable drives (revised each chapter) lead; the scene's aims follow, newest first, so a
 	// character's current purpose is never crowded out by the oldest goals on record.
 	const drives = card.personality.motives.slice(0, options.tier === 'addressed' ? 4 : 1);
@@ -274,6 +302,8 @@ export function renderCharacterCard(card: CharacterCardV1, options: { tier: Char
 	const goals = [...drives, ...aims];
 	const appearance = [card.identity.appearance, card.identity.presentation ? `Current presentation: ${card.identity.presentation}` : ''].filter(Boolean).join('; ');
 	const biography = unique([card.identity.description, card.identity.biography]).join('; ');
+	const mood = card.scene.find(line => line.startsWith('emotional state: '));
+	const currentState = card.scene.filter(line => line !== mood);
 	// Keep one complete sample before biography. Extra samples use only spare room.
 	const samples = limits.examples ? unique(card.voice.examples.map(whitespace))
 		.filter(line => line.length <= limits.examples).slice(0, 3) : [];
@@ -282,16 +312,15 @@ export function renderCharacterCard(card: CharacterCardV1, options: { tier: Char
 	type Section = { id: string; text: string; priority: number; required?: boolean };
 	const sections: Section[] = [
 		{ id: 'Appearance', priority: 7, text: appearance ? `[Appearance]: ${capped(appearance, limits.appearance)}` : '' },
-		// Required for portrayal; "." marks a personality that has not been recorded.
-		{ id: 'Personality', priority: 1, required: true, text: `[Personality]: ${personality ? capped(personality, limits.personality) : '.'}` },
-		{ id: 'Voice', priority: 2, required: true, text: voice ? `[Voice]: ${capped(voice, limits.voice)}` : '' },
+		...portrayal,
 		examples,
 		{ id: 'Biography', priority: 6, text: biography ? `[bio]: ${capped(biography, limits.biography)}` : '' },
 		// Newest developments first when the budget is short; they are what the story changed.
 		{ id: 'Developments', priority: 5, text: card.identity.developments.length
 			? `[Developments]: ${newestWithin(card.identity.developments, options.tier === 'addressed' ? 12 : 4, limits.biography)}` : '' },
 		{ id: 'Goals', priority: 5, text: goals.length ? `[Goals]: ${capped(goals.join('; '), limits.goals)}` : '' },
-		{ id: 'Current state', priority: 4, text: card.scene.length ? `[Key History]: ${card.scene.map(line => capped(line, limits.keyHistoryItem)).join('; ')}` : '' },
+		{ id: 'Mood now', priority: 4, text: mood ? `[Current ${capped(mood, limits.keyHistoryItem)}]` : '' },
+		{ id: 'Current state', priority: 4, text: currentState.length ? `[Key History]: ${currentState.map(line => capped(line, limits.keyHistoryItem)).join('; ')}` : '' },
 		{ id: 'Affiliations', priority: 8, text: card.affiliations.length ? `[Affiliations]: ${capped(card.affiliations.join('; '), limits.affiliations)}` : '' },
 		{ id: 'Remembered continuity', priority: 3, text: continuity.length ? `[Remembered continuity]:\n${continuity.map(line => `- ${line}`).join('\n')}` : '' },
 	];
@@ -321,8 +350,8 @@ export function renderCharacterCard(card: CharacterCardV1, options: { tier: Char
 			examples.text += line;
 			used += line.length;
 		}
-	} else if (!card.voice.guidance) {
-		const cue = playCue(personality, kept.has('Goals') ? goals : [], kept.has('Current state') ? card.scene : []);
+	} else if (!card.voice.guidance && !markdownPersonality) {
+		const cue = playCue(personality, kept.has('Goals') ? goals : [], [...(kept.has('Current state') ? currentState : []), ...(mood && kept.has('Mood now') ? [mood] : [])]);
 		const text = `[Play]: ${cue}`;
 		if (cue && used + text.length + 1 + noteLength(omitted) <= budget) {
 			sections.push({ id: 'Play', text, priority: 10 });

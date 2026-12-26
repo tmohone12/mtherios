@@ -19,7 +19,7 @@ import { parseParallelPovCommand } from '$lib/services/ai/context/parallelPov';
 import { promoteDueTimelineEvents } from '$lib/server/events/timeline';
 import { runImmediateClassifierExtraction, type ClassifierExtractionLedger } from './turnClassifier';
 import { saveContextCarry } from './contextCarryStore';
-import { selectProtagonistEntity } from './promptPacket';
+import { preparedNarratorRules, selectProtagonistEntity } from './promptPacket';
 import { generateServerTextWithMetrics, getProviderCapabilities } from './provider';
 import { applyValidatedTurnUpdate, turnUpdateOperationCount } from './patchValidator';
 import { ensureSceneHeader, narrationHasSceneHeader } from './sceneHeader';
@@ -35,11 +35,11 @@ import { kickStoryJobs } from '$lib/server/jobs/turnJobs';
 import { buildTurnDebugSnapshot } from './debugSnapshot';
 import { createTimingRecorder } from '$lib/server/performance/timing';
 import { countTokens } from '$lib/utils/tokens';
-import { withActionCheckMarker } from './actionCheck';
+import { settledDecisionsCheck, withActionCheckMarker } from './actionCheck';
 import { buildContextSelection, promptRequestSummary, requestSourceSpansFromMappings, type RetainedRange } from './promptReceipt';
 import { serviceTierOption, type ModelTaskProvenance } from '$lib/contracts/modelTasks';
 import { nowIso, monotonicNow, hashText, type GenerationTiming, throwIfAborted } from './turnValues';
-import { type ProcessTurnOptions, decideNarrationSpecialists, renderNarrationSpecialistContext } from './turnDecisions';
+import { type ProcessTurnOptions, decideNarrationSpecialists, renderFloorPortrayalContext, renderNarrationSpecialistContext } from './turnDecisions';
 import { shouldQueueChapterSummaryWithoutState, narratorChangesInstruction, summarizePreparedTurnContext, effectiveTurnRequest, prepareTurnContext } from './turnContext';
 import { narrationContextBudget, applyPromptContextBudget } from './turnPromptCache';
 import { classifierGenerationMaxTokens, shouldExtractDurableState } from './classifierExtraction';
@@ -92,7 +92,7 @@ export async function processTurn(input: unknown, options: ProcessTurnOptions = 
 	const db = getDb();
 	const createdAt = reservedAt;
 	const assistantEntryId = `narration_${request.clientTurnId}`;
-	const prepared = await prepareTurnContext(request, { recorder, consumePrepared: true });
+	let prepared = preparedNarratorRules(await prepareTurnContext(request, { recorder, consumePrepared: true }), parallelPov ? 'parallel' : null);
 	const narrativeService = prepared.narrativeService;
 	let actorDecisionProvenance: ModelTaskProvenance | undefined;
 	const {
@@ -104,7 +104,6 @@ export async function processTurn(input: unknown, options: ProcessTurnOptions = 
 		prompt,
 		narrativeProfile,
 		narrativeGeneration,
-		narrativeSystem,
 		narrativeSystemDynamic: preparedNarrativeSystemDynamic,
 		narrativeContextSource,
 		narrativeContextRecords,
@@ -154,10 +153,16 @@ export async function processTurn(input: unknown, options: ProcessTurnOptions = 
 	const floorGuides = sceneFloor?.mode === 'on' && sceneFloor.status === 'decided';
 	const floorSpeakerIds = new Set(floorGuides ? sceneFloor!.actors.filter(actor => actor.role === 'answer' || actor.role === 'speak').map(actor => actor.id) : []);
 	const gmObservationText = formatGmToolObservations(gmToolObservations);
-	const narrativeSpecialistContext = renderNarrationSpecialistContext(specialists, options.agentRunObservations);
+	const settledPlayerCheck = oocMode || parallelPov ? null : options.settledPlayerCheck
+		?? settledDecisionsCheck(specialists) ?? null;
+	if (settledPlayerCheck?.source === 'routine' || (gmLed && (settledPlayerCheck || specialists.actionCheckUnavailable))) {
+		prepared = preparedNarratorRules(prepared, 'decidedCheck');
+	}
+	const { narrativeSystem } = prepared;
+	const narrativeSpecialistContext = renderNarrationSpecialistContext(specialists, options.agentRunObservations, { settledPlayerCheck });
 	// Keep the experimental footer off until every streamed and persisted path can
 	// reliably separate machine metadata from player-visible narration.
-	const inlineTurnMemoryEnabled = !oocMode && !classifierExplicitlyDisabled && process.env.MTHERIOS_INLINE_TURN_MEMORY === '1';
+	const inlineTurnMemoryEnabled = !oocMode && !parallelPov && !classifierExplicitlyDisabled && process.env.MTHERIOS_INLINE_TURN_MEMORY === '1';
 	const narratorChangesAsked = Boolean(narratorChangesInstruction(prepared, gmLed));
 	const effectiveNarrativePrompt = [narrativePrompt, narrativeSpecialistContext, narratorChangesInstruction(prepared, gmLed),
 		inlineTurnMemoryEnabled ? TURN_MEMORY_INSTRUCTION : ''].filter(Boolean).join('\n\n');
@@ -186,6 +191,8 @@ export async function processTurn(input: unknown, options: ProcessTurnOptions = 
 			warnings.push(`Final narration context budget applied after tool observations: ${countTokens(preparedNarrativeSystemDynamic)} -> ${countTokens(revised.value)} tokens.`);
 		}
 	}
+	const floorPortrayalContext = renderFloorPortrayalContext(specialists);
+	if (floorPortrayalContext) narrativeDebugPrompt += `\n\n${floorPortrayalContext}`;
 	const factionCueRecord = prompt.factionCueSelection
 		? narrativeContextRecords.find(record => record.kind === 'factionCue' && record.id === prompt.factionCueSelection?.cardId)
 		: null;
@@ -216,7 +223,7 @@ export async function processTurn(input: unknown, options: ProcessTurnOptions = 
 	}
 	let { narration, secretWireHash, rollContinued, narratorChanges, inlineMemoryEnvelope,
 		inlineMemoryAccepted, inlineMemoryError } = await narrateTurn({
-		prepared, request, options, specialists, assistantEntryId, narrativeSystemDynamic,
+		prepared, request, options, specialists, settledPlayerCheck, assistantEntryId, narrativeSystemDynamic,
 		effectiveNarrativePrompt, narrativeDebugPrompt, gmObservationText, inlineTurnMemoryEnabled,
 		narratorChangesAsked, gmLed, narrationToolTokens, requiredDueRecords, stableSourceSpans,
 		requestSourceSpans, contextAfterDialogue, warnings, generationTimings, recorder,
@@ -307,7 +314,7 @@ export async function processTurn(input: unknown, options: ProcessTurnOptions = 
 		};
 	}
 	if (gmLed && !gmWorldUpdate && options.gmWorldUpdate) warnings.push('The GameMaster wrote its update before a check continued the passage; state extraction covers the whole turn instead.');
-	if (gmLed && options.gmWorldUpdate?.summaries.length) narratorChanges = { status: 'declared', changes: options.gmWorldUpdate.summaries.slice(0, 12) };
+	if (gmWorldUpdate?.summaries.length) narratorChanges = { status: 'declared', changes: gmWorldUpdate.summaries.slice(0, 12) };
 	const effectiveActionType = oocMode ? 'ooc' : (request.actionType ?? 'do');
 	// Verify the final prose before adding the mechanical action marker. A discarded
 	// pre-roll update never joins this request and still needs normal extraction.
@@ -337,7 +344,7 @@ export async function processTurn(input: unknown, options: ProcessTurnOptions = 
 		: 'none';
 
 	const floorReceipt = sceneFloor ? { ...sceneFloor, adherence: floorAdherence(sceneFloor, narration, request.playerText) } : null;
-	if (specialists.actionCheck && !oocMode) narration = withActionCheckMarker(narration, specialists.actionCheck, narrationHasSceneHeader(narration));
+	if (settledPlayerCheck?.source === 'decisions') narration = withActionCheckMarker(narration, settledPlayerCheck.check, narrationHasSceneHeader(narration));
 	const secretsReceipt = verificationEligible && secretLeaks && (secretLeaks.surfacing.length || secretLeaks.askIncrements.length) ? {
 		triggered: secretLeaks.surfacing.length, asked: secretLeaks.askIncrements.length,
 		verified: verification.revealedFactIds.length,

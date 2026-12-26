@@ -39,6 +39,64 @@ function scene(): TurnContext {
 }
 
 describe('character contract in turn context', () => {
+	it('projects Markdown personality once and omits an indivisible over-budget condition', () => {
+		const boundary = 'Never mistakes silence for consent.';
+		const card = normalizeCharacterCard({ entity: character('m', 'Mara', {
+			personality: `### Under pressure\n- ${boundary}\n\n- May accept the deal ${'after checking the ledger '.repeat(12)}but never without witnesses.`,
+		}) });
+		const result = renderCharacterCard(card, { tier: 'scene', view: 'narrator' });
+		expect(result.text).toContain(`[Personality]: Under pressure: - ${boundary}`);
+		expect(result.text.split(boundary)).toHaveLength(2);
+		expect(result.text).not.toMatch(/\[Play\]|May accept the deal/);
+		expect(result.text.length).toBeLessThanOrEqual(1400);
+	});
+
+	it.each([
+		{ size: 'fitting', witness: 'a witness ', voice: '- Names the informant. Exception: Never when a witness is near.' },
+		{ size: 'overflowing', witness: 'any witness or suspicious stranger '.repeat(8), voice: '[more authored text omitted]' },
+	])('keeps the $size list cue with its indented exception', ({ witness, voice }) => {
+		const card = normalizeCharacterCard({ entity: character('m', 'Mara', {
+			speechStyle: `- Names the informant.\n  ### Exception\n  Never when ${witness}is near.`,
+		}) });
+		const result = renderCharacterCard(card, { tier: 'scene', view: 'narrator' });
+		expect(result.text.split('\n').find(line => line.startsWith('[Voice]:'))).toBe(`[Voice]: ${voice}`);
+	});
+
+	it.each(['*', '_'])('renders personality with %s emphasis only once', marker => {
+		const personality = `${marker}Never${marker} betray a source.`;
+		const card = normalizeCharacterCard({ entity: character('m', 'Mara', { personality }) });
+		const result = renderCharacterCard(card, { tier: 'scene', view: 'narrator' });
+		expect(result.text).toContain(`[Personality]: ${personality}`);
+		expect(result.text.split(personality)).toHaveLength(2);
+		expect(result.text).not.toContain('[Play]');
+	});
+
+	it.each(['*', '_'])('omits an over-budget voice cue with %s emphasis rather than clipping its condition', marker => {
+		const speechStyle = `${marker}Quietly${marker} reads ${'the long and intricate details of the case '.repeat(4)}to the guards only if the informant consents.`;
+		const card = normalizeCharacterCard({ entity: character('m', 'Mara', { speechStyle }) });
+		const result = renderCharacterCard(card, { tier: 'scene', view: 'narrator' });
+		expect(result.text.split('\n').find(line => line.startsWith('[Voice]:'))).toBe('[Voice]: [more authored text omitted]');
+	});
+
+	it('keeps ordinary underscore identifiers on the plain legacy path', () => {
+		const personality = 'Protects the harbor_watch_ledger and source__record__id.';
+		const card = normalizeCharacterCard({ entity: character('m', 'Mara', { personality }) });
+		const result = renderCharacterCard(card, { tier: 'scene', view: 'narrator' });
+		expect(result.text).toContain(`[Personality]: ${personality}`);
+		expect(result.text).toContain('[Play]: Use the personality above');
+		expect(result.text.split(personality)).toHaveLength(2);
+	});
+
+	it('keeps plain legacy whitespace, aliases and Play behavior', () => {
+		const card = normalizeCharacterCard({ entity: character('m', 'Mara', { personality: 'Patient.\n  Never rash.' }) });
+		const result = renderCharacterCard(card, { tier: 'scene', view: 'actor' });
+		expect(result.text).toContain('[Personality]: Patient. Never rash.');
+		expect(result.text).toContain('[Play]: Use the personality above');
+		expect(result.text.split('Patient. Never rash.')).toHaveLength(2);
+		expect(renderCharacterCard(normalizeCharacterCard({ entity: character('v', 'Vale', { speech_style: 'Quietly.' }) }),
+			{ tier: 'scene', view: 'actor' }).text).toContain('[Voice]: Quietly.');
+	});
+
 	it.each([true, false])('keeps long signals distinct on the wire (with personality: %s)', async withPersonality => {
 		const profiles = [
 			{ personality: 'A wary broker who never takes a smiling stranger at their word.', goal: 'Do not sell the pier, even if the council offers to clear the debt.' },
@@ -55,10 +113,25 @@ describe('character contract in turn context', () => {
 			const expected = withPersonality ? profiles[index].personality : profiles[index].goal;
 			const speaker = packet.dialogueActorCards.find(card => card.id === 'npc_maera')!.text;
 			const cue = speaker.split('\n').find(line => line.startsWith('[Play]:'))!;
-			expect(cue).toContain(expected);
+			if (withPersonality) {
+				expect(cue).toContain('Use the personality above');
+				expect(cue).not.toContain(expected);
+				expect(speaker).toContain(`[Personality]: ${expected} Keeps track of the tides.`);
+			} else expect(cue).toContain(expected);
 			expect(cue).not.toContain('Keeps track');
 			expect(text).toContain(cue);
 		}
+	});
+
+	it('keeps authored temperament and voice separate from mood and lasting developments', () => {
+		const record = character('m', 'Mara', { personality: 'Patient. Never rash.', speechStyle: 'Clipped harbor cant.',
+			emotionalState: 'Angry tonight', developments: ['Swore loyalty to the harbor guild.'] });
+		const card = normalizeCharacterCard({ entity: record });
+		const { text } = renderCharacterCard(card, { tier: 'addressed', view: 'narrator' });
+		expect(text.split('\n')).toEqual(expect.arrayContaining(['[Personality]: Patient. Never rash.', '[Voice]: Clipped harbor cant.',
+			'[Current emotional state: Angry tonight]', '[Developments]: Swore loyalty to the harbor guild.']));
+		expect(text).not.toContain('[Play]');
+		expect(record.state.personality).toBe('Patient. Never rash.');
 	});
 
 	it('points back to an indivisible long condition rather than asserting a partial goal', () => {
@@ -126,7 +199,7 @@ describe('character contract in turn context', () => {
 			const speaker = packet.dialogueActorCards.find(card => card.id === 'mara')!.text;
 			for (const body of [speaker, text]) {
 				expect(body).toContain(`[Personality]: ${voices[index].personality}`);
-				expect(body).toContain(index ? '[Voice]: Soft questions | mannerisms: Pauses before names' : '[Play]: Blunt');
+				expect(body).toContain(index ? '[Voice]: Soft questions | mannerisms: Pauses before names' : '[Play]: Use the personality above');
 			}
 			expect(speaker).not.toContain(voices[1 - index].personality);
 			expect(speaker).not.toContain(index ? '[Play]' : 'Soft questions');

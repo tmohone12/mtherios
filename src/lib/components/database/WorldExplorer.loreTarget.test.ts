@@ -12,7 +12,7 @@ function explorer() {
 	const script = component.match(/<script lang="ts">([\s\S]*?)<\/script>/)?.[1] ?? '';
 	const ast = ts.createSourceFile('WorldExplorer.ts', script, ts.ScriptTarget.Latest, true);
 	const edits: Array<{ start: number; end: number; text: string }> = [];
-	const globals: Record<string, unknown> = { $state: (value: unknown) => value, $props: () => ({}), $effect: () => {} };
+	const globals: Record<string, unknown> = { $state: (value: unknown) => value, $props: Object.assign(() => ({}), { id: () => 'test-id' }), $effect: () => {} };
 	for (const statement of ast.statements) {
 		if (ts.isImportDeclaration(statement)) {
 			const bindings = statement.importClause?.namedBindings;

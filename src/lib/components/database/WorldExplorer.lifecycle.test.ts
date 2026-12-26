@@ -14,7 +14,7 @@ function explorer() {
 	const edits: Array<{ start: number; end: number; text: string }> = [];
 	const globals: Record<string, unknown> = {
 		$state: (value: unknown) => value,
-		$props: () => ({}),
+		$props: Object.assign(() => ({}), { id: () => 'test-id' }),
 		$effect: () => {},
 	};
 	for (const statement of ast.statements) {

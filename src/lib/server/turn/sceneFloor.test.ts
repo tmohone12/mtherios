@@ -141,17 +141,25 @@ describe('deciding the floor for a turn', () => {
 		expect(Object.keys(mocks.requestSceneFloorDecision.mock.calls[0][0].questions)).not.toContain('addressee');
 	});
 
-	it('draws nothing for a routine action, in shadow mode, or when switched off', async () => {
+	it('records a positive routine assessment without drawing, unlike shadow or off', async () => {
 		const routine = { durationMs: 10, json: { model: 'typesafe/jev-1.13', answers: { addressee: choice('a0'), floor_a0: choice('answer'), floor_a1: choice('silent'), floor_a2: choice('silent'),
 			action_risk: choice('routine'), action_outcome: outcome } } };
 		mocks.resolveServiceGeneration.mockResolvedValue(service());
 		mocks.requestSceneFloorDecision.mockResolvedValue(routine);
-		expect((await decideTurnSceneFloor({ request: { storyId: 'story', playerText: 'I ask her name.' }, cast, ctx, location: null, warnings: [], player })).check).toBeNull();
+		const draw = vi.spyOn(Math, 'random');
+		try {
+			const result = await decideTurnSceneFloor({ request: { storyId: 'story', playerText: 'I ask her name.' }, cast, ctx, location: null, warnings: [], player });
+			expect(result).toMatchObject({ check: null, checkRoutine: true, requestsUsed: 1 });
+			expect(result.checkUnavailable).toBeUndefined();
+			expect(draw).not.toHaveBeenCalled();
+		} finally { draw.mockRestore(); }
 		for (const metadata of [{ floorMode: 'shadow' }, { actionCheck: 'off' }]) {
 			mocks.requestSceneFloorDecision.mockClear();
 			mocks.resolveServiceGeneration.mockResolvedValue(service(metadata));
 			const result = await decideTurnSceneFloor({ request: { storyId: 'story', playerText: 'I cut at him.' }, cast, ctx, location: null, warnings: [], player });
 			expect(result.check).toBeNull();
+			expect(result).not.toHaveProperty('checkRoutine');
+			expect(result.checkUnavailable).toBeUndefined();
 			expect(Object.keys(mocks.requestSceneFloorDecision.mock.calls[0][0].questions)).not.toContain('action_risk');
 		}
 	});
@@ -192,6 +200,29 @@ describe('deciding the floor for a turn', () => {
 		mocks.requestSceneFloorDecision.mockRejectedValue(new Error('connect ECONNREFUSED'));
 		expect(await decideTurnSceneFloor({ request: { storyId: 'story', playerText: 'I cut at the raider.' }, cast: [], ctx, location: null, warnings: [], player, rules: [], checkOnly: true }))
 			.toEqual({ floor: null, check: null, requestsUsed: 1, checkUnavailable: true });
+	});
+
+	it('reports a timed-out attempt without treating it as routine', async () => {
+		vi.useFakeTimers();
+		try {
+			mocks.resolveServiceGeneration.mockResolvedValue(service());
+			mocks.requestSceneFloorDecision.mockReturnValue(new Promise(() => {}));
+			const result = decideTurnSceneFloor({ request: { storyId: 'story', playerText: 'I cross the bridge.' }, cast: [], ctx,
+				location: null, warnings: [], player, checkOnly: true });
+			await vi.runAllTimersAsync();
+			expect(await result).toEqual({ floor: null, check: null, requestsUsed: 1, checkUnavailable: true });
+			expect(mocks.requestSceneFloorDecision).toHaveBeenCalledTimes(1);
+		} finally { vi.useRealTimers(); }
+	});
+
+	it.each([{ answers: 'wrong' }, { answers: {} }, { answers: { action_risk: choice('routine', 0.6) } },
+		{ answers: { action_risk: choice('uncertain') } }])('reports an unusable attempted check: %j', async payload => {
+		mocks.resolveServiceGeneration.mockResolvedValue(service());
+		mocks.requestSceneFloorDecision.mockResolvedValue({ durationMs: 10, json: { model: 'typesafe/jev-1.13', ...payload } });
+		const result = await decideTurnSceneFloor({ request: { storyId: 'story', playerText: 'I cross the bridge.' }, cast: [], ctx,
+			location: null, warnings: [], player, checkOnly: true });
+		expect(result).toEqual({ floor: null, check: null, requestsUsed: 1, checkUnavailable: true });
+		expect(mocks.requestSceneFloorDecision).toHaveBeenCalledTimes(1);
 	});
 
 	it('leaves the rules undecided when the request fails or Decisions is off', async () => {

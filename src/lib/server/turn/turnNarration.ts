@@ -1,3 +1,4 @@
+import { createSettledCheckStream, stripSettledCheckRequests, type SettledPlayerCheck } from './actionCheck';
 import { serviceTierOption } from '$lib/contracts/modelTasks';
 import { generationAttemptResult } from '$lib/server/engine/generationAccounting';
 import { resolveServiceGeneration } from '$lib/server/engine/llmSettings';
@@ -22,7 +23,8 @@ interface NarrationInput {
 	prepared: PreparedTurnContext;
 	request: PreparedTurnContext['request'];
 	options: Pick<ProcessTurnOptions, 'generateNarration' | 'onNarrationChunk' | 'signal'>;
-	specialists: Pick<NarrationSpecialists, 'situationalRules' | 'gmToolObservations'>;
+	specialists: Pick<NarrationSpecialists, 'situationalRules' | 'gmToolObservations' | 'actionCheckUnavailable'>;
+	settledPlayerCheck: SettledPlayerCheck | null;
 	assistantEntryId: string;
 	narrativeSystemDynamic: string;
 	effectiveNarrativePrompt: string;
@@ -53,7 +55,7 @@ interface NarrationOutcome {
 
 /** Generate the passage and account for both requests. The caller owns cancellation before save. */
 export async function narrateTurn(input: NarrationInput): Promise<NarrationOutcome> {
-	const { prepared, request, options, specialists, assistantEntryId, narrativeSystemDynamic,
+	const { prepared, request, options, specialists, settledPlayerCheck, assistantEntryId, narrativeSystemDynamic,
 		effectiveNarrativePrompt, narrativeDebugPrompt, gmObservationText, inlineTurnMemoryEnabled,
 		narratorChangesAsked, gmLed, narrationToolTokens, requiredDueRecords, stableSourceSpans,
 		requestSourceSpans, contextAfterDialogue, warnings, generationTimings, recorder } = input;
@@ -62,6 +64,8 @@ export async function narrateTurn(input: NarrationInput): Promise<NarrationOutco
 		narrativeContextRecords, narrativePromptCacheKey, promptSectionTrace, contextCounts, engineCacheDebug,
 		contextReceipt, ctxWithTimeline } = prepared;
 	const { gmToolObservations } = specialists;
+	const stripCheckCards = settledPlayerCheck?.source === 'routine';
+	const suppressCheckRequests = Boolean(settledPlayerCheck || (gmLed && specialists.actionCheckUnavailable));
 	const narrativeDebugBase = {
 		kind: 'narration' as const,
 		playerText: request.playerText,
@@ -88,8 +92,9 @@ export async function narrateTurn(input: NarrationInput): Promise<NarrationOutco
 		? narrativeGeneration.maxTokens : undefined;
 	try {
 		await assertAuthoredContextFresh(prepared);
+		const checkStream = suppressCheckRequests && options.onNarrationChunk ? createSettledCheckStream(options.onNarrationChunk, stripCheckCards) : null;
 		const visibleStream = options.onNarrationChunk
-			? createNarratorChangesStream(options.onNarrationChunk) : null;
+			? createNarratorChangesStream(checkStream ? chunk => checkStream.push(chunk) : options.onNarrationChunk) : null;
 		const memoryStream = visibleStream ? createTurnMemoryStream(chunk => visibleStream.push(chunk)) : null;
 		const result = await (options.generateNarration ?? generateServerTextWithMetrics)({
 			...narrationGenerationOptions(prepared, { systemDynamic: narrativeSystemDynamic, prompt: effectiveNarrativePrompt }),
@@ -100,10 +105,11 @@ export async function narrateTurn(input: NarrationInput): Promise<NarrationOutco
 		});
 		if (memoryStream) await memoryStream.finish();
 		if (visibleStream) await visibleStream.finish();
+		if (checkStream) await checkStream.finish();
 		secretWireHash = result.secretNoteHash;
 		const memoryOutput = parseTurnMemoryEnvelope(result.text);
 		const declaredChanges = splitNarratorChanges(memoryOutput.error === 'missing_footer' ? result.text : memoryOutput.narration);
-		narration = declaredChanges.narration;
+		narration = suppressCheckRequests ? stripSettledCheckRequests(declaredChanges.narration, stripCheckCards).trim() : declaredChanges.narration;
 		if (narratorChangesAsked) narratorChanges = { status: declaredChanges.status, changes: declaredChanges.changes };
 		inlineMemoryEnvelope = inlineTurnMemoryEnabled ? memoryOutput.envelope : null;
 		inlineMemoryError = inlineTurnMemoryEnabled ? memoryOutput.error : null;
@@ -183,8 +189,8 @@ export async function narrateTurn(input: NarrationInput): Promise<NarrationOutco
 			warnings.push(`Narration logging was unavailable; narration will still be saved: ${logError instanceof Error ? logError.message : String(logError)}`);
 		}
 
-		// A GM-led turn keeps the dice: a check marker it still writes is rolled on the d20, never weighed by the Decisions model.
-		const roll = oocMode ? null : await resolveTurnCheck(narration, { ctx: ctxWithTimeline, playerText: request.playerText, storyId: request.storyId, signal: options.signal,
+		// Legacy inline requests belong only to turns without upstream check authority.
+		const roll = oocMode || suppressCheckRequests ? null : await resolveTurnCheck(narration, { ctx: ctxWithTimeline, playerText: request.playerText, storyId: request.storyId, signal: options.signal,
 			...(gmLed ? { resolveService: async () => null } : {}) });
 		if (roll) await continueRoll(roll);
 	} catch (error) {

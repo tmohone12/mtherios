@@ -1,17 +1,19 @@
+import { randomUUID } from 'node:crypto';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import postgres from 'postgres';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
-import { eq } from 'drizzle-orm';
+import { eq, sql } from 'drizzle-orm';
 
 vi.mock('$env/dynamic/private', () => ({ env: process.env }));
 
 import { closeDb, getDb } from '$lib/server/db/client';
 import * as schema from '$lib/server/db/schema';
 import { resolveModelTask } from '$lib/server/engine/modelSettings';
-import { processTurn } from '$lib/server/turn/orchestrator';
-import { startAgentRun } from '$lib/server/engine/agentRuns';
-import { gmTurnReceiptSchema } from '$lib/contracts/memory';
+import { decideNarrationSpecialists, prepareTurnContext, processTurn } from '$lib/server/turn/orchestrator';
+import { getAgentRun, respondAgentRun, startAgentRun } from '$lib/server/engine/agentRuns';
+import { createAgentRuntimeBudget } from '$lib/server/engine/agentRuntime';
+import { gmTurnReceiptSchema, turnRequestSchema } from '$lib/contracts/memory';
 
 const databaseUrl = process.env.MYTHENGINE_DIALOGUE_TEST_DATABASE_URL;
 const integration = databaseUrl && /(?:test|lifecycle)/i.test(new URL(databaseUrl).pathname) ? describe : describe.skip;
@@ -738,6 +740,100 @@ integration('retired secondary NPC dialogue rewrite in the production turn pipel
 				else process.env.MYTHENGINE_CONTEXT_MODE = prevMode;
 			}
 		}
+	}, 60_000);
+
+	it.each([
+		['saved Decisions actionCheck', false], ['accepted native askPlayerToRoll', false],
+		['saved Decisions actionCheck', true], ['accepted native askPlayerToRoll', true],
+	] as const)('settled bridge: %s (marker only: %s)', async (path, markerOnly) => {
+		await resetModels(false);
+		const decisions = path === 'saved Decisions actionCheck';
+		const storyId = `settled_bridge_${randomUUID()}`;
+		const { shelfId } = await createStory(storyId, { gmLed: true, beliefs: false });
+		const attempt = 'cross the bridge unseen';
+		const turn = turnRequestSchema.parse(turnRequest(storyId, storyId, `I ${attempt}.`));
+		const prose = '[Great Hall]\nIlan slips across the bridge before the guards turn back.';
+		const reply = `${markerOnly ? '' : `${prose} `}{{check:Stealth:hard:cross the bridge unseen}}\n\n<update_world>{}</update_world>`;
+		const actionCheck = { skill: 'Stealth', difficulty: 'hard', attempt, tier: 'success',
+			odds: { success: 0.85, success_cost: 0.05, failure: 0.05, failure_complication: 0.05 }, confidence: 0.95, model: 'typesafe/jev-1.13' } as const;
+		const callId = 'bridge_stealth';
+		const diceExpression = '1d1+19';
+		await withFakeProvider((body, _request, index) => {
+			if (!decisions && index === 0) {
+				return Response.json({ choices: [{ finish_reason: 'tool_calls', message: { role: 'assistant', content: null,
+					tool_calls: [{ id: callId, type: 'function', function: { name: 'askPlayerToRoll',
+						arguments: JSON.stringify({ reason: attempt, diceExpression, skillName: 'Stealth' }) } }] } }], usage: usage() });
+			}
+			if (!decisions && index === 1) return plainResponse(body, reply);
+			// Let an unwanted continuation finish so its persisted prose and receipt can also be checked.
+			return plainResponse(body, 'Unexpected second resolution of the crossing.');
+		}, async requests => {
+			let run: Awaited<ReturnType<typeof getAgentRun>>;
+			if (decisions) {
+				// A finished GM reply checkpoint, with Decisions saved before the GM wrote it.
+				const runId = `run_${storyId}`;
+				const prepared = await prepareTurnContext(turn);
+				const specialists = await decideNarrationSpecialists({ request: turn, prepared, options: { gmLed: true, researchAlreadyPerformed: true } });
+				const baseMessages = [...prepared.prompt.messages, { role: 'user', content: turn.playerText }];
+				const continuation = {
+					runtime: 'pi-v1', receipts: [], gmLed: { baseMessages: baseMessages.length, compact: Boolean(prepared.prompt.continuity), npcNaming: false },
+					state: { budget: createAgentRuntimeBudget(), messages: [...baseMessages, { role: 'assistant', content: reply }] },
+					narrationSpecialists: { ...specialists, actionCheck },
+				};
+				await getDb().execute(sql`insert into agent_runs (id, project_id, game_id, client_turn_id, status, request, continuation, lease_until, expires_at)
+					values (${runId}, ${shelfId}, ${storyId}, ${turn.clientTurnId}, 'running', ${JSON.stringify(turn)}::jsonb,
+					${JSON.stringify(continuation)}::jsonb, now() - interval '1 minute', now() + interval '1 day')`);
+				const scope = { runId, storyId };
+				run = await vi.waitFor(async () => {
+					const snapshot = await getAgentRun(scope);
+					expect(['running', 'committing'], `${path}: recovery still pending`).not.toContain(snapshot.status);
+					return snapshot;
+				}, { timeout: 15_000, interval: 100 });
+			} else {
+				const paused = await startAgentRun({ turn, wait: true }, storyId);
+				expect(paused.status, `${path}: pause (${paused.error})`).toBe('awaiting_input');
+				expect(paused.interactions).toHaveLength(1);
+				const [interaction] = paused.interactions;
+				expect(interaction).toMatchObject({ kind: 'roll', status: 'pending', options_meta: { diceExpression, skillName: 'Stealth' } });
+				run = await respondAgentRun({ runId: paused.id, storyId, interactionId: interaction.id,
+					expectedRevision: interaction.revision, response: { roll: true }, wait: true });
+				const answer = requests[1]?.body.messages?.find((message: { role: string; tool_call_id?: string }) =>
+					message.role === 'tool' && message.tool_call_id === callId);
+				expect.soft(JSON.parse(answer?.content ?? 'null'), `${path}: resumed GM saw the accepted roll`)
+					.toMatchObject({ diceExpression, skillName: 'Stealth', total: 20 });
+				const resumedTools = (requests[1]?.body.tools ?? []).map((tool: { function: { name: string } }) => tool.function.name);
+				expect.soft(resumedTools).not.toContain('askPlayerToRoll');
+				expect.soft(resumedTools).toContain('gmRollDice');
+				expect.soft(run.interactions, `${path}: exactly one answered roll`).toMatchObject([
+					{ id: interaction.id, kind: 'roll', status: 'answered', response: { diceExpression, total: 20 } },
+				]);
+			}
+			expect.soft(run.status, `${path}: completion (${run.error})`).toBe(markerOnly ? 'failed' : 'completed');
+			expect.soft(requests.map(request => request.model), `${path}: no extra provider request for continuation or extraction`)
+				.toEqual(decisions ? [] : ['replay-gm', 'replay-gm']);
+			expect.soft(run.interactions, `${path}: no second interaction`).toHaveLength(decisions ? 0 : 1);
+			expect.soft(run.rolls, `${path}: no additional GM roll`).toHaveLength(0);
+			const entry = await narrationEntry(`narration_${turn.clientTurnId}`);
+			const jobs = await getDb().execute(sql`select id from backend_jobs where story_id=${storyId} and type='extract_turn_state'`);
+			expect.soft(jobs, `${path}: no classifier job`).toHaveLength(0);
+			if (markerOnly) {
+				expect.soft(run.error).toMatch(/empty response/i);
+				expect.soft(entry).toBeUndefined();
+				expect.soft(await narrationEntry(`entry_${turn.clientTurnId}`)).toBeUndefined();
+				return;
+			}
+			const saved = entry?.content ?? '';
+			const cards = saved.match(/\{\{odds:[^}]+\}\}/g) ?? [];
+			expect.soft(cards, `${path}: only the original Decisions card, if any`).toEqual(decisions
+				? [`{{odds:Stealth|${attempt}|success|85,5,5,5|decisions}}`] : []);
+			const savedProse = decisions ? saved.replace(/\{\{odds:[^}]+\}\}/g, '').replace(/\n{2,}/g, '\n').trim() : saved;
+			expect.soft(savedProse, `${path}: saved prose without a redundant marker`).toBe(prose);
+			expect.soft(turnOf(run)?.narration, `${path}: returned narration matches the saved passage`).toBe(saved);
+			expect.soft(entry?.metadata, `${path}: retained empty GM update in the saved receipt`).toMatchObject({
+				stateExtraction: { source: 'gm_update' }, gmLed: { updateDeclared: true, used: true, operations: 0 },
+				gmTurnReceipt: { stateExtractionMode: 'sync', stateExtractionStatus: 'succeeded' },
+			});
+		});
 	}, 60_000);
 
 	it('keeps dice and invalidates the GM update on failed continuation, but never saves after abort', async () => {

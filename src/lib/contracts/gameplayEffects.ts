@@ -105,11 +105,14 @@ export function normalizeEffectText(value: string): string {
 }
 
 /** Whitespace, curly quotes and dash variants differ between model quotes and stored prose. */
-export function quoteInSource(quote: string, sourceText: string): boolean {
-	const clean = (value: string) => value.replace(/[‘’‛′]/g, "'").replace(/[“”‟″]/g, '"')
+export function normalizeEffectQuote(value: string): string {
+	return value.replace(/[‘’‛′]/g, "'").replace(/[“”‟″]/g, '"')
 		.replace(/[–—−]/g, '-').replace(/…/g, '...').replace(/\s+/g, ' ').trim().toLowerCase();
-	const needle = clean(quote);
-	return needle.length >= 8 && clean(sourceText).includes(needle);
+}
+
+export function quoteInSource(quote: string, sourceText: string): boolean {
+	const needle = normalizeEffectQuote(quote);
+	return needle.length >= 8 && normalizeEffectQuote(sourceText).includes(needle);
 }
 
 const HP_NAMES = new Set(['hp', 'hit points', 'hitpoints', 'hit point', 'health', 'health points', 'life']);
