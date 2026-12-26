@@ -1,6 +1,6 @@
 # Working on MythEngine (Therios)
 
-This file is the working agreement for any coding agent in this repository. [ARCHITECTURE.md](ARCHITECTURE.md) is the system reference. [CLAUDE.md](CLAUDE.md) only points here.
+This file is the working agreement for any coding agent in this repository. [ARCHITECTURE.md](ARCHITECTURE.md) is the system reference.
 
 MythEngine is a local AI role-play engine for long campaigns: a Node server that owns the stories, the model calls and the background work, and a SvelteKit browser client that shows and edits them. The project used to be called Mtherios (Therios); that name survives in identifiers, environment variables (`MTHERIOS_*`), database names and a few file names (`scripts/mtheriosd.mjs`). Treat both names as the same project and do not rename identifiers in passing.
 
@@ -116,11 +116,11 @@ On this machine `pwsh` is not on PATH; use `powershell.exe -ExecutionPolicy Bypa
 | `src/lib/components`, `stores`, `services` | The browser UI, its state, and its clients for the server |
 | `scripts` | Server entry (`mythengined.mjs`), configuration (`runtime-config.mjs`), build, database and Docker helpers, the `app-*` CLIs, the MCP server, `wiki-core/`. Files named `repair-*`, `seed-*`, `verify-*` and the `.py` files are one-off jobs for past stories: history, not tools to rerun |
 | `drizzle` | Database migrations |
-| `evals`, `experiments` | Evaluation fixtures and the Pi role-play prototype that some tests import |
+| `evals` | Evaluation fixtures |
 | `docs` | Documentation, see [docs/README.md](docs/README.md) |
 | `data`, `build`, `.svelte-kit`, `node_modules` | Local data and generated output, all ignored by git |
 
-Keep the root as it is: configuration, the three entry files, `README.md`, `AGENTS.md`, `CLAUDE.md`, `ARCHITECTURE.md`. New notes, plans and reports go under `docs/` (a dated report in `docs/history`). Screenshots, logs, probe scripts and other working files go in a scratch folder outside the repository or under `data/`, never in the root. Test evidence files go in `.codex-run/`, which git ignores.
+Keep the root as it is: configuration, the three entry files, `README.md`, `AGENTS.md`, `ARCHITECTURE.md`. New notes, plans and reports go under `docs/` (a dated report in `docs/history`). Screenshots, logs, probe scripts and other working files go in a scratch folder outside the repository or under `data/`, never in the root. Test evidence files go in `.codex-run/`, which git ignores.
 
 ## Keeping the documentation true
 
