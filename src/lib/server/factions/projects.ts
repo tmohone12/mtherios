@@ -11,22 +11,11 @@ import {
 	sourceRefs,
 	stories,
 } from '$lib/server/db/schema';
+import { nowIso, asRecord, asStringArray } from '$lib/server/values';
 
 type Db = ReturnType<typeof getDb>;
 type FactionProjectRow = typeof factionProjects.$inferSelect;
 type FactionResourceRow = typeof factionResources.$inferSelect;
-
-function nowIso(): string {
-	return new Date().toISOString();
-}
-
-function asRecord(value: unknown): Record<string, unknown> {
-	return value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {};
-}
-
-function asStringArray(value: unknown): string[] {
-	return Array.isArray(value) ? value.filter((item): item is string => typeof item === 'string') : [];
-}
 
 function normalizedKey(value: string): string {
 	return value.toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();

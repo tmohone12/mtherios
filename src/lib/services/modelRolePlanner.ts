@@ -98,12 +98,6 @@ export interface TaskOverridePatch {
 	metadata?: Record<string, unknown>;
 }
 
-export interface BatchBudgetDraft {
-	maxCostUsd: number | null;
-	inputUsdPerMillion: number | null;
-	outputUsdPerMillion: number | null;
-}
-
 export const AGENT_BUDGET_KEYS = ['maxRequests', 'maxToolCalls', 'maxTokens', 'timeoutMs', 'maxCostUsd'] as const;
 export type AgentBudgetKey = typeof AGENT_BUDGET_KEYS[number];
 export type AgentBudgetDraft = Partial<Record<AgentBudgetKey, number | null>>;
@@ -119,7 +113,6 @@ export type ModelSettingsChange =
 	| { kind: 'roleEnabled'; role: ModelRoleId; enabled: boolean | null }
 	| { kind: 'clearRoleModel'; role: ModelRoleId }
 	| { kind: 'decisionsMetadata'; decisionMode?: DecisionMode; floorMode?: FloorMode }
-	| { kind: 'batchBudget'; budget: BatchBudgetDraft | null }
 	/** Only the keys the player edited: a re-plan must not reset a limit another device just set. */
 	| { kind: 'agentBudget'; taskId: string; values: AgentBudgetDraft }
 	| { kind: 'taskOverride'; taskId: string; patch: TaskOverridePatch }
@@ -206,18 +199,6 @@ export function generationProblem(key: GenerationKey | 'contextBudget' | 'contex
 		case 'contextBudget': return Number.isInteger(value) && (value as number) > 0 ? null : 'Scene budget must be a positive whole number.';
 		case 'contextWindowTokens': return Number.isInteger(value) && (value as number) >= 1024 && (value as number) <= 10_000_000 ? null : 'Context window must be a whole number from 1,024 to 10,000,000.';
 	}
-}
-
-/** Batch helpers need all three numbers (assistantBatchBudget.ts pricingSchema), or none. */
-export function batchBudgetProblem(budget: BatchBudgetDraft): string | null {
-	const values = [budget.maxCostUsd, budget.inputUsdPerMillion, budget.outputUsdPerMillion];
-	if (values.every(value => value === null || value === undefined)) return null;
-	if (values.some(value => value === null || value === undefined)) return 'Fill all three values.';
-	if (!isFiniteNumber(budget.maxCostUsd) || budget.maxCostUsd <= 0 || budget.maxCostUsd > 1000) return 'Max batch spend must be more than 0 and at most 1000 USD.';
-	for (const price of [budget.inputUsdPerMillion, budget.outputUsdPerMillion]) {
-		if (!isFiniteNumber(price) || price < 0 || price > 1000) return 'Prices must be from 0 to 1000 USD per million tokens.';
-	}
-	return null;
 }
 
 const AGENT_BUDGET_LABELS: Record<AgentBudgetKey, string> = {
@@ -866,10 +847,6 @@ export function modelReadiness(view: ModelSettingsView): ModelReadiness {
 		const needsKey = /needs an API key/i.test(task.provenance.reason ?? '');
 		warn(task.definition.id, `${task.definition.label} is on but ${needsKey ? 'needs an API key' : 'needs setup'}.`);
 	}
-	const batch = view.tasks.find(task => task.definition.id === 'batchAuthoring');
-	if (batch?.provenance.enabled && !asRecord(batch.override?.metadata).batchBudget) {
-		warn('batchAuthoring', 'Batch helpers need a spend ceiling (Authoring drawer), unless the server environment sets MYTHENGINE_BATCH_* values.');
-	}
 	return { ready: failing.length === 0, failing, warnings };
 }
 
@@ -1183,19 +1160,6 @@ export function planDecisionsMetadata(view: ModelSettingsView, change: { decisio
 	return finish(draft);
 }
 
-/** Batch helpers' spend ceiling: all three numbers or none (removes it). A partial entry is refused. */
-export function planBatchBudget(view: ModelSettingsView, change: { budget: BatchBudgetDraft | null }, options?: PlanOptions): ModelSettingsPlan | null {
-	const budget = change.budget ?? { maxCostUsd: null, inputUsdPerMillion: null, outputUsdPerMillion: null };
-	const problem = batchBudgetProblem(budget);
-	if (problem) throw new ModelPlanError(problem);
-	const empty = budget.maxCostUsd === null || budget.maxCostUsd === undefined;
-	const draft = createDraft(view, options);
-	mergeTaskMetadata(draft, 'batchAuthoring', {
-		batchBudget: empty ? null : { maxCostUsd: budget.maxCostUsd, inputUsdPerMillion: budget.inputUsdPerMillion, outputUsdPerMillion: budget.outputUsdPerMillion },
-	});
-	return finish(draft);
-}
-
 /** Agent run limits (metadata.agentBudget). Blank removes a key; unknown saved keys are kept. */
 export function planAgentBudget(view: ModelSettingsView, change: { taskId: string; values: AgentBudgetDraft }, options?: PlanOptions): ModelSettingsPlan | null {
 	const problem = agentBudgetProblem(change.values);
@@ -1491,7 +1455,6 @@ function planChange(view: ModelSettingsView, change: ModelSettingsChange, option
 		case 'roleEnabled': return planRoleEnabled(view, change, options);
 		case 'clearRoleModel': return planClearRoleModel(view, change, options);
 		case 'decisionsMetadata': return planDecisionsMetadata(view, change, options);
-		case 'batchBudget': return planBatchBudget(view, change, options);
 		case 'agentBudget': return planAgentBudget(view, change, options);
 		case 'taskOverride': return planTaskOverride(view, change, options);
 		case 'taskProfile': return planTaskProfile(view, change, options);

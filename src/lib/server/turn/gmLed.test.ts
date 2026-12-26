@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { worldStateUpdateSchema } from '$lib/services/ai/tools/schemas';
 import {
-	GM_LED_PASSAGE_INSTRUCTION, GM_LED_TURN_REMINDER, GM_WORLD_UPDATE_FIELDS, gmLedTurnContext, NARRATION_ONLY_INSTRUCTION, gmLedInstruction, gmLedReply, gmWorldUpdateQuoteProblems, guessAddressee, readGmWorldUpdateArgs,
+	createGmWorldUpdateStream, GM_LED_PASSAGE_INSTRUCTION, GM_LED_TURN_REMINDER, GM_WORLD_UPDATE_FIELDS, gmLedTurnContext, NARRATION_ONLY_INSTRUCTION, gmLedInstruction, gmLedReply, gmWorldUpdateQuoteProblems, guessAddressee, readGmWorldUpdateArgs,
 	renderGmLedDueEvents, splitGmWorldUpdate,
 } from './gmLed';
 import { parseStateExtractionResult } from './orchestrator';
@@ -235,5 +235,31 @@ describe('the GM-led instruction and the cast\'s reactions', () => {
 		expect(gmLedInstruction({ tools: [], npcReactionsDecided: true })).toContain('<scene_floor>');
 		expect(gmLedInstruction({ tools: [], npcReactionsDecided: true })).toContain('<npc_reactions>');
 		expect(gmLedInstruction({ tools: [] })).not.toContain('<scene_floor>');
+	});
+});
+
+describe('createGmWorldUpdateStream', () => {
+	it('streams visible narration chunks and stops cleanly before <update_world> split across chunks', async () => {
+		const emitted: string[] = [];
+		let doneCount = 0;
+		const stream = createGmWorldUpdateStream(chunk => { emitted.push(chunk); }, () => { doneCount += 1; });
+		for (const part of ['The bronze doors ', 'swing wide.\n\n```xml\n<upd', 'ate_world>\n{"characters":[]}\n</update_world>']) {
+			await stream.push(part);
+		}
+		expect(doneCount).toBe(1);
+		await stream.finish();
+		expect(doneCount).toBe(1);
+		expect(emitted.join('')).toBe('The bronze doors swing wide.');
+	});
+
+	it('can reset between tool rounds and stream the final passage', async () => {
+		const emitted: string[] = [];
+		const stream = createGmWorldUpdateStream(chunk => { emitted.push(chunk); });
+		await stream.push('Checking the ledger...');
+		stream.reset();
+		emitted.length = 0;
+		await stream.push('The harbor bells ring.');
+		await stream.finish();
+		expect(emitted.join('')).toBe('The harbor bells ring.');
 	});
 });

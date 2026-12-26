@@ -54,9 +54,7 @@ export interface ProviderServices {
   narrative: ServiceModelDefaults
   classification: ServiceModelDefaults
   memory: ServiceModelDefaults
-  suggestions: ServiceModelDefaults
   agentic: ServiceModelDefaults
-  wizard: ServiceModelDefaults
   translation: ServiceModelDefaults
 }
 
@@ -77,16 +75,14 @@ export interface ProviderConfig {
 // ============================================================================
 
 function makeServiceDefaults(
-  models: { narrative: string; classification: string; memory: string; suggestions: string; agentic: string; wizard: string; translation: string },
+  models: { narrative: string; classification: string; memory: string; agentic: string; translation: string },
   overrides?: Partial<Record<keyof ProviderServices, Partial<ServiceModelDefaults>>>,
 ): ProviderServices {
   const base: ProviderServices = {
     narrative: { model: models.narrative, temperature: 1.0, maxTokens: 8192, reasoningEffort: 'high' },
     classification: { model: models.classification, temperature: 0.5, maxTokens: 8192, reasoningEffort: 'high' },
     memory: { model: models.memory, temperature: 0.5, maxTokens: 8192, reasoningEffort: 'high' },
-    suggestions: { model: models.suggestions, temperature: 0.8, maxTokens: 8192, reasoningEffort: 'off' },
     agentic: { model: models.agentic, temperature: 1.0, maxTokens: 8192, reasoningEffort: 'high' },
-    wizard: { model: models.wizard, temperature: 0.8, maxTokens: 8192, reasoningEffort: 'off' },
     translation: { model: models.translation, temperature: 1.0, maxTokens: 8192, reasoningEffort: 'off' },
   };
   if (overrides) {
@@ -131,9 +127,7 @@ export const PROVIDERS: Record<ProviderType, ProviderConfig> = {
         narrative: 'z-ai/glm-5',
         classification: 'x-ai/grok-4.1-fast',
         memory: 'x-ai/grok-4.1-fast',
-        suggestions: 'deepseek/deepseek-v3.2',
         agentic: 'z-ai/glm-5',
-        wizard: 'deepseek/deepseek-v3.2',
         translation: 'google/gemini-3-flash-preview',
       },
     ),
@@ -167,14 +161,11 @@ export const PROVIDERS: Record<ProviderType, ProviderConfig> = {
         narrative: 'zai-org/glm-5:thinking',
         classification: 'stepfun-ai/step-3.5-flash:thinking',
         memory: 'stepfun-ai/step-3.5-flash:thinking',
-        suggestions: 'deepseek/deepseek-v3.2',
         agentic: 'zai-org/glm-5:thinking',
-        wizard: 'deepseek/deepseek-v3.2',
         translation: 'openai/gpt-oss-120b',
       },
       {
         narrative: { temperature: 0.8 },
-        wizard: { reasoningEffort: 'high' },
         translation: { reasoningEffort: 'high' },
       },
     ),
@@ -456,14 +447,10 @@ export const PROVIDERS: Record<ProviderType, ProviderConfig> = {
         narrative: 'glm-5.2',
         classification: 'glm-5-turbo',
         memory: 'glm-5-turbo',
-        suggestions: 'glm-5-turbo',
         agentic: 'glm-5.2',
-        wizard: 'glm-5-turbo',
         translation: 'glm-5-turbo',
       },
       {
-        suggestions: { reasoningEffort: 'off' },
-        wizard: { reasoningEffort: 'off' },
         translation: { reasoningEffort: 'off' },
       },
     ),
@@ -611,9 +598,7 @@ export const PROVIDERS: Record<ProviderType, ProviderConfig> = {
         narrative: 'google/gemini-2.5-flash',
         classification: 'google/gemini-2.5-flash-lite',
         memory: 'google/gemini-2.5-flash-lite',
-        suggestions: 'google/gemini-2.5-flash-lite',
         agentic: 'google/gemini-2.5-flash',
-        wizard: 'google/gemini-2.5-flash-lite',
         translation: 'google/gemini-2.5-flash-lite',
       },
       {
@@ -694,11 +679,6 @@ export function getBaseUrl(providerType: ProviderType): string | undefined {
   return url || undefined
 }
 
-/** Check if a provider has a default endpoint (doesn't require custom URL) */
-export function hasDefaultEndpoint(providerType: ProviderType): boolean {
-  return providerType !== 'openai-compatible'
-}
-
 /** Get all providers as a list for UI dropdowns */
 export function getProviderList(): Array<{
   value: ProviderType
@@ -710,41 +690,4 @@ export function getProviderList(): Array<{
     label: PROVIDERS[key].name,
     description: PROVIDERS[key].description,
   }))
-}
-
-/** Check if a provider supports reasoning/thinking */
-export function supportsReasoning(providerType: ProviderType): boolean {
-  return PROVIDERS[providerType].capabilities.reasoning !== false
-}
-
-/** Get the reasoning mode for a provider */
-export function getReasoningMode(
-  providerType: ProviderType,
-): 'native' | 'openrouter' | 'fetched' | 'heuristic' | false {
-  return PROVIDERS[providerType].capabilities.reasoning
-}
-
-/** Get the reasoning extraction method for a provider */
-export function getReasoningExtraction(
-  providerType: ProviderType,
-): 'sdk-native' | 'api-field' | 'think-tag' | undefined {
-  return PROVIDERS[providerType].capabilities.reasoningExtraction
-}
-
-/**
- * Check if a model supports reasoning controls (slider).
- * For 'fetched' providers (e.g., NanoGPT), check the profile's reasoningModels list.
- * For other providers, we assume all models support reasoning if the provider does.
- */
-export function modelSupportsReasoning(
-  modelId: string,
-  providerType: ProviderType,
-  reasoningModels?: string[],
-): boolean {
-  const config = PROVIDERS[providerType]
-  if (config.capabilities.reasoning === false) return false
-  if (config.capabilities.reasoning === 'fetched') {
-    return reasoningModels?.includes(modelId) ?? false
-  }
-  return true
 }

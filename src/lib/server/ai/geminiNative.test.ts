@@ -133,6 +133,12 @@ describe('a native reply as a chat completion', () => {
 			.toMatchObject({ choices: [{ delta: { content: 'rings.' }, finish_reason: 'stop' }], usage: { prompt_tokens: 1000 } });
 		expect(fromGeminiStreamEvent({ candidates: [{ content: { parts: [{ text: 'hm', thought: true }] } }] }, 'm')).toBeNull();
 		expect(fromGeminiStreamEvent({ error: { code: 429, message: 'Quota' } }, 'm')).toMatchObject({ choices: [{ finish_reason: 'error' }], error: { code: 429 } });
+		const toolEvent = fromGeminiStreamEvent({
+			candidates: [{ finishReason: 'STOP', content: { parts: [{ functionCall: { name: 'search', args: { query: 'Qarth' } }, thoughtSignature: 'sig-1' }] } }],
+		}, 'm') as any;
+		expect(toolEvent.choices[0].finish_reason).toBe('tool_calls');
+		expect(toolEvent.choices[0].delta.tool_calls[0].function).toEqual({ name: 'search', arguments: '{"query":"Qarth"}' });
+		expect(toolEvent.choices[0].delta.reasoning_details[0]).toMatchObject({ type: 'gemini.parts', parts: [{ functionCall: { name: 'search' }, thoughtSignature: 'sig-1' }] });
 	});
 });
 

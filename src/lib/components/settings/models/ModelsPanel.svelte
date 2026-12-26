@@ -109,7 +109,7 @@
 	async function refresh() {
 		status = '';
 		await load();
-		// Keep the browser mirror (Memory budget, suggestions gate, Prompts) in step with the server.
+		// Keep the browser mirror (Memory budget, Prompts) in step with the server.
 		await refreshTerminalLlmSettings().catch(() => undefined);
 	}
 

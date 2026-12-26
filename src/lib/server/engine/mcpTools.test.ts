@@ -70,7 +70,8 @@ describe('mtherios MCP engine tools', () => {
 		const names = new Set(mcp.tools.map((tool) => tool.name));
 
 		expect(names).toContain('mtherios_engine_command');
-		expect(names).toContain('mtherios_orchestrator_run');
+		expect(names).not.toContain('mtherios_orchestrator_run');
+		expect(names).not.toContain('mythengine_orchestrator_run');
 		expect(names).toContain('mtherios_timeline_brief');
 		expect(names).toContain('mtherios_timeline_schedule');
 		expect(names).toContain('mtherios_inject_plot_direction');
@@ -137,43 +138,6 @@ describe('mtherios MCP engine tools', () => {
 		expect(context.properties.postChapterBuffer).toMatchObject({ type: 'integer', minimum: 0, maximum: 100 });
 		expect(context.properties.chaptersPerArc).toMatchObject({ type: 'integer', minimum: 2, maximum: 50 });
 		expect(context.properties.deferStateExtraction).toEqual({ type: 'boolean' });
-	});
-
-	it('advertises the complete orchestrator modes, roles, context, and defaults', () => {
-		const orchestrator = mcp.tools.find((tool) => tool.name === 'mtherios_orchestrator_run')?.inputSchema as {
-			properties: Record<string, Record<string, unknown>>;
-		};
-		const context = orchestrator.properties.context as {
-			properties: Record<string, Record<string, unknown>>;
-			default: Record<string, unknown>;
-			additionalProperties: boolean;
-		};
-		const roles = orchestrator.properties.roles as {
-			items: { enum: string[] };
-		};
-
-		expect(orchestrator.properties.mode.enum).toEqual(['turn', 'world_tick', 'audit', 'memory', 'lore_curation', 'custom']);
-		expect(roles.items.enum).toEqual([
-			'dm_narrator',
-			'rules_referee',
-			'state_scribe',
-			'lorekeeper',
-			'lore_curator',
-			'faction_simulator',
-			'npc_memory',
-			'continuity_auditor',
-		]);
-		expect(context.additionalProperties).toBe(false);
-		expect(context.default).toEqual({
-			sceneEntityIds: [],
-			presentNpcIds: [],
-			threadIds: [],
-			includeSecret: false,
-		});
-		expect(context.properties.memoryTokenBudget).toMatchObject({ minimum: 0, maximum: 100000 });
-		expect(context.properties.contextBudget).toMatchObject({ minimum: 1, maximum: 1000000 });
-		expect(context.properties.entryLimit).toMatchObject({ minimum: 1, maximum: 200 });
-		expect(orchestrator.properties.maxToolCalls).toMatchObject({ minimum: 1, maximum: 20, default: 8 });
 	});
 
 	it('advertises canonical timeline event and visibility values', () => {
@@ -258,6 +222,12 @@ describe('mtherios MCP engine tools', () => {
 		expect(requestCount).toBe(0);
 	});
 
+	it.each(['world.delivery', 'world.rival'])('keeps private %s operations out of the generic model tool', async command => {
+		await expect(mcp.callTool('mtherios_engine_command', {
+			storyId: 'story_alpha', command, args: { action: 'read', agreementId: 'hidden' },
+		}, { requestJson: async () => { throw Error('Reached transport'); } })).rejects.toThrow('Local author required');
+	});
+
 	it('routes generic engine commands to the backend command envelope', async () => {
 		const requests: Array<{ path: string; body: unknown }> = [];
 		const result = await mcp.callTool('mtherios_engine_command', {
@@ -293,50 +263,21 @@ describe('mtherios MCP engine tools', () => {
 		}]);
 	});
 
-	it('routes orchestrator tool calls through the shared engine command gateway', async () => {
-		const requests: Array<{ path: string; body: unknown }> = [];
-		await mcp.callTool('mtherios_orchestrator_run', {
-			storyId: 'story_alpha',
-			mode: 'turn',
-			goal: 'Prepare the next text RPG response.',
-			playerText: 'I ask who benefits from the marriage.',
-			clientTurnId: 'turn_agent_1',
-			execute: false,
-			context: {
-				presentNpcIds: ['npc_mira'],
-				sceneEntityIds: ['npc_mira', 'faction_harbor'],
-				memoryTokenBudget: 640,
-				contextBudget: 8000,
-			},
-			clientCommandId: 'cmd_orchestrator',
-		}, {
-			requestJson: async (requestPath, options = {}) => {
-				requests.push({ path: requestPath, body: JSON.parse(String(options.body)) });
+	it('refuses stale orchestrator tool calls in both namespaces without calling the engine gateway', async () => {
+		for (const name of ['mtherios_orchestrator_run', 'mythengine_orchestrator_run']) {
+			const requests: unknown[] = [];
+			const requestJson = async (requestPath: string, options?: Record<string, unknown>) => {
+				requests.push({ requestPath, options });
 				return { ok: true };
-			},
-		});
-
-		expect(requests).toEqual([{
-			path: '/api/engine/command',
-			body: {
+			};
+			await expect(mcp.callTool(name, {
 				storyId: 'story_alpha',
-				command: 'orchestrator.run',
-				clientCommandId: 'cmd_orchestrator',
-				args: {
-					mode: 'turn',
-					goal: 'Prepare the next text RPG response.',
-					playerText: 'I ask who benefits from the marriage.',
-					clientTurnId: 'turn_agent_1',
-					execute: false,
-					context: {
-						presentNpcIds: ['npc_mira'],
-						sceneEntityIds: ['npc_mira', 'faction_harbor'],
-						memoryTokenBudget: 640,
-						contextBudget: 8000,
-					},
-				},
-			},
-		}]);
+				mode: 'turn',
+				goal: 'Prepare the next text RPG response.',
+				execute: true,
+			}, { requestJson })).rejects.toThrow('Unknown tool: mtherios_orchestrator_run');
+			expect(requests).toEqual([]);
+		}
 	});
 
 	it('routes legacy run-turn tool calls through the shared engine command gateway', async () => {

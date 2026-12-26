@@ -35,12 +35,14 @@ describe('built-in type settings',()=>{
     mocks.getDb.mockReturnValue({transaction:(fn:(tx:{execute:typeof execute})=>unknown)=>fn({execute})});
     await expect(saveCanonicalType({projectId:'p',kind:'items',expectedRevision:1,definition:{gmContextMode:'partial',layout:[]},confirmedClear:true})).rejects.toMatchObject({code:'REVISION_CONFLICT'});expect(execute).toHaveBeenCalledTimes(2);
   });
-  it('previews clearing without a write, then requires explicit confirmation to save',async()=>{
-    const execute=vi.fn().mockResolvedValueOnce([{id:'p'}]).mockResolvedValueOnce([]).mockResolvedValueOnce([{total:0,inherited:0,pinned:0,partial:0,estimated_chars:0}]).mockResolvedValueOnce([{id:'p'}]).mockResolvedValueOnce([]);
-    mocks.getDb.mockReturnValue({transaction:(fn:(tx:{execute:typeof execute})=>unknown)=>fn({execute})});
-    const request={projectId:'p',kind:'items',expectedRevision:0,definition:{gmContextMode:'searchable',layout:[]}};
-    expect(await saveCanonicalType(request,true)).toMatchObject({requiresClearConfirmation:true,revision:0});
-    await expect(saveCanonicalType(request)).rejects.toMatchObject({code:'CONFIRMATION_REQUIRED'});expect(execute).toHaveBeenCalledTimes(5);
+  it('rejects clearing a saved layout through the public preview and save without mutation',async()=>{
+    const prior={...defaultCanonicalType('items'),layout:[{title:'Old',fields:[{path:'name',label:'Name'}]}]};
+    const previewTx={execute:vi.fn().mockResolvedValueOnce([{id:'p'}]).mockResolvedValueOnce([{revision:1,definition:prior}])};
+    mocks.getDb.mockReturnValue({transaction:(fn:(value:{execute:typeof previewTx.execute})=>unknown)=>fn(previewTx)});
+    await expect(saveCanonicalType({projectId:'p',kind:'items',expectedRevision:1,definition:{...prior,layout:[]}},true)).rejects.toMatchObject({code:'INVALID_CONTENT'});expect(previewTx.execute).toHaveBeenCalledTimes(2);
+    const saveTx={execute:vi.fn().mockResolvedValueOnce([{id:'p'}]).mockResolvedValueOnce([{revision:1,definition:prior}])};
+    mocks.getDb.mockReturnValue({transaction:(fn:(value:{execute:typeof saveTx.execute})=>unknown)=>fn(saveTx)});
+    await expect(saveCanonicalType({projectId:'p',kind:'items',expectedRevision:1,definition:{...prior,layout:[]},confirmedClear:true})).rejects.toMatchObject({code:'INVALID_CONTENT'});expect(saveTx.execute).toHaveBeenCalledTimes(2);
   });
   it('propagates history failures so the transaction rolls back',async()=>{
     const execute=vi.fn().mockResolvedValueOnce([{id:'p'}]).mockResolvedValueOnce([{revision:1,definition:defaultCanonicalType('items')}]).mockResolvedValueOnce([{revision:2}]).mockRejectedValueOnce(new Error('history failed'));

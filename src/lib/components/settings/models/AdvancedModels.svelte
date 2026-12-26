@@ -159,11 +159,6 @@
 			.then(result => { if (!result.ok) input.value = current === null ? '' : String(current); });
 	}
 
-	function setDialogueMode(task: ModelSettingsTaskView, mode: 'all' | 'important') {
-		void run(`task:${task.definition.id}`, { kind: 'taskOverride', taskId: task.definition.id, patch: { metadata: { dialogueMode: mode } } },
-			`NPC dialogue pass covers ${mode === 'all' ? 'all eligible NPC speech' : 'important exchanges'}.`);
-	}
-
 	/** What Reset task clears and what it keeps (prompt, metadata and the Memory budget always stay). */
 	function resetSummary(task: ModelSettingsTaskView): { reset: string[]; kept: string[] } {
 		const override = task.override;
@@ -180,9 +175,7 @@
 			override?.systemPromptOverride ? `custom prompt (${override.systemPromptOverride.length.toLocaleString()} characters)` : null,
 			metadata.agentBudget ? 'agent run limits' : null,
 			parameters.contextBudget ? 'scene budget' : null,
-			metadata.dialogueMode ? 'dialogue coverage' : null,
 			metadata.decisionMode || metadata.floorMode ? 'decision and scene floor modes' : null,
-			metadata.batchBudget ? 'batch spend ceiling' : null,
 		].filter((item): item is string => Boolean(item));
 		return { reset, kept };
 	}
@@ -369,16 +362,6 @@
 					<span class="adv-label">Backup models</span>
 					{@render backups({ kind: 'task', id }, taskBackups.profileIds, taskBackups.inheritedFrom)}
 				</div>
-
-				{#if id === 'dialogue'}
-					<div class="task-field">
-						<span class="adv-label">Dialogue coverage</span>
-						<div class="ui-segmented">
-							<button type="button" aria-pressed={override?.metadata?.dialogueMode !== 'important'} onclick={() => setDialogueMode(task, 'all')}>All eligible NPC speech</button>
-							<button type="button" aria-pressed={override?.metadata?.dialogueMode === 'important'} onclick={() => setDialogueMode(task, 'important')}>Important exchanges</button>
-						</div>
-					</div>
-				{/if}
 
 				<span class="task-meta">
 					{override?.systemPromptOverride ? `Custom prompt (${override.systemPromptOverride.length.toLocaleString()} characters)` : 'Prompt: built-in'} ·

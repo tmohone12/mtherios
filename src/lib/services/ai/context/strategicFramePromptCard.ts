@@ -40,17 +40,6 @@ export function filterClosedStrategicCards(frame: StrategicWorldFrame, metadataV
 		&& !card.sourceRefs.some(ref => (ref.sourceType === 'thread' && closed.has(ref.sourceId)) || Object.hasOwn(deleted, `${ref.sourceType}:${ref.sourceId}`))) });
 }
 
-export function appliedStrategicFrameFromProjection(projection: unknown): StrategicWorldFrame | null {
-	if (!projection || typeof projection !== 'object' || Array.isArray(projection)) return null;
-	const projectionStory = (projection as { story?: unknown }).story;
-	if (!projectionStory || typeof projectionStory !== 'object' || Array.isArray(projectionStory)) return null;
-	return appliedStrategicFrameForStory(
-		(projectionStory as { id?: unknown }).id,
-		(projectionStory as { currentTurn?: unknown }).currentTurn,
-		(projectionStory as { metadata?: unknown }).metadata,
-	);
-}
-
 function compact(value: string | null | undefined, max = 1400): string {
 	const text = (value ?? '').replace(/\s+/g, ' ').trim();
 	if (text.length <= max) return text;
@@ -234,22 +223,6 @@ function formatNarratorPlotCards(frame: StrategicWorldFrame, selectedCardId?: st
 		.join('\n');
 }
 
-function formatWorldSimPlotCards(frame: StrategicWorldFrame): string {
-	return activePlotCards(frame)
-		.map(card => {
-			const beats = card.pressureBeats.slice(0, 3).map(beat => `Beat: ${beat.title} (${beat.urgency}/${beat.visibility}, +${beat.delayTurns} turns)`).join('; ');
-			const clues = card.clueTrail.slice(0, 3).map(clue => `clue: ${clue.clue}`).join('; ');
-			const antagonist = formatAntagonist(frame, card);
-			return [
-				`- [${card.lifecycleStage}/${card.urgency}/${card.visibility}/${card.pressure}] ${card.title}: ${card.logline}`,
-				antagonist,
-				clues ? `  ${clues}` : '',
-				beats ? `  ${beats}` : '',
-			].filter(Boolean).join('\n');
-		})
-		.join('\n');
-}
-
 const PLOT_QUALITY_GUARD = 'PLOT QUALITY: Allow cooperation, discovery, payoff, and quiet. Resistance requires an established motive or concrete constraint. Never add suspicion, conditions, or setbacks merely to maintain tension. Honor earned progress and resolved agreements.';
 
 export function buildStrategicNarratorBlock(frame: StrategicWorldFrame | null | undefined, selectedCardId?: string | null): string {
@@ -271,16 +244,4 @@ export function buildStrategicNarratorBlock(frame: StrategicWorldFrame | null | 
 		`Active plot pressure:\n${compactBlock(plotCards, 2600)}`,
 		dormantTitles.length ? `Dormant ongoing pressure: ${dormantTitles.join('; ')}. Keep these pending off-screen this turn; do not restage their reports or choices unless the player engages or the clock materially advances.` : '',
 	].filter(Boolean).join('\n');
-}
-
-export function buildStrategicWorldSimBlock(frame: StrategicWorldFrame | null | undefined): string {
-	if (!frame) return '';
-	const plotCards = formatWorldSimPlotCards(frame);
-	if (!plotCards) return '';
-	return [
-		'STRATEGIC WORLD FRAME',
-		'Only the explicitly activated cards below are strategic instructions. Choose immediate visible movement and do not invent a new grand strategy.',
-		PLOT_QUALITY_GUARD,
-		`Plot pressure cards:\n${compactBlock(plotCards, 3000)}`,
-	].filter(Boolean).join('\n\n');
 }

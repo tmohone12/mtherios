@@ -18,6 +18,7 @@ vi.mock('$lib/server/factions/workflow', async original => {
 	};
 	return {
 		...workflow,
+		reviewGardener: vi.fn(workflow.reviewGardener),
 		advanceNegotiation: (storyId: string, stepId: string) => workflow.advanceNegotiation(storyId, stepId, adapters),
 		reviewFactionIntentions: async (...args: Parameters<typeof workflow.reviewFactionIntentions>) => {
 			mocks.reviewArguments(...args);
@@ -47,6 +48,22 @@ integration('faction and Director jobs in disposable PostgreSQL', () => {
 		mocks.beforeReview.mockReset();
 		mocks.reviewArguments.mockReset();
 		mocks.plan.mockReset();
+	});
+
+	it('dispatches legacy and current Director jobs by trigger alone', async () => {
+		const { reviewGardener } = await import('$lib/server/factions/workflow');
+		await fixture(async storyId => {
+			for (const payload of [
+				{ trigger: 'scheduled_refresh', execute: true, skipIfPlanned: true, scheduledForTurn: 3 },
+				{ trigger: 'faction_shock' },
+				{ trigger: 'faction_shock', execute: true, skipIfPlanned: false },
+			]) {
+				vi.mocked(reviewGardener).mockClear();
+				const id = await enqueueBackendJob({ storyId, type: 'plan_plot_brain', payload });
+				await runBackendJobNow(id);
+				expect(reviewGardener).toHaveBeenCalledExactlyOnceWith(storyId, { material: payload.trigger === 'faction_shock' });
+			}
+		});
 	});
 
 	it('refunds a busy cadence claim, does not spin or renew on duplicate enqueue, and runs the same job once unblocked', async () => {

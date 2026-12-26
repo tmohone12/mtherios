@@ -8,10 +8,10 @@ import { CHAPTERS_PER_ARC, CHAPTER_TURN_COUNT, selectCompletedChapterTurns, sele
 import { SUMMARY_REBUILD_GENERATION_POLICY } from '$lib/contracts/engine';
 import {
 	ARC_PROJECTION_COMPILER, CHAPTER_PROJECTION_COMPILER, SAGA_ROLLUP_ARCS,
-	buildArcMemoryFields, buildChapterMemoryDigest, canonicalArcOpenThreadIds,
-	chapterMemoryEntityIds, isNarrativeChapterEvent, projectionFingerprint, stableId,
-	summarizeArcMemoryWithLlm, summarizeChapterMemoryWithLlm,
-	upsertArcMemoryNode, upsertChapterMemoryNode,
+	buildArcMemoryFields, canonicalArcOpenThreadIds, chapterMemoryInput,
+	chapterMemoryEntityIds, chapterSourceForArc, isNarrativeChapterEvent, projectionFingerprint, stableId,
+	summarizeArcMemoryWithLlm, summarizeChapterMemoryFromInput,
+	upsertRollupMemoryNode, upsertChapterMemoryNode,
 } from './processor';
 import { enqueueBackendJob } from './outbox';
 import { generateReadableNarrative } from './summaryGeneration';
@@ -29,18 +29,28 @@ const SUMMARY_SOURCE_TYPES = ['terminal_chapter_job', 'terminal_arc_job', 'termi
 const unique = (values: string[]) => [...new Set(values)];
 const strings = (value: unknown): string[] => Array.isArray(value) ? value.filter((item): item is string => typeof item === 'string') : [];
 
-function reusableAccounts(row: Chapter | undefined, sourceEntryIds: string[], accountIds: string[]) {
-	if (!row || row.sourceEntryIds.length !== sourceEntryIds.length || row.sourceEntryIds.some((id, index) => id !== sourceEntryIds[index])) return null;
+function reusableAccounts(row: Chapter | Arc | undefined, ids: string[], accountIds = ids) {
+	if (!row) return null;
+	const stored = 'chapterIds' in row ? row.chapterIds : row.sourceEntryIds;
+	if (stored.length !== ids.length || stored.some((id, index) => id !== ids[index])) return null;
 	const accounts = row.metadata.sourceAccounts;
 	if (!Array.isArray(accounts) || accounts.length !== accountIds.length || accounts.some((account, index) => !account || account.sourceId !== accountIds[index] || typeof account.summary !== 'string' || !account.summary.trim())) return null;
 	return accounts;
 }
 
-function reusableArcAccounts(row: Arc | undefined, chapterIds: string[]) {
-	if (!row || row.chapterIds.length !== chapterIds.length || row.chapterIds.some((id, index) => id !== chapterIds[index])) return null;
-	const accounts = row.metadata.sourceAccounts;
-	if (!Array.isArray(accounts) || accounts.length !== chapterIds.length || accounts.some((account, index) => !account || account.sourceId !== chapterIds[index] || typeof account.summary !== 'string' || !account.summary.trim())) return null;
-	return accounts;
+function priorArc(arcs: Arc[], chapterIds: string[]) {
+	for (const arc of arcs) {
+		const accounts = reusableAccounts(arc, chapterIds);
+		if (accounts) return { arc, accounts };
+	}
+}
+
+function sameArcSource(previous: Chapter | undefined, draft: Chapter) {
+	if (!previous) return false;
+	let oldText: string;
+	try { oldText = chapterSourceForArc(previous).text; }
+	catch { return false; } // Malformed historical accounts cannot establish freshness.
+	return oldText === chapterSourceForArc(draft).text;
 }
 
 function replaceArcOverview(summary: string, narrative: string) {
@@ -201,6 +211,7 @@ export async function rebuildStorySummaries(job: Job): Promise<Record<string, un
 	await writeFile(path.join(backupPath, 'plan.json'), JSON.stringify(preview, null, 2), { flag: 'wx' });
 	const draftChapters: Chapter[] = [];
 	const draftArcs: Arc[] = [];
+	const priorChapters = new Map(snapshot.chapters.map(chapter => [chapter.id, chapter]));
 	const now = new Date().toISOString();
 	const serverVersion = snapshot.story.serverVersion + 1;
 	const originalEntries = new Map(snapshot.entries.map(entry => [entry.id, entry]));
@@ -239,7 +250,7 @@ export async function rebuildStorySummaries(job: Job): Promise<Record<string, un
 						sourceAccounts: accounts, characterStates: [], threadPlan: { updates: [], inserts: [], eventUpdates: [] },
 					};
 				})()
-				: await summarizeChapterMemoryWithLlm(entries, [], buildChapterMemoryDigest(number, entries, []), []);
+				: await summarizeChapterMemoryFromInput(chapterMemoryInput(entries, [], [], []), entries);
 			if (digest.source !== 'llm' || !digest.summary.trim()) throw new Error(`Chapter ${number} did not produce a validated model summary.`);
 			const entityIds = chapterMemoryEntityIds({ eventEntityIds: [], keyCharacters: digest.keyCharacters, canonicalCharacters: snapshot.characters });
 			const openThreadIds: string[] = [];
@@ -277,13 +288,17 @@ export async function rebuildStorySummaries(job: Job): Promise<Record<string, un
 			const arcId = stableId('arc', [chapterIds[0], chapterIds[chapterIds.length - 1]]);
 			const sourceFingerprint = projectionFingerprint({ compiler: ARC_PROJECTION_COMPILER, sourceChapters });
 			const reused = await readReusableDraft<Arc>(resume, 'arc', number, { id: arcId, storyId: job.storyId, compiler: ARC_PROJECTION_COMPILER, accountIds: chapterIds, fingerprint: sourceFingerprint });
-			if (reused) {
+			const match = priorArc(snapshot.arcs, chapterIds);
+			const previous = match?.arc;
+			// Stable chapter IDs describe boundaries, not the evidence between them.
+			const accounts = match && sourceChapters.every(chapter => sameArcSource(priorChapters.get(chapter.id), chapter)) ? match.accounts : null;
+			// Older rebuilds could stamp copied accounts with the new chapter fingerprint.
+			const copied = reused && match && !accounts && projectionFingerprint(reused.metadata.sourceAccounts) === projectionFingerprint(match.accounts);
+			if (reused && !copied) {
 				await writeFile(path.join(backupPath, `arc-${number}.json`), JSON.stringify(reused, null, 2), { flag: 'wx' });
 				reusedArcs++;
 				return reused;
 			}
-			const previous = snapshot.arcs.find(arc => reusableArcAccounts(arc, chapterIds));
-			const accounts = reusableArcAccounts(previous, chapterIds);
 			const generated = accounts && previous
 				? await (async () => {
 					const readable = await generateReadableNarrative({ storyId: job.storyId, kind: 'arc', sources: accounts.map(account => ({ id: account.sourceId, text: account.summary })) });
@@ -339,7 +354,7 @@ export async function rebuildStorySummaries(job: Job): Promise<Record<string, un
 		for (const row of draftChapters) await upsertChapterMemoryNode({ ...shared, chapterId: row.id, title: row.title ?? `Chapter ${row.number}`, summary: row.sceneOutcome,
 			keywords: strings(row.metadata.legacyKeywords), entityIds: strings(row.metadata.trackedEntityIds), sourceEntryIds: row.sourceEntryIds, sourceEventIds: row.sourceEventIds,
 			threadIds: strings(row.metadata.openThreadIds), sourceFingerprint: String(row.metadata.projectionFingerprint), sourceStart: Number(row.metadata.startPosition), sourceEnd: Number(row.metadata.endPosition), branchIds: strings(row.metadata.branchIds) });
-		for (const row of draftArcs) await upsertArcMemoryNode({ ...shared, arcId: row.id, title: row.title, summary: row.summary, chapterIds: row.chapterIds,
+		for (const row of draftArcs) await upsertRollupMemoryNode({ ...shared, arcId: row.id, title: row.title, summary: row.summary, chapterIds: row.chapterIds,
 			entityIds: strings(row.metadata.trackedEntityIds), sourceEntryIds: strings(row.metadata.sourceEntryIds), sourceEventIds: row.sourceEventIds, openThreadIds: row.openThreadIds,
 			sourceFingerprint: String(row.metadata.projectionFingerprint), sourceStart: Number(row.metadata.sourceStart), sourceEnd: Number(row.metadata.sourceEnd), branchIds: strings(row.metadata.branchIds) });
 		await tx.update(stories).set({ serverVersion, updatedAt: new Date().toISOString() }).where(and(eq(stories.id, job.storyId), eq(stories.serverVersion, snapshot.story.serverVersion)));

@@ -1,3 +1,4 @@
+import { requireDeliveryFreeSnapshot } from '$lib/server/db/deliverySnapshot';
 import { exportCanonicalWorkspace } from '$lib/server/engine/canonicalContent';
 import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
@@ -67,6 +68,7 @@ import { entityResolutionSummary, isCharacterTitleOnlyName, resolveEntityIdentit
 import type { EngineCampaignBootstrapArgs } from '$lib/contracts/engine';
 import { readCampaignMeters } from '$lib/contracts/gameplayEffects';
 import { settlePlacementForWrite } from '$lib/server/engine/characterPlacement';
+import { nowIso, asRecord, asNumber } from '$lib/server/values';
 
 type JsonRecord = Record<string, unknown>;
 type LivingMemoryKind = 'conversationMemory' | 'worldEvent' | 'factionAction' | 'rumor' | 'scheme';
@@ -167,16 +169,8 @@ type LivingMemoryWriteOptions = {
 	mode?: LivingMemoryWriteMode;
 };
 
-function nowIso(): string {
-	return new Date().toISOString();
-}
-
 function id(prefix = 'srv'): string {
 	return `${prefix}_${globalThis.crypto?.randomUUID?.() ?? `${Date.now()}_${Math.random().toString(36).slice(2)}`}`;
-}
-
-function asRecord(value: unknown): JsonRecord {
-	return value && typeof value === 'object' && !Array.isArray(value) ? value as JsonRecord : {};
 }
 
 function asString(value: unknown, fallback = ''): string {
@@ -185,10 +179,6 @@ function asString(value: unknown, fallback = ''): string {
 
 function asNullableString(value: unknown): string | null {
 	return typeof value === 'string' && value.length > 0 ? value : null;
-}
-
-function asNumber(value: unknown, fallback = 0): number {
-	return typeof value === 'number' && Number.isFinite(value) ? value : fallback;
 }
 
 function asBoolean(value: unknown, fallback = false): boolean {
@@ -1115,7 +1105,7 @@ export async function deleteBackendEntity(storyId: string, entityId: string) {
 	return { storyId, serverVersion, entityId, deleted: true };
 }
 
-function chapterMetadataFromLocal(chapter: JsonRecord, existing: JsonRecord = {}): JsonRecord {
+function chapterMetadataFromLocal(chapter: JsonRecord, existing: JsonRecord = {}) {
 	return {
 		...existing,
 		entryCount: asNumber(chapter.entryCount, asNumber(existing.entryCount, 0)),
@@ -1275,141 +1265,133 @@ async function createLocalChapterCharacterReferenceProposals(input: {
 	}
 }
 
+// Both commands store the summary as content. Only chapter saves replace keywords.
+function manualMemoryEmbedding(fields: { title: string; summary: string; keywords?: string[] }) {
+	const keywordsChanged = fields.keywords === undefined
+		? sql``
+		: sql`or ${memoryNodes.keywords} is distinct from ${JSON.stringify(fields.keywords)}::jsonb`;
+	return sql`case when ${memoryNodes.title} is distinct from ${fields.title}
+		or ${memoryNodes.content} is distinct from ${fields.summary}
+		or ${memoryNodes.summary} is distinct from ${fields.summary}
+		${keywordsChanged}
+		then null else ${memoryNodes.embedding} end`;
+}
+
 async function upsertChapterMemoryNode(
+	tx: Tx,
 	storyId: string,
-	chapterId: string,
-	chapter: JsonRecord,
-	serverVersion: number,
+	chapter: typeof chapters.$inferSelect,
 	now: string,
 ) {
-	const summary = asString(chapter.summary, asString(chapter.sceneOutcome)).trim();
-	const number = asNumber(chapter.number, 0);
-	const title = asString(chapter.title, `Chapter ${number || ''}`).trim() || `Chapter ${number || '?'}`;
-	const sourceEntryIds = stringList(chapter.sourceEntryIds, chapter.startEntryId, chapter.endEntryId);
-	const sourceEventIds = asStringArray(chapter.sourceEventIds);
-	await getDb().insert(memoryNodes).values({
-		id: `mem_chapter_${chapterId}`,
-		storyId,
-		type: 'episodic',
-		title,
+	const { number, sourceEntryIds, sourceEventIds, serverVersion } = chapter;
+	const summary = chapter.sceneOutcome.trim();
+	const fields = {
+		title: asString(chapter.title, `Chapter ${number || ''}`).trim() || `Chapter ${number || '?'}`,
 		content: summary,
 		summary,
-		keywords: asStringArray(chapter.keywords),
+		keywords: asStringArray(chapter.metadata.legacyKeywords),
+		sourceEntryIds,
+		sourceEventIds,
+		metadata: { sourceType: 'chapter_command' },
+		serverVersion,
+		updatedAt: now,
+	};
+	await tx.insert(memoryNodes).values({
+		id: `mem_chapter_${chapter.id}`,
+		storyId,
+		type: 'episodic',
+		...fields,
 		entityIds: [],
 		factionIds: [],
 		threadIds: [],
 		locationId: null,
 		visibility: 'player_known',
 		importance: 0.65,
-		sourceEntryIds,
-		sourceEventIds,
 		sourcePatchIds: [],
-		metadata: { sourceType: 'chapter_command' },
-		serverVersion,
 		createdAt: now,
-		updatedAt: now,
 	}).onConflictDoUpdate({
 		target: memoryNodes.id,
-		set: {
-			title,
-			content: summary,
-			summary,
-			keywords: asStringArray(chapter.keywords),
-			sourceEntryIds,
-			sourceEventIds,
-			metadata: { sourceType: 'chapter_command' },
-			serverVersion,
-			updatedAt: now,
-		},
+		set: { ...fields, embedding: manualMemoryEmbedding(fields) },
 	});
 }
 
-export async function upsertBackendChapterFromLocal(storyId: string, rawChapter: unknown) {
-	const db = getDb();
+interface ChapterRewriteOptions {
+	expectedServerVersion: number;
+	metadata: {
+		sourceAccounts: readonly unknown[];
+		summaryModel: string | null;
+		summarySource: 'llm';
+		projectionCompiler: string;
+		rewrite: {
+			at: string;
+			previousTitle: string | null;
+			previousSummary: string;
+			previousCompiler: unknown;
+		};
+	};
+}
+
+export async function upsertBackendChapterFromLocal(storyId: string, rawChapter: unknown, rewrite?: ChapterRewriteOptions) {
 	const chapter = asRecord(rawChapter);
 	const chapterId = asNullableString(chapter.id) ?? id('chapter');
 	const incomingSummary = asString(chapter.summary, asString(chapter.sceneOutcome)).trim();
 	if (!incomingSummary) throw new Error('Chapter summary is required.');
 	const now = nowIso();
-	const [story] = await db.select({ id: stories.id }).from(stories).where(eq(stories.id, storyId)).limit(1);
-	if (!story) throw new Error(`Story not found: ${storyId}`);
-	const [existing] = await db.select().from(chapters).where(and(eq(chapters.storyId, storyId), eq(chapters.id, chapterId))).limit(1);
-	// Clients display and send back the reader (or older condensed) form of the stored account. When
-	// that text is unchanged (for example a title, tone or pin edit), keep the full account it came from.
-	const summary = existing && [readableMemorySummary(existing.sceneOutcome), summarizeMtheriosMemoryForRollup(existing.sceneOutcome)]
-		.some(shown => incomingSummary.replace(/\r\n/g, '\n') === shown.trim())
-		? existing.sceneOutcome
-		: incomingSummary;
-	const serverVersion = await bumpStoryVersion(storyId);
-	const metadata = chapterMetadataFromLocal(chapter, asRecord(existing?.metadata));
-	const sourceEntryIds = stringList(chapter.sourceEntryIds, chapter.startEntryId, chapter.endEntryId);
-	const sourceEventIds = asStringArray(chapter.sourceEventIds ?? existing?.sourceEventIds);
-	const number = asNumber(chapter.number, asNumber(existing?.number, 1));
-	const title = asNullableString(chapter.title);
-	const openThreads = asStringArray(chapter.plotThreads ?? chapter.openThreads ?? existing?.openThreads);
-	const irreversibleChanges = asStringArray(chapter.irreversibleChanges ?? existing?.irreversibleChanges);
-	const npcKnowledgeChanges = asArray<Record<string, unknown>>(chapter.npcKnowledgeChanges ?? existing?.npcKnowledgeChanges);
-	const promisesDebtsOaths = asStringArray(chapter.promisesDebtsOaths ?? existing?.promisesDebtsOaths);
-	const discoveredClues = asStringArray(chapter.discoveredClues ?? existing?.discoveredClues);
-	const relationshipChanges = asStringArray(chapter.relationshipChanges ?? existing?.relationshipChanges);
-	const factionChanges = asStringArray(chapter.factionChanges ?? existing?.factionChanges);
+	const { savedChapter, characterNames } = await getDb().transaction(async tx => {
+		// Serialize with arc rollups before reading the chapter. A refusal rolls back this bump.
+		const serverVersion = await bumpStoryVersionTx(tx, storyId, now);
+		const [existing] = await tx.select().from(chapters)
+			.where(and(eq(chapters.storyId, storyId), eq(chapters.id, chapterId))).for('update').limit(1);
+		if (rewrite) {
+			if (!existing || existing.serverVersion !== rewrite.expectedServerVersion) {
+				throw new Error('Chapter changed or was deleted while the rewrite ran; nothing saved.');
+			}
+			const [arc] = await tx.select({ id: arcs.id }).from(arcs)
+				.where(and(eq(arcs.storyId, storyId), sql`${arcs.chapterIds} ? ${chapterId}`)).limit(1);
+			if (arc) throw new Error(`Chapter ${existing.number} is part of an arc; rewrite it with jobs.rebuildSummaries so the arc is rebuilt too.`);
+		}
 
-	const [savedChapter] = await db.insert(chapters).values({
-		id: chapterId,
-		storyId,
-		number,
-		title,
-		sceneOutcome: summary,
-		irreversibleChanges,
-		npcKnowledgeChanges,
-		promisesDebtsOaths,
-		discoveredClues,
-		relationshipChanges,
-		factionChanges,
-		openThreads,
-		sourceEntryIds,
-		sourceEventIds,
-		metadata,
-		serverVersion,
-		createdAt: existing?.createdAt ?? now,
-		updatedAt: now,
-	}).onConflictDoUpdate({
-		target: chapters.id,
-		set: {
-			number,
-			title,
+		// Preserve the full account when an ordinary edit echoes its reader or condensed form.
+		const summary = !rewrite && existing && [readableMemorySummary(existing.sceneOutcome), summarizeMtheriosMemoryForRollup(existing.sceneOutcome)]
+			.some(shown => incomingSummary.replace(/\r\n/g, '\n') === shown.trim())
+			? existing.sceneOutcome
+			: incomingSummary;
+		const metadata = { ...chapterMetadataFromLocal(chapter, asRecord(existing?.metadata)), ...rewrite?.metadata };
+		const fields = {
+			number: asNumber(chapter.number, asNumber(existing?.number, 1)),
+			title: asNullableString(chapter.title),
 			sceneOutcome: summary,
-			irreversibleChanges,
-			npcKnowledgeChanges,
-			promisesDebtsOaths,
-			discoveredClues,
-			relationshipChanges,
-			factionChanges,
-			openThreads,
-			sourceEntryIds,
-			sourceEventIds,
+			irreversibleChanges: asStringArray(chapter.irreversibleChanges ?? existing?.irreversibleChanges),
+			npcKnowledgeChanges: asArray<Record<string, unknown>>(chapter.npcKnowledgeChanges ?? existing?.npcKnowledgeChanges),
+			promisesDebtsOaths: asStringArray(chapter.promisesDebtsOaths ?? existing?.promisesDebtsOaths),
+			discoveredClues: asStringArray(chapter.discoveredClues ?? existing?.discoveredClues),
+			relationshipChanges: asStringArray(chapter.relationshipChanges ?? existing?.relationshipChanges),
+			factionChanges: asStringArray(chapter.factionChanges ?? existing?.factionChanges),
+			openThreads: asStringArray(chapter.plotThreads ?? chapter.openThreads ?? existing?.openThreads),
+			sourceEntryIds: stringList(chapter.sourceEntryIds, chapter.startEntryId, chapter.endEntryId),
+			sourceEventIds: asStringArray(chapter.sourceEventIds ?? existing?.sourceEventIds),
 			metadata,
 			serverVersion,
 			updatedAt: now,
-		},
-	}).returning();
+		};
+		const [savedChapter] = await tx.insert(chapters).values({
+			id: chapterId,
+			storyId,
+			...fields,
+			createdAt: existing?.createdAt ?? now,
+		}).onConflictDoUpdate({ target: chapters.id, set: fields }).returning();
 
-	await upsertChapterMemoryNode(storyId, chapterId, {
-		...chapter,
-		number,
-		title,
-		summary,
-		sourceEntryIds,
-		sourceEventIds,
-		keywords: metadata.legacyKeywords,
-	}, serverVersion, now);
+		await upsertChapterMemoryNode(tx, storyId, savedChapter, now);
+		return { savedChapter, characterNames: metadata.legacyCharacters };
+	});
 
+	const { number, title, sceneOutcome, sourceEntryIds, sourceEventIds, serverVersion } = savedChapter;
 	await createLocalChapterCharacterReferenceProposals({
 		storyId,
 		chapterId,
 		chapterNumber: number,
-		summary,
-		characterNames: metadata.legacyCharacters as string[],
+		summary: sceneOutcome,
+		characterNames,
 		sourceEntryIds,
 		sourceEventIds,
 		serverVersion,
@@ -1435,10 +1417,9 @@ function arcMetadataFromLocal(arc: JsonRecord, existing: JsonRecord = {}): JsonR
 }
 
 /** A hand-written arc may cover any number of chapters, but only saved ones, once each, in no other arc. */
-async function assertArcChapterCoverage(storyId: string, arcId: string, chapterIds: string[]): Promise<void> {
+async function assertArcChapterCoverage(db: Tx, storyId: string, arcId: string, chapterIds: string[]): Promise<void> {
 	if (new Set(chapterIds).size !== chapterIds.length) throw new Error('Arc chapters must be listed once each.');
 	if (chapterIds.length === 0) return;
-	const db = getDb();
 	const [chapterRows, arcRows] = await Promise.all([
 		db.select({ id: chapters.id }).from(chapters).where(and(eq(chapters.storyId, storyId), inArray(chapters.id, chapterIds))),
 		db.select({ id: arcs.id, number: arcs.number, chapterIds: arcs.chapterIds }).from(arcs).where(eq(arcs.storyId, storyId)),
@@ -1452,7 +1433,6 @@ async function assertArcChapterCoverage(storyId: string, arcId: string, chapterI
 }
 
 export async function upsertBackendArcFromLocal(storyId: string, rawArc: unknown) {
-	const db = getDb();
 	const arc = asRecord(rawArc);
 	const arcId = asNullableString(arc.id) ?? id('arc');
 	const title = asString(arc.title).trim();
@@ -1460,76 +1440,72 @@ export async function upsertBackendArcFromLocal(storyId: string, rawArc: unknown
 	const summary = asString(arc.summary).trim();
 	if (!summary) throw new Error('Arc summary is required.');
 	const now = nowIso();
-	const [story] = await db.select({ id: stories.id }).from(stories).where(eq(stories.id, storyId)).limit(1);
-	if (!story) throw new Error(`Story not found: ${storyId}`);
-	const [existing] = await db.select().from(arcs).where(and(eq(arcs.storyId, storyId), eq(arcs.id, arcId))).limit(1);
-	const chapterIds = asStringArray(arc.chapterIds ?? existing?.chapterIds);
-	if (!existing || !isDeepStrictEqual(chapterIds, asStringArray(existing.chapterIds))) {
-		await assertArcChapterCoverage(storyId, arcId, chapterIds);
-	}
-	const serverVersion = await bumpStoryVersion(storyId);
-	const number = asNumber(arc.arcNumber ?? arc.number, asNumber(existing?.number, 1));
-	const metadata = arcMetadataFromLocal(arc, asRecord(existing?.metadata));
-	const openThreadIds = asStringArray(arc.threadIds ?? arc.openThreadIds ?? existing?.openThreadIds);
-	const sourceEventIds = asStringArray(arc.sourceEventIds ?? existing?.sourceEventIds);
-
-	const [savedArc] = await db.insert(arcs).values({
-		id: arcId,
-		storyId,
-		number,
-		title,
-		summary,
-		chapterIds,
-		sourceEventIds,
-		openThreadIds,
-		metadata,
-		serverVersion,
-		createdAt: existing?.createdAt ?? now,
-		updatedAt: now,
-	}).onConflictDoUpdate({
-		target: arcs.id,
-		set: {
-			number,
+	const savedArc = await getDb().transaction(async tx => {
+		const serverVersion = await bumpStoryVersionTx(tx, storyId, now);
+		const [existing] = await tx.select().from(arcs).where(and(eq(arcs.storyId, storyId), eq(arcs.id, arcId))).limit(1);
+		const chapterIds = asStringArray(arc.chapterIds ?? existing?.chapterIds);
+		if (!existing || !isDeepStrictEqual(chapterIds, asStringArray(existing.chapterIds))) {
+			await assertArcChapterCoverage(tx, storyId, arcId, chapterIds);
+		}
+		const fields = {
+			number: asNumber(arc.arcNumber ?? arc.number, asNumber(existing?.number, 1)),
 			title,
 			summary,
 			chapterIds,
-			sourceEventIds,
-			openThreadIds,
-			metadata,
+			sourceEventIds: asStringArray(arc.sourceEventIds ?? existing?.sourceEventIds),
+			openThreadIds: asStringArray(arc.threadIds ?? arc.openThreadIds ?? existing?.openThreadIds),
+			metadata: arcMetadataFromLocal(arc, asRecord(existing?.metadata)),
 			serverVersion,
 			updatedAt: now,
-		},
-	}).returning();
+		};
+		const [saved] = await tx.insert(arcs).values({
+			id: arcId, storyId, createdAt: existing?.createdAt ?? now, ...fields,
+		}).onConflictDoUpdate({
+			target: arcs.id,
+			set: fields,
+			setWhere: eq(arcs.storyId, storyId),
+		}).returning();
+		if (!saved) throw new Error('Arc ID belongs to another story.');
 
+		const metadata = { chapterIds, manualEdit: { at: now, serverVersion, by: 'arc-command' } };
+		await tx.update(memoryNodes).set({
+			title,
+			content: summary,
+			summary,
+			threadIds: fields.openThreadIds,
+			metadata: sql`${memoryNodes.metadata} || ${JSON.stringify(metadata)}::jsonb`,
+			embedding: manualMemoryEmbedding(fields),
+			serverVersion,
+			updatedAt: now,
+		}).where(and(eq(memoryNodes.storyId, storyId), eq(memoryNodes.id, `mem_arc_${arcId}`)));
+		return saved;
+	});
+
+	const { serverVersion, number } = savedArc;
 	await queueStoryVaultSync(storyId, serverVersion, 'arc-upsert', { arcId, number, title });
 	return { storyId, serverVersion, arc: savedArc };
 }
 
 export async function deleteBackendChapter(storyId: string, chapterId: string) {
-	const db = getDb();
-	const [chapter] = await db.select().from(chapters).where(and(eq(chapters.storyId, storyId), eq(chapters.id, chapterId))).limit(1);
-	if (!chapter) throw new Error(`Chapter not found: ${chapterId}`);
-	const serverVersion = await bumpStoryVersion(storyId);
-	await db.delete(chapters).where(and(eq(chapters.storyId, storyId), eq(chapters.id, chapterId)));
-	await db.delete(memoryNodes).where(and(eq(memoryNodes.storyId, storyId), eq(memoryNodes.id, `mem_chapter_${chapterId}`)));
-	const arcRows = await db.select().from(arcs).where(eq(arcs.storyId, storyId));
-	const now = nowIso();
-	const unwrappedArcs: JsonRecord[] = [];
-	for (const arc of arcRows) {
-		if (!arc.chapterIds.includes(chapterId)) continue;
-		const nextChapterIds = arc.chapterIds.filter((id) => id !== chapterId);
-		await db.update(arcs).set({
-			chapterIds: nextChapterIds,
-			serverVersion,
-			updatedAt: now,
-		}).where(and(eq(arcs.storyId, storyId), eq(arcs.id, arc.id)));
-		unwrappedArcs.push({
-			...arc,
-			chapterIds: nextChapterIds,
-			serverVersion,
-			updatedAt: now,
-		});
-	}
+	const { serverVersion, unwrappedArcs } = await getDb().transaction(async tx => {
+		const target = and(eq(chapters.storyId, storyId), eq(chapters.id, chapterId));
+		const [chapter] = await tx.select({ id: chapters.id }).from(chapters).where(target).limit(1);
+		if (!chapter) throw new Error(`Chapter not found: ${chapterId}`);
+		const now = nowIso();
+		const serverVersion = await bumpStoryVersionTx(tx, storyId, now);
+		const [deleted] = await tx.delete(chapters).where(target).returning({ id: chapters.id });
+		if (!deleted) throw new Error(`Chapter not found: ${chapterId}`);
+		await tx.delete(memoryNodes).where(and(eq(memoryNodes.storyId, storyId), eq(memoryNodes.id, `mem_chapter_${chapterId}`)));
+		const arcRows = await tx.select().from(arcs).where(eq(arcs.storyId, storyId));
+		const unwrappedArcs: JsonRecord[] = [];
+		for (const arc of arcRows) {
+			if (!arc.chapterIds.includes(chapterId)) continue;
+			const fields = { chapterIds: arc.chapterIds.filter(id => id !== chapterId), serverVersion, updatedAt: now };
+			await tx.update(arcs).set(fields).where(and(eq(arcs.storyId, storyId), eq(arcs.id, arc.id)));
+			unwrappedArcs.push({ ...arc, ...fields });
+		}
+		return { serverVersion, unwrappedArcs };
+	});
 	await queueStoryVaultSync(storyId, serverVersion, 'chapter-delete', { chapterId });
 	return {
 		storyId,
@@ -1542,12 +1518,16 @@ export async function deleteBackendChapter(storyId: string, chapterId: string) {
 }
 
 export async function deleteBackendArc(storyId: string, arcId: string) {
-	const db = getDb();
-	const [arc] = await db.select().from(arcs).where(and(eq(arcs.storyId, storyId), eq(arcs.id, arcId))).limit(1);
-	if (!arc) throw new Error(`Arc not found: ${arcId}`);
-	const serverVersion = await bumpStoryVersion(storyId);
-	await db.delete(arcs).where(and(eq(arcs.storyId, storyId), eq(arcs.id, arcId)));
-	await db.delete(memoryNodes).where(and(eq(memoryNodes.storyId, storyId), eq(memoryNodes.id, `mem_arc_${arcId}`)));
+	const serverVersion = await getDb().transaction(async tx => {
+		const target = and(eq(arcs.storyId, storyId), eq(arcs.id, arcId));
+		const [arc] = await tx.select({ id: arcs.id }).from(arcs).where(target).limit(1);
+		if (!arc) throw new Error(`Arc not found: ${arcId}`);
+		const version = await bumpStoryVersionTx(tx, storyId);
+		const [deleted] = await tx.delete(arcs).where(target).returning({ id: arcs.id });
+		if (!deleted) throw new Error(`Arc not found: ${arcId}`);
+		await tx.delete(memoryNodes).where(and(eq(memoryNodes.storyId, storyId), eq(memoryNodes.id, `mem_arc_${arcId}`)));
+		return version;
+	});
 	await queueStoryVaultSync(storyId, serverVersion, 'arc-delete', { arcId });
 	return { storyId, serverVersion, arcId, deleted: true };
 }
@@ -1671,6 +1651,7 @@ export async function createContextCheckpoint(storyId: string, input: unknown = 
 	const db = getDb();
 	const now = nowIso();
 	return await db.transaction(async (tx) => {
+		await requireDeliveryFreeSnapshot(tx, storyId, 'lock-story');
 		const [story] = await tx.select().from(stories).where(eq(stories.id, storyId)).limit(1);
 		if (!story) throw new Error(`Story not found: ${storyId}`);
 		const [lastEntry] = await tx.select({ position: storyEntries.position })
@@ -1714,6 +1695,8 @@ export async function createContextCheckpoint(storyId: string, input: unknown = 
 			createdAt: now,
 			updatedAt: now,
 		}).returning();
+		await tx.execute(sql`insert into standing_checkpoints(checkpoint_id,story_id,acts)
+			select ${checkpointId},story_id,acts from standing_history where story_id=${storyId}`);
 		return { storyId, serverVersion, checkpoint };
 	});
 }
@@ -1747,6 +1730,7 @@ export async function revertToContextCheckpoint(storyId: string, input: unknown)
 	const db = getDb();
 	const now = nowIso();
 	const result = await db.transaction(async (tx) => {
+		await requireDeliveryFreeSnapshot(tx, storyId, 'lock-story');
 		const [checkpoint] = await tx.select().from(contextCheckpoints).where(and(
 			eq(contextCheckpoints.storyId, storyId),
 			eq(contextCheckpoints.id, checkpointId),
@@ -1785,6 +1769,9 @@ export async function revertToContextCheckpoint(storyId: string, input: unknown)
 			serverVersion,
 			updatedAt: now,
 		}).where(eq(stories.id, storyId));
+		await tx.execute(sql`update standing_history set revision=gen_random_uuid(), acts=coalesce(
+			(select acts from standing_checkpoints where story_id=${storyId} and checkpoint_id=${checkpointId}), '[]'::jsonb)
+			where story_id=${storyId}`);
 		await tx.update(contextCheckpoints).set({
 			metadata: {
 				...asRecord(checkpoint.metadata),
@@ -2682,7 +2669,13 @@ export async function importIndexedDbBundle(input: unknown) {
 	const merged: Array<{ table: string; sourceId: string; targetId: string }> = [];
 	const insertedAt = nowIso();
 
-	await getDb().insert(stories).values({
+	await getDb().transaction(async tx => {
+		await tx.execute(sql`select id from stories where id=${storyId} for update`);
+		if ((await tx.execute(sql`select 1 from standing_history where story_id=${storyId}`)).length) {
+			throw Error('Legacy imports cannot overwrite a protected story. Import as a copy.');
+		}
+		await tx.execute(sql`delete from rival_preparation where story_id=${storyId}`);
+		await tx.insert(stories).values({
 		id: storyId,
 		clientStoryId: asNullableString(legacyStory.id),
 		title: asString(legacyStory.title, 'Imported Story'),
@@ -2705,6 +2698,7 @@ export async function importIndexedDbBundle(input: unknown) {
 			description: asNullableString(legacyStory.description),
 			updatedAt: insertedAt,
 		},
+		});
 	});
 	counts.stories = 1;
 
@@ -2856,7 +2850,8 @@ export async function exportBackendStory(storyId: string) {
 	});
 }
 
-async function exportBackendStorySnapshot(storyId: string, db: Tx) {
+export async function exportBackendStorySnapshot(storyId: string, db: Tx) {
+	await requireDeliveryFreeSnapshot(db, storyId, 'repeatable-read-export');
 	const [story] = await db.select().from(stories).where(eq(stories.id, storyId)).limit(1);
 	if (!story) throw new Error(`Story not found: ${storyId}`);
 	const [project] = await db.select({ id: shelves.id, name: shelves.name, slug: shelves.slug,
@@ -2968,6 +2963,7 @@ async function exportBackendStorySnapshot(storyId: string, db: Tx) {
 		version: TERMINAL_WORLD_DATABASE_SCHEMA_VERSION,
 		exportedAt: Date.now(),
 		source: 'terminal_world_database',
+		...((await db.execute(sql`select 1 from standing_history where story_id=${storyId}`)).length ? { standing: 'public-copy-only' } : {}),
 		shelf: { ...project, settings: portableProjectSettings },
 		worldDatabase,
 		authoredContent: await exportContentSnapshot(db, { projectId: story.shelfId, gameId: storyId }),

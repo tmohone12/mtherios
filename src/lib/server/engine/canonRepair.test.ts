@@ -1160,6 +1160,32 @@ describe('reviewPatchProposal', () => {
 	});
 
 
+	it('keeps the prepared base and refinement for review when the character has advanced', async () => {
+		const snapshot = { ...characterReferenceProposal, proposalType: 'character_context_update', proposedBy: 'chapter_scribe',
+			targetRecordId: 'entity_a', metadata: { sourceType: 'chapter_character_context', chapterNumber: 2 } };
+		const operations = [{ op: 'replace', path: '/characters/entity_a/state', value: { knownFacts: ['New fact'] } }];
+		const { db, updateCalls } = createDbMock({ patchProposalRows: [snapshot],
+			entityRows: [{ id: 'entity_a', serverVersion: 8 } as typeof entities.$inferSelect] });
+		dbMocks.getDb.mockReturnValue(db);
+		const result = await applyChapterScribeCharacterContextProposals({ storyId: 'story_1', proposalIds: [snapshot.id],
+			prepared: new Map([[snapshot.id, { snapshot, operations, confidence: 0.91,
+				metadata: { ...snapshot.metadata, characterUpdateBaseVersion: 7 } }]]) });
+		expect(result.applications).toMatchObject([{ reason: 'stale_character_snapshot' }]);
+		expect(updateCalls.filter(call => call.table !== stories)).toMatchObject([{ source: 'tx', table: patchProposals,
+			value: { status: 'needs_review', operations, confidence: 0.91, metadata: { characterUpdateBaseVersion: 7 } } }]);
+	});
+
+	it('skips a concurrently edited proposal even when its version and timestamp did not move', async () => {
+		const snapshot = { ...characterReferenceProposal, proposalType: 'character_context_update', proposedBy: 'chapter_scribe',
+			targetRecordId: 'entity_a', metadata: { sourceType: 'chapter_character_context', chapterNumber: 2 } };
+		const { db, updateCalls } = createDbMock({ patchProposalRows: [{ ...snapshot, operations: [] }] });
+		dbMocks.getDb.mockReturnValue(db);
+		const result = await applyChapterScribeCharacterContextProposals({ storyId: 'story_1', proposalIds: [snapshot.id],
+			prepared: new Map([[snapshot.id, { snapshot, metadata: { ...snapshot.metadata, characterUpdateBaseVersion: 7 } }]]) });
+		expect(result.appliedCount).toBe(0);
+		expect(updateCalls).toEqual([]);
+	});
+
 	it('leaves a chapter refresh for review when the character changed during generation', async () => {
 		const proposal = {
 			...characterReferenceProposal,

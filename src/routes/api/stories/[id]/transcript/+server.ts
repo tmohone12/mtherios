@@ -1,12 +1,6 @@
 import { json, type RequestHandler } from '@sveltejs/kit';
 import { executeLegacyEngineCommand } from '$lib/server/engine/routeCompatibility';
-import { apiError } from '$lib/server/memory/http';
-
-function positiveInteger(value: string | null, fallback: number): number {
-	if (!value) return fallback;
-	const parsed = Number.parseInt(value, 10);
-	return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
-}
+import { apiError, positiveInteger } from '$lib/server/memory/http';
 
 function optionalInteger(value: string | null): number | null {
 	if (!value) return null;

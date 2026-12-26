@@ -2,6 +2,7 @@ import { and, desc, eq } from 'drizzle-orm';
 import { getDb } from '$lib/server/db/client';
 import { apiCallLogs } from '$lib/server/db/schema';
 import { apiCallLogCreateSchema, type ApiCallLogCreate } from '$lib/contracts/engine';
+import { asRecord } from '$lib/server/values';
 
 function id(prefix = 'api_call'): string {
 	return `${prefix}_${globalThis.crypto?.randomUUID?.() ?? `${Date.now()}_${Math.random().toString(36).slice(2)}`}`;
@@ -30,10 +31,6 @@ export function redactEndpoint(endpoint: string | null | undefined): string | nu
 
 function optionalInt(value: number | null | undefined): number | null {
 	return Number.isFinite(value) ? Math.trunc(value as number) : null;
-}
-
-function asRecord(value: unknown): Record<string, unknown> {
-	return value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {};
 }
 
 function optionalString(value: unknown): string | null {

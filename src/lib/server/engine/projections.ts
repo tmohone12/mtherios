@@ -7,6 +7,7 @@ import { getCampaignVaultStatus } from './campaignVault';
 import { getEngineCacheStatus } from './cache';
 import { isWorldSimEligibleFaction } from '$lib/services/ai/context/factionEligibility';
 import { frameStoryThreadIds } from '$lib/server/plotBrain/reconciler';
+import { asRecord } from '$lib/server/values';
 
 type JsonRecord = Record<string, unknown>;
 
@@ -33,10 +34,6 @@ export interface BuildCampaignProjectionInput {
 function clampLimit(value: number | null | undefined, fallback = 80): number {
 	if (typeof value !== 'number' || !Number.isFinite(value)) return fallback;
 	return Math.max(1, Math.min(200, Math.trunc(value)));
-}
-
-function asRecord(value: unknown): JsonRecord {
-	return value && typeof value === 'object' && !Array.isArray(value) ? value as JsonRecord : {};
 }
 
 function asStringArray(value: unknown): string[] {

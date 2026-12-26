@@ -106,12 +106,8 @@ function liveOverrides(): Record<string, ModelTaskOverride> {
 		narrative: override('narrative', { parameters: { contextBudget: 12000 }, systemPromptOverride: 'You are the GameMaster of a living world.',
 			metadata: { ...MIGRATED, agentBudget: { maxTokens: 1_000_000, contextTokens: 64000 } }, revision: 43 }),
 		classifier: override('classifier', { parameters: { contextBudget: 12000 }, metadata: { ...MIGRATED } }),
-		storySetupAssist: override('storySetupAssist', { profileId: FLASH, metadata: { ...MIGRATED } }),
-		suggestions: override('suggestions', { profileId: FLASH, enabled: false, metadata: { ...MIGRATED } }),
-		activeRecall: override('activeRecall', { profileId: FLASH, metadata: { ...MIGRATED } }),
 		characterUpdate: override('characterUpdate', { profileId: FLASH, metadata: { ...MIGRATED } }),
 		actorDecision: override('actorDecision', { enabled: true, parameters: { maxTokens: 8192 }, metadata: { ...MIGRATED, decisionMode: 'psychology_then_action' } }),
-		batchAuthoring: override('batchAuthoring', { enabled: true, metadata: { ...MIGRATED } }),
 	};
 }
 
@@ -307,7 +303,7 @@ describe('model role planner: drawer edits', () => {
 		const roles = liveRoles();
 		roles.classifier = { profileId: GM };
 		const overrides = liveOverrides();
-		for (const taskId of ['storySetupAssist', 'suggestions', 'activeRecall', 'characterUpdate']) overrides[taskId] = { ...overrides[taskId], profileId: null };
+		for (const taskId of ['characterUpdate']) overrides[taskId] = { ...overrides[taskId], profileId: null };
 		const withLeftover = buildView({ roles, overrides });
 		expect(usersOf(withLeftover, FLASH).map(user => `${user.kind}:${user.id}`)).toEqual(['role:summaries', 'retiredTask:continuityReview']);
 		const copied = plan(withLeftover, { kind: 'roleGeneration', role: 'summaries', patch: { temperature: 0.4 } });
@@ -352,15 +348,10 @@ describe('model role planner: drawer edits', () => {
 		expect(() => planIntent(live, { kind: 'decisionsMetadata', floorMode: 'sometimes' as never })).toThrow(ModelPlanError);
 	});
 
-	it('saves the batch budget all-or-nothing', () => {
-		expect(() => planIntent(live, { kind: 'batchBudget', budget: { maxCostUsd: 5, inputUsdPerMillion: null, outputUsdPerMillion: 2 } })).toThrow('Fill all three values.');
-		expect(() => planIntent(live, { kind: 'batchBudget', budget: { maxCostUsd: 0, inputUsdPerMillion: 1, outputUsdPerMillion: 2 } })).toThrow(/more than 0/);
-		const saved = plan(live, { kind: 'batchBudget', budget: { maxCostUsd: 5, inputUsdPerMillion: 0.5, outputUsdPerMillion: 2 } });
-		expect(taskRow(saved, 'batchAuthoring')?.metadata).toEqual({ ...MIGRATED, batchBudget: { maxCostUsd: 5, inputUsdPerMillion: 0.5, outputUsdPerMillion: 2 } });
-		const overrides = liveOverrides();
-		overrides.batchAuthoring = override('batchAuthoring', { enabled: true, metadata: { ...MIGRATED, batchBudget: { maxCostUsd: 5, inputUsdPerMillion: 0.5, outputUsdPerMillion: 2 } } });
-		const cleared = plan(buildView({ overrides }), { kind: 'batchBudget', budget: { maxCostUsd: null, inputUsdPerMillion: null, outputUsdPerMillion: null } });
-		expect(taskRow(cleared, 'batchAuthoring')?.metadata).toEqual({ ...MIGRATED });
+	it('keeps the batch pricing intent and readiness warning out of the retired task', () => {
+		// Batch authoring and its spend-ceiling controls are retired; global planning still works.
+		expect(() => plan(live, { kind: 'roleGeneration', role: 'gameMaster', patch: { temperature: 0.9 }, applyTo: 'all' })).not.toThrow(/retired/);
+		expect(live.tasks.some(task => task.definition.id === 'batchAuthoring')).toBe(false);
 	});
 
 	it('edits agent run limits, keeping unknown keys and refusing non-positive values', () => {
@@ -381,50 +372,52 @@ describe('model role planner: switches and task edits', () => {
 		expect(taskRow(plan(live, { kind: 'roleEnabled', role: 'decisions', enabled: false }), 'actorDecision')).toMatchObject({ enabled: null, parameters: { maxTokens: 8192 } });
 		expect(() => planIntent(live, { kind: 'roleEnabled', role: 'image', enabled: true })).toThrow(/retired/);
 		expect(live.tasks.some(task => ['imageGeneration', 'sceneImagePrompt'].includes(task.definition.id))).toBe(false);
-		expect(taskRow(plan(live, { kind: 'taskOverride', taskId: 'suggestions', patch: { enabled: true } }), 'suggestions')).toMatchObject({ enabled: null, profileId: FLASH });
+		const overrides = liveOverrides();
+		overrides.characterUpdate = override('characterUpdate', { profileId: FLASH, enabled: false, metadata: { ...MIGRATED } });
+		expect(taskRow(plan(buildView({ overrides }), { kind: 'taskOverride', taskId: 'characterUpdate', patch: { enabled: true } }), 'characterUpdate')).toMatchObject({ enabled: null, profileId: FLASH });
 		expect(() => planIntent(live, { kind: 'taskOverride', taskId: 'narrative', patch: { enabled: false } })).toThrow(/required/);
 	});
 
 	it('removes a parameter equal to the inherited value', () => {
-		// storySetupAssist runs f7e37 with its own built-in temperature 0.8 and max tokens 2048.
-		const result = plan(live, { kind: 'taskOverride', taskId: 'storySetupAssist', patch: { parameters: { temperature: 0.8, maxTokens: 3000 } } });
-		expect(taskRow(result, 'storySetupAssist')?.parameters).toEqual({ maxTokens: 3000 });
+		// characterUpdate runs f7e37 with its own built-in temperature 0.2 and max tokens 4096.
+		const result = plan(live, { kind: 'taskOverride', taskId: 'characterUpdate', patch: { parameters: { temperature: 0.2, maxTokens: 3000 } } });
+		expect(taskRow(result, 'characterUpdate')?.parameters).toEqual({ maxTokens: 3000 });
 		const overrides = liveOverrides();
-		overrides.smallBrain = override('smallBrain', { parameters: { temperature: 0.6 } });
-		const back = plan(buildView({ overrides }), { kind: 'taskOverride', taskId: 'smallBrain', patch: { parameters: { temperature: 0.3 }, maxRequests: 2 } });
+		overrides.classifier = override('classifier', { parameters: { temperature: 0.6 } });
+		const back = plan(buildView({ overrides }), { kind: 'taskOverride', taskId: 'classifier', patch: { parameters: { temperature: 0.3 }, maxRequests: 2 } });
 		// The override became empty, which the server deletes.
-		expect(taskRow(back, 'smallBrain')).toEqual({ taskId: 'smallBrain', profileId: null, enabled: null, parameters: {}, systemPromptOverride: null, fallbackProfileIds: [], budget: {}, metadata: {} });
-		expect(planIntent(live, { kind: 'taskOverride', taskId: 'smallBrain', patch: { parameters: { temperature: 0.3 } } })).toBeNull();
-		expect(taskRow(plan(live, { kind: 'taskOverride', taskId: 'smallBrain', patch: { maxRequests: 5, metadata: { note: 'x' } } }), 'smallBrain'))
+		expect(taskRow(back, 'classifier')).toEqual({ taskId: 'classifier', profileId: null, enabled: null, parameters: {}, systemPromptOverride: null, fallbackProfileIds: [], budget: {}, metadata: {} });
+		expect(planIntent(live, { kind: 'taskOverride', taskId: 'classifier', patch: { parameters: { temperature: 0.3 } } })).toBeNull();
+		expect(taskRow(plan(live, { kind: 'taskOverride', taskId: 'classifier', patch: { maxRequests: 5, metadata: { note: 'x' } } }), 'classifier'))
 			.toMatchObject({ budget: { maxRequests: 5 }, metadata: { note: 'x' } });
 	});
 
 	it('resets a task but keeps its prompt, metadata and scene budget', () => {
 		const overrides = liveOverrides();
 		overrides.narrative = { ...overrides.narrative, profileId: FLASH, parameters: { temperature: 0.7, contextBudget: 12000 }, fallbackProfileIds: [GM], budget: { maxRequests: 5 } };
-		overrides.dialogue = override('dialogue', { enabled: true, parameters: { maxTokens: 3000 }, systemPromptOverride: 'Speak in character.', metadata: { ...MIGRATED, dialogueMode: 'important' } });
+		overrides.assistant = override('assistant', { enabled: true, parameters: { maxTokens: 3000 }, systemPromptOverride: 'Fix the prose.', metadata: { ...MIGRATED, note: 'keep' } });
 		const view = buildView({ overrides });
 		expect(taskRow(plan(view, { kind: 'resetTask', taskId: 'narrative' }), 'narrative')).toEqual({
 			taskId: 'narrative', profileId: null, enabled: null, parameters: { contextBudget: 12000 }, systemPromptOverride: 'You are the GameMaster of a living world.',
 			fallbackProfileIds: [], budget: {}, metadata: { ...MIGRATED, agentBudget: { maxTokens: 1_000_000, contextTokens: 64000 } },
 		});
-		expect(taskRow(plan(view, { kind: 'resetTask', taskId: 'dialogue' }), 'dialogue')).toEqual({
-			taskId: 'dialogue', profileId: null, enabled: null, parameters: {}, systemPromptOverride: 'Speak in character.', fallbackProfileIds: [], budget: {},
-			metadata: { ...MIGRATED, dialogueMode: 'important' },
+		expect(taskRow(plan(view, { kind: 'resetTask', taskId: 'assistant' }), 'assistant')).toEqual({
+			taskId: 'assistant', profileId: null, enabled: null, parameters: {}, systemPromptOverride: 'Fix the prose.', fallbackProfileIds: [], budget: {},
+			metadata: { ...MIGRATED, note: 'keep' },
 		});
-		const result = plan(view, { kind: 'resetTask', taskId: 'dialogue' });
+		const result = plan(view, { kind: 'resetTask', taskId: 'assistant' });
 		expect(result.clearTaskIds).toBeUndefined();
 		expect(planIntent(live, { kind: 'resetTask', taskId: 'sceneHeader' })).toBeNull();
 	});
 
 	it('points a task at a configuration, back at its role, or at a new one', () => {
 		expect(taskRow(plan(live, { kind: 'taskProfile', taskId: 'sceneHeader', profileId: GM }), 'sceneHeader')).toMatchObject({ profileId: GM });
-		expect(taskRow(plan(live, { kind: 'taskProfile', taskId: 'activeRecall', profileId: null }), 'activeRecall')).toMatchObject({ profileId: null, metadata: { ...MIGRATED } });
+		expect(taskRow(plan(live, { kind: 'taskProfile', taskId: 'characterUpdate', profileId: null }), 'characterUpdate')).toMatchObject({ profileId: null, metadata: { ...MIGRATED } });
 		expect(() => planIntent(live, { kind: 'taskProfile', taskId: 'sceneHeader', profileId: 'profile_gone' })).toThrow(ModelPlanError);
-		const chosen = plan(live, { kind: 'taskModel', taskId: 'smallBrain', connection: OPENROUTER, model: 'x-ai/grok-4.1-fast' });
+		const chosen = plan(live, { kind: 'taskModel', taskId: 'assistant', connection: OPENROUTER, model: 'x-ai/grok-4.1-fast' });
 		expect(chosen.profiles).toEqual([expect.objectContaining({ id: 'profile_new1', model: 'x-ai/grok-4.1-fast', generation: { temperature: 0.8, maxTokens: 8192, reasoningEffort: 'low' },
-			metadata: { source: 'settings_ui', createdFor: 'task:smallBrain' } })]);
-		expect(taskRow(chosen, 'smallBrain')).toMatchObject({ profileId: 'profile_new1' });
+			metadata: { source: 'settings_ui', createdFor: 'task:assistant' } })]);
+		expect(taskRow(chosen, 'assistant')).toMatchObject({ profileId: 'profile_new1' });
 	});
 
 	it('auto-deletes a settings_ui configuration a change leaves unused, never a migration or legacy one', () => {
@@ -511,7 +504,7 @@ describe('model role planner: fallbacks, connections and saved configurations', 
 		roles.classifier = { profileId: GM };
 		roles.summaries = { profileId: GM };
 		const overrides = liveOverrides();
-		for (const taskId of ['storySetupAssist', 'suggestions', 'activeRecall', 'characterUpdate']) overrides[taskId] = { ...overrides[taskId], profileId: null };
+		for (const taskId of ['characterUpdate']) overrides[taskId] = { ...overrides[taskId], profileId: null };
 		const onlyRetired = buildView({ roles, overrides });
 		expect(unusedProfiles(onlyRetired).find(item => item.profile.id === FLASH)).toMatchObject({ retiredUsers: ['Continuity audit (retired)'],
 			storedName: 'google/gemini-3.8-flash · openrouter · reasoning high', source: 'migration' });
@@ -573,7 +566,7 @@ describe('model role planner: fallbacks, connections and saved configurations', 
 		const plans = [
 			plan(live, { kind: 'roleModel', role: 'gameMaster', connection: OPENROUTER, model: 'a/new-model' }),
 			plan(live, { kind: 'roleModel', role: 'image', connection: OPENROUTER, model: 'b/image-model' }),
-			plan(live, { kind: 'taskModel', taskId: 'suggestions', connection: { providerType: 'openai', baseUrl: null, apiKeyRef: 'env:OPENAI_API_KEY' }, model: 'example-text-model' }),
+			plan(live, { kind: 'taskModel', taskId: 'sceneHeader', connection: { providerType: 'openai', baseUrl: null, apiKeyRef: 'env:OPENAI_API_KEY' }, model: 'example-text-model' }),
 			plan(live, { kind: 'addFallback', target: { kind: 'task', id: 'memory' }, connection: OPENROUTER, model: 'c/backup' }),
 			plan(live, { kind: 'roleGeneration', role: 'image', patch: { contextWindowTokens: 4096 } }),
 		];
@@ -631,14 +624,14 @@ describe('model role planner: names, labels and derived views', () => {
 	it('ignores migration bookkeeping when deciding whether a task is customized', () => {
 		expect(isCustomized(override('memory', { metadata: { ...MIGRATED } }))).toBe(false);
 		expect(isCustomized(null)).toBe(false);
-		expect(isCustomized(override('dialogue', { metadata: { ...MIGRATED, dialogueMode: 'important' } }))).toBe(true);
+		expect(isCustomized(override('assistant', { metadata: { ...MIGRATED, note: 'keep' } }))).toBe(true);
 		expect(isCustomized(override('sceneHeader', { enabled: false }))).toBe(true);
 		expect(isCustomized(override('classifier', { parameters: { contextBudget: 12000 } }))).toBe(true);
 	});
 
 	it('counts every kind of user, matching the server delete guard', () => {
 		expect(usersOf(live, FLASH).map(user => `${user.kind}:${user.id}`)).toEqual([
-			'role:classifier', 'role:summaries', 'task:characterUpdate', 'task:activeRecall', 'task:storySetupAssist', 'task:suggestions', 'retiredTask:continuityReview',
+			'role:classifier', 'role:summaries', 'task:characterUpdate', 'retiredTask:continuityReview',
 		]);
 		const roles = liveRoles();
 		roles.summaries = { profileId: FLASH, fallbackProfileIds: [NANO] };
@@ -663,7 +656,7 @@ describe('model role planner: names, labels and derived views', () => {
 	});
 
 	it('reports readiness, warnings and effective values from the view', () => {
-		expect(modelReadiness(live)).toMatchObject({ ready: true, failing: [], warnings: [{ taskId: 'batchAuthoring' }] });
+		expect(modelReadiness(live)).toMatchObject({ ready: true, failing: [], warnings: [] });
 		const roles = liveRoles();
 		delete roles.summaries;
 		const notReady = modelReadiness(buildView({ roles }));
@@ -671,18 +664,119 @@ describe('model role planner: names, labels and derived views', () => {
 		expect(notReady.failing.map(task => task.definition.id)).toEqual(['memory', 'arcCondensation']);
 		expect(effectiveTaskParameters(live, 'actorDecision')).toEqual({ temperature: 0.5, maxTokens: 8192, reasoningEffort: 'off' });
 		expect(inheritedTaskParameters(live, 'actorDecision')).toEqual({ temperature: 0.5, maxTokens: 700, reasoningEffort: 'off' });
-		expect(inheritedTaskParameters(live, 'storySetupAssist')).toEqual({ temperature: 0.8, maxTokens: 2048, reasoningEffort: 'low' });
+		expect(inheritedTaskParameters(live, 'characterUpdate')).toEqual({ temperature: 0.2, maxTokens: 4096, reasoningEffort: 'low' });
 	});
 
-	it('gives each task at most one warning, joining its messages', () => {
-		// Batch helpers on, no Authoring model and no spend ceiling: two problems, one task.
+	it('shows old browser helper overrides as retired leftovers that can be cleared but not edited', () => {
+		const oldHelper = (taskId: string) => override(taskId, { profileId: FLASH, enabled: true, metadata: { ...MIGRATED } });
+		const view = buildView({ retired: [...liveRetired(), oldHelper('storySetupAssist'), oldHelper('suggestions')] });
+		expect(view.tasks.some(task => ['storySetupAssist', 'suggestions'].includes(task.definition.id))).toBe(false);
+		expect(view.retiredOverrides.filter(row => ['storySetupAssist', 'suggestions'].includes(row.taskId)).map(row => [row.taskId, row.label])).toEqual([
+			['storySetupAssist', 'Story setup assist (retired)'],
+			['suggestions', 'Player suggestions (retired)'],
+		]);
+		expect(modelTaskDefinition('storySetupAssist')?.status).toBe('retired');
+		expect(modelTaskDefinition('suggestions')?.status).toBe('retired');
+		expect(plan(view, { kind: 'clearLeftover', taskId: 'suggestions' })).toEqual({ clearTaskIds: ['suggestions'] });
+		expect(() => planIntent(view, { kind: 'taskOverride', taskId: 'suggestions', patch: { enabled: true } })).toThrow(/retired/);
+		expect(usersOf(view, FLASH).map(user => `${user.kind}:${user.id}`)).toEqual(expect.arrayContaining(['retiredTask:storySetupAssist', 'retiredTask:suggestions']));
+		// Old helper leftovers never strand the configuration only they reference.
+		const stranded = buildView({ roles: {}, overrides: {}, profiles: [profile(FLASH, { model: 'flash-only' })], retired: [oldHelper('storySetupAssist'), oldHelper('suggestions')] });
+		expect(unusedProfiles(stranded).find(item => item.profile.id === FLASH)?.retiredUsers).toEqual(['Story setup assist (retired)', 'Player suggestions (retired)']);
+		expect(plan(stranded, { kind: 'cleanup', profileIds: [FLASH] })).toEqual({ clearTaskIds: ['storySetupAssist', 'suggestions'], deleteProfileIds: [FLASH] });
+	});
+
+	it('shows an old adaptive GM research override as a retired leftover that can be cleared but not edited or resolved', () => {
+		const oldRecall = override('activeRecall', { profileId: FLASH, enabled: true, parameters: { temperature: 0.1, maxTokens: 900 },
+			systemPromptOverride: 'Old recall prompt.', metadata: { ...MIGRATED } });
+		const view = buildView({ retired: [...liveRetired(), oldRecall] });
+		expect(view.tasks.some(task => task.definition.id === 'activeRecall')).toBe(false);
+		expect(view.retiredOverrides.filter(row => row.taskId === 'activeRecall').map(row => [row.taskId, row.label])).toEqual([['activeRecall', 'Adaptive GM research (retired)']]);
+		expect(modelTaskDefinition('activeRecall')?.status).toBe('retired');
+		expect(plan(view, { kind: 'clearLeftover', taskId: 'activeRecall' })).toEqual({ clearTaskIds: ['activeRecall'] });
+		expect(() => planIntent(view, { kind: 'taskOverride', taskId: 'activeRecall', patch: { enabled: true } })).toThrow(/retired/);
+		expect(() => planIntent(view, { kind: 'taskModel', taskId: 'activeRecall', connection: OPENROUTER, model: 'x-ai/grok-4.1-fast' })).toThrow(/retired/);
+		expect(usersOf(view, FLASH).map(user => `${user.kind}:${user.id}`)).toEqual(expect.arrayContaining(['retiredTask:activeRecall']));
+		const stranded = buildView({ roles: {}, overrides: {}, profiles: [profile(FLASH, { model: 'flash-only' })], retired: [oldRecall] });
+		expect(unusedProfiles(stranded).find(item => item.profile.id === FLASH)?.retiredUsers).toEqual(['Adaptive GM research (retired)']);
+	});
+
+	it('shows an old Lore Master override as a retired leftover that can be cleared but not edited or resolved', () => {
+		const oldLore = override('smallBrain', { profileId: FLASH, enabled: true, metadata: { ...MIGRATED } });
+		const view = buildView({ retired: [...liveRetired(), oldLore] });
+		expect(view.tasks.some(task => task.definition.id === 'smallBrain')).toBe(false);
+		expect(view.retiredOverrides.filter(row => row.taskId === 'smallBrain').map(row => [row.taskId, row.label])).toEqual([['smallBrain', 'Lore Master research (retired)']]);
+		expect(modelTaskDefinition('smallBrain')?.status).toBe('retired');
+		expect(plan(view, { kind: 'clearLeftover', taskId: 'smallBrain' })).toEqual({ clearTaskIds: ['smallBrain'] });
+		expect(() => planIntent(view, { kind: 'taskOverride', taskId: 'smallBrain', patch: { enabled: true } })).toThrow(/retired/);
+		expect(() => planIntent(view, { kind: 'taskModel', taskId: 'smallBrain', connection: OPENROUTER, model: 'x-ai/grok-4.1-fast' })).toThrow(/retired/);
+		expect(usersOf(view, FLASH).map(user => `${user.kind}:${user.id}`)).toEqual(expect.arrayContaining(['retiredTask:smallBrain']));
+		// An old Lore Master leftover never strands the configuration only it references.
+		const stranded = buildView({ roles: {}, overrides: {}, profiles: [profile(FLASH, { model: 'flash-only' })], retired: [oldLore] });
+		expect(unusedProfiles(stranded).find(item => item.profile.id === FLASH)?.retiredUsers).toEqual(['Lore Master research (retired)']);
+		expect(plan(stranded, { kind: 'cleanup', profileIds: [FLASH] })).toEqual({ clearTaskIds: ['smallBrain'], deleteProfileIds: [FLASH] });
+		expect(() => planIntent(view, { kind: 'taskOverride', taskId: 'loreMasterRemoved', patch: { enabled: true } })).toThrow(/Unknown or retired/);
+	});
+
+	it('shows an old Name candidates override as a retired leftover that can be cleared but not edited or resolved', () => {
+		const oldNames = override('nameGeneration', { profileId: FLASH, enabled: true, metadata: { ...MIGRATED } });
+		const view = buildView({ retired: [...liveRetired(), oldNames] });
+		expect(view.tasks.some(task => task.definition.id === 'nameGeneration')).toBe(false);
+		expect(view.retiredOverrides.filter(row => row.taskId === 'nameGeneration').map(row => [row.taskId, row.label])).toEqual([['nameGeneration', 'Name candidates (retired)']]);
+		expect(modelTaskDefinition('nameGeneration')?.status).toBe('retired');
+		expect(plan(view, { kind: 'clearLeftover', taskId: 'nameGeneration' })).toEqual({ clearTaskIds: ['nameGeneration'] });
+		expect(() => planIntent(view, { kind: 'taskOverride', taskId: 'nameGeneration', patch: { enabled: true } })).toThrow(/retired/);
+		expect(() => planIntent(view, { kind: 'taskModel', taskId: 'nameGeneration', connection: OPENROUTER, model: 'x-ai/grok-4.1-fast' })).toThrow(/retired/);
+		expect(usersOf(view, FLASH).map(user => `${user.kind}:${user.id}`)).toEqual(expect.arrayContaining(['retiredTask:nameGeneration']));
+		// An old Name candidates leftover never strands the configuration only it references.
+		const stranded = buildView({ roles: {}, overrides: {}, profiles: [profile(FLASH, { model: 'flash-only' })], retired: [oldNames] });
+		expect(unusedProfiles(stranded).find(item => item.profile.id === FLASH)?.retiredUsers).toEqual(['Name candidates (retired)']);
+		expect(plan(stranded, { kind: 'cleanup', profileIds: [FLASH] })).toEqual({ clearTaskIds: ['nameGeneration'], deleteProfileIds: [FLASH] });
+	});
+
+	it('shows an old NPC dialogue pass override as a retired leftover that can be cleared but not edited or resolved', () => {
+		const oldDialogue = override('dialogue', { profileId: FLASH, enabled: true, parameters: { temperature: 0.7, maxTokens: 2048 },
+			systemPromptOverride: 'Old voice guidance.', metadata: { ...MIGRATED, dialogueMode: 'important' } });
+		const view = buildView({ retired: [...liveRetired(), oldDialogue] });
+		expect(view.tasks.some(task => task.definition.id === 'dialogue')).toBe(false);
+		expect(view.retiredOverrides.filter(row => row.taskId === 'dialogue').map(row => [row.taskId, row.label])).toEqual([['dialogue', 'NPC dialogue pass (retired)']]);
+		expect(modelTaskDefinition('dialogue')?.status).toBe('retired');
+		expect(plan(view, { kind: 'clearLeftover', taskId: 'dialogue' })).toEqual({ clearTaskIds: ['dialogue'] });
+		expect(() => planIntent(view, { kind: 'taskOverride', taskId: 'dialogue', patch: { enabled: true } })).toThrow(/retired/);
+		expect(() => planIntent(view, { kind: 'taskModel', taskId: 'dialogue', connection: OPENROUTER, model: 'x-ai/grok-4.1-fast' })).toThrow(/retired/);
+		expect(usersOf(view, FLASH).map(user => `${user.kind}:${user.id}`)).toEqual(expect.arrayContaining(['retiredTask:dialogue']));
+		// An old dialogue leftover never strands the configuration only it references.
+		const stranded = buildView({ roles: {}, overrides: {}, profiles: [profile(FLASH, { model: 'flash-only' })], retired: [oldDialogue] });
+		expect(unusedProfiles(stranded).find(item => item.profile.id === FLASH)?.retiredUsers).toEqual(['NPC dialogue pass (retired)']);
+		expect(plan(stranded, { kind: 'cleanup', profileIds: [FLASH] })).toEqual({ clearTaskIds: ['dialogue'], deleteProfileIds: [FLASH] });
+	});
+
+	it('shows an old Batch authoring override as a retired leftover that can be cleared but not edited or resolved', () => {
+		const oldBatch = override('batchAuthoring', { profileId: FLASH, enabled: true, metadata: { ...MIGRATED, batchBudget: { maxCostUsd: 5 } } });
+		const view = buildView({ retired: [...liveRetired(), oldBatch] });
+		expect(view.tasks.some(task => task.definition.id === 'batchAuthoring')).toBe(false);
+		expect(view.retiredOverrides.filter(row => row.taskId === 'batchAuthoring').map(row => [row.taskId, row.label])).toEqual([['batchAuthoring', 'Batch authoring (retired)']]);
+		expect(modelTaskDefinition('batchAuthoring')?.status).toBe('retired');
+		expect(plan(view, { kind: 'clearLeftover', taskId: 'batchAuthoring' })).toEqual({ clearTaskIds: ['batchAuthoring'] });
+		expect(() => planIntent(view, { kind: 'taskOverride', taskId: 'batchAuthoring', patch: { enabled: true } })).toThrow(/retired/);
+		expect(() => planIntent(view, { kind: 'taskModel', taskId: 'batchAuthoring', connection: OPENROUTER, model: 'x-ai/grok-4.1-fast' })).toThrow(/retired/);
+		expect(usersOf(view, FLASH).map(user => `${user.kind}:${user.id}`)).toEqual(expect.arrayContaining(['retiredTask:batchAuthoring']));
+		const stranded = buildView({ roles: {}, overrides: {}, profiles: [profile(FLASH, { model: 'flash-only' })], retired: [oldBatch] });
+		expect(unusedProfiles(stranded).find(item => item.profile.id === FLASH)?.retiredUsers).toEqual(['Batch authoring (retired)']);
+		expect(plan(stranded, { kind: 'cleanup', profileIds: [FLASH] })).toEqual({ clearTaskIds: ['batchAuthoring'], deleteProfileIds: [FLASH] });
+		// Saving other settings in a view with this leftover never raises Unknown or retired model task.
+		expect(() => plan(view, { kind: 'roleGeneration', role: 'gameMaster', patch: { temperature: 0.9 } })).not.toThrow();
+	});
+
+	it('gives each task at most one warning and never warns for retired batch authoring', () => {
 		const roles = liveRoles();
 		delete roles.authoring;
-		const { warnings } = modelReadiness(buildView({ roles }));
+		const overrides = { ...liveOverrides(), assistant: override('assistant', { enabled: true, metadata: { ...MIGRATED } }) };
+		const { warnings } = modelReadiness(buildView({ roles, overrides }));
 		const ids = warnings.map(warning => warning.taskId);
 		expect(new Set(ids).size).toBe(ids.length);
-		expect(warnings.find(warning => warning.taskId === 'batchAuthoring')?.message)
-			.toBe('Batch authoring is on but needs setup. Batch helpers need a spend ceiling (Authoring drawer), unless the server environment sets MYTHENGINE_BATCH_* values.');
+		expect(warnings.find(warning => warning.taskId === 'assistant')?.message).toBe('Authoring Assistant is on but needs setup.');
+		expect(warnings.find(warning => warning.taskId === 'batchAuthoring')).toBeUndefined();
 	});
 
 	it('offers a task only configurations it can run', () => {
@@ -698,8 +792,8 @@ describe('model role planner: names, labels and derived views', () => {
 		expect(taskModelOptions(live, 'imageGeneration')).toEqual([]);
 		// The task's current configuration stays selectable, with its note.
 		const overrides = liveOverrides();
-		overrides.dialogue = override('dialogue', { profileId: JEV });
-		expect(taskModelOptions(buildView({ overrides }), 'dialogue').find(option => option.id === JEV)).toMatchObject({ disabled: false, note: 'decision model' });
+		overrides.assistant = override('assistant', { profileId: JEV });
+		expect(taskModelOptions(buildView({ overrides }), 'assistant').find(option => option.id === JEV)).toMatchObject({ disabled: false, note: 'decision model' });
 	});
 
 	it('finds the key name a provider uses', () => {
@@ -823,10 +917,10 @@ describe('model role planner: service tiers', () => {
 	});
 
 	it('stores a task\'s own tier as a parameter and shows it as effective', () => {
-		const result = plan(live, { kind: 'taskOverride', taskId: 'smallBrain', patch: { parameters: { serviceTier: 'flex' } } });
-		expect(taskRow(result, 'smallBrain')?.parameters).toEqual({ serviceTier: 'flex' });
-		const view = buildView({ overrides: { ...liveOverrides(), smallBrain: override('smallBrain', { parameters: { serviceTier: 'flex' } }) } });
-		expect(effectiveTaskParameters(view, 'smallBrain').serviceTier).toBe('flex');
+		const result = plan(live, { kind: 'taskOverride', taskId: 'assistant', patch: { parameters: { serviceTier: 'flex' } } });
+		expect(taskRow(result, 'assistant')?.parameters).toEqual({ serviceTier: 'flex' });
+		const view = buildView({ overrides: { ...liveOverrides(), assistant: override('assistant', { parameters: { serviceTier: 'flex' } }) } });
+		expect(effectiveTaskParameters(view, 'assistant').serviceTier).toBe('flex');
 		expect(effectiveTaskParameters(view, 'narrative').serviceTier).toBeUndefined();
 	});
 });

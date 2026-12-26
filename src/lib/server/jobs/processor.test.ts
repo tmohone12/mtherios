@@ -2,36 +2,18 @@ import { describe, expect, it, vi } from 'vitest';
 import * as summaryGeneration from './summaryGeneration';
 import type { SQL } from 'drizzle-orm';
 import { PgDialect } from 'drizzle-orm/pg-core';
-import { backendJobTypes, shouldQueueTurnStoryVaultSync, turnStateExtractionDedupeKey, turnStateSourceFingerprint } from './outbox';
+import { backendJobManualClaimWhere, backendJobTypes, shouldQueueTurnStoryVaultSync, turnStateExtractionDedupeKey, turnStateSourceFingerprint } from './outbox';
 import { selectStoryMemory } from '$lib/services/ai/context/storyMemorySelector';
-import { eligibleFactionMoveVariants } from '$lib/server/factions/autonomy';
 import { worldStateUpdateSchema } from '$lib/services/ai/tools/schemas';
 import {
 	backendJobStatusEventData,
-	backendJobManualClaimWhere,
 	buildDeferredStateExtractionPrompt,
-	buildFactionMovePlan,
-	chooseFactionTarget,
-	canonicalFactionIdentity,
 	deferredExtractionAppliedReceipt,
 	deferredExtractionTerminalReceiptStatus,
 	deferredExtractionSourcePairError,
 	deferredExtractionStoryLockSql,
-	factionMoveWakesPlotDirector,
-	factionCanReceiveCharacterTagSync,
-	hasCurrentStoryFactionSimulationMetadata,
-	factionProjectIsReady,
-	factionCanStartAutonomousProject,
-	factionProjectPausesAmbient,
 	factionIsOperational,
-	factionIsCurrentEra,
-	repeatsFactionMove,
-	inferFactionDoctrine,
-	isWorldSimEligibleFaction,
-	isExplicitDynasticParticipant,
-	selectFactionWorldTickCandidates,
 	buildArcMemoryFields,
-	buildArcSummary,
 	buildSagaMemoryFields,
 	buildEventMemoryNodeValues,
 	chapterCharacterContextPatch,
@@ -40,8 +22,7 @@ import {
 	chapterCharacterNamesMatch,
 	chapterCharacterSummaryContextPatch,
 	chapterMemoryEntityIds,
-	buildChapterMemoryDigest,
-	buildChapterSummary,
+	chapterMemoryInput,
 	isNarrativeChapterEvent,
 	canonicalArcOpenThreadIds,
 	classifyBackendJobFailure,
@@ -50,25 +31,20 @@ import {
 	refreshChapterCharacterReferenceEvidence,
 	replaceCharacterContextOperationState,
 	isSupersededJobFailure,
-	plotBrainJobIsSuperseded,
-	plotBrainJobSkipReason,
 	preserveDurableDeferredState,
 	projectionFingerprint,
 	projectionSourceEntriesMatch,
 	projectionSourceEventsMatch,
 	stableId,
-	worldTickEventId,
-	selectArcRollupBatches,
 	renderSagaSummary,
 	sagaSourceForArc,
-	selectSagaRollupBatches,
+	planSagaRollup,
 	SAGA_ROLLUP_ARCS,
 	shouldAutoApplyChapterCharacterContext,
 	shouldProjectEventToMemory,
-	stalePlotBrainPendingFrameId,
-	storyVaultFollowupVersion,
+	storyVaultFollowupVersion, storyVaultSyncOptions,
 	summarizeBackendJobs,
-	summarizeChapterMemoryWithLlm,
+	summarizeChapterMemoryFromInput,
 	summarizeMemoryStageFreshness,
 } from './processor';
 
@@ -109,6 +85,7 @@ describe('manual background job claims', () => {
 
 		expect(guard.sql).toContain('"backend_jobs"."id" =');
 		expect(guard.sql).toContain('"backend_jobs"."status" in');
+		expect(guard.sql).toContain(`->>'execution','') <> 'api'`);
 		expect(guard.sql).toContain('"backend_jobs"."run_after" <=');
 		expect(guard.sql).toContain('"backend_jobs"."attempt_count" < "backend_jobs"."max_attempts"');
 		expect(guard.sql).toContain('"backend_jobs"."locked_at" is null');
@@ -136,207 +113,10 @@ describe('faction world ticks', () => {
 		expect(factionIsOperational(loreOnly, true)).toBe(true);
 	});
 
-	it('wakes Plot Director only for major faction shocks or completed autonomous projects', () => {
-		expect(factionMoveWakesPlotDirector({ urgency: 'medium' })).toBe(false);
-		expect(factionMoveWakesPlotDirector({ urgency: 'high' })).toBe(true);
-		expect(factionMoveWakesPlotDirector({ urgency: 'critical' })).toBe(true);
-		expect(factionMoveWakesPlotDirector({ urgency: 'low', autonomousProjectCompleted: true })).toBe(true);
-		expect(factionMoveWakesPlotDirector({ urgency: 'low', autonomousProjectCompleted: false })).toBe(false);
-	});
-
-	it('repairs existing tagged factions that lack active-story simulation metadata', () => {
-		expect(hasCurrentStoryFactionSimulationMetadata({ currentStoryEvidence: true, worldSimEnabled: true, worldSimPromoted: true, factionType: 'feudal_house' })).toBe(true);
-		expect(hasCurrentStoryFactionSimulationMetadata({ currentStoryEvidence: true, worldSimEnabled: true, factionType: 'feudal_house' })).toBe(false);
-		expect(hasCurrentStoryFactionSimulationMetadata({ worldSimEnabled: true, factionType: 'feudal_house' })).toBe(false);
-		expect(hasCurrentStoryFactionSimulationMetadata({ currentStoryEvidence: true, worldSimEnabled: true })).toBe(false);
-	});
-
-	it('keeps imported scratch-lore factions searchable but out of world simulation until explicitly promoted', () => {
-		const scratchFaction = {
-			id: 'veil_scratch_faction_house_x',
-			entityId: 'scratch_entity',
-			metadata: { scratchSeed: true, veilFoundationImport: true },
-			status: 'active',
-		} as any;
-		const scratchEntity = {
-			id: 'scratch_entity',
-			status: 'active',
-			state: {},
-			metadata: { scratchSeed: true },
-		} as any;
-		const entityById = new Map([['scratch_entity', scratchEntity]]);
-		expect(factionCanReceiveCharacterTagSync(scratchFaction)).toBe(false);
-		expect(factionCanReceiveCharacterTagSync({ id: 'faction_tag_story_house_x', metadata: { sourceType: 'character_faction_tag' } } as any)).toBe(true);
-		expect(factionIsCurrentEra(scratchFaction, entityById)).toBe(false);
-		expect(factionIsCurrentEra({
-			...scratchFaction,
-			metadata: {
-				...scratchFaction.metadata,
-				currentStoryEvidence: true,
-				worldSimEnabled: true,
-				worldSimPromoted: true,
-				factionType: 'feudal_house',
-			},
-		}, entityById)).toBe(true);
-	});
-
-	it('keeps role and culture tag factions passive until an explicit promotion', () => {
-		const generated = {
-			id: 'faction_tag_story_valyrian',
-			status: 'active',
-			metadata: {
-				sourceType: 'character_faction_tag',
-				currentStoryEvidence: true,
-				worldSimEnabled: true,
-				factionType: 'culture',
-			},
-		};
-		expect(isWorldSimEligibleFaction(generated)).toBe(false);
-		expect(isWorldSimEligibleFaction({ id: 'faction_tag_story_old_blood', metadata: { worldSimEnabled: true } })).toBe(false);
-		expect(isWorldSimEligibleFaction({
-			...generated,
-			metadata: { ...generated.metadata, worldSimPromoted: true },
-		})).toBe(true);
-	});
-
-	it('resolves linked and merged faction rows to one canonical simulation identity', () => {
-		expect(canonicalFactionIdentity({
-			id: 'faction_tag_house_belaerys',
-			metadata: { canonicalFactionId: 'faction_house_belaerys' },
-		})).toBe('faction_house_belaerys');
-		expect(canonicalFactionIdentity({
-			id: 'faction_alias',
-			metadata: {},
-		}, {
-			state: { linkedFactionId: 'faction_house_belaerys' },
-		})).toBe('faction_house_belaerys');
-	});
-
-	it('turns pressure into a concrete project step and delayed public signal', () => {
-		const plan = buildFactionMovePlan({
-			factionName: 'Ash Court',
-			pressure: 82,
-			goal: { goal: 'control the river trade' },
-			project: { id: 'project_embargo', project: 'establish a covert embargo', progress: 0.4 },
-		});
-
-		expect(plan.action).toContain('establish a covert embargo');
-		expect(plan.motivation).toBe('control the river trade');
-		expect(plan.urgency).toBe('high');
-		expect(plan.delayTurns).toBe(2);
-		expect(plan.projectProgressAfter).toBeCloseTo(0.58);
-		expect(plan.publicSignal).not.toContain('covert embargo');
-	});
-
-	it('gives successive low-pressure project advances distinct retry-stable event IDs', () => {
-		let progress = 0.1;
-		const ids: string[] = [];
-		for (let turn = 12; turn <= 48; turn += 4) {
-			const plan = buildFactionMovePlan({
-				factionId: 'ash_court', factionName: 'Ash Court', pressure: 0, currentTurn: turn,
-				project: { id: 'river_project', project: 'Secure the river route', progress },
-			});
-			const input = { storyId: 'story', factionId: 'ash_court', currentTurn: turn,
-				pressureBand: 0, jevEnabled: false, projectOrGoalId: 'river_project', plan };
-			const eventId = worldTickEventId(input);
-			expect(worldTickEventId(input)).toBe(eventId);
-			ids.push(eventId);
-			progress = plan.projectProgressAfter!;
-		}
-		expect(new Set(ids).size).toBe(ids.length);
-		expect(progress).toBe(1);
-	});
-	it('prefers a goal-linked or recently affected faction over arbitrary rotation', () => {
-		type Faction = Parameters<typeof chooseFactionTarget>[0]['faction'];
-		const faction = (id: string, name: string) => ({ id, name, status: 'active', metadata: {},
-			entityId: null, allies: [], enemies: [], territoryIds: [] }) as unknown as Faction;
-		const ash = faction('ash', 'Ash Court');
-		const blue = faction('blue', 'Blue Harbor');
-		const red = faction('red', 'Red House');
-		const base = { faction: ash, factionKind: 'generic' as const, factions: [blue, red],
-			doctrineByFactionId: new Map(), entityById: new Map(), currentTurn: 12 };
-		expect(chooseFactionTarget({ ...base, goalText: 'secure a treaty with Red House' })?.id).toBe('red');
-		expect(chooseFactionTarget({ ...base, recentEvents: [{ id: 'public_move', factionIds: ['ash', 'blue'], visibility: 'player_known', status: 'committed' }] })?.id).toBe('blue');
-		expect(chooseFactionTarget({ ...base, goalText: 'treaty' })).toBeNull();
-		expect(chooseFactionTarget({ ...base, goalText: 'treaty', recentEvents: [{ id: 'hidden_move', factionIds: ['ash', 'blue'], visibility: 'secret', status: 'committed' }] })).toBeNull();
-		expect(chooseFactionTarget({ ...base, goalText: 'treaty', recentEvents: [{ id: 'distant_move', factionIds: ['distant', 'red'], visibility: 'player_known', status: 'committed' }] })).toBeNull();
-		expect(chooseFactionTarget({ ...base, preferredFactionId: 'red' })?.id).toBe('red');
-	});
-	it('does not reissue the same unsupported faction move as a new event', () => {
-		const plan = { action: 'Pureborn recruits observers around House Tyrell.', projectId: null, targetFactionIds: ['tyrell'] };
-		const prior = { metadata: { sourceType: 'terminal_world_sim_tick', factionId: 'pureborn',
-			action: plan.action, projectId: null, targetFactionIds: ['tyrell'] } };
-		expect(repeatsFactionMove(plan, 'pureborn', {}, [prior] as never)).toBe(true);
-		expect(repeatsFactionMove({ ...plan, targetFactionIds: ['spicers'] }, 'pureborn', {}, [prior] as never)).toBe(false);
-		expect(repeatsFactionMove(plan, 'spicers', {}, [prior] as never)).toBe(false);
-		expect(repeatsFactionMove({ ...plan, projectId: 'active_project' }, 'pureborn', {}, [prior] as never)).toBe(false);
-	});
-	it('keeps a targetless faction move inside its own organization', () => {
-		expect(eligibleFactionMoveVariants('commercial', false, false)).toEqual([{ actionType: 'internal', projectKind: null }]);
-		const plan = buildFactionMovePlan({ factionName: 'Spicers', factionKind: 'commercial', pressure: 16,
-			goal: { goal: 'Improve influence over commerce and civic decisions' }, allowProjectStart: false,
-			variant: { actionType: 'intelligence', projectKind: null } });
-		expect(plan.actionType).toBe('internal');
-		expect(plan.action).toContain('Spicers reorganizes personnel and resources');
-		expect(plan.action).not.toContain('useful counterpart');
-		expect(plan.targetFactionIds).toEqual([]);
-	});
-
-	it('classifies faction doctrine from explicit metadata before conservative name inference', () => {
-		expect(inferFactionDoctrine({ name: 'The Black Ledger', metadata: { factionType: 'merchant guild' } })).toBe('commercial');
-		expect(inferFactionDoctrine({ name: 'The Veiled Hand', metadata: { archetype: 'spy network' } })).toBe('intrigue_network');
-		expect(inferFactionDoctrine({ name: 'House Martell' })).toBe('feudal_house');
-		expect(inferFactionDoctrine({ name: 'The Seven', entityDescription: 'A dominant organized faith.' })).toBe('faith');
-	});
-
-	it('lets a feudal house open a typed marriage project without making the match immediately binding', () => {
-		const plan = buildFactionMovePlan({
-			factionId: 'house_red',
-			factionName: 'House Red',
-			factionKind: 'feudal_house',
-			pressure: 0,
-			currentTurn: 12,
-			fallbackGoals: ['secure a dynastic marriage'],
-			targetFaction: { id: 'house_blue', name: 'House Blue' },
-			participantPair: {
-				subjectEntityId: 'red_heir',
-				subjectName: 'Rhea Red',
-				targetEntityId: 'blue_heir',
-				targetName: 'Beren Blue',
-			},
-		});
-
-		expect(plan.actionType).toBe('dynastic');
-		expect(plan.projectKind).toBe('marriage_negotiation');
-		expect(plan.action).toContain('Rhea Red');
-		expect(plan.startProject?.targetFactionId).toBe('house_blue');
-		expect(plan.projectProgressAfter).toBe(0.1);
-	});
-
-	it('keeps long world-tick and project ids distinct across turns and targets', () => {
+	it('keeps long world-tick ids distinct across turns', () => {
 		const longFactionId = `faction_${'dragonstone_lineage_'.repeat(12)}`;
 		expect(stableId('event_world_tick', ['story', longFactionId, 'goal', '0', '12']))
 			.not.toBe(stableId('event_world_tick', ['story', longFactionId, 'goal', '0', '13']));
-
-		const first = buildFactionMovePlan({
-			factionId: longFactionId,
-			factionName: 'House Longname',
-			factionKind: 'feudal_house',
-			pressure: 0,
-			currentTurn: 12,
-			fallbackGoals: ['secure a dynastic marriage'],
-			targetFaction: { id: `target_${'red_'.repeat(30)}`, name: 'House Red' },
-		});
-		const second = buildFactionMovePlan({
-			factionId: longFactionId,
-			factionName: 'House Longname',
-			factionKind: 'feudal_house',
-			pressure: 0,
-			currentTurn: 13,
-			fallbackGoals: ['secure a dynastic marriage'],
-			targetFaction: { id: `target_${'blue_'.repeat(30)}`, name: 'House Blue' },
-		});
-		expect(first.startProject?.id).not.toBe(second.startProject?.id);
 	});
 
 	it('fingerprints projection inputs deterministically and changes when source evidence changes', () => {
@@ -346,132 +126,6 @@ describe('faction world ticks', () => {
 		expect(first).toMatch(/^[a-f0-9]{32}$/);
 		expect(same).toBe(first);
 		expect(changed).not.toBe(first);
-	});
-
-	it('stops an unverified marriage project short of irreversible completion', () => {
-		const plan = buildFactionMovePlan({
-			factionName: 'House Red',
-			factionKind: 'feudal_house',
-			pressure: 90,
-			currentTurn: 20,
-			targetFaction: { id: 'house_blue', name: 'House Blue' },
-			project: {
-				id: 'marriage_project',
-				project: 'Negotiate a dynastic marriage with House Blue',
-				progress: 0.85,
-				metadata: { actionType: 'dynastic', projectKind: 'marriage_negotiation' },
-			},
-		});
-
-		expect(plan.projectProgressAfter).toBe(0.9);
-		expect(plan.consequences.join(' ')).toContain('No binding match');
-	});
-
-	it('advances a ready project without pressure and otherwise rotates one quiet faction', () => {
-		const factions = [
-			{ id: 'a', name: 'House A', pressure: 0, metadata: {} },
-			{ id: 'b', name: 'House B', pressure: 0, metadata: {} },
-			{ id: 'c', name: 'House C', pressure: 0, metadata: {} },
-		];
-		expect(selectFactionWorldTickCandidates({
-			factions,
-			minimumPressure: 70,
-			readyProjectFactionIds: new Set(['b']),
-			allowAmbient: false,
-			currentTurn: 9,
-		})).toEqual([factions[1]]);
-		expect(selectFactionWorldTickCandidates({
-			factions,
-			minimumPressure: 70,
-			allowAmbient: true,
-			currentTurn: 9,
-			rotationKey: 'story',
-		})).toHaveLength(1);
-		expect(selectFactionWorldTickCandidates({
-			factions: factions.map((faction, index) => ({ ...faction, pressure: index * 10 })),
-			minimumPressure: 70,
-			allowAmbient: true,
-			currentTurn: 10,
-		})).toMatchObject([{ id: 'c', pressure: 20 }]);
-		expect(selectFactionWorldTickCandidates({
-			factions: [{ ...factions[0], pressure: 58, metadata: { lastWorldSimTickTurn: 8 } },
-				{ ...factions[1], pressure: 16 }],
-			minimumPressure: 70, allowAmbient: true, currentTurn: 10,
-		})).toMatchObject([{ id: 'b' }]);
-		expect(selectFactionWorldTickCandidates({
-			factions: [{ ...factions[0], pressure: 58, metadata: { lastWorldSimTickTurn: 8 } },
-				{ ...factions[1], pressure: 16 }],
-			minimumPressure: 50, allowAmbient: true, currentTurn: 10,
-		})).toMatchObject([{ id: 'b' }]);
-	});
-
-	it('prioritizes active-story factions for ambient turns', () => {
-		const factions = [
-			{ id: 'lore', name: 'Ancient Lore House', pressure: 0, metadata: {} },
-			{ id: 'current', name: 'Current House', pressure: 0, metadata: { currentStoryEvidence: true } },
-		];
-		expect(selectFactionWorldTickCandidates({
-			factions,
-			minimumPressure: 70,
-			allowAmbient: true,
-			currentTurn: 10,
-			rotationKey: 'story',
-		})).toEqual([factions[1]]);
-	});
-
-	it('auto-advances only active autonomous projects that are due', () => {
-		const base = {
-			status: 'active',
-			dueTurn: 9,
-			metadata: { sourceType: 'autonomous_faction_project', nextActionTurn: 9 },
-		} as any;
-		expect(factionProjectIsReady(base, 9)).toBe(true);
-		expect(factionProjectIsReady({ ...base, status: 'planned' }, 9)).toBe(false);
-		expect(factionProjectIsReady({ ...base, metadata: {} }, 9)).toBe(false);
-		expect(factionProjectIsReady({ ...base, metadata: { worldSimEnabled: true } }, 9)).toBe(true);
-		expect(factionProjectIsReady({ ...base, metadata: { sourceType: 'autonomous_faction_project', nextActionTurn: 10 } }, 9)).toBe(false);
-		expect(factionProjectPausesAmbient({ ...base, metadata: { sourceType: 'autonomous_faction_project', nextActionTurn: 10 } }, 9)).toBe(true);
-		expect(factionProjectPausesAmbient({ ...base, metadata: {} }, 9)).toBe(false);
-	});
-
-	it('requires explicit adult, alive, active-era, unmarried, non-player kinship evidence', () => {
-		const membership = { role: 'daughter', metadata: { activeEra: true, maritalStatus: 'unmarried' } };
-		const entity = { status: 'active', state: { adult: true, lifeStatus: 'alive', relationship: { status: 'neutral' } }, metadata: {} };
-		expect(isExplicitDynasticParticipant({ membership, entity })).toBe(true);
-		expect(isExplicitDynasticParticipant({ membership, entity: { ...entity, state: { ...entity.state, relationship: { status: 'self' } } } })).toBe(false);
-		expect(isExplicitDynasticParticipant({ membership: { ...membership, metadata: { activeEra: true } }, entity })).toBe(false);
-	});
-
-	it('lets any explicit dynastic disqualifier override stale positive metadata', () => {
-		const membership = {
-			role: 'daughter',
-			metadata: { adult: true, age: 24, activeEra: true, lifeStatus: 'alive', maritalStatus: 'unmarried' },
-		};
-		const entity = { status: 'active', state: {}, metadata: {} };
-		expect(isExplicitDynasticParticipant({ membership, entity: { ...entity, state: { age: 16 } } })).toBe(false);
-		expect(isExplicitDynasticParticipant({ membership, entity: { ...entity, state: { activeEra: false } } })).toBe(false);
-		expect(isExplicitDynasticParticipant({ membership, entity: { ...entity, state: { lifeStatus: 'dead' } } })).toBe(false);
-		expect(isExplicitDynasticParticipant({ membership, entity: { ...entity, state: { maritalStatus: 'married' } } })).toBe(false);
-		expect(isExplicitDynasticParticipant({ membership, entity: { ...entity, status: 'archived' } })).toBe(false);
-	});
-
-	it.each([
-		{ state: { relationship: 'self' }, metadata: {} },
-		{ state: { relationship: { status: 'player_character' } }, metadata: {} },
-		{ state: { isProtagonist: true }, metadata: {} },
-		{ state: { currentDisposition: 'self' }, metadata: {} },
-		{ state: { playerPrompt: 'You are this character.' }, metadata: {} },
-		{ state: {}, metadata: { relationship: 'player_character' } },
-		{ state: {}, metadata: { playerPrompt: 'Player-controlled.' } },
-		{ state: {}, metadata: { originalMetadata: { relationship: 'self' } } },
-	])('never selects a player character as a dynastic participant: %#', ({ state, metadata }) => {
-		const membership = { role: 'daughter', metadata: { activeEra: true, maritalStatus: 'unmarried' } };
-		const entity = {
-			status: 'active',
-			state: { adult: true, lifeStatus: 'alive', ...state },
-			metadata,
-		};
-		expect(isExplicitDynasticParticipant({ membership, entity })).toBe(false);
 	});
 });
 
@@ -717,6 +371,18 @@ describe('turn story vault sync cadence', () => {
 });
 
 describe('story vault sync catch-up', () => {
+	it('preserves dry-run intent across catch-ups without repeating a rebuild', () => {
+		const options = { clean: false, index: true, dryRun: true, provider: 'p', model: 'm' };
+		const { followup, recreate } = storyVaultSyncOptions({ ...options, recreate: true }, 'source');
+		expect(recreate).toBe(true);
+		expect(followup).toEqual({ ...options, sourceJobId: 'source' });
+		expect(storyVaultSyncOptions(followup, 'next').followup).toEqual({ ...options, sourceJobId: 'next' });
+		for (const payload of [{}, { index: 'true' }]) {
+			expect(storyVaultSyncOptions(payload, 'legacy')).toMatchObject({
+				recreate: false, followup: { clean: true, index: false, dryRun: false, provider: null, model: null },
+			});
+		}
+	});
 	it('queues the current backend version when the manifest trails canon', () => {
 		expect(storyVaultFollowupVersion({
 			serverVersion: 101,
@@ -744,6 +410,32 @@ describe('story vault sync catch-up', () => {
 });
 
 describe('job status summaries', () => {
+	const timed = (status: string, stamp: string) => ({ id: stamp, storyId: 's', type: 'summarize_chapter', status,
+		attemptCount: 1, maxAttempts: 3, runAfter: stamp, lockedAt: null, lockedBy: null, lastError: null,
+		createdAt: stamp, updatedAt: stamp });
+
+	it.each(['2026-12-25T01:00:00Z', 'invalid'])('uses actual completion time over seed %s without changing caller state', stamp => {
+		const seed = new Map([['s:summarize_chapter', stamp]]);
+		const rows = [timed('failed', '2026-12-25T03:00:00Z'), timed('complete', '2026-12-25 05:00:00+00')];
+		const stats = summarizeBackendJobs(rows, seed);
+		expect(stats.failed).toBe(0);
+		expect(stats.memoryStageFreshness.consolidation).toMatchObject({ status: 'current', latestUpdatedAt: rows[1].updatedAt });
+		expect(summarizeMemoryStageFreshness(rows, seed)).toEqual(stats.memoryStageFreshness);
+		expect(seed.get('s:summarize_chapter')).toBe(stamp);
+		expect(summarizeBackendJobs([rows[0], timed('complete', '2026-12-25 04:00:00+01')], seed).failed).toBe(1);
+	});
+
+	it('counts jobs due now but not later today across database and ISO timestamps', () => {
+		vi.useFakeTimers();
+		try {
+			vi.setSystemTime(new Date('2026-12-25T10:00:00Z'));
+			const stats = summarizeBackendJobs([timed('queued', '2026-12-25 23:00:00+00'), timed('retry', '2026-12-25 11:00:00+01'),
+				timed('queued', '2026-12-25T09:00:00Z'), timed('retry', '2026-12-25T12:00:00Z')]);
+			expect(stats).toMatchObject({ ready: 2, delayed: 2, readyByType: { summarize_chapter: 2 },
+				oldestReadyAt: '2026-12-25T09:00:00Z', nextRunAfter: '2026-12-25T12:00:00Z' });
+		} finally { vi.useRealTimers(); }
+	});
+
 	it('separates checkpoint, consolidation and optional index freshness', () => {
 		const base = {
 			attemptCount: 1,
@@ -954,41 +646,6 @@ describe('job status summaries', () => {
 	});
 });
 
-describe('background Plot Director jobs', () => {
-	it('skips routine plans from older turns but preserves the latest and shock jobs', () => {
-		expect(plotBrainJobIsSuperseded({
-			id: 'job_plan_plot_brain_plot_brain_scheduled_refresh_story_1_turn_11',
-			payload: { trigger: 'scheduled_refresh' },
-		}, 12)).toBe(true);
-		expect(plotBrainJobIsSuperseded({
-			id: 'job_plan_plot_brain_current',
-			payload: { trigger: 'scheduled_refresh', scheduledForTurn: 12 },
-		}, 12)).toBe(false);
-		expect(plotBrainJobIsSuperseded({
-			id: 'job_plan_plot_brain_old_shock_turn_11',
-			payload: { trigger: 'faction_shock', scheduledForTurn: 11 },
-		}, 12)).toBe(false);
-	});
-
-	it('blocks fresh review drafts but lets exact stale drafts be regenerated under CAS', () => {
-		expect(plotBrainJobSkipReason({ fresh: false, hasPendingFrame: true, hasStoredPendingFrame: true, quiet: false }, false)).toBe('pending_frame');
-		expect(plotBrainJobSkipReason({ fresh: false, hasPendingFrame: false, hasStoredPendingFrame: true, quiet: false }, false, true)).toBeNull();
-		expect(stalePlotBrainPendingFrameId({ plotBrain: {
-			pendingFrameId: 'frame_stale', pendingFrame: { id: 'frame_stale' }, pendingBaseServerVersion: 8,
-		} }, 9)).toBe('frame_stale');
-		expect(stalePlotBrainPendingFrameId({ plotBrain: {
-			pendingFrameId: 'frame_fresh', pendingFrame: { id: 'frame_fresh' }, pendingBaseServerVersion: 9,
-		} }, 9)).toBeNull();
-		expect(stalePlotBrainPendingFrameId({ plotBrain: {
-			pendingFrameId: 'frame_a', pendingFrame: { id: 'frame_b' }, pendingBaseServerVersion: 8,
-		} }, 9)).toBeNull();
-		expect(plotBrainJobSkipReason({ fresh: false, hasPendingFrame: false, hasStoredPendingFrame: false, quiet: true }, false)).toBe('quiet_period');
-		expect(plotBrainJobSkipReason({ fresh: false, hasPendingFrame: false, hasStoredPendingFrame: false, quiet: true }, false, true)).toBeNull();
-		expect(plotBrainJobSkipReason({ fresh: true, hasPendingFrame: false, hasStoredPendingFrame: false, quiet: false }, true)).toBe('already_planned');
-		expect(plotBrainJobSkipReason({ fresh: true, hasPendingFrame: false, hasStoredPendingFrame: false, quiet: false }, false)).toBeNull();
-	});
-});
-
 describe('job status stream events', () => {
 	it('builds a compact job status payload for the control-surface stream', () => {
 		expect(backendJobStatusEventData({
@@ -1012,17 +669,17 @@ describe('job status stream events', () => {
 });
 
 describe('transcript chapter generation', () => {
-	it('sends complete turns and event provenance without extracted prose or fallback keywords', async () => {
+	it('sends complete turns and event provenance without extracted event prose', async () => {
 		const entries = Array.from({ length: 20 }, (_, index) => [
 			{ id: `player-${index}`, storyId: 'story', type: 'user_action', content: `I ask question ${index} and require a conditional answer.`, position: index * 2 + 1, parentId: null, metadata: {} },
 			{ id: `answer-${index}`, storyId: 'story', type: 'narration', content: `The envoy answers question ${index}. ${'The negotiations continue. '.repeat(120)} Final condition ${index}: the ship may leave only after payment.`, position: index * 2 + 2, parentId: `player-${index}`, metadata: {} },
-		]).flat() as Parameters<typeof summarizeChapterMemoryWithLlm>[0];
+		]).flat() as Parameters<typeof chapterMemoryInput>[0];
 		const events = [{
 			id: 'event-provenance', status: 'committed', type: 'reveal',
 			title: 'INVENTED_FUTURE_CORONATION', body: 'Viserys accepted the crown ten chapters later.',
 			actorEntityIds: ['wrong-actor'], targetEntityIds: ['wrong-target'], threadIds: ['thread-harbor'],
 			sourceEntryIds: ['player-0', 'answer-0'], metadata: {},
-		}] as Parameters<typeof summarizeChapterMemoryWithLlm>[1];
+		}] as Parameters<typeof chapterMemoryInput>[1];
 		const generated = {
 			title: 'The envoy sets conditions', narrative: 'The envoy answers each question at the harbor, holding to the same payment condition while the talks draw toward a decision.', endingScene: 'The envoy remains at the harbor.',
 			accounts: entries.filter(entry => entry.type === 'narration').map(entry => ({ sourceId: entry.id, summary: `The envoy answered ${entry.id} and required payment.` })),
@@ -1032,11 +689,7 @@ describe('transcript chapter generation', () => {
 		};
 		const generate = vi.spyOn(summaryGeneration, 'generateChronologicalMemory').mockResolvedValue(generated);
 		try {
-			const digest = await summarizeChapterMemoryWithLlm(entries, events, {
-				title: 'FALLBACK_TITLE', summary: 'FALLBACK_SUMMARY', keywords: ['FALLBACK_EVENT_KEYWORD'],
-				keyCharacters: ['FALLBACK_CHARACTER'], keyLocations: ['FALLBACK_LOCATION'],
-				plotThreads: ['FALLBACK_THREAD'], emotionalTone: 'FALLBACK_TONE', source: 'deterministic',
-			}, []);
+			const digest = await summarizeChapterMemoryFromInput(chapterMemoryInput(entries, events, [], []), entries);
 			expect(generate).toHaveBeenCalledTimes(1);
 			const request = generate.mock.calls[0][0];
 			expect(request.sources.map(source => source.id)).toEqual(generated.accounts.map(account => account.sourceId));
@@ -1047,26 +700,16 @@ describe('transcript chapter generation', () => {
 			expect(JSON.parse(request.evidence!.split('\n')[0])).toEqual({
 				eventId: 'event-provenance', sourceEntryIds: ['player-0', 'answer-0'], threadIds: ['thread-harbor'],
 			});
-			expect(JSON.stringify(request)).not.toMatch(/INVENTED_FUTURE_CORONATION|Viserys|wrong-actor|wrong-target|FALLBACK_/);
+			expect(JSON.stringify(request)).not.toMatch(/INVENTED_FUTURE_CORONATION|Viserys|wrong-actor|wrong-target/);
 			expect(digest.keywords).toEqual(['payment']);
 			expect(digest.keyCharacters).toEqual(['The envoy']);
 			expect(digest.plotThreads).toEqual(['Payment remains due.']);
-			expect(JSON.stringify(digest)).not.toMatch(/INVENTED_FUTURE_CORONATION|Viserys|FALLBACK_/);
+			expect(JSON.stringify(digest)).not.toMatch(/INVENTED_FUTURE_CORONATION|Viserys/);
 		} finally {
 			generate.mockRestore();
 		}
 	});
 
-	it('does not let a manual project strand or replace autonomous progression', () => {
-		const manual = { factionId: 'house_a', status: 'active', metadata: {} } as const;
-		const autonomous = { factionId: 'house_a', status: 'active', metadata: { sourceType: 'autonomous_faction_project', nextActionTurn: 12 } } as const;
-		expect(factionCanStartAutonomousProject([manual], 'house_a')).toBe(true);
-		expect(factionProjectIsReady({ ...manual, dueTurn: 10 }, 12)).toBe(false);
-		expect(factionCanStartAutonomousProject([manual, autonomous], 'house_a')).toBe(false);
-		expect(factionProjectIsReady({ ...autonomous, dueTurn: null }, 11)).toBe(false);
-		expect(factionProjectIsReady({ ...autonomous, dueTurn: null }, 12)).toBe(true);
-		expect(factionCanStartAutonomousProject([manual, { ...autonomous, status: 'completed' }], 'house_a')).toBe(true);
-	});
 	it('includes campaign topic versions in extraction and recovery and preserves source-versioned durable deltas', () => {
 		const fact = { key: 'yin_betrothal', kind: 'current' as const, statement: 'The Yin betrothal was annulled.', evidence: 'The Yin betrothal was annulled.', sourceEntryId: 'entry_20', sourcePosition: 20 };
 		for (const attemptCount of [1, 2]) {
@@ -1079,198 +722,60 @@ describe('transcript chapter generation', () => {
 	});
 });
 
-describe('deterministic chapter summaries', () => {
-	it('excludes OOC control pairs and cancelled or non-canon events from chapter memory', () => {
-		const entries = [
-			{ id: 'entry_safe_1', type: 'user_action', content: 'I order the unloading to continue.', position: 1, metadata: {} },
-			{ id: 'narration_safe_1', type: 'narration', content: 'Dockhands roll the next barrels ashore.', position: 2, parentId: 'entry_safe_1', metadata: {} },
-			{ id: 'entry_ooc', type: 'user_action', content: 'OOC: rewrite the harbor as a ritual.', position: 3, metadata: { actionType: 'ooc', nonCanon: true } },
-			{ id: 'narration_ooc', type: 'narration', content: 'The harbor invents a water tithe.', position: 4, parentId: 'entry_ooc', metadata: { actionType: 'ooc', nonCanon: true } },
-			{ id: 'entry_safe_2', type: 'user_action', content: 'I ask for the unloading tally.', position: 5, metadata: {} },
-			{ id: 'narration_safe_2', type: 'narration', content: 'Daeron reports steady progress.', position: 6, parentId: 'entry_safe_2', metadata: {} },
-		] as any[];
-		const events = [
-			{ id: 'event_safe', status: 'committed', type: 'scheme', title: 'Unloading continues', body: 'Cargo continues ashore.', sourceEntryIds: ['narration_safe_2'], metadata: {}, actorEntityIds: [], targetEntityIds: [], threadIds: [] },
-			{ id: 'event_cancelled', status: 'cancelled', type: 'reveal', title: 'Asshai\'s Hunger Revealed', body: 'Invented pressure.', sourceEntryIds: ['narration_ooc'], metadata: {}, actorEntityIds: [], targetEntityIds: [], threadIds: [] },
-			{ id: 'event_ooc', status: 'committed', type: 'scheme', title: 'Water tithe', body: 'Invented pressure.', sourceEntryIds: ['narration_ooc'], metadata: { nonCanon: true, actionType: 'ooc' }, actorEntityIds: [], targetEntityIds: [], threadIds: [] },
-		] as any[];
+it('accepts committed chapter events and excludes cancelled and non-canon events', () => {
+	const events = [
+		{ id: 'event_safe', status: 'committed', type: 'scheme', title: 'Unloading continues', body: 'Cargo continues ashore.', sourceEntryIds: ['narration_safe_2'], metadata: {}, actorEntityIds: [], targetEntityIds: [], threadIds: [] },
+		{ id: 'event_cancelled', status: 'cancelled', type: 'reveal', title: 'Asshai\'s Hunger Revealed', body: 'Invented pressure.', sourceEntryIds: ['narration_ooc'], metadata: {}, actorEntityIds: [], targetEntityIds: [], threadIds: [] },
+		{ id: 'event_ooc', status: 'committed', type: 'scheme', title: 'Water tithe', body: 'Invented pressure.', sourceEntryIds: ['narration_ooc'], metadata: { nonCanon: true, actionType: 'ooc' }, actorEntityIds: [], targetEntityIds: [], threadIds: [] },
+	] as any[];
+	expect(isNarrativeChapterEvent(events[0])).toBe(true);
+	expect(isNarrativeChapterEvent(events[1])).toBe(false);
+	expect(isNarrativeChapterEvent(events[2])).toBe(false);
+});
 
-		const summary = buildChapterSummary(entries, events);
+function legacyChapterSummary(sentinel: string): string {
+	return `[CHECKPOINT = Chapter checkpoint covering transcript positions 91-93.]
 
-		expect(summary).toContain('unloading to continue');
-		expect(summary).toContain('Daeron reports steady progress');
-		expect(summary).toContain('Unloading continues');
-		expect(summary).not.toMatch(/\bOOC\b/i);
-		expect(summary).not.toContain('water tithe');
-		expect(summary).not.toContain('Hunger Revealed');
-		expect(isNarrativeChapterEvent(events[0])).toBe(true);
-		expect(isNarrativeChapterEvent(events[1])).toBe(false);
-		expect(isNarrativeChapterEvent(events[2])).toBe(false);
-	});
+[SOURCE COVERAGE =
+- Transcript positions 91-93.
+- 3 entries covered.
+- 1 source event records.
+]
 
-	it('excludes slash command text while keeping its canonical narration', () => {
-		const digest = buildChapterMemoryDigest(7, [
-			{ id: 'entry_pov', type: 'user_action', content: '/pov The Veiled Daughter | weighs the offer.', position: 1, metadata: { actionType: 'pov' } },
-			{ id: 'narration_pov', type: 'narration', content: 'Behind the veil, the emperor\'s daughter studies the foreign king.', position: 2, parentId: 'entry_pov', metadata: { actionType: 'pov' } },
-		] as any[], []);
+[CURRENT SCENE = positions 91-93 | time unknown | location unknown | weather unknown, temp C unknown]
 
-		expect(`${digest.title}\n${digest.summary}`).not.toContain('/pov');
-		expect(digest.title).toContain('Behind the veil');
-		expect(digest.summary).toContain('emperor\'s daughter studies the foreign king');
-	});
+[RECENT STORY STATE =
+- Xanda tests Aurion with courtly dinner politics - Xanda tests Aurion with courtly dinner politics.
+- Aurion reaches Yin under heat, incense, silk, trade-gold, and foreign perfume.
+- Xanda draws him into dinner politics at the Copper Court.
+- ${sentinel}
+- Time passed in this chapter: not established.
+]
 
-	it('covers the beginning, middle, and ending of a full chapter window', () => {
-		const entries = Array.from({ length: 12 }, (_, index) => ({
-			id: `entry_${index + 1}`,
-			type: index % 2 === 0 ? 'user_action' : 'narration',
-			content: [
-				'Opening beat: Aurion is still angry that House Balaerys sent him east.',
-				'Early beat: the heat of Yin presses against the trading post.',
-				'Early beat: Ser Davos and Malyrio fall into watchful silence.',
-				'Middle beat: Xanda sends a lapis-sealed dinner invitation.',
-				'Middle beat: the Copper Court feels rich, dangerous, and unfamiliar.',
-				'Middle beat sentinel: Aurion admits the exile wound still has teeth.',
-				'Middle beat: Xanda listens with polished courtly interest.',
-				'Late beat: honeyed locusts arrive with the warning of poison.',
-				'Late beat: Aurion jokes that Xanda may smile while deciding to kill him.',
-				'Late beat sentinel: Aurion eats the locusts anyway.',
-				'Ending beat: Xanda laughs and becomes more intrigued.',
-				'Ending beat sentinel: romance, manipulation, and political danger remain open.',
-			][index],
-			position: index + 1,
-		})) as any[];
+[CHARACTER STATE =
+Aurion [pc_aurion]:
+- relationship_shift: Xanda tests Aurion with courtly dinner politics - Xanda tests Aurion with courtly dinner politics.
 
-		const summary = buildChapterSummary(entries, []);
+Xanda [npc_xanda]:
+- relationship_shift: Xanda tests Aurion with courtly dinner politics - Xanda tests Aurion with courtly dinner politics.
+]
 
-		expect(summary).toContain('Opening beat: Aurion is still angry');
-		expect(summary).toContain('Middle beat: Xanda sends a lapis-sealed dinner invitation.');
-		expect(summary).toContain('Late beat: honeyed locusts arrive with the warning of poison.');
-		expect(summary).toContain('Ending beat sentinel: romance, manipulation, and political danger remain open.');
-		expect(summary).toContain('Time passed in this chapter: not established.');
-		expect(summary).not.toContain('more transcript entries are covered by this checkpoint');
-	});
+[ACTIVE THREADS =
+- relationship_shift: Xanda tests Aurion with courtly dinner politics - Xanda tests Aurion with courtly dinner politics.
+]
 
-	it('writes a continuity rollup with source coverage and tracked entity ids', () => {
-		const entries = [
-			{
-				id: 'entry_62',
-				type: 'user_action',
-				content: '> I say, "Yes, Aelyx\'s younger better-looking brother."',
-				position: 62,
-			},
-			{
-				id: 'entry_63',
-				type: 'narration',
-				content: '[ Time 15:30 | Day 3, Seventh Moon, 295 AC | Location The Black Walls - Fountain of the First Flame | Weather Sweltering, 34 C ] Aerene teases Aurion while Serala watches from the fountain.',
-				position: 63,
-			},
-			{
-				id: 'entry_64',
-				type: 'user_action',
-				content: '> I ask, "Dragonlord blood?"',
-				position: 64,
-			},
-			{
-				id: 'entry_65',
-				type: 'narration',
-				content: '[ Time 15:31 | Day 3, Seventh Moon, 295 AC | Location The Black Walls - Fountain of the First Flame | Weather Sweltering, 34 C ] Serala explains that House Balaerys is still remembered for dragonlord blood and relics.',
-				position: 65,
-			},
-		] as any[];
-		const events = [
-			{
-				type: 'scene_transition',
-				title: 'Turn resolved',
-				body: entries[1].content,
-				actorEntityIds: ['npc_serala'],
-			},
-			{
-				type: 'scene_transition',
-				title: 'Turn resolved',
-				body: entries[3].content,
-				actorEntityIds: ['npc_serala'],
-			},
-		] as any[];
+[TONE TO CONTINUE = Continue from the established scene pressure, character choices, and unresolved consequences.]`;
+}
 
-		const summary = buildChapterSummary(entries, events);
-
-		expect(summary).toContain('[CHECKPOINT = Chapter checkpoint covering transcript positions 62-65.]');
-		expect(summary).toContain('[SOURCE COVERAGE =');
-		expect(summary).toContain('- Transcript positions 62-65.');
-		expect(summary).toContain('- 4 entries covered.');
-		expect(summary).toContain('- 2 source event records.');
-		expect(summary).toContain('[CURRENT SCENE = Day 3, Seventh Moon, 295 AC | 15:31 | The Black Walls - Fountain of the First Flame | Sweltering, 34 C]');
-		expect(summary).toContain('[RECENT STORY STATE =');
-		expect(summary).toContain('- The player character says, "Yes, Aelyx\'s younger better-looking brother."');
-		expect(summary).toContain('- Serala explains that House Balaerys is still remembered for dragonlord blood and relics.');
-		expect(summary).toContain('- Time passed in this chapter: a minute or less.');
-		expect(summary).toContain('[CHARACTER STATE =');
-		expect(summary).toContain('Serala [npc_serala]:');
-		expect(summary).toContain('[ACTIVE THREADS =');
-		expect(summary).toContain('[TONE TO CONTINUE = Continue from the established scene pressure, character choices, and unresolved consequences.]');
-		expect(summary).not.toContain('Terminal checkpoint');
-		expect(summary).not.toContain('[IMPORTANT STRINGS=');
-		expect(summary).not.toContain('- - Turn resolved');
-		expect(summary).not.toContain('Transcript trace:');
-		expect(summary).not.toContain('not established by deterministic terminal checkpoint');
-	});
-
-	it('builds typed memory fields for the chapter editor and retrieval', () => {
-		const entries = [
-			{
-				id: 'entry_91',
-				type: 'narration',
-				content: '[ Time 15:30 | Day Tenth Moon, 296 AC | Location Yi Ti, Yin, the Merchants’ Quarter, the Balaerys Trading Post | Weather Sweltering heat, 36 C ] Aurion arrives beneath date palms while Ser Davos and Malyrio watch the crowds.',
-				position: 91,
-			},
-			{
-				id: 'entry_92',
-				type: 'narration',
-				content: 'Xanda sends an invitation sealed in lapis-blue wax and draws Aurion toward dinner at the Copper Court.',
-				position: 92,
-			},
-		] as any[];
-		const events = [
-			{
-				type: 'scene_transition',
-				title: 'Aurion reaches the Balaerys Trading Post in Yin',
-				body: entries[0].content,
-				actorEntityIds: ['pc_aurion', 'npc_ser_davos', 'npc_malyrio'],
-				metadata: { location: 'Yi Ti, Yin, the Merchants’ Quarter' },
-			},
-			{
-				type: 'relationship_shift',
-				title: 'Xanda tests Aurion with courtly dinner politics',
-				body: entries[1].content,
-				actorEntityIds: ['pc_aurion', 'npc_xanda'],
-				threadIds: ['thread_xanda_dinner'],
-			},
-		] as any[];
-
-		const digest = buildChapterMemoryDigest(3, entries, events);
-
-		expect(digest.title).toContain('Aurion reaches');
-		expect(digest.summary).toContain('[CHARACTER STATE =');
-		expect(digest.keyCharacters).toEqual(expect.arrayContaining(['Aurion', 'Ser Davos', 'Malyrio', 'Xanda']));
-		expect(digest.keyLocations).toEqual(expect.arrayContaining(['Yi Ti, Yin, the Merchants’ Quarter']));
-		expect(digest.keywords).toEqual(expect.arrayContaining(['relationship shift', 'scene transition']));
-		expect(digest.plotThreads).toEqual(expect.arrayContaining(['thread_xanda_dinner', 'Xanda tests Aurion with courtly dinner politics']));
-		expect(digest.emotionalTone).not.toBe('');
-	});
-
-	it('retains every distinct beat in deterministic chapter inspection', () => {
-		const entries = Array.from({ length: 15 }, (_, index) => ({
-			id: `entry_${index + 1}`,
-			type: 'narration',
-			content: `Readable beat ${index + 1}: Aurion and Zhen move through a distinct court consequence that must stay legible.`,
-			position: index + 1,
-		})) as any[];
-
-		const summary = buildChapterSummary(entries, []);
-		for (let index = 1; index <= 15; index++) expect(summary).toContain(`Readable beat ${index}:`);
-		expect(summary).not.toContain('Opening:');
-
-	});
+it('shares value helpers with turns without changing filtering or numeric fallback', async () => {
+	const jobs = await import('./processor');
+	const turns = await import('../turn/turnValues');
+	expect(jobs.asStringArray(['', ' x ', 2, null])).toEqual(['', ' x ']);
+	expect(jobs.asNumber(Infinity, 7)).toBe(7);
+	expect(jobs.asRecord([])).toEqual({});
+	for (const key of ['asRecord', 'asNumber', 'asStringArray', 'nowIso'] as const) {
+		expect(jobs[key]).toBe(turns[key]);
+	}
 });
 
 describe('deterministic arc summaries', () => {
@@ -1284,75 +789,16 @@ describe('deterministic arc summaries', () => {
 		])).toEqual(['thread_debt']);
 	});
 
-	it('selects every full uncovered chapter batch for arc catch-up', () => {
-		const chapters = Array.from({ length: 15 }, (_, index) => ({ id: `chapter_${index + 1}` }));
-		const batches = selectArcRollupBatches(chapters, [{ chapterIds: ['chapter_1', 'chapter_2', 'chapter_3', 'chapter_4', 'chapter_5'] }], 5);
-
-		expect(batches.map((batch) => batch.map((chapter) => chapter.id))).toEqual([
-			['chapter_6', 'chapter_7', 'chapter_8', 'chapter_9', 'chapter_10'],
-			['chapter_11', 'chapter_12', 'chapter_13', 'chapter_14', 'chapter_15'],
-		]);
-	});
-
-	it('rolls chapter summaries into a cohesive arc overview instead of a chapter list', () => {
-		const chapterSummary = buildChapterSummary([
-			{
-				id: 'entry_91',
-				type: 'narration',
-				content: 'Aurion reaches Yin under heat, incense, silk, trade-gold, and foreign perfume.',
-				position: 91,
-			},
-			{
-				id: 'entry_92',
-				type: 'narration',
-				content: 'Xanda draws him into dinner politics at the Copper Court.',
-				position: 92,
-			},
-			{
-				id: 'entry_93',
-				type: 'narration',
-				content: 'Arc-summary sentinel: the dinner may become romance, manipulation, political danger, or all three.',
-				position: 93,
-			},
-		] as any[], [{
-			type: 'relationship_shift',
-			title: 'Xanda tests Aurion with courtly dinner politics',
-			body: 'Xanda tests Aurion with courtly dinner politics.',
-			actorEntityIds: ['pc_aurion', 'npc_xanda'],
-			targetEntityIds: [],
-			threadIds: ['thread_xanda_dinner'],
-		}] as any[]);
-
-		const summary = buildArcSummary([{
-			id: 'chapter_yin',
-			storyId: 'story_balaerys',
-			number: 7,
-			title: 'Dinner in Yin',
-			sceneOutcome: chapterSummary,
-			irreversibleChanges: [],
-			promisesDebtsOaths: [],
-			openThreads: ['thread_xanda_dinner'],
-		}] as any[]);
-
-		expect(summary).toContain('Arc overview:');
-		expect(summary).toContain('Arc-summary sentinel: the dinner may become romance');
-		expect(summary).toContain('Character movement:');
-		expect(summary).toContain('- Aurion:');
-		expect(summary).toContain('Open threads:');
-		expect(summary).not.toMatch(/^Chapter \d+/);
-		expect(summary).not.toContain('[CHECKPOINT = Chapter checkpoint');
-		expect(summary).not.toContain('...');
-	});
-
 	it('rolls only full uncovered arc batches into bounded saga memory', () => {
 		const arcs = Array.from({ length: 11 }, (_, index) => ({ id: `arc_${index + 1}` }));
-		const batches = selectSagaRollupBatches(arcs, [{ arcIds: ['arc_1', 'arc_2', 'arc_3', 'arc_4', 'arc_5'] }], 5);
+		const { batches, uncoveredCount } = planSagaRollup(arcs, [{ arcIds: ['arc_1', 'arc_2', 'arc_3', 'arc_4', 'arc_5'] }], 5);
+		expect(uncoveredCount).toBe(6);
 		expect(batches.map((batch) => batch.map((arc) => arc.id))).toEqual([
 			['arc_6', 'arc_7', 'arc_8', 'arc_9', 'arc_10'],
 		]);
 		// Two arcs (about twenty chapters) per saga: twelve arcs make six sagas.
 		expect(SAGA_ROLLUP_ARCS).toBe(2);
-		expect(selectSagaRollupBatches(arcs, [{ arcIds: ['arc_1', 'arc_2'] }])).toHaveLength(4);
+		expect(planSagaRollup(arcs, [{ arcIds: ['arc_1', 'arc_2'] }]).batches).toHaveLength(4);
 	});
 
 	it('gives the saga writer each arc in full with its chapter range, and stores the saga as sections', () => {
@@ -1380,37 +826,12 @@ describe('deterministic arc summaries', () => {
 			},
 		}] as any;
 		const fields = buildSagaMemoryFields(arcs);
-		expect(fields).toMatchObject({ keyFactionShifts: ['The Watch mobilized.'], majorPowerChanges: ['The gate changed hands.'], lingeringThreads: ['thread_1', 'The debt remains.'], trackedEntityIds: ['mara'], overallTone: 'tense' });
+		expect(fields).not.toHaveProperty('lingeringThreads');
+		expect(fields).toMatchObject({ keyFactionShifts: ['The Watch mobilized.'], majorPowerChanges: ['The gate changed hands.'], trackedEntityIds: ['mara'], overallTone: 'tense' });
 	});
 
 	it('derives the editable arc fields from covered chapter memory', () => {
-		const chapterSummary = buildChapterSummary([
-			{
-				id: 'entry_91',
-				type: 'narration',
-				content: 'Aurion reaches Yin under heat, incense, silk, trade-gold, and foreign perfume.',
-				position: 91,
-			},
-			{
-				id: 'entry_92',
-				type: 'narration',
-				content: 'Xanda draws him into dinner politics at the Copper Court.',
-				position: 92,
-			},
-			{
-				id: 'entry_93',
-				type: 'narration',
-				content: 'Arc-field sentinel: Xanda may become ally, lover, rival, threat, or all of them.',
-				position: 93,
-			},
-		] as any[], [{
-			type: 'relationship_shift',
-			title: 'Xanda tests Aurion with courtly dinner politics',
-			body: 'Xanda tests Aurion with courtly dinner politics.',
-			actorEntityIds: ['pc_aurion', 'npc_xanda'],
-			targetEntityIds: [],
-			threadIds: ['thread_xanda_dinner'],
-		}] as any[]);
+		const chapterSummary = legacyChapterSummary('Arc-field sentinel: Xanda may become ally, lover, rival, threat, or all of them.');
 
 		const fields = buildArcMemoryFields([{
 			id: 'chapter_yin',
@@ -1462,21 +883,7 @@ describe('deterministic arc summaries', () => {
 			openThreads: [],
 			metadata: {},
 		}] as any[]);
-		const summary = buildArcSummary([{
-			id: 'chapter_yin',
-			storyId: 'story_balaerys',
-			number: 7,
-			title: 'Dinner in Yin',
-			sceneOutcome: chapterSummary,
-			irreversibleChanges: [],
-			promisesDebtsOaths: [],
-			openThreads: [],
-			metadata: {},
-		}] as any[]);
-
-		expect(summary).toContain('Arc-rollup opening fact survives.');
-		expect(summary).toContain('Arc-rollup tail sentinel');
-		expect(summary).not.toContain('...');
+		expect(fields.keyPlotPoints.join(' ')).toContain('Arc-rollup opening fact survives.');
 		expect(fields.characterArcs[0]?.development).toContain('character tail sentinel');
 		expect(fields.unresolvedThreads.join(' ')).toContain('thread tail sentinel');
 		expect(fields.keyPlotPoints.join(' ')).toContain('Arc-rollup tail sentinel');
@@ -1495,8 +902,6 @@ describe('deterministic arc summaries', () => {
 			expect.objectContaining({ name: 'Maera', development: expect.stringContaining('The silver key opens the chapel crypt only after sunset.'), sourceChapterIds: ['chapter_secret'], sourceEntryIds: ['entry_key', 'entry_rescue'], sourceEventIds: ['event_rescue'] }),
 			expect.objectContaining({ name: 'Relationships', development: expect.stringContaining('Maera trusts Aurion because he rescued her daughter at the bridge.') }),
 		]));
-		expect(buildArcSummary([chapter])).toContain('The silver key opens the chapel crypt only after sunset.');
-		expect(buildArcSummary([chapter])).toContain('Maera trusts Aurion because he rescued her daughter at the bridge.');
 	});
 
 	it('keeps recent structured knowledge ahead of old portrayal and preserves chronological attribution', () => {
@@ -1585,6 +990,7 @@ describe('event memory projection hygiene', () => {
 	});
 
 	it('projects timeline events with factions, temporal metadata, and memory-impact importance', () => {
+		let impactReads = 0;
 		const values = buildEventMemoryNodeValues({
 			id: 'event_secret_pact',
 			storyId: 'story_balaerys',
@@ -1603,12 +1009,15 @@ describe('event memory projection hygiene', () => {
 			occurredTurn: null,
 			scheduledTurn: 14,
 			worldTime: 'Third night of the moon',
-			memoryImpact: {
-				importance: 0.97,
-				emotionalValence: -0.35,
-				emotions: ['dread', 'anticipation'],
-				durability: 'long_term',
-				requiresReflection: true,
+			get memoryImpact() {
+				impactReads++;
+				return {
+					importance: 0.97,
+					emotionalValence: -0.35,
+					emotions: ['dread', 'anticipation'],
+					durability: 'long_term',
+					requiresReflection: true,
+				};
 			},
 			sourceEntryIds: ['entry_11'],
 			sourcePatchIds: ['patch_11'],
@@ -1621,6 +1030,7 @@ describe('event memory projection hygiene', () => {
 			updatedAt: '2026-06-28T10:10:00.000Z',
 		});
 
+		expect(impactReads).toBe(1);
 		expect(values).toMatchObject({
 			id: 'mem_event_event_secret_pact',
 			storyId: 'story_balaerys',
@@ -1656,6 +1066,17 @@ describe('event memory projection hygiene', () => {
 });
 
 describe('chapter character reference candidates', () => {
+	it('counts and cites only visible committed evidence, including during recurring-name recovery', () => {
+		const digest = { title: 'Arrival', summary: 'Mira arrives.', keywords: [], keyCharacters: ['Mira'], keyLocations: [], plotThreads: [], emotionalTone: 'quiet', source: 'llm' as const };
+		const visible = { id: 'public', title: 'Mira arrives', status: 'committed', visibility: 'player_known', metadata: {} };
+		const hidden = [{ visibility: 'secret' }, { status: 'scheduled' }, { metadata: { non_canon: true } }, { metadata: { nonCanon: true } }, { metadata: { superseded: true } }]
+			.map((flags, i) => ({ ...visible, ...flags, id: `excluded_${i}` }));
+		const events = [visible, ...hidden];
+		expect(chapterCharacterReferenceCandidates({ digest, events })).toEqual([]);
+		expect(chapterCharacterReferenceCandidates({ digest, events, recurringNames: ['Mira'] })).toMatchObject([{ sourceEventIds: ['public'] }]);
+		expect(chapterCharacterReferenceCandidates({ digest, events: [...events, { ...visible, id: 'second' }] })).toMatchObject([{ sourceEventIds: ['public', 'second'] }]);
+	});
+
 	it('keeps important unresolved chapter characters and skips duplicates or one-off mentions', () => {
 		const candidates = chapterCharacterReferenceCandidates({
 			digest: {

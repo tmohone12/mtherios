@@ -7,6 +7,7 @@ import type {
 	EngineCacheStatus,
 	EngineCacheStatusArgs,
 } from '$lib/contracts/engine';
+import { nowIso } from '$lib/server/values';
 
 type JsonRecord = Record<string, unknown>;
 
@@ -74,10 +75,6 @@ export interface PromptCacheSegment {
 
 export interface EngineCacheStatusOptions extends Partial<EngineCacheStatusArgs> {
 	repository?: EngineCacheRepository;
-}
-
-function nowIso(): string {
-	return new Date().toISOString();
 }
 
 function hashText(value: string): string {

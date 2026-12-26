@@ -1,7 +1,6 @@
 import { playerCapabilitiesSchema } from '$lib/contracts/playerCapabilities';
 import { automaticCharacterUpdate } from '$lib/contracts/automaticCharacterUpdate';
 import {
-	deleteLorebookEntry,
 	deleteArc,
 	deleteChapter,
 	getArcs,
@@ -20,7 +19,6 @@ import {
 	createBackendLorebookEntry,
 	deleteBackendArc,
 	deleteBackendChapter,
-	deleteBackendLorebookEntry,
 	upsertBackendArc,
 	upsertBackendChapter,
 	upsertBackendLorebookEntry,
@@ -288,18 +286,6 @@ export async function patchCanonicalLorebookEntry(id: string, updates: Partial<E
 	};
 	const result = await writeCanonicalLorebookEntry(entry, 'update', existing);
 	return { entry: result.entry, serverVersion: result.serverVersion };
-}
-
-export async function deleteCanonicalLorebookEntry(storyId: string, entryId: string): Promise<number | null> {
-	const owner = await getStory(storyId);
-	let serverVersion: number | null = null;
-	if (owner?.serverStoryId) {
-		const result = await deleteBackendLorebookEntry(owner.serverStoryId, entryId);
-		serverVersion = result.serverVersion;
-		await applyBackendVersion(owner, result.serverVersion);
-	}
-	await deleteLorebookEntry(entryId);
-	return serverVersion;
 }
 
 export async function saveCanonicalCharacter(character: Character, mode: CanonicalWriteMode = 'update', automatic?: { changes: Record<string, unknown>; sourceEntryIds: string[] }): Promise<{ serverVersion: number | null; entry: Entry; character: Character; resolvedCharacterReferences?: ResolvedCharacterReference[] }> {

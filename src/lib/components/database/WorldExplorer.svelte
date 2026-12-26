@@ -30,7 +30,6 @@
 		Handshake,
 		History,
 		Lightbulb,
-		ListChecks,
 		Loader2,
 		MapPin,
 		MessageSquareText,
@@ -123,7 +122,6 @@
 		{ id: 'patchProposals', label: 'Reviews' },
 		{ id: 'patches', label: 'Patch Log', isAdvanced: true },
 		{ id: 'searchIndex', label: 'Index', isAdvanced: true },
-		{ id: 'jobs', label: 'Jobs', isAdvanced: true },
 		{ id: 'apiCallLogs', label: 'API Calls', isAdvanced: true },
 		{ id: 'llmSettings', label: 'LLM service (legacy)', isAdvanced: true },
 	];
@@ -192,8 +190,6 @@
 	let creatingCharacterDraft = $state(false);
 	let draftingCandidateId = $state('');
 	let findingCandidates = $state(false);
-	let jobStatusFilter = $state('failed');
-	let retryingJobId = $state('');
 	// null follows the active category; true or false is the reader's own choice.
 	let storyRecordsOpen = $state<boolean | null>(null);
 	let showCreateStory = $state(false);
@@ -217,14 +213,14 @@
 		factions: Flag, factionGoals: Target, factionResources: Coins, factionMemberships: UserRound, agreements: Handshake,
 		threads: GitBranch, events: CalendarClock, chapters: ScrollText, arcs: BookOpen, memoryNodes: Brain,
 		npcCandidates: UserSearch, patchProposals: ClipboardCheck,
-		patches: FileClock, searchIndex: SearchCheck, jobs: ListChecks, apiCallLogs: Activity, llmSettings: Cpu,
+		patches: FileClock, searchIndex: SearchCheck, apiCallLogs: Activity, llmSettings: Cpu,
 	};
 	const activeSectionLabel = $derived(sections.find((item) => item.id === activeSection)?.label ?? activeSection);
 	let showTable = $state(false);
 
 	const selectedStory = $derived(fixedStoryId && shelfId ? { id: fixedStoryId, shelfId, title } : stories.find((story) => story.id === selectedStoryId) ?? null);
 	const isStoryLocked = $derived(Boolean(fixedStoryId));
-	const isRecordSection = $derived(activeSection !== 'jobs' && activeSection !== 'llmSettings');
+	const isRecordSection = $derived(activeSection !== 'llmSettings');
 	const isReadOnlySection = $derived(activeSection === 'apiCallLogs');
 	const selectedApiCallRecord = $derived.by(() => {
 		if (activeSection !== 'apiCallLogs') return null;
@@ -478,7 +474,6 @@
 	}
 
 	function recordSubtitle(row: JsonRecord): string {
-		if (activeSection === 'jobs') return `${stringValue(row.status)} · ${stringValue(row.attemptCount)}/${stringValue(row.maxAttempts)} attempts${row.lastError ? ` · ${stringValue(row.lastError)}` : ''}`;
 		if (isNpcCandidateSection()) return formatProposalDescription(row);
 		if (isReviewSection()) return formatProposalDescription(row);
 		const state = asRecord(row.state);
@@ -490,7 +485,6 @@
 			const kind = row.type === 'user_action' ? 'Player move' : row.type === 'narration' ? 'Narration' : humanize(row.type);
 			return 'Entry ' + (row.position + 1) + ' · ' + kind;
 		}
-		if (activeSection === 'jobs') return stringValue(row.type).replaceAll('_', ' ');
 		if (isNpcCandidateSection()) return npcCandidateName(row) || formatProposalSummary(row);
 		if (isReviewSection() || row.proposalType) return formatProposalSummary(row);
 		for (const key of ['title', 'name', 'goal', 'terms', 'summary', 'content', 'description', 'serviceId', 'type', 'id']) {
@@ -724,7 +718,7 @@
 		query = '';
 		await loadSection();
 		const searchText = target.query?.trim() ?? '';
-		if (!searchText || sectionId === 'jobs' || sectionId !== activeSection) return;
+		if (!searchText || sectionId !== activeSection) return;
 		query = searchText;
 		if (await loadSection()) await searchStory();
 	}
@@ -736,10 +730,9 @@
 		if (!cursor && !scopeChanged && hasUnsavedChanges) return false;
 		if (storyId !== loadedStoryId) recordHistory = [];
 		if (!cursor) focusedRecord = false;
-		if (storyId !== loadedStoryId || sectionId === 'jobs') query = '';
+		if (storyId !== loadedStoryId) query = '';
 		const searchQuery = query;
 		const contextChanged = scopeChanged || searchQuery !== loadedQuery;
-		const requestedJobStatus = jobStatusFilter;
 		if (contextChanged) {
 			cursor = null;
 			records = [];
@@ -752,8 +745,7 @@
 		searchResults = [];
 		searchRequest += 1;
 		const requestId = ++listRequest;
-		const isCurrent = () => requestId === listRequest && storyId === selectedStoryId && sectionId === activeSection && searchQuery === query
-			&& (sectionId !== 'jobs' || requestedJobStatus === jobStatusFilter);
+		const isCurrent = () => requestId === listRequest && storyId === selectedStoryId && sectionId === activeSection && searchQuery === query;
 		if (!storyId && sectionId !== 'llmSettings') {
 			loading = false;
 			return false;
@@ -762,8 +754,7 @@
 		status = '';
 		try {
 			let body: JsonRecord;
-			if (sectionId === 'jobs') body = await runEngineCommand(storyId, 'jobs.status', { limit: 100, ...(requestedJobStatus ? { status: requestedJobStatus } : {}) });
-			else if (sectionId === 'llmSettings') body = await runEngineCommand('__app__', 'settings.llm.list');
+			if (sectionId === 'llmSettings') body = await runEngineCommand('__app__', 'settings.llm.list');
 			else if (sectionId === 'apiCallLogs') body = await runEngineCommand(storyId, 'apiCallLogs.list', { limit: 60 });
 			else {
 				const args: JsonRecord = { type: recordCommandType(sectionId), q: searchQuery, limit: sectionId === 'npcCandidates' ? 100 : 60, view: showDiagnostics ? 'full' : 'list' };
@@ -772,7 +763,7 @@
 				body = await runEngineCommand(storyId, 'world.records', args);
 			}
 			if (!isCurrent()) return false;
-			const rawRecords = body.jobs ?? body.settings ?? body.logs ?? body.records;
+			const rawRecords = body.settings ?? body.logs ?? body.records;
 			let pageRecords = Array.isArray(rawRecords) ? rawRecords as JsonRecord[] : [];
 			if (sectionId === 'npcCandidates') pageRecords = pageRecords.filter(isNpcCandidateProposal);
 			records = cursor ? [...records, ...pageRecords] : pageRecords;
@@ -806,7 +797,7 @@
 		setEditor(null);
 		editMode = false;
 		if (openDetail) showMobileDetail = true;
-		if (sectionId === 'llmSettings' || sectionId === 'jobs' || !row.id) {
+		if (sectionId === 'llmSettings' || !row.id) {
 			detail = row;
 			setEditor(sectionId === 'llmSettings' ? llmSettings : row);
 			isDetailLoading = false;
@@ -1164,26 +1155,6 @@
 		}
 	}
 
-	async function retrySelectedJob() {
-		if (activeSection !== 'jobs' || !selectedStoryId || !selectedRecord?.id || selectedRecord.retryAllowed !== true || retryingJobId || loading) return;
-		const storyId = selectedStoryId;
-		const jobId = stringValue(selectedRecord.id);
-		const expectedUpdatedAt = stringValue(selectedRecord.updatedAt);
-		const isCurrent = () => storyId === selectedStoryId && activeSection === 'jobs' && selectedRecord?.id === jobId;
-		retryingJobId = jobId;
-		status = '';
-		try {
-			await runEngineCommand(storyId, 'jobs.retry', { jobId, expectedUpdatedAt });
-			if (!isCurrent()) return;
-			const refreshed = await loadSection();
-			if (refreshed && storyId === selectedStoryId && activeSection === 'jobs') status = 'Retry queued. The worker will resume this job.';
-		} catch (error) {
-			if (isCurrent()) status = error instanceof Error ? error.message : String(error);
-		} finally {
-			if (retryingJobId === jobId) retryingJobId = '';
-		}
-	}
-
 	async function saveLlmSettings() {
 		if (saving) return;
 		saving = true;
@@ -1215,7 +1186,7 @@
 			status = runNow
 				? `Index job ${body.jobId ?? ''} ${job?.completed ? 'completed' : 'queued'}`
 				: `Queued index job ${body.jobId ?? ''}`;
-			if (activeSection === 'jobs' || activeSection === 'searchIndex') await loadSection();
+			if (activeSection === 'searchIndex') await loadSection();
 		} catch (error) {
 			status = error instanceof Error ? error.message : String(error);
 		}
@@ -1273,7 +1244,7 @@
 		void loadSection();
 	});
 
-	// app.openLore deep links (System's 'Open jobs', World's 'Open in Lore'). The store is read
+	// app.openLore deep links (World's 'Open in Lore'). The store is read
 	// only here: the lifecycle test runs this script with every import stubbed as a function.
 	$effect(() => {
 		const target = app.loreTarget;
@@ -1351,16 +1322,9 @@
 				{/each}
 			</select>
 		</label>
-		{#if activeSection === 'jobs'}
-			<label class="lore-job-filter">
-				<span class="ui-label">Show</span>
-				<select class="ui-select" aria-label="Job status" bind:value={jobStatusFilter} onchange={() => loadSection()}><option value="failed">Failed jobs</option><option value="">All jobs</option><option value="retry">Waiting to retry</option><option value="running">Running jobs</option></select>
-			</label>
-		{:else}
-			<fieldset class="lore-search" disabled={hasUnsavedChanges || saving}>
-				<SearchInput bind:value={() => query, setQuery} label={`Search ${activeSectionLabel.toLowerCase()}`} placeholder={`Search ${activeSectionLabel.toLowerCase()}…`} onsubmit={() => loadSection()} />
-			</fieldset>
-		{/if}
+		<fieldset class="lore-search" disabled={hasUnsavedChanges || saving}>
+			<SearchInput bind:value={() => query, setQuery} label={`Search ${activeSectionLabel.toLowerCase()}`} placeholder={`Search ${activeSectionLabel.toLowerCase()}…`} onsubmit={() => loadSection()} />
+		</fieldset>
 		<div class="toolbar-actions">
 			<Menu label="New">
 				{#snippet trigger({ props })}
@@ -1424,7 +1388,7 @@
 						{#if isStoryLocked && (activeSection === 'chapters' || activeSection === 'arcs')}
 							<p class="list-note">Chapters and arcs are managed in the <button type="button" class="ui-link" onclick={() => app.selectStoryTab('chapters')}>Chapters tab</button>.</p>
 						{/if}
-						{#if showDiagnostics && activeSection !== 'jobs'}
+						{#if showDiagnostics}
 							<div class="list-actions">
 								<Button variant="ghost" size="sm" icon={Rows3} aria-pressed={showTable} onclick={() => { showTable = !showTable; }}>{showTable ? 'Cards' : 'Table'}</Button>
 								<Button variant="ghost" size="sm" icon={Search} onclick={searchStory} disabled={!query.trim() || hasUnsavedChanges || saving}>Hybrid search</Button>
@@ -1564,21 +1528,7 @@
 							{#if sourceCharacterBefore}
 								<Disclosure summary="Current character" meta="Compare before applying"><LoreEntryPreview record={sourceCharacterBefore} /></Disclosure>
 							{/if}
-							{#if activeSection === 'jobs'}
-								<section class="lore-card" aria-label="Job recovery">
-									<div class="lore-card-text">
-										<h3>Job recovery</h3>
-										<p>{stringValue(selectedRecord.attemptCount)} of {stringValue(selectedRecord.maxAttempts)} attempts used · {humanize(selectedRecord.status)}</p>
-										{#if selectedRecord.lastError}<Notice tone="danger" variant="inline">{stringValue(selectedRecord.lastError)}</Notice>{/if}
-										{#if asRecord(selectedRecord.metadata)?.lastFailure}<p>Failure: {stringValue(asRecord(asRecord(selectedRecord.metadata)?.lastFailure)?.kind).replaceAll('_', ' ')}</p>{/if}
-										{#if selectedRecord.retryAllowed === true}<p>Retry keeps completed progress and queues up to {stringValue(selectedRecord.maxAttempts)} new attempts.</p>{:else if selectedRecord.status === 'failed'}<p>{stringValue(selectedRecord.retryReason)}</p>{/if}
-									</div>
-									{#if selectedRecord.retryAllowed === true}
-										<div class="lore-card-actions"><Button variant="primary" icon={RefreshCw} onclick={retrySelectedJob} disabled={Boolean(retryingJobId) || loading}>{retryingJobId ? 'Queuing…' : 'Retry job'}</Button></div>
-									{/if}
-								</section>
-							{/if}
-							{#if editorRecord && !editMode && !['llmSettings', 'apiCallLogs', 'jobs', 'factions'].includes(activeSection)}<LoreEntryPreview record={characterCreationPreview ?? editorRecord} />{/if}
+							{#if editorRecord && !editMode && !['llmSettings', 'apiCallLogs', 'factions'].includes(activeSection)}<LoreEntryPreview record={characterCreationPreview ?? editorRecord} />{/if}
 							{#if activeSection === 'factions' && selectedStoryId && selectedRecord?.id && !editMode}
 								{#key `${selectedStoryId}:${selectedRecord.id}`}
 									<FactionProfileEditor gameId={selectedStoryId} factionId={String(selectedRecord.id)} onDirtyChange={value => factionProfileDirty = value} onBusyChange={value => factionProfileBusy = value} onSaved={() => selectRecord(selectedRecord!, false)} />
@@ -2059,7 +2009,6 @@
 	/* Toolbar: category picker (under 1100px), search, New, and in story scope the tools */
 	.lore-toolbar { display: flex; flex-shrink: 0; flex-wrap: wrap; align-items: center; gap: var(--space-2); padding: var(--space-4) var(--gutter) var(--space-3); }
 	.lore-category { flex: 0 1 13rem; min-width: 9rem; }
-	.lore-job-filter { display: flex; flex: 0 1 16rem; align-items: center; gap: var(--space-2); min-width: 0; }
 	.lore-search { flex: 1 1 14rem; min-width: 0; max-width: 28rem; margin: 0; padding: 0; border: 0; }
 	.toolbar-actions { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); margin-left: auto; }
 	.lore-notices { display: grid; flex-shrink: 0; gap: var(--space-2); padding: 0 var(--gutter) var(--space-3); }

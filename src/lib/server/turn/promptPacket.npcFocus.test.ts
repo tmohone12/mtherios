@@ -1,7 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { capture, coast, compact, recall } from '../evals/gmContinuity';
-import { buildNpcDialoguePrompt, npcDialogueSpans } from './dialoguePass';
-import { turnDialogueSelection } from './orchestrator';
+import { npcDialogueSpans } from './dialoguePass';
 
 function quay(crowded = true) {
 	const ctx = coast();
@@ -34,10 +33,6 @@ describe('compact main-scene speaker focus', () => {
 		const draft = 'Mara says, “He was here.”';
 		const spans = npcDialogueSpans(draft, playerAction, packet.dialogueActorCards);
 		expect(spans[0].speakerId).toBe('mara');
-		const dialogue = buildNpcDialoguePrompt({ draft, spans, playerAction, context: packet.prompt,
-			contextRecords: packet.contextRecords, actorCards: packet.dialogueActorCards, messages: packet.messages, gmToolObservations: '' });
-		expect(dialogue).toContain('VOICE_Mara');
-		expect(dialogue).not.toMatch(/VOICE_Orven|TRAIT_Orven|PRIVATE_ORVEN/);
 	});
 
 	it('prioritizes the latest speaker over stale hints and expanded retrieval names', async () => {
@@ -95,8 +90,6 @@ describe('compact main-scene speaker focus', () => {
 		const { packet } = await capture(ctx, options, playerAction);
 		expect(packet.dialogueActorCards.map(row => row.id)).toContain('orven');
 		const spans = npcDialogueSpans(draft, playerAction, packet.dialogueActorCards);
-		expect(buildNpcDialoguePrompt({ draft, spans, playerAction, context: packet.prompt, contextRecords: packet.contextRecords,
-			actorCards: packet.dialogueActorCards, messages: packet.messages, gmToolObservations: '' })).not.toMatch(/VOICE_Orven|PRIVATE_ORVEN/);
 		expect(spans).toEqual([]);
 	});
 
@@ -109,8 +102,6 @@ describe('compact main-scene speaker focus', () => {
 		expect(text).toContain('VOICE_Rhea');
 		const spans = npcDialogueSpans(draft, playerAction, packet.dialogueActorCards);
 		expect(spans.map(row => row.speakerId)).toEqual(['rhea']);
-		expect(buildNpcDialoguePrompt({ draft, spans, playerAction, context: packet.prompt, contextRecords: packet.contextRecords,
-			actorCards: packet.dialogueActorCards, messages: packet.messages, gmToolObservations: '' })).toContain('VOICE_Rhea');
 	});
 
 	it('does not treat a shared place as proof of participation despite explicit absence', async () => {
@@ -124,7 +115,7 @@ describe('compact main-scene speaker focus', () => {
 		expect(text).not.toMatch(/VOICE_Orven|PRIVATE_ORVEN/);
 	});
 
-	it('skips the production dialogue pass for a quoted letter with an empty cast', async () => {
+	it('leaves a quoted letter unattributed when the cast is empty', async () => {
 		const { ctx } = quay(false);
 		ctx.entities = ctx.entities.filter(actor => actor.id !== 'mara');
 		ctx.recentEntries.at(-1)!.content = '[North Quay]\nA letter from Orven arrives.';
@@ -132,9 +123,9 @@ describe('compact main-scene speaker focus', () => {
 		const { packet } = await capture(ctx, compact, playerAction);
 		expect(packet.dialogueActorCards).toEqual([]);
 		const draft = 'The letter from Orven reads, “Return at once.”';
-		expect(npcDialogueSpans(draft, playerAction)).toHaveLength(1);
-		expect(turnDialogueSelection(draft, packet.dialogueActorCards, { mode: 'all', playerAction, consequentialActorIds: new Set() }))
-			.toEqual({ spans: [], skipStatus: 'skipped_no_quoted_speech' });
+		const spans = npcDialogueSpans(draft, playerAction, packet.dialogueActorCards);
+		expect(spans).toHaveLength(1);
+		expect(spans[0]?.speakerId).toBeUndefined();
 	});
 
 	it.each([false, true])('uses the remote location over a recorded present flag of %s', async present => {
@@ -153,10 +144,8 @@ describe('compact main-scene speaker focus', () => {
 			expect(surface).toContain('not currently visible');
 			expect(surface).not.toContain('[Key History]: present in the current scene');
 		}
-		const selection = turnDialogueSelection('Over the radio, Orven replies, “Ready.”', packet.dialogueActorCards,
-			{ mode: 'all', playerAction: 'Orven, respond.', consequentialActorIds: new Set() });
-		expect(selection.skipStatus).toBeNull();
-		expect(selection.spans.map(span => span.speakerId)).toEqual(['orven']);
+		expect(npcDialogueSpans('Over the radio, Orven replies, “Ready.”', 'Orven, respond.', packet.dialogueActorCards)
+			.map(span => span.speakerId)).toEqual(['orven']);
 	});
 
 	it('keeps live lines on both sides of a quoted document in one narration', async () => {
@@ -178,17 +167,10 @@ describe('compact main-scene speaker focus', () => {
 		expect(text).toContain('VOICE_Orven');
 		const draft = 'The letter from Orven says, “Return at once.” Mara replies, “Too late.”';
 		const spans = npcDialogueSpans(draft, playerAction, packet.dialogueActorCards);
-		const dialogue = buildNpcDialoguePrompt({ draft, spans, playerAction, context: packet.prompt,
-			contextRecords: packet.contextRecords, actorCards: packet.dialogueActorCards, messages: packet.messages, gmToolObservations: '' });
-		expect(dialogue).not.toMatch(/VOICE_Orven|TRAIT_Orven|PRIVATE_ORVEN/);
-		expect(dialogue).toContain('VOICE_Mara');
 		expect(spans.map(row => [row.speakerId, row.text])).toEqual([['mara', 'Too late.']]);
 		const letter = 'The letter from Orven says, “Return at once.”';
 		const documentSpans = npcDialogueSpans(letter, playerAction, packet.dialogueActorCards);
 		expect(documentSpans).toEqual([]);
-		expect(buildNpcDialoguePrompt({ draft: letter, spans: documentSpans, playerAction, context: packet.prompt,
-			contextRecords: packet.contextRecords, actorCards: packet.dialogueActorCards, messages: packet.messages, gmToolObservations: '' }))
-			.not.toMatch(/VOICE_Orven|PRIVATE_ORVEN/);
 	});
 
 	it.each(['What about you, Rhea?', 'Tell me about Orven, Rhea.'])('protects a trailing vocative: %s', async action => {

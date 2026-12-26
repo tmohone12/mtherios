@@ -1,3 +1,5 @@
+import { asRecord } from '$lib/server/values';
+
 export type ChapterThreadAction = 'advance' | 'hold' | 'stall' | 'resolve' | 'abandon';
 
 export interface ChapterThreadChange {
@@ -64,10 +66,6 @@ export function chapterThreadQuietness<T extends { updatedAt?: string | null }>(
 
 const ACTIONS = new Set<ChapterThreadAction>(['advance', 'hold', 'stall', 'resolve', 'abandon']);
 const SIGNIFICANCE = new Set<ChapterNewThread['significance']>(['minor', 'moderate', 'major', 'critical']);
-
-function asRecord(value: unknown): Record<string, unknown> {
-	return value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {};
-}
 
 function strings(value: unknown, limit = 12): string[] {
 	if (!Array.isArray(value)) return [];

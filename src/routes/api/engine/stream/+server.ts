@@ -26,7 +26,8 @@ function projectionStatus(projection: Awaited<ReturnType<typeof getCampaignProje
  * command publishes both before its result, and a turn's tool calls publish dozens. Replaying either kind would
  * push the events that say something changed out of a reconnecting client's replay window.
  */
-const NOT_REPLAYED = new Set(['engine.connected', 'engine.ready', 'engine.heartbeat', 'campaign.status', 'cache.status', 'command.received', 'command.running']);
+const NOT_REPLAYED = new Set(['engine.connected', 'engine.ready', 'engine.heartbeat', 'campaign.status', 'cache.status', 'command.received', 'command.running', 'narration.chunk', 'narration.done', 'narration.reset']);
+const RUN_STREAM_ONLY = new Set(['narration.chunk', 'narration.done', 'narration.reset']);
 
 export const GET: RequestHandler = async ({ request, url }) => {
 	const storyId = url.searchParams.get('storyId');
@@ -66,6 +67,7 @@ export const GET: RequestHandler = async ({ request, url }) => {
 			});
 			send('engine.connected', connected);
 			unsubscribe = subscribeEngineEvents(storyId, (event) => {
+				if (RUN_STREAM_ONLY.has(event.type)) return;
 				send(event.type, event);
 			});
 			if (replayLimit > 0) {

@@ -73,8 +73,14 @@ export interface AgentRuntimeOptions extends Partial<AgentRuntimeState> {
   signal?: AbortSignal;
   transport?: typeof generateServerTextWithMetrics;
   executeTool: (call: NativeToolCall, signal: AbortSignal) => Promise<AgentRuntimeToolResult>;
+  /** Retired tools kept executable only to return a failed tool result for stale history; never sent to the provider. */
+  hiddenTools?: Array<{ definition: NativeToolDefinition; execute: (call: NativeToolCall, signal: AbortSignal) => Promise<AgentRuntimeToolResult> }>;
   /** Deterministic repair of known provider argument shapes, applied before schema validation. */
   repairToolArguments?: (tool: string, args: Record<string, unknown>) => Record<string, unknown>;
+  /** Allow streaming text deltas even on tool-capable rounds (used by GM-led runs where the passage streams directly). */
+  streamWithTools?: boolean;
+  /** Called when a streamed round ends on tool calls so callers can clear any pre-tool prose preview. */
+  onToolCallReset?: () => Promise<void> | void;
   onSave: (state: AgentRuntimeState, reason: 'request' | 'assistant' | 'tool' | 'stopped') => Promise<void>;
   onRequest?: (options: ServerGenerationOptions, index: number, request: ServerGenerationRequest) => Promise<void> | void;
   onGeneration?: (result: ServerGenerationResult, index: number, options: ServerGenerationOptions) => Promise<void> | void;
@@ -106,7 +112,7 @@ function sourceHandles(value: unknown, output: Array<Record<string, unknown>> = 
   if (!value || typeof value !== 'object') return output;
   if (Array.isArray(value)) { for (const item of value) sourceHandles(item, output); return output; }
   const record = value as Record<string, unknown>;
-  const keys = ['sourceRef', 'sourceId', 'sourceIds', 'sourceHash', 'sha256', 'hash', 'path', 'relativePath', 'mountId', 'itemId', 'typeId', 'revision', 'afterRevision', 'receiptId', 'appliedReceiptId', 'applied', 'changedFields', 'answer', 'approvalId', 'lineStart', 'lineEnd', 'startLine', 'endLine', 'visibility', 'povId'];
+  const keys = ['sourceRef', 'sourceId', 'sourceIds', 'sourceHash', 'sha256', 'hash', 'path', 'relativePath', 'itemId', 'typeId', 'revision', 'afterRevision', 'receiptId', 'appliedReceiptId', 'applied', 'changedFields', 'answer', 'approvalId', 'lineStart', 'lineEnd', 'startLine', 'endLine', 'visibility', 'povId'];
   if (keys.some(key => record[key] !== undefined)) output.push(Object.fromEntries(keys.filter(key => record[key] !== undefined).map(key => [key, record[key]])));
   for (const item of Object.values(record)) sourceHandles(item, output);
   return output;
@@ -296,6 +302,8 @@ export async function runAgentRuntime(input: AgentRuntimeOptions): Promise<Agent
   // Context framing counts only the definitions the provider sends; a provider that may ignore
   // tool_choice 'none' receives none.
   const sentTools = renderedTools({ ...input.generation, tools: input.tools });
+  const hidden = input.hiddenTools ?? [];
+  const hiddenByName = new Map(hidden.map(item => [item.definition.name, item]));
   const guard = () => {
     reason ??= budget.stopReason ?? null;
     if (input.signal?.aborted || lifecycle.signal.aborted) throw new Error(reason ?? 'cancelled');
@@ -312,7 +320,8 @@ export async function runAgentRuntime(input: AgentRuntimeOptions): Promise<Agent
     maxTokens: input.generation.maxTokens ?? 4096 };
   const execute = async (call: NativeToolCall): Promise<AgentRuntimeToolResult> => {
     guard();
-    if (!callable.some(tool => tool.name === call.name)) { fail('unknown_tool'); throw new Error(reason!); }
+    const hiddenTool = hiddenByName.get(call.name);
+    if (!callable.some(tool => tool.name === call.name) && !hiddenTool) { fail('unknown_tool'); throw new Error(reason!); }
     const reservations = budget.toolReservations ?? {};
     const signature = callSignature(call);
     if (Object.hasOwn(reservations, call.id)) {
@@ -325,7 +334,7 @@ export async function runAgentRuntime(input: AgentRuntimeOptions): Promise<Agent
     await save('tool');
     guard();
     let result: AgentRuntimeToolResult;
-    try { result = await abortable(input.executeTool(call, lifecycle.signal), lifecycle.signal); }
+    try { result = await abortable(hiddenTool ? hiddenTool.execute(call, lifecycle.signal) : input.executeTool(call, lifecycle.signal), lifecycle.signal); }
     catch (error) { fail(lifecycle.signal.aborted ? reason ?? 'cancelled' : 'tool_execution_failed'); throw error; }
     guard();
     if (result.stopReason) fail(result.stopReason);
@@ -339,12 +348,19 @@ export async function runAgentRuntime(input: AgentRuntimeOptions): Promise<Agent
   };
   const repair = (call: NativeToolCall): NativeToolCall => input.repairToolArguments
     ? { ...call, arguments: input.repairToolArguments(call.name, call.arguments ?? {}) } : call;
-  const tools: AgentTool[] = callable.map(tool => ({ ...tool, label: tool.name, parameters: tool.parameters as AgentTool['parameters'],
-    ...(input.repairToolArguments ? { prepareArguments: (args: unknown) => input.repairToolArguments!(tool.name, (args ?? {}) as Record<string, unknown>) } : {}),
-    executionMode: 'sequential', execute: async (id, args) => {
-      const result = await execute({ id, name: tool.name, arguments: args as Record<string, unknown> });
-      return { content: [{ type: 'text', text: result.content }], details: result.details, isError: result.isError, terminate: result.pause };
-    } }));
+  const tools: AgentTool[] = [
+    ...callable.map((tool): AgentTool => ({ ...tool, label: tool.name, parameters: tool.parameters as AgentTool['parameters'],
+      ...(input.repairToolArguments ? { prepareArguments: (args: unknown) => input.repairToolArguments!(tool.name, (args ?? {}) as Record<string, unknown>) } : {}),
+      executionMode: 'sequential' as const, execute: async (id: string, args: unknown) => {
+        const result = await execute({ id, name: tool.name, arguments: (args ?? {}) as Record<string, unknown> });
+        return { content: [{ type: 'text' as const, text: result.content }], details: result.details, isError: result.isError, terminate: result.pause };
+      } })),
+    ...hidden.map((item): AgentTool => ({ ...item.definition, label: item.definition.name, parameters: item.definition.parameters as AgentTool['parameters'],
+      executionMode: 'sequential' as const, execute: async (id: string, args: unknown) => {
+        const result = await execute({ id, name: item.definition.name, arguments: (args ?? {}) as Record<string, unknown> });
+        return { content: [{ type: 'text' as const, text: result.content }], details: result.details, isError: result.isError, terminate: result.pause };
+      } })),
+  ];
   const streamFn: StreamFn = (_model, context, options) => {
     const stream = createAssistantMessageEventStream();
     const stopped = (code: string) => {
@@ -367,7 +383,8 @@ export async function runAgentRuntime(input: AgentRuntimeOptions): Promise<Agent
           tools: input.tools, parallelToolCalls: false, maxRetries: 0, providerOutputLimit: false, agentBudgetManaged: true,
           signal: lifecycle.signal, timeoutMs: Math.max(1, Math.min(input.generation.timeoutMs ?? limits.timeoutMs, requestDeadline - Date.now())),
           // A flex request's longer timeout still ends with the run's time budget.
-          deadlineAt: requestDeadline, onTextDelta: callable.length ? undefined : input.generation.onTextDelta,
+          deadlineAt: requestDeadline, onTextDelta: callable.length && !input.streamWithTools ? undefined : input.generation.onTextDelta,
+          ...(input.streamWithTools ? { streamWithTools: true } : {}),
           onBeforeRequest: async request => {
             guard();
             // A second dispatch in one transport call (it runs with maxRetries 0) is the standard resend of a flex
@@ -421,6 +438,7 @@ export async function runAgentRuntime(input: AgentRuntimeOptions): Promise<Agent
         // The checkpoint keeps the repaired arguments, so recovery and call identity use what was executed.
         const native = returned.toolCalls?.length ? { ...returned, toolCalls: returned.toolCalls.map(repair) } : returned;
         const callCount = native.toolCalls?.length ?? 0;
+        if (callCount > 0 && input.streamWithTools) await input.onToolCallReset?.();
         const identities = new Map(Object.entries(budget.toolReservations ?? {}));
         const validCallIds = new Set<string>();
         for (const call of native.toolCalls ?? []) {
@@ -437,7 +455,7 @@ export async function runAgentRuntime(input: AgentRuntimeOptions): Promise<Agent
         }
         const newCallIds = new Set([...validCallIds].filter(id => !Object.hasOwn(budget.toolReservations ?? {}, id)));
         if (budget.toolCalls + newCallIds.size > limits.maxToolCalls) fail('tool_budget_exhausted');
-        if (native.toolCalls?.some(call => !callable.some(tool => tool.name === call.name))) fail('unknown_tool');
+        if (native.toolCalls?.some(call => !callable.some(tool => tool.name === call.name) && !hiddenByName.has(call.name))) fail('unknown_tool');
         // A provider that ignores tool_choice 'none' can stream some text and then finish on a tool call the
         // stream parser never surfaces; that text is a truncated narration, never an accepted one.
         if (input.generation.toolChoice === 'none' && ['tool_calls', 'tool_use', 'function_call'].includes(result.finishReason ?? '')) fail('tool_call_with_tool_choice_none');

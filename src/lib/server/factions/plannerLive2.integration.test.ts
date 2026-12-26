@@ -6,7 +6,7 @@ import { stories, entities } from '$lib/server/db/schema';
 import { applyValidatedTurnUpdate, parseTurnUpdate } from '$lib/server/turn/patchValidator';
 import { resolveServiceGeneration } from '$lib/server/engine/llmSettings';
 import { parseJsonFromGeneratedText } from '$lib/server/turn/provider';
-import { buildServerTurnPrompt } from '$lib/server/turn/promptPacket';
+import { buildTurnPrompt } from '$lib/server/turn/promptPacket';
 import { reviewFactionIntentions } from './workflow';
 import { record, validateIntentions } from './intentions';
 
@@ -66,7 +66,7 @@ live('one additional authorized paid planner request; real actor history and loc
   const rows=await db.select().from(entities).where(eq(entities.storyId,key));
   const ctx={story,entities:rows,recentEntries:[],factions:[],factionMemberships:[],factionResources:[],factionGoals:[],factionProjects:[],agreements:[],threads:[],events:[],beliefs:[],facts:[],patchProposals:[],continuityWarnings:[],chapters:[],arcs:[],sagas:[],gmBrief:null} as any;
   const action='I listen to Maera, keeping my choice open.';
-  const gm=buildServerTurnPrompt(ctx,{storyId:key,query:action,packet:'',nodes:[],tokenEstimate:0,retrievalDebug:[],retrievalTrace:[]} as any,'paid2-local-assembly',{playerAction:action,presentNpcIds:[fixture.spokesperson]});
+  const gm=buildTurnPrompt(ctx,{storyId:key,query:action,packet:'',nodes:[],tokenEstimate:0,retrievalDebug:[],retrievalTrace:[]} as any,'paid2-local-assembly',{playerAction:action,presentNpcIds:[fixture.spokesperson]});
   ledger.gmHandoff={modelCall:false,cue:gm.factionCueSelection,stableContainsChosenAction:!!ledger.attempt.intention&&gm.stableContext.includes(ledger.attempt.intention.action),dynamicContainsChosenAction:!!ledger.attempt.intention&&gm.dynamicPrompt.includes(ledger.attempt.intention.action),settlementWarning:gm.dynamicPrompt.includes('does not settle')};
   ledger.completedAt=new Date().toISOString();save();
   expect(ledger.calls).toHaveLength(1);expect(ledger.canonicalAfter).toBe(ledger.canonicalBefore);

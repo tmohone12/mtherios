@@ -22,6 +22,7 @@ import { isNarrativeCommandInput, NARRATIVE_COMMAND_PATTERN, NARRATIVE_CONTROL_P
 import { activeMemoryCandidates, buildMemoryPacket, isOocControlText, isUnsafeDurableMemory, lookupMentioned, MEMORY_REVISION_KEYS, MEMORY_SUPERSESSION_KEYS, memoryQueryTokens, normalizeLookup, relevantMemoryExcerpt, storyTurn } from './ranking';
 import { retrieveMemorySource } from './retrievalSource';
 import { currentServerProviderHooks, type ServerProviderRequestHooks } from '$lib/server/turn/provider';
+import { asStringArray } from '$lib/server/values';
 
 type MemoryNodeRow = Omit<typeof memoryNodes.$inferSelect, 'embedding'>;
 
@@ -46,10 +47,6 @@ const REVISION_QUERY_PATTERN = /\b(?:after|before|earlier|old|previous|current|r
 
 function record(value: unknown): Record<string, unknown> {
 	return value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {};
-}
-
-function asStringArray(value: unknown): string[] {
-	return Array.isArray(value) ? value.filter((item): item is string => typeof item === 'string') : [];
 }
 
 function toMemoryNode(row: MemoryNodeRow): MemoryNode {

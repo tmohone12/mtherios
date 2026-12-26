@@ -275,7 +275,7 @@ export interface VaultLorebook {
   name: string
   description: string | null
 
-  // Processed entries (from LorebookImportResult)
+  // Processed entries (saved lorebook vault rows)
   entries: VaultLorebookEntry[]
 
   // Organization
@@ -1337,7 +1337,6 @@ export interface UISettings {
   autoSave: boolean
   spellcheckEnabled: boolean
   debugMode: boolean
-  disableSuggestions: boolean
   disableActionPrefixes: boolean
   showReasoning: boolean
   sidebarWidth: number

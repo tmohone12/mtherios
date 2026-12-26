@@ -66,6 +66,35 @@ describe('WorldExplorer control-surface boundary', () => {
 		expect(source).not.toContain('/api/stories');
 	});
 
+	it('removes the Jobs section, controls, retry card and stale Jobs links from Lore', () => {
+		const source = readFileSync(resolve('src/lib/components/database/WorldExplorer.svelte'), 'utf8');
+
+		for (const removed of [
+			"{ id: 'jobs', label: 'Jobs'",
+			'jobs.status',
+			'jobs.retry',
+			'retrySelectedJob',
+			'jobStatusFilter',
+			'retryingJobId',
+			'Job recovery',
+			'Retry job',
+			'aria-label="Job status"',
+			'Failed jobs',
+			'Running jobs',
+			'Waiting to retry',
+			'activeSection === \'jobs\'',
+			"sectionId === 'jobs'",
+			'body.jobs',
+			'lore-job-filter',
+			'Jobs',
+		]) {
+			expect(source, removed).not.toContain(removed);
+		}
+		expect(source).toContain("jobs.reindexStory");
+		expect(source).toContain("{ id: 'searchIndex', label: 'Index', isAdvanced: true }");
+		expect(source).toContain("{ id: 'apiCallLogs', label: 'API Calls', isAdvanced: true }");
+	});
+
 	it('surfaces chapter-important NPC candidates as reviewable character proposals', () => {
 		const source = readFileSync(resolve('src/lib/components/database/WorldExplorer.svelte'), 'utf8');
 

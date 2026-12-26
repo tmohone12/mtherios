@@ -9,7 +9,6 @@
 	import {
 		AGENT_BUDGET_KEYS,
 		agentBudgetProblem,
-		batchBudgetProblem,
 		effectiveTaskParameters,
 		generationProblem,
 		labelFor,
@@ -20,7 +19,6 @@
 		type AgentBudgetDraft,
 		type AgentBudgetKey,
 		type ApplyTo,
-		type BatchBudgetDraft,
 		type GenerationKey,
 		type ModelSettingsIntent,
 		type ServiceTierChoiceId,
@@ -35,14 +33,13 @@
 		onIntent: IntentRunner;
 		onNavigate: (tab: string, focusRole?: ModelRoleId) => void;
 		onClose: () => void;
-		/** Unsaved agent-limit or batch-budget input; the tab does not reload under it. */
+		/** Unsaved agent-limit input; the tab does not reload under it. */
 		onDraftDirty?: (dirty: boolean) => void;
 	}
 
 	let { view, role, panelId, onIntent, onNavigate, onClose, onDraftDirty }: Props = $props();
 
 	type NumberField = 'temperature' | 'maxTokens' | 'contextWindowTokens';
-	type BatchField = keyof BatchBudgetDraft;
 
 	const BASE_REASONING = ['off', 'low', 'medium', 'high'];
 	const FIELD_LABELS: Record<GenerationKey | 'contextWindowTokens', string> = {
@@ -57,11 +54,6 @@
 		{ key: 'maxTokens', label: 'Max tokens', step: '1' },
 		{ key: 'timeoutMs', label: 'Timeout (seconds)', step: '1' },
 		{ key: 'maxCostUsd', label: 'Max cost (USD)', step: 'any' },
-	];
-	const BATCH_FIELDS: Array<{ key: BatchField; label: string; min: string }> = [
-		{ key: 'maxCostUsd', label: 'Max batch spend (USD)', min: '0.000001' },
-		{ key: 'inputUsdPerMillion', label: 'Input USD per million tokens', min: '0' },
-		{ key: 'outputUsdPerMillion', label: 'Output USD per million tokens', min: '0' },
 	];
 	const FLOOR_MODES: Array<{ id: 'on' | 'shadow' | 'off'; label: string }> = [
 		{ id: 'on', label: 'On' }, { id: 'shadow', label: 'Record only' }, { id: 'off', label: 'Off' },
@@ -99,8 +91,6 @@
 	const sceneBudget = $derived(role === 'gameMaster' ? Number(primaryOverride?.parameters?.contextBudget ?? 0) : 0);
 	const agentTaskId = $derived(role === 'gameMaster' ? 'narrative' : role === 'authoring' ? 'assistant' : null);
 	const savedAgentBudget = $derived(asRecord(view.tasks.find(task => task.definition.id === agentTaskId)?.override?.metadata?.agentBudget));
-	const batchTask = $derived(view.tasks.find(task => task.definition.id === 'batchAuthoring') ?? null);
-	const savedBatchBudget = $derived(asRecord(batchTask?.override?.metadata?.batchBudget));
 	const decisionMetadata = $derived(asRecord(primaryOverride?.metadata));
 	const floorMode = $derived(decisionMetadata.floorMode === 'off' || decisionMetadata.floorMode === 'shadow' ? decisionMetadata.floorMode : 'on');
 	const typesafe = $derived(providerType === 'openrouter' && /typesafe\/jev-/.test(model));
@@ -122,9 +112,6 @@
 	/** Only the limits edited here are saved, so a limit set on another device is kept. */
 	let agentDirtyKeys: AgentBudgetKey[] = [];
 	let agentError = $state('');
-	let batchDraft = $state<Record<BatchField, string>>(batchDraftFrom({}));
-	let batchDirty = $state(false);
-	let batchError = $state('');
 	let confirmClear = $state(false);
 	let savedTimer: ReturnType<typeof setTimeout> | undefined;
 	/** The model's tiers and prices; null while loading. With no tiers, its status says whether the model is unlisted or the lookup failed. */
@@ -157,21 +144,12 @@
 		return draft;
 	}
 
-	function batchDraftFrom(saved: Record<string, unknown>): Record<BatchField, string> {
-		const value = (key: BatchField) => typeof saved[key] === 'number' ? String(saved[key]) : '';
-		return { maxCostUsd: value('maxCostUsd'), inputUsdPerMillion: value('inputUsdPerMillion'), outputUsdPerMillion: value('outputUsdPerMillion') };
-	}
-
 	// Drafts follow the server until edited, and keep the player's input until it saves.
 	$effect(() => {
 		const next = agentDraftFrom(savedAgentBudget);
 		if (!agentDirty) agentDraft = next;
 	});
-	$effect(() => {
-		const next = batchDraftFrom(savedBatchBudget);
-		if (!batchDirty) batchDraft = next;
-	});
-	$effect(() => { onDraftDirty?.(agentDirty || batchDirty); });
+	$effect(() => { onDraftDirty?.(agentDirty); });
 	// Tier prices for this job's model, fetched by the server from OpenRouter's public list (cached an hour).
 	$effect(() => {
 		const requested = tierSupported ? model : '';
@@ -296,24 +274,6 @@
 			agentDirty = agentDirtyKeys.length > 0;
 			flash('agent');
 		} else if (result.error) agentError = result.error;
-	}
-
-	async function commitBatchBudget() {
-		if (!batchDirty) return;
-		const parse = (key: BatchField) => batchDraft[key].trim() === '' ? null : Number(batchDraft[key]);
-		const budget: BatchBudgetDraft = { maxCostUsd: parse('maxCostUsd'), inputUsdPerMillion: parse('inputUsdPerMillion'), outputUsdPerMillion: parse('outputUsdPerMillion') };
-		const problem = batchBudgetProblem(budget);
-		if (problem) { batchError = problem; return; }
-		batchError = '';
-		const empty = budget.maxCostUsd === null;
-		begin('batch');
-		const result = await onIntent({ kind: 'batchBudget', budget: empty ? null : budget },
-			empty ? 'Batch helpers spend ceiling removed.' : `Batch helpers may spend up to ${budget.maxCostUsd} USD per batch.`);
-		end();
-		if (result.ok) {
-			batchDirty = false;
-			flash('batch');
-		} else if (result.error) batchError = result.error;
 	}
 
 	function clearModel() {
@@ -457,7 +417,7 @@
 					{#if tiers.savedNotOffered}
 						<span class="drawer-warning">This model does not offer {savedTier}, so its requests run at standard.</span>
 					{/if}
-					<span class="drawer-help">Prices are per million input / output tokens. Flex is about half price on models that offer it, but requests can queue; if flex is busy, the request retries at standard. Priority costs more for faster processing.{#if role === 'authoring'} Batch helpers always run at standard.{/if}</span>
+					<span class="drawer-help">Prices are per million input / output tokens. Flex is about half price on models that offer it, but requests can queue; if flex is busy, the request retries at standard. Priority costs more for faster processing.</span>
 					{#if tierLookupResult?.status === 'unavailable'}<span class="drawer-help">OpenRouter's price list is unavailable right now.</span>
 					{:else if tierLookupResult?.status === 'unlisted'}<span class="drawer-help">OpenRouter lists no tier prices for this exact model id, so the tiers are unpriced; a tier the model does not offer runs at standard.</span>{/if}
 					{@render note('serviceTier')}
@@ -503,32 +463,6 @@
 				<span class="drawer-help">Only set this if the model's real window differs.</span>
 				{#if fieldErrors.contextWindowTokens}<span class="drawer-error" role="alert">{fieldErrors.contextWindowTokens}</span>{/if}
 			</div>
-		</div>
-	{/if}
-
-	{#if role === 'authoring'}
-		<div class="drawer-block">
-			<div class="drawer-block-head">
-				<span class="drawer-block-title"><span id="{panelId}-batch-title">Batch helpers</span> {@render savedMark('batch')}</span>
-				<button type="button" role="switch" class="ui-switch" aria-labelledby="{panelId}-batch-title" aria-checked={batchTask?.provenance.enabled ?? false} disabled={!batchTask}
-					onclick={() => run('batchEnabled', { kind: 'taskOverride', taskId: 'batchAuthoring', patch: { enabled: !batchTask?.provenance.enabled } },
-						batchTask?.provenance.enabled ? 'Batch helpers turned off.' : 'Batch helpers turned on.')}>
-					<span class="ui-switch-track" aria-hidden="true"></span>{batchTask?.provenance.enabled ? 'On' : 'Off'}
-				</button>
-			</div>
-			<div class="drawer-grid">
-				{#each BATCH_FIELDS as field (field.key)}
-					<div class="drawer-field">
-						<label class="drawer-label" for="{panelId}-{field.key}">{field.label}</label>
-						<input id="{panelId}-{field.key}" type="number" min={field.min} max="1000" step="any" inputmode="decimal" value={batchDraft[field.key]}
-							oninput={event => { batchDraft = { ...batchDraft, [field.key]: event.currentTarget.value }; batchDirty = true; batchError = ''; }}
-							onchange={commitBatchBudget}
-							class="w-full rounded-lg border border-[var(--border-primary)] bg-[var(--bg-primary)] px-3 font-mono text-[var(--text-primary)]" />
-					</div>
-				{/each}
-			</div>
-			<span class="drawer-help">Batch planning stays blocked until all three are saved.</span>
-			{#if batchError}<span class="drawer-error" role="alert">{batchError}</span>{/if}
 		</div>
 	{/if}
 
@@ -611,8 +545,6 @@
 	.drawer-range { width: 100%; accent-color: var(--text-accent); }
 	.drawer-switch { align-items: flex-start; text-align: left; line-height: 1.5; }
 	.drawer-block { display: grid; gap: 12px; padding-top: 14px; border-top: 1px solid var(--border-secondary); }
-	.drawer-block-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
-	.drawer-block-title { display: inline-flex; align-items: center; gap: 6px; color: var(--text-primary); font-size: var(--fs-13); font-weight: var(--weight-medium); }
 	.drawer-disclosure { display: inline-flex; align-items: center; gap: 6px; justify-self: start; min-height: 32px; color: var(--text-primary); font-size: var(--fs-13); font-weight: var(--weight-medium); }
 	.drawer-footer { display: grid; gap: 6px; padding-top: 12px; border-top: 1px solid var(--border-secondary); color: var(--text-muted); font-size: var(--fs-12); line-height: 1.6; }
 	.drawer-task-list { display: grid; gap: 2px; margin: 0; padding-left: 16px; list-style: disc; overflow-wrap: anywhere; }

@@ -1,4 +1,4 @@
-import { prepareServerTurnContext } from '$lib/server/turn/orchestrator';
+import { prepareTurnContext } from '$lib/server/turn/orchestrator';
 
 export interface PromptPacketDebugInput {
 	storyId: string;
@@ -11,7 +11,7 @@ export interface PromptPacketDebugInput {
 
 /** Debug the same server-compiled request that preview and generation use. */
 export async function buildPromptPacketDebug(input: PromptPacketDebugInput): Promise<Record<string, unknown>> {
-	const prepared = await prepareServerTurnContext({
+	const prepared = await prepareTurnContext({
 		storyId: input.storyId,
 		clientTurnId: 'debug_prompt',
 		playerText: input.query,

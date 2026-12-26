@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { gmLedInstruction } from '$lib/server/turn/gmLed';
-import { givenName, NAME_RULES, nameCandidatePoolSize, nameRuleProblem, oneLetterApart, selectNameCandidates, takenNames } from './generatedNames';
+import { givenName, nameRuleProblem, oneLetterApart, takenNames } from './generatedNames';
 
 const taken = takenNames([
 	{ type: 'character', name: 'Aegon Targaryen', aliases: ['Aurion Maegyr', 'the Silver Tiger'] },
@@ -42,29 +42,11 @@ describe('naming rules', () => {
 		expect(nameRuleProblem('Aegon\'s Rest', 'place', taken)).toBeNull();
 	});
 
-	it('keeps the candidates apart from one another', () => {
+	it('keeps the shared collision and alias rules for deterministic naming', () => {
 		expect(nameRuleProblem('Vaelor', 'character', taken, ['Vaegon'])).toBe('starts like another candidate');
 		expect(nameRuleProblem('Maelarys', 'character', taken, ['Jaelarys'])).toBe('ends like another candidate');
 		expect(nameRuleProblem('Jaelarys Vance', 'character', taken, ['Jaelarys Nohtis'])).toBe('repeats another candidate');
-	});
-
-	it('returns the names that pass, up to the count asked for, and says why the rest were turned away', () => {
-		const raw = JSON.stringify({ names: ['Aegon', 'Vaelarys', 'Vaegon', 'Daenerys Sand', 'Maerion', 'Jaehaera', 'Baelon', 42, 'Qoren'] });
-		const chosen = selectNameCandidates(raw, { count: 3, intent: 'character', exclude: ['Jaehaera'] }, taken);
-		expect(chosen.names).toEqual(['Vaelarys', 'Maerion', 'Baelon']);
-		expect(chosen.rejected).toEqual([
-			{ name: 'Aegon', reason: 'someone in the story is already called aegon' },
-			{ name: 'Vaegon', reason: 'one letter from aegon, whom the story already has' },
-			{ name: 'Daenerys Sand', reason: 'someone in the story is already called daenerys' },
-			{ name: 'Jaehaera', reason: 'the request excludes it' },
-		]);
-		expect(() => selectNameCandidates('not json', { count: 2, intent: 'place', exclude: [] }, taken)).toThrow();
-	});
-
-	it('asks the helper for spare names and states the rules', () => {
-		expect(nameCandidatePoolSize(3)).toBe(10);
-		expect(nameCandidatePoolSize(12)).toBe(24);
-		expect(NAME_RULES.join(' ')).toContain('famous figure');
+		expect(nameRuleProblem('Vaelarys Qoheros', 'character', taken)).toBeNull();
 	});
 
 	it('gives the GameMaster the naming rules and describes local naming only when enabled', () => {

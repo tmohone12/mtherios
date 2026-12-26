@@ -1,13 +1,11 @@
 <script lang="ts">
-	import { ChevronLeft, ChevronRight, Circle, CircleCheck, CircleDot, Feather, Play, Plus, Sparkles, Sword, Upload, X } from 'lucide-svelte';
+	import { ChevronLeft, ChevronRight, Circle, CircleCheck, CircleDot, Feather, Play, Plus, Sword, Upload, X } from 'lucide-svelte';
 	import { fly } from 'svelte/transition';
 	import { onMount, tick, untrack } from 'svelte';
 	import { uuid } from '$lib/utils/uuid';
 	import { getSetting, setSetting, createStory } from '$lib/services/database';
-	import { convertToEntries, type ImportedEntry } from '$lib/services/lorebookImporter';
 	import { saveCanonicalCharacter, saveCanonicalLorebookEntry } from '$lib/services/canonicalWrites';
 	import { createBackendStoryShell, listBackendShelves } from '$lib/services/serverStories';
-	import { ai } from '$lib/services/ai';
 	import { app } from '$lib/stores/app.svelte';
 	import { MODEL_ROLES, type ModelEnvironmentDefaultRole } from '$lib/contracts/modelTasks';
 	import type { ShelfSummary } from '$lib/contracts/shelves';
@@ -16,13 +14,13 @@
 	import { getModelSettings, probeConnection, saveIntent, type ModelSettingsView } from '$lib/services/modelSettingsClient';
 	import ConnectionForm from '$lib/components/settings/models/ConnectionForm.svelte';
 	import ModelPicker, { connectionSummary, modelListCache, rememberProbe } from '$lib/components/settings/models/ModelPicker.svelte';
-	import { shouldRequireProviderSetup } from './onboardingFlow';
+	import { onboardingCanContinue, shouldRequireProviderSetup } from './onboardingFlow';
+	import { addManualLoreDraft, buildManualLoreEntries, removeManualLoreDraft, type ManualLoreDraft } from './onboardingLore';
 	import { DEFAULT_ONBOARDING_GENRE_PROMPT_PACK_ID, buildGenrePromptPack, getOnboardingGenreOption, getOnboardingGenreOptions } from './storyPromptPacks';
-	import LorebookImport from '$lib/components/lorebook/LorebookImport.svelte';
 	import ImportDialog from '$lib/components/library/ImportDialog.svelte';
 	import type { ImportKind } from '$lib/components/library/importFlow';
 	import { Brand, Button, Field, IconButton, NavItem, Notice, media, type IconComponent } from '$lib/components/ui';
-	import type { Story, Character, Entry, StoryMode } from '$lib/types';
+	import type { Story, Character, StoryMode } from '$lib/types';
 
 	interface Props {
 		shelfId?: string | null;
@@ -156,10 +154,6 @@
 	let storyTitle = $state('');
 	let genre = $state(DEFAULT_ONBOARDING_GENRE_PROMPT_PACK_ID);
 	let worldDescription = $state('');
-	let storyAssistNotes = $state('');
-	let assistingStorySetup = $state(false);
-	let storyAssistError = $state<string | null>(null);
-	let storyAssistRationale = $state<string | null>(null);
 	/** The shelf the new story goes on; starts on the shelf New story was chosen from. */
 	let storyShelfId = $state(untrack(() => shelfId ?? ''));
 	let shelves = $state<ShelfSummary[]>([]);
@@ -168,9 +162,8 @@
 	let protagonistName = $state('');
 	let protagonistDescription = $state('');
 
-	// Step 4: Lorebook entries
-	let lorebookEntries = $state<Array<{ name: string; content: string; keywords: string }>>([]);
-	let importedFileEntries = $state<ImportedEntry[]>([]);
+	// Step 4: manual starting lore
+	let lorebookEntries = $state<ManualLoreDraft[]>([]);
 
 	let createdStoryId = $state<string | null>(null);
 	let saving = $state(false);
@@ -208,7 +201,7 @@
 		{ title: 'Mode', heading: 'Choose how to play', subtitle: 'Play the protagonist, or write the story as its author.' },
 		{ title: 'Story', heading: 'Name your story', subtitle: 'Only the title is required. The rest can grow as you play.' },
 		{ title: 'Character', heading: 'Your character', subtitle: 'The character you play in this world. Optional; the story can introduce someone instead.' },
-		{ title: 'Lore', heading: 'Starting lore', subtitle: 'Optional. Import a lorebook or add entries the story should remember.' },
+		{ title: 'Lore', heading: 'Starting lore', subtitle: 'Optional. Add entries the story should remember.' },
 	];
 	/** Creative writing follows a main character rather than playing one. */
 	const authorCharacter = $derived(currentStep === 3 && storyMode !== 'adventure');
@@ -250,45 +243,11 @@
 	}
 
 	function addLorebookEntry() {
-		lorebookEntries = [...lorebookEntries, { name: '', content: '', keywords: '' }];
+		lorebookEntries = addManualLoreDraft(lorebookEntries);
 	}
 
 	function removeLorebookEntry(index: number) {
-		lorebookEntries = lorebookEntries.filter((_, i) => i !== index);
-	}
-
-	async function assistStorySetup() {
-		if (assistingStorySetup) return;
-		assistingStorySetup = true;
-		storyAssistError = null;
-		storyAssistRationale = null;
-		try {
-			const promptPack = selectedGenrePromptPack();
-			const result = await ai.storySetupAssist.assist({
-				mode: storyMode,
-				genre: selectedGenreLabel(),
-				title: storyTitle,
-				worldDescription,
-				protagonistName,
-				protagonistDescription,
-				notes: storyAssistNotes,
-				promptPack,
-			});
-			storyTitle = result.title || storyTitle;
-			worldDescription = result.worldDescription || worldDescription;
-			protagonistName = result.protagonistName || protagonistName;
-			protagonistDescription = result.protagonistDescription || protagonistDescription;
-			if (result.lorebookEntries.length > 0) {
-				lorebookEntries = [...lorebookEntries, ...result.lorebookEntries];
-			}
-			storyAssistRationale = result.rationale || 'Drafted a stronger starting point for this story.';
-		} catch (err) {
-			console.error('Story setup assist failed:', err);
-			// Server refusals ("Story setup assist is off in Settings → Models.") are shown verbatim.
-			storyAssistError = err instanceof Error && err.message.trim() ? err.message : 'Story setup assist failed. Check Settings → Models, then try again.';
-		} finally {
-			assistingStorySetup = false;
-		}
+		lorebookEntries = removeManualLoreDraft(lorebookEntries, index);
 	}
 
 	/** Save story + starting lore, preferring the backend daemon as canon. */
@@ -385,55 +344,9 @@
 			await saveCanonicalCharacter(char, 'create');
 		}
 
-		// Create lorebook entries
-		for (const entry of lorebookEntries) {
-			if (!entry.name.trim()) continue;
-			const lorebookEntry: Entry = {
-				id: uuid(),
-				storyId,
-				branchId: null,
-				name: entry.name,
-				type: 'concept',
-				description: entry.content,
-				hiddenInfo: null,
-				aliases: [],
-				state: {
-					type: 'concept',
-					revealed: false,
-					comprehensionLevel: 'unknown',
-					relatedEntries: [],
-				},
-				adventureState: null,
-				creativeState: null,
-				injection: {
-					mode: 'keyword',
-					keywords: entry.keywords.split(',').map(k => k.trim()).filter(Boolean),
-					priority: 100,
-				},
-				firstMentioned: null,
-				lastMentioned: null,
-				mentionCount: 0,
-				createdBy: 'user',
-				createdAt: now,
-				updatedAt: now,
-				loreManagementBlacklisted: false,
-			};
+		// Create manual starting lore entries for this story
+		for (const lorebookEntry of buildManualLoreEntries(lorebookEntries, { storyId, now, nextId: uuid })) {
 			await saveCanonicalLorebookEntry(lorebookEntry, 'create');
-		}
-
-		// Write buffered file-imported entries with the real storyId
-		if (importedFileEntries.length > 0) {
-			const converted = convertToEntries(importedFileEntries, 'import');
-			for (const entry of converted) {
-				const fullEntry: Entry = {
-					...entry,
-					id: uuid(),
-					storyId,
-					createdAt: now,
-					updatedAt: now,
-				} as Entry;
-				await saveCanonicalLorebookEntry(fullEntry, 'create');
-			}
 		}
 
 		return storyId;
@@ -456,16 +369,7 @@
 		}
 	}
 
-	let canProceed = $derived.by(() => {
-		switch (currentStep) {
-			case 0: return !shouldRequireProviderSetup({ onboardingComplete: onboardedBefore, serverReady });
-			case 1: return true;
-			case 2: return !!storyTitle.trim();
-			case 3: return true; // protagonist is optional
-			case 4: return true; // lorebook is optional
-			default: return true;
-		}
-	});
+	let canProceed = $derived(onboardingCanContinue({ step: currentStep, onboardedBefore, serverReady, storyTitle }));
 </script>
 
 <div class="app-shell wizard">
@@ -630,22 +534,6 @@
 									<Field label="World description" hint="Optional.">
 										{#snippet children({ id, describedBy })}<textarea {id} class="ui-textarea" aria-describedby={describedBy} bind:value={worldDescription} rows="4" placeholder="A crumbling empire where ancient magic seeps through fractured ley lines…"></textarea>{/snippet}
 									</Field>
-
-									<section class="assist inline-panel" aria-labelledby="wizard-assist-title">
-										<div class="assist-head">
-											<Sparkles size={16} class="assist-icon" aria-hidden="true" />
-											<div class="field-group">
-												<h2 id="wizard-assist-title" class="assist-title font-sans">Writing assist</h2>
-												<p class="ui-hint">The server drafts or expands this story seed with the selected GM prompt pack, using the Story setup assist model in Settings → Models.</p>
-											</div>
-										</div>
-										<textarea class="ui-textarea" bind:value={storyAssistNotes} rows="3" aria-label="Story assist notes" placeholder="Optional notes: tone, conflict, themes, inspirations, must-have factions…"></textarea>
-										<div>
-											<Button variant="secondary" icon={Sparkles} loading={assistingStorySetup} onclick={assistStorySetup}>{assistingStorySetup ? 'Drafting…' : 'Draft with AI'}</Button>
-										</div>
-										{#if storyAssistRationale}<p class="ui-hint" role="status">{storyAssistRationale}</p>{/if}
-										{#if storyAssistError}<Notice tone="danger" variant="inline">{storyAssistError}</Notice>{/if}
-									</section>
 								</div>
 							{:else if currentStep === 3}
 								<!-- Character -->
@@ -658,12 +546,8 @@
 									</Field>
 								</div>
 							{:else if currentStep === 4}
-								<!-- Lore: buffered lorebook import (saved in beginStory with the real storyId) and manual entries -->
+								<!-- Lore: manual starting entries -->
 								<div class="step-stack">
-									<LorebookImport storyId="buffer" onImported={(result) => {
-										if (Array.isArray(result)) importedFileEntries = result;
-									}} />
-
 									{#each lorebookEntries as entry, i (i)}
 										<div class="lore-entry inline-panel">
 											<div class="lore-entry-head">
@@ -739,11 +623,6 @@
 	.mode-text { display: grid; gap: var(--space-1); min-width: 0; }
 	.mode-title { color: var(--text-primary); font: var(--weight-medium) var(--fs-18) / var(--lh-tight) var(--font-display); }
 	.mode-description { color: var(--text-secondary); font-size: var(--fs-13); line-height: var(--lh-ui); }
-
-	.assist { display: grid; gap: var(--space-3); }
-	.assist-head { display: flex; align-items: flex-start; gap: var(--space-3); }
-	.assist-head :global(.assist-icon) { flex-shrink: 0; margin-top: 2px; color: var(--text-accent); }
-	.assist-title { color: var(--text-primary); font: var(--weight-strong) var(--fs-13) / var(--lh-tight) var(--font-ui); letter-spacing: 0; }
 
 	.lore-entry { display: grid; gap: var(--space-2); }
 	.lore-entry-head { display: flex; align-items: center; justify-content: space-between; gap: var(--space-2); }

@@ -31,9 +31,6 @@ import {
 	storyDeleteResponseSchema,
 	storyRestoreResultSchema,
 	entityCommandResponseSchema,
-	entityDeleteResponseSchema,
-	livingMemoryCommandResponseSchema,
-	sagaCommandResponseSchema,
 	storyEntriesPageResponseSchema,
 	type ArcCommandResponse,
 	type ArcDeleteResponse,
@@ -44,8 +41,6 @@ import {
 	type ContextCheckpointListResponse,
 	type ContextCheckpointRevertResponse,
 	type EntityCommandResponse,
-	type EntityDeleteResponse,
-	type SagaCommandResponse,
 	type StoryEntriesPageResponse,
 } from '$lib/contracts/memory';
 import {
@@ -59,18 +54,9 @@ import {
 	type EngineCommandRequest,
 	type EngineCommandResponse,
 } from '$lib/contracts/engine';
-import type { Arc, Chapter, Entry, Saga, Story, StoryMode, StorySettings } from '$lib/types';
+import type { Arc, Chapter, Entry, Story, StoryMode, StorySettings } from '$lib/types';
 import type { ZodType } from 'zod';
 import { withRequestTimeout } from '$lib/utils/requestTimeout';
-
-export type LivingMemoryKind = 'conversationMemory' | 'worldEvent' | 'factionAction' | 'rumor' | 'scheme';
-export type LivingMemoryCommandResponse = {
-	storyId: string;
-	serverVersion: number;
-	kind: LivingMemoryKind;
-	recordIds: string[];
-	counts: Record<string, unknown>;
-};
 
 export interface BackendStorySummary {
 	id: string;
@@ -431,10 +417,6 @@ export async function createBackendLorebookEntry(serverStoryId: string, entry: E
 	return sendStoryEngineCommandResult(serverStoryId, 'entity.create', { entry }, entityCommandResponseSchema);
 }
 
-export async function deleteBackendLorebookEntry(serverStoryId: string, entityId: string): Promise<EntityDeleteResponse> {
-	return sendStoryEngineCommandResult(serverStoryId, 'entity.delete', { entityId }, entityDeleteResponseSchema);
-}
-
 export async function upsertBackendChapter(serverStoryId: string, chapter: Chapter): Promise<ChapterCommandResponse> {
 	return sendStoryEngineCommandResult(serverStoryId, 'chapter.upsert', { chapter }, chapterCommandResponseSchema);
 }
@@ -481,22 +463,6 @@ export async function revertToContextCheckpoint(
 /** Takes the story's latest turn back on the server: its records return to how they were and its two entries are removed. */
 export async function rewriteBackendTurn(serverStoryId: string, entryId: string): Promise<TurnRewriteResponse> {
 	return sendStoryEngineCommandResult(serverStoryId, 'turn.rewrite', { entryId }, turnRewriteResponseSchema);
-}
-
-export async function upsertBackendSaga(serverStoryId: string, saga: Saga): Promise<SagaCommandResponse> {
-	return sendStoryEngineCommandResult(serverStoryId, 'saga.upsert', { saga }, sagaCommandResponseSchema);
-}
-
-export async function createBackendSaga(serverStoryId: string, saga: Saga): Promise<SagaCommandResponse> {
-	return sendStoryEngineCommandResult(serverStoryId, 'saga.create', { saga }, sagaCommandResponseSchema);
-}
-
-export async function upsertBackendLivingMemory(
-	serverStoryId: string,
-	kind: LivingMemoryKind,
-	records: Array<Record<string, unknown>>,
-): Promise<LivingMemoryCommandResponse> {
-	return sendStoryEngineCommandResult(serverStoryId, 'livingMemory.upsert', { kind, records }, livingMemoryCommandResponseSchema);
 }
 
 export async function cacheBackendStoryFromBootstrap(
@@ -552,12 +518,6 @@ export async function refreshStoryCatalog(options: { shelfId?: string | null } =
 	}
 	for (const story of serverStories) byId.set(story.id, { ...byId.get(story.id), ...story });
 	return [...byId.values()].sort((a, b) => b.updatedAt - a.updatedAt);
-}
-
-export async function cacheBackendStories(rows: BackendStorySummary[]): Promise<Story[]> {
-	const cached: Story[] = [];
-	for (const row of rows) cached.push(await cacheBackendStory(row));
-	return cached;
 }
 
 export async function cacheBackendStory(row: BackendStorySummary): Promise<Story> {

@@ -138,7 +138,6 @@ export const TERMINAL_WORLD_DATABASE_SCHEMA = {
 			'mtherios_relationship_web',
 			'mtherios_thread_board',
 			'mtherios_draft_character_create',
-			'mtherios_orchestrator_run',
 			'mtherios_timeline_brief',
 			'mtherios_timeline_schedule',
 			'mtherios_inject_plot_direction',

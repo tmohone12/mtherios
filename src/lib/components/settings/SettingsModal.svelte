@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { X, Cpu, RefreshCw, Wrench, Palette, ScrollText, ImageIcon, Brain, FileText } from 'lucide-svelte';
+	import { X, Cpu, RefreshCw, Wrench, Palette, ImageIcon, Brain, FileText } from 'lucide-svelte';
 	import DreaminaAccount from './DreaminaAccount.svelte';
 	import ImageKeys from './ImageKeys.svelte';
 	import ImageDefaults from './ImageDefaults.svelte';
@@ -8,7 +8,6 @@
 	import AgentSettingsPanel from './AgentSettingsPanel.svelte';
 	import ModelsPanel from './models/ModelsPanel.svelte';
 	import PromptsPanel from './PromptsPanel.svelte';
-	import PromptInspector from './PromptInspector.svelte';
 	import ContextWindow from '../story/ContextWindow.svelte';
 	import MemoryProcessingStatus from '../story/MemoryProcessingStatus.svelte';
 	import { story } from '$lib/stores/story.svelte';
@@ -48,7 +47,7 @@
 	});
 
 	// Tab navigation
-	type Tab = 'models' | 'agents' | 'prompts' | 'memory' | 'images' | 'interface' | 'inspector' | 'updates';
+	type Tab = 'models' | 'agents' | 'prompts' | 'memory' | 'images' | 'interface' | 'updates';
 	type NumericUiSettingKey = Extract<keyof UISettings,
 		| 'maxMessages'
 		| 'maxHistoryEntries'
@@ -232,7 +231,6 @@
 		{ id: 'memory', group: 'Story experience', label: 'Memory', shortLabel: 'Memory', description: 'Give each scene the right balance of recent events and lasting history.', icon: Brain },
 		{ id: 'images', group: 'Story experience', label: 'Image generation', shortLabel: 'Images', description: 'Set up image providers and review each picture before generating.', icon: ImageIcon },
 		{ id: 'interface', group: 'Story experience', label: 'Interface', shortLabel: 'Interface', description: 'How story text reads on this device.', icon: Palette },
-		{ id: 'inspector', group: 'Advanced', label: 'Inspector', shortLabel: 'Inspector', description: 'Suggestion and story-setup requests from this browser. They run on the server with the server\'s model; turn requests are on each turn\'s receipt.', icon: ScrollText },
 		{ id: 'updates', group: 'Advanced', label: 'Software updates', shortLabel: 'Updates', description: 'Compare your installed build with GitHub.', icon: RefreshCw },
 	];
 	const activeTabInfo = $derived(tabs.find(tab => tab.id === activeTab));
@@ -532,15 +530,9 @@
 							onchange={() => { void saveInterface(() => settings.saveUISettings()); }} />
 						<Switch class="setting-switch" label="Portraits in the story" description="Shows who is in the scene and a small portrait beside the first line each character speaks. Turn off for prose only."
 							bind:checked={() => settings.uiSettings.storyPortraits !== false, (on) => { settings.uiSettings.storyPortraits = on; }} onchange={() => { void saveInterface(() => settings.saveUISettings()); }} />
-						<Switch class="setting-switch" label="Hide suggestions on this device" description="Player suggestions must also be on in Models → Advanced → Tasks."
-							bind:checked={settings.uiSettings.disableSuggestions} onchange={() => { void saveInterface(() => settings.saveUISettings()); }} />
 						{#if interfaceError}<p role="alert" class="ui-error">{interfaceError}</p>{/if}
 					</section>
 				</div>
-
-				<!-- ═══ TAB: INSPECTOR ═══ -->
-				{:else if activeTab === 'inspector'}
-				<PromptInspector />
 				{/if}
 
 			</div>

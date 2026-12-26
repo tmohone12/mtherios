@@ -1,6 +1,7 @@
 import { reuseGenerationResult } from '$lib/server/engine/generationAccounting';
 import { emptyServerGenerationUsage } from './provider';
 import { describe, expect, it, vi } from 'vitest';
+import { z } from 'zod';
 import { createMemoryEngineCacheRepository } from '$lib/server/engine/cache';
 import { countTokens } from '$lib/utils/tokens';
 import { agentRunHash } from '$lib/server/engine/agentRunHash';
@@ -13,6 +14,9 @@ import {
 	buildSceneLoreQuery,
 	buildCampaignContinuityCachePayload,
 	buildDeterministicGmToolCalls,
+	boundedRecallArgs,
+	GM_EXPLORATION_COMMANDS,
+	GM_RECALL_COMMANDS,
 	buildGmTurnReceipt,
 	buildResolvedRollNarration,
 	buildStateExtractionRepairPrompt,
@@ -38,7 +42,6 @@ import {
 	narrationContextBudget,
 	normalizeGmToolArgs,
 	parseGmExplorationPlan,
-	parseActiveRecallPlan,
 	parseActorDecisionProposal,
 	reusableAgentJevDecision,
 	parseStateExtractionResult,
@@ -115,15 +118,9 @@ describe('turn-mode routing', () => {
 	it('can search lore and then read a discovered page without losing record types or paths', async () => {
 		expect(shouldRunActiveRecallInvestigation({ request: { playerText: 'I study the customs of Volantis.' }, retrievedNodeCount: 3, contextSkipped: [] })).toBe(true);
 		expect(shouldRunActiveRecallInvestigation({ request: { playerText: 'What can I discover about an unrecorded salt rite?' }, retrievedNodeCount: 3, contextSkipped: [] })).toBe(true);
-		const calls = parseActiveRecallPlan(JSON.stringify({ status: 'investigate', reason: 'Need governing lore.', calls: [
-			{ command: 'world.record.get', args: { type: 'locations', recordId: 'volantis' } },
-			{ command: 'wiki.page', args: { path: 'wiki/locations/volantis.md', vaultPath: 'another-campaign', storyId: 'other' } },
-		] }), 2).calls;
-		expect(calls[0].args).toEqual({ type: 'locations', recordId: 'volantis' });
-		expect(calls[1].args).toEqual({ path: 'wiki/locations/volantis.md' });
 		const body = 'Volantis customs. '.repeat(420) + 'Foreign visitors require sponsorship.';
 		const observations = await runGmExplorationLoop({
-			choose: async round => ({ readyToNarrate: false, calls: round === 1 ? [{ command: 'wiki.search', args: { query: 'Volantis' } }] : [calls[1]] }),
+			choose: async round => ({ readyToNarrate: false, calls: round === 1 ? [{ command: 'wiki.search', args: { query: 'Volantis' } }] : [{ command: 'wiki.page', args: { path: 'wiki/locations/volantis.md' } }] }),
 			runTool: async call => call.command === 'wiki.search' ? { results: [{ path: 'wiki/locations/volantis.md' }] } : { path: 'wiki/locations/volantis.md', body, markdown: body, text: body },
 			maxRounds: 2,
 		});
@@ -241,28 +238,27 @@ describe('turn-mode routing', () => {
 		})).toBe(true);
 	});
 
-	it('rejects write commands and clamps active recall planner arguments', () => {
-		const plan = parseActiveRecallPlan(JSON.stringify({
-			status: 'investigate',
-			reason: 'The promise condition is absent from prepared memory.',
-			calls: [{ command: 'memory.retrieve', args: { query: 'docks promise', limit: 999, includeSecret: false } }],
-		}), 1);
-		expect(plan.calls).toEqual([{
-			command: 'memory.retrieve',
-			args: { query: 'docks promise', limit: 12, includeSecret: true },
-		}]);
-		const history = parseActiveRecallPlan(JSON.stringify({ status: 'investigate', reason: 'Read the old scene.', calls: [
-			{ command: 'campaign.entriesAround', args: { position: 417, radius: 99, storyId: 'foreign' } },
-			{ command: 'campaign.transcriptPage', args: { cursor: 404, limit: 500 } },
-		] }), 2).calls;
+	it('clamps and scopes shared recall tool arguments while keeping Pi recall read-only', () => {
+		expect(boundedRecallArgs('memory.retrieve', { query: 'docks promise', limit: 999, includeSecret: false }))
+			.toEqual({ query: 'docks promise', limit: 12, includeSecret: true });
+		const history = [
+			boundedRecallArgs('campaign.entriesAround', { position: 417, radius: 99, storyId: 'foreign' }),
+			boundedRecallArgs('campaign.transcriptPage', { cursor: 404, limit: 500 }),
+		];
 		expect(history).toEqual([
-			{ command: 'campaign.entriesAround', args: { position: 417, radius: 8 } },
-			{ command: 'campaign.transcriptPage', args: { beforePosition: 404, limit: 12 } },
+			{ position: 417, radius: 8 },
+			{ beforePosition: 404, limit: 12 },
 		]);
-		expect(() => parseActiveRecallPlan(JSON.stringify({ status: 'investigate', reason: 'Invalid position', calls: [{ command: 'campaign.entriesAround', args: { position: '417' } }] }), 1)).toThrow();
-		expect(() => parseActiveRecallPlan(JSON.stringify({
-			status: 'investigate', reason: 'write', calls: [{ command: 'world.record.patch', args: {} }],
-		}), 1)).toThrow();
+		expect(boundedRecallArgs('wiki.page', { path: 'wiki/locations/volantis.md', vaultPath: 'another-campaign', storyId: 'other' }))
+			.toEqual({ path: 'wiki/locations/volantis.md' });
+		expect(boundedRecallArgs('world.record.get', { type: 'locations', recordId: 'volantis', storyId: 'other' }))
+			.toEqual({ type: 'locations', recordId: 'volantis' });
+		expect(() => boundedRecallArgs('campaign.entriesAround', { position: '417' })).toThrow(/numeric position/);
+		for (const writeCommand of ['world.record.patch', 'world.record.update', 'update', 'map']) {
+			expect(GM_RECALL_COMMANDS).not.toContain(writeCommand);
+			expect(z.enum(GM_RECALL_COMMANDS).safeParse(writeCommand).success).toBe(false);
+		}
+		expect(GM_RECALL_COMMANDS.every(command => (GM_EXPLORATION_COMMANDS as readonly string[]).includes(command))).toBe(true);
 	});
 
 	it('isolates actor-decision candidates to pivotal social stakes and validates cited evidence', () => {
@@ -686,15 +682,15 @@ describe('GM exploration harness', () => {
 			changes: { statePatches: 2, events: 1, memoryNodes: 1 },
 		});
 		expect(JSON.stringify(receipt)).not.toContain('secret');
-		expect(receipt.steps.find(step => step.id === 'dialogue')?.status).toBe('skipped');
+		expect(receipt.steps.some(step => step.id === 'dialogue')).toBe(false);
 		expect(receipt.steps.find(step => step.id === 'plot')?.status).toBe('skipped');
 		const voiced = buildGmTurnReceipt({ observations: [], contextReceipt: buildTurnContextReceipt({
 			turnId: 'turn_2', storyId: 'story_1', recentEntryCount: 1, memoryNodeCount: 0,
 			wikiChunkCount: 0, timelineEventCount: 2, promptTokens: 100,
 		}),
 			statePatchCount: 0, eventCount: 0, memoryNodeCount: 0, stateExtractionMode: 'none',
-			dialoguePassStatus: 'fallback', situationSourceCount: 1, locationAnchored: true, plotSourceCount: 2, warningCount: 1 });
-		expect(voiced.steps.find(step => step.id === 'dialogue')?.status).toBe('failed');
+			situationSourceCount: 1, locationAnchored: true, plotSourceCount: 2, warningCount: 1 });
+		expect(voiced.steps.some(step => step.id === 'dialogue')).toBe(false);
 		expect(voiced.steps.find(step => step.id === 'plot')?.status).toBe('succeeded');
 	});
 

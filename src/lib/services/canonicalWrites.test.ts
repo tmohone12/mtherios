@@ -9,10 +9,8 @@ const mocks = vi.hoisted(() => ({
 		putLorebookEntry: vi.fn(),
 		putCharacter: vi.fn(),
 		updateStory: vi.fn(),
-		deleteLorebookEntry: vi.fn(),
 		deleteArc: vi.fn(),
 		deleteChapter: vi.fn(),
-		createConversationMemory: vi.fn(),
 		bulkPutFactionActions: vi.fn(),
 		bulkPutRumors: vi.fn(),
 		putArc: vi.fn(),
@@ -26,15 +24,12 @@ const mocks = vi.hoisted(() => ({
 	serverStories: {
 		createBackendLorebookEntry: vi.fn(),
 		upsertBackendLorebookEntry: vi.fn(),
-		deleteBackendLorebookEntry: vi.fn(),
 		createBackendArc: vi.fn(),
 		createBackendChapter: vi.fn(),
-		createBackendSaga: vi.fn(),
 		deleteBackendArc: vi.fn(),
 		deleteBackendChapter: vi.fn(),
 		upsertBackendArc: vi.fn(),
 		upsertBackendChapter: vi.fn(),
-		upsertBackendSaga: vi.fn(),
 	},
 }));
 

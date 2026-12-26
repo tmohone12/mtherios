@@ -3,7 +3,7 @@ import { afterAll, beforeAll, beforeEach, expect, test, vi } from 'vitest';
 import { sql, eq } from 'drizzle-orm';
 import { applyValidatedTurnUpdate, parseTurnUpdate } from '$lib/server/turn/patchValidator';
 import { enqueueFactionCadenceJob, enqueueTurnProjectionJobs, stableJobId } from '$lib/server/jobs/outbox';
-import { buildServerTurnPrompt, buildStateExtractionPrompt } from '$lib/server/turn/promptPacket';
+import { buildTurnPrompt, buildStateExtractionPrompt } from '$lib/server/turn/promptPacket';
 import { preserveDurableDeferredState } from '$lib/server/jobs/processor';
 import { stories, entities, factions, factionGoals, factionMemberships, factionResources, npcBeliefs, npcEventLinks, relationships, agreements, storyEvents, storyThreads } from '$lib/server/db/schema';
 import { actorPacket, intentionBrief, record } from './intentions';
@@ -204,7 +204,7 @@ integration.each(['aid','pressure'])('closes the actual extraction → %s intent
  expect(attempt).toMatchObject({status:'intended',intention:{family},actorEntityIds:[maera],locationId:hall});
  const ctx={story,entities:await db.select().from(entities).where(eq(entities.storyId,f.key)),recentEntries:[],factions:[],factionMemberships:[],factionResources:[],factionGoals:[],factionProjects:[],agreements:[],threads:[],events:[],beliefs:[],facts:[],patchProposals:[],continuityWarnings:[],chapters:[],arcs:[],sagas:[],gmBrief:null} as unknown as TurnContext;
  const action='I let Maera speak, keeping my choice open.';const retrieved={storyId:f.key,query:action,packet:'',nodes:[],tokenEstimate:0,retrievalDebug:[],retrievalTrace:[]} as RetrievedMemoryPacket;
- const gm=buildServerTurnPrompt(ctx,retrieved,'loop',{playerAction:action,presentNpcIds:[maera]});
+ const gm=buildTurnPrompt(ctx,retrieved,'loop',{playerAction:action,presentNpcIds:[maera]});
  expect(gm.factionCueSelection?.sourceKey).toBe('intent:'+attempt.id);expect(gm.dynamicPrompt).toContain(attempt.intention.action);expect(gm.dynamicPrompt).toContain('does not settle');expect(gm.stableContext).not.toContain(attempt.intention.action);
  expect(intentionBrief(story.metadata,hall,[maera],[gm.factionCueSelection!.sourceKey],false)).toBeNull();
  const [commitment]=await db.select().from(agreements).where(eq(agreements.storyId,f.key));
@@ -687,7 +687,7 @@ integration.each(['contested','pending','confirmed'])('stage two hands %s execut
  const [story]=await getDb().select().from(stories).where(eq(stories.id,f.key));
  const ctx={story,entities:await getDb().select().from(entities).where(eq(entities.storyId,f.key)),recentEntries:[],factions:[],factionMemberships:[],factionResources:[],factionGoals:[],factionProjects:[{...project,serverVersion:project.server_version}],agreements:[],threads:[],events:[],beliefs:[],facts:[],patchProposals:[],continuityWarnings:[],chapters:[],arcs:[],sagas:[],gmBrief:null,sceneLocationId:f.key+'_granary'} as unknown as TurnContext;
  const retrieved={storyId:f.key,query:'Let the steward explain, without promising anything.',packet:'',nodes:[],tokenEstimate:0,retrievalDebug:[],retrievalTrace:[]} as RetrievedMemoryPacket;
- const gm=buildServerTurnPrompt(ctx,retrieved,'project_handoff',{playerAction:retrieved.query,presentNpcIds:[f.owner]});
+ const gm=buildTurnPrompt(ctx,retrieved,'project_handoff',{playerAction:retrieved.query,presentNpcIds:[f.owner]});
  expect(gm.factionCueSelection?.sourceKey).toMatch(/^project:/);expect(gm.dynamicPrompt).toContain('player may refuse');expect(gm.dynamicPrompt).toContain('cannot authorize or settle');
  expect(projectAdjudicationBrief(ctx.factionProjects,f.key+'_granary',[f.owner],[gm.factionCueSelection!.sourceKey],false)).toBeNull();
  await day(f.key,20);await advanceNegotiation(f.key,'still_contested',t.adapter);expect(t.counts.plan).toBe(3);

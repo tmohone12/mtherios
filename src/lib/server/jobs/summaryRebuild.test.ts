@@ -2,14 +2,15 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import path from 'node:path';
 import { arcs, backendJobs, chapterWindowAttempts, chapterWindows, chapters, entities, memoryNodes, sagas, stories, storyEntries, storyEvents, storyThreads } from '$lib/server/db/schema';
 import { SUMMARY_REBUILD_GENERATION_POLICY } from '$lib/contracts/engine';
+import { formatChapterThreadCatalog } from '$lib/server/plotBrain/chapterThreads';
 import { getMtheriosAppConfig } from '$lib/server/app/config';
 
-const mocks = vi.hoisted(() => ({ getDb: vi.fn(), mkdir: vi.fn(), readFile: vi.fn(), writeFile: vi.fn(), summarizeChapter: vi.fn(), summarizeArc: vi.fn() }));
+const mocks = vi.hoisted(() => ({ getDb: vi.fn(), mkdir: vi.fn(), readFile: vi.fn(), writeFile: vi.fn(), fromInput: vi.fn(), summarizeArc: vi.fn() }));
 vi.mock('$lib/server/db/client', () => ({ getDb: mocks.getDb }));
 vi.mock('node:fs/promises', async importOriginal => ({ ...await importOriginal<typeof import('node:fs/promises')>(), mkdir: mocks.mkdir, readFile: mocks.readFile, writeFile: mocks.writeFile }));
 vi.mock('./processor', async importOriginal => ({
 	...await importOriginal<typeof import('./processor')>(),
-	summarizeChapterMemoryWithLlm: mocks.summarizeChapter,
+	summarizeChapterMemoryFromInput: mocks.fromInput,
 	summarizeArcMemoryWithLlm: mocks.summarizeArc,
 }));
 
@@ -66,8 +67,11 @@ function databaseFixture(changed = false, competing = false, previousJob?: typeo
 		} }),
 	};
 	mocks.getDb.mockReturnValue(db);
-	return { db, writes };
+	return { db, writes, rows };
 }
+
+const readable = vi.hoisted(() => vi.fn());
+vi.mock('./summaryGeneration', async original => ({ ...await original<typeof import('./summaryGeneration')>(), generateReadableNarrative: readable }));
 
 function job(dryRun = false): typeof backendJobs.$inferSelect & { storyId: string } {
 	return { id: 'rebuild_job', projectId: 'shelf_default', storyId: 'story_rebuild', type: 'rebuild_summaries', payload: { dryRun }, metadata: {}, status: 'running', lockedAt: '2026-09-12T00:00:00Z', lockedBy: 'worker', attemptCount: 1, maxAttempts: 1, lastError: null, runAfter: '2026-09-12T00:00:00Z', createdAt: '2026-09-12T00:00:00Z', updatedAt: '2026-09-12T00:00:00Z' } satisfies typeof backendJobs.$inferSelect;
@@ -79,7 +83,7 @@ describe('historical summary rebuild', () => {
 		mocks.mkdir.mockResolvedValue(undefined);
 		mocks.writeFile.mockResolvedValue(undefined);
 		mocks.readFile.mockRejectedValue(Object.assign(new Error('Missing draft'), { code: 'ENOENT' }));
-		mocks.summarizeChapter.mockImplementation(async (source: Entry[]) => ({ title: 'Complete chapter', summary: 'Every turn accounted for.', keywords: [], keyCharacters: [], keyLocations: [], plotThreads: [], emotionalTone: '', source: 'llm', model: 'fixture',
+		mocks.fromInput.mockImplementation(async (_input: unknown, source: Entry[]) => ({ title: 'Complete chapter', summary: 'Every turn accounted for.', keywords: [], keyCharacters: [], keyLocations: [], plotThreads: [], emotionalTone: '', source: 'llm', model: 'fixture',
 			sourceAccounts: source.filter(entry => entry.type === 'narration' && entry.parentId).map(entry => ({ sourceId: entry.id, summary: entry.content })) }));
 		mocks.summarizeArc.mockImplementation(async (_storyId, source: Array<typeof chapters.$inferSelect>) => ({ title: 'Complete arc', summary: 'Every chapter accounted for.', model: 'fixture',
 			sourceAccounts: source.map(chapter => ({ sourceId: chapter.id, summary: chapter.sceneOutcome })), fields: { keyPlotPoints: [], characterArcs: [], unresolvedThreads: [], emotionalProgression: '', trackedEntityIds: [] } }));
@@ -114,7 +118,7 @@ describe('historical summary rebuild', () => {
 	it('previews without model calls, backup writes, or story/projection mutations', async () => {
 		const { writes } = databaseFixture();
 		expect(await rebuildStorySummaries(job(true))).toMatchObject({ dryRun: true, applied: false, chapters: 1, arcs: 0 });
-		expect(mocks.summarizeChapter).not.toHaveBeenCalled();
+		expect(mocks.fromInput).not.toHaveBeenCalled();
 		expect(mocks.writeFile).not.toHaveBeenCalled();
 		expect(writes.every(write => write.table === backendJobs)).toBe(true);
 	});
@@ -123,9 +127,18 @@ describe('historical summary rebuild', () => {
 		const { db, writes } = databaseFixture();
 		expect(await rebuildStorySummaries(job())).toMatchObject({ applied: true, serverVersion: 11, worldAdvanced: false });
 		expect(mocks.writeFile.mock.calls[0][0]).toMatch(/snapshot\.json$/);
-		expect(mocks.writeFile.mock.invocationCallOrder[0]).toBeLessThan(mocks.summarizeChapter.mock.invocationCallOrder[0]);
-		expect(mocks.summarizeChapter.mock.calls[0][1]).toEqual([]);
-		expect(mocks.summarizeChapter.mock.calls[0][3]).toEqual([]);
+		expect(mocks.writeFile.mock.invocationCallOrder[0]).toBeLessThan(mocks.fromInput.mock.invocationCallOrder[0]);
+		expect(mocks.fromInput).toHaveBeenCalledTimes(1);
+		const actual = await vi.importActual<typeof import('./processor')>('./processor');
+		const [input, entries] = mocks.fromInput.mock.calls[0] as Parameters<typeof actual.summarizeChapterMemoryFromInput>;
+		const serialized = JSON.stringify(input);
+		expect(serialized).toBe(JSON.stringify(actual.chapterMemoryInput(entries, [], [], [])));
+		expect(entries[0].id).toBe('player_1');
+		expect(input.sources.map(source => source.id)).toEqual(Array.from({ length: 20 }, (_, index) => `response_${index + 1}`));
+		expect(input.evidence).not.toContain('"eventId"');
+		expect(input.evidence?.startsWith(`Existing thread catalog:\n${formatChapterThreadCatalog([])}\nUse these exact IDs`)).toBe(true);
+		expect(serialized).not.toMatch(/event_interpretation|future_dinner|Dinner at House Jo/);
+		expect(input.campaignFacts).toEqual([]);
 		expect(db.transaction).toHaveBeenCalledTimes(2);
 		expect(db.transaction).toHaveBeenNthCalledWith(1, expect.any(Function), { isolationLevel: 'repeatable read', accessMode: 'read only' });
 		const projectionWrites = writes.filter(write => write.table !== backendJobs);
@@ -145,7 +158,7 @@ describe('historical summary rebuild', () => {
 
 	it.each(['generation', 'source changed', 'competing summary job'])('preserves old projections when %s prevents safe replacement', async failure => {
 		const { writes } = databaseFixture(failure === 'source changed', failure === 'competing summary job');
-		if (failure === 'generation') mocks.summarizeChapter.mockRejectedValueOnce(new Error('Provider failure'));
+		if (failure === 'generation') mocks.fromInput.mockRejectedValueOnce(new Error('Provider failure'));
 		await expect(rebuildStorySummaries(job())).rejects.toThrow();
 		expect(writes.every(write => write.table === backendJobs)).toBe(true);
 	});
@@ -160,8 +173,47 @@ describe('historical summary rebuild', () => {
 		const { writes } = databaseFixture(false, false, previous);
 		mocks.readFile.mockResolvedValue(JSON.stringify({ jobId: previous.id, capturedAt: 'old', source: 'edited' }));
 		await expect(loadSummaryResume({ ...job(), payload: { dryRun: false, resumeJobId: previous.id } }, { source: 'original' })).rejects.toThrow();
-		expect(mocks.summarizeChapter).not.toHaveBeenCalled();
+		expect(mocks.fromInput).not.toHaveBeenCalled();
 		expect(writes).toEqual([]);
+	});
+
+	it.each(['unchanged', 'legacy', 'interior'])('checks arc inputs beyond chapter boundaries: %s', async mode => {
+		const { rows } = databaseFixture(false, false, undefined, 200);
+		await rebuildStorySummaries(job());
+		const drafts = (pattern: RegExp) => mocks.writeFile.mock.calls.filter(([file]) => pattern.test(file)).map(([, text]) => JSON.parse(text));
+		const history = drafts(/chapter-\d+\.json$/).sort((a, b) => a.number - b.number);
+		const [arc] = drafts(/arc-1\.json$/);
+		arc.metadata.sourceAccounts[2].summary = 'Previous account';
+		arc.summary = 'Arc overview:\nOld overview\n\nCharacter movement:\nOldChar: betrayed\n\nOpen threads:\n- stale thread';
+		if (mode === 'legacy') delete history[2].metadata.sourceAccounts;
+		if (mode === 'interior') {
+			history[2].sourceEntryIds[3] = 'prior_response';
+			history[2].metadata.sourceAccounts[1] = { sourceId: 'prior_response', summary: 'Earlier outcome' };
+		}
+		rows.set(chapters, history);
+		rows.set(arcs, [arc]);
+		vi.clearAllMocks();
+		readable.mockResolvedValue({ narrative: 'Reworded.', model: 'fixture' });
+		const rebuilt = await rebuildStorySummaries(job());
+		const [saved] = drafts(/arc-1\.json$/);
+		const same = mode === 'unchanged';
+		expect(mocks.summarizeArc).toHaveBeenCalledTimes(same ? 0 : 1);
+		expect(readable.mock.calls.filter(([input]) => input.kind === 'arc')).toHaveLength(same ? 1 : 0);
+		if (same) expect(saved.metadata.sourceAccounts).toEqual(arc.metadata.sourceAccounts);
+		else expect(JSON.stringify(saved)).not.toMatch(/Previous account|OldChar|stale thread/);
+		if (mode !== 'interior') return;
+		// Reproduce a pre-fix draft with a fresh fingerprint but copied accounts.
+		saved.metadata.sourceAccounts = arc.metadata.sourceAccounts;
+		const files = new Map(mocks.writeFile.mock.calls.map(([file, text]) => [file, file.endsWith('arc-1.json') ? JSON.stringify(saved) : text]));
+		const previous = { ...job(), status: 'failed', metadata: { summaryGenerationPolicy: SUMMARY_REBUILD_GENERATION_POLICY, summaryRebuild: { backupPath: rebuilt.backupPath } } };
+		vi.clearAllMocks();
+		const resume = databaseFixture(false, false, previous, 200);
+		resume.rows.set(chapters, history);
+		resume.rows.set(arcs, [arc]);
+		mocks.readFile.mockImplementation(async file => files.get(file));
+		const result = await rebuildStorySummaries({ ...job(), id: 'resumed_job', payload: { dryRun: false, resumeJobId: previous.id } });
+		expect(result).toMatchObject({ reusedChapters: 10, reusedArcs: 0 });
+		expect(mocks.summarizeArc).toHaveBeenCalledTimes(1);
 	});
 
 	it('reuses ten validated source-complete chapters and their arc without calling either model', async () => {
@@ -174,7 +226,7 @@ describe('historical summary rebuild', () => {
 		mocks.readFile.mockImplementation(async file => { if (!files.has(file)) throw Object.assign(new Error('Missing draft'), { code: 'ENOENT' }); return files.get(file); });
 		const resumed = await rebuildStorySummaries({ ...job(), id: 'resumed_job', payload: { dryRun: false, resumeJobId: previous.id } });
 		expect(resumed).toMatchObject({ applied: true, reusedChapters: 10, reusedArcs: 1, resumedFromJobId: previous.id });
-		expect(mocks.summarizeChapter).not.toHaveBeenCalled();
+		expect(mocks.fromInput).not.toHaveBeenCalled();
 		expect(mocks.summarizeArc).not.toHaveBeenCalled();
 		expect(mocks.writeFile.mock.calls.some(([file]) => file.includes('summary-rebuild-resumed_job') && file.endsWith('arc-1.json'))).toBe(true);
 	});
@@ -197,10 +249,10 @@ describe('historical summary rebuild', () => {
 		const resumed = rebuildStorySummaries({ ...job(), id: 'resumed_job', payload: { dryRun: false, resumeJobId: previous.id } });
 		if (reason === 'missing file') {
 			await expect(resumed).resolves.toMatchObject({ applied: true, reusedChapters: 0 });
-			expect(mocks.summarizeChapter).toHaveBeenCalledTimes(1);
+			expect(mocks.fromInput).toHaveBeenCalledTimes(1);
 		} else {
 			await expect(resumed).rejects.toThrow('complete source window');
-			expect(mocks.summarizeChapter).not.toHaveBeenCalled();
+			expect(mocks.fromInput).not.toHaveBeenCalled();
 			expect(writes.every(write => write.table === backendJobs)).toBe(true);
 		}
 	});
@@ -220,8 +272,8 @@ describe('historical summary rebuild', () => {
 		mocks.readFile.mockImplementation(async file => { if (!files.has(file)) throw Object.assign(new Error('Missing draft'), { code: 'ENOENT' }); return files.get(file); });
 		const resumed = await rebuildStorySummaries({ ...job(), id: 'resumed_job', payload: { dryRun: false, resumeJobId: previous.id } });
 		expect(resumed).toMatchObject({ applied: true, reusedChapters: 1, chapters: 2 });
-		expect(mocks.summarizeChapter).toHaveBeenCalledTimes(1);
-		expect(mocks.summarizeChapter.mock.calls[0][0][0].id).toBe('player_1');
+		expect(mocks.fromInput).toHaveBeenCalledTimes(1);
+		expect(mocks.fromInput.mock.calls[0][1][0].id).toBe('player_1');
 		const copied = mocks.writeFile.mock.calls.find(([file]) => file.endsWith('chapter-2.json'));
 		expect(copied?.[1]).toBe(files.get(path.join(String(first.backupPath), 'chapter-2.json')));
 	});

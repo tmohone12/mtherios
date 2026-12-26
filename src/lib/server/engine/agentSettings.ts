@@ -27,17 +27,13 @@ export async function getAgentSettings(input: unknown) {
 	const { projectId, gameId } = agentSettingsReadSchema.parse(input);
 	const scope = await readScope(getDb(), projectId, gameId);
 	const modelSettings = await loadModelSettings();
-	const profiles = ['assistant', 'batchAuthoring', 'activeRecall'].flatMap(taskId => {
+	const profiles = ['assistant'].flatMap(taskId => {
 		const { setting, provenance } = resolveModelTaskFromSnapshot(taskId, modelSettings);
 		// An environment default for a disabled optional task is not a configured profile.
 		return setting && (setting.enabled || provenance.source !== 'environment')
 			? [{ service_id: taskId, provider_type: setting.providerType, model: setting.model, enabled: setting.enabled }] : [];
 	});
 	const resolved = resolveAgentSettings(scope.projectDocument, scope.gameDocument);
-	if (resolved.sources.gmAdaptiveResearch === 'default' && profiles.some(profile => profile.service_id === 'activeRecall' && profile.enabled === true)) {
-		resolved.effective.gmAdaptiveResearch = true;
-		resolved.sources.gmAdaptiveResearch = 'legacy';
-	}
 	return { projectId, gameId: gameId ?? null, project: scope.projectDocument, game: scope.gameDocument ?? null, imageStyle: readProjectImageStyle(scope.project.settings), ...resolved, profiles, toolsAvailable: Boolean(gameId) };
 }
 

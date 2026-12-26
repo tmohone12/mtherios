@@ -73,7 +73,7 @@ Agents can use the same services through the MCP server:
 }
 ```
 
-The MCP exposes the current tool manifest returned by `tools/list`, including database, GM, orchestrator, timeline, campaign-page, settings, jobs, and wiki tools. The MCP client starts this stdio process automatically from its saved configuration. It talks to the already-running terminal process, so a phone or second browser is only another client; it does not create another story/runtime instance.
+The MCP exposes the current tool manifest returned by `tools/list`, including database, GM, timeline, campaign-page, settings, jobs, and wiki tools. The MCP client starts this stdio process automatically from its saved configuration. It talks to the already-running terminal process, so a phone or second browser is only another client; it does not create another story/runtime instance.
 
 Player buffs and abilities use `mtherios_get_player_capabilities` and `mtherios_update_player_capabilities`, with a concrete `storyId` and the canonical player's `characterId`. Read before editing. Each supplied `abilities` or `buffs` list replaces only that list; omit a list to preserve it, or send `[]` to clear it. There are at most 12 notes per list, each up to 300 characters. Updates preserve the rest of the character under a database row lock, create an audit patch, and appear in the Character tab, actor brief, and narrator context. Duration text is a note for the GM, not an automatic timer or numeric dice bonus.
 

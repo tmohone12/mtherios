@@ -16,6 +16,7 @@ import {
 import { geminiNativeEndpoint, geminiNativeFetch, usesGeminiNative } from '$lib/server/ai/geminiNative';
 import { toWellFormedText } from './wellFormedText';
 import { countTokens } from '$lib/utils/tokens';
+import { asRecord } from '$lib/server/values';
 
 type ProviderProfile = NonNullable<TurnRequest['providerProfile']>;
 
@@ -136,6 +137,8 @@ export interface ServerGenerationOptions {
 	/** Lifetime of this request's cache markers on Anthropic models; other providers keep their default. */
 	cacheTtl?: '5m' | '1h';
 	onTextDelta?: (chunk: string) => void | Promise<void>;
+	/** Stream tokens even when native tools are attached (tool calls and provider continuations are assembled from SSE). */
+	streamWithTools?: boolean;
 	signal?: AbortSignal;
 	/** Awaited before HTTP dispatch; durable runtimes reserve budgets here. No credentials. */
 	onBeforeRequest?: (request: ServerGenerationRequest) => void | Promise<void>;
@@ -620,10 +623,6 @@ function buildOpenAiResponseFormat(options: ServerGenerationOptions): Record<str
 		: {};
 }
 
-function asRecord(value: unknown): Record<string, unknown> {
-	return value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {};
-}
-
 function optionalNumber(value: unknown): number | null {
 	return typeof value === 'number' && Number.isFinite(value) ? value : null;
 }
@@ -736,7 +735,18 @@ async function readStreamingText(
 	onTextDelta: (chunk: string) => void | Promise<void>,
 	startTime: number,
 	onProgress?: (state: { text: string; usage: ServerGenerationUsage; finishReason: string | null; providerRequestId: string | null; serviceTier: string | null }) => void,
-): Promise<{ text: string; usage: ServerGenerationUsage; finishReason: string | null; timeToFirstTokenMs: number | null; providerRequestId: string | null; serviceTier: string | null; error?: Record<string, unknown> | null; nativeFinishReason?: string | null }> {
+): Promise<{
+	text: string;
+	toolCalls: NativeToolCall[];
+	providerContinuation: Record<string, unknown>;
+	usage: ServerGenerationUsage;
+	finishReason: string | null;
+	timeToFirstTokenMs: number | null;
+	providerRequestId: string | null;
+	serviceTier: string | null;
+	error?: Record<string, unknown> | null;
+	nativeFinishReason?: string | null;
+}> {
 	if (!response.body) throw new Error('Provider streaming response had no body.');
 	const reader = response.body.getReader();
 	const decoder = new TextDecoder();
@@ -750,6 +760,13 @@ async function readStreamingText(
 	let timeToFirstTokenMs: number | null = null;
 	let providerRequestId: string | null = null;
 	let serviceTier: string | null = null;
+	const openAiToolCalls = new Map<number, { id: string; name: string; arguments: string }>();
+	let openAiToolIndexOffset = 0;
+	let reasoningContent = '';
+	let reasoningText = '';
+	const geminiParts: unknown[] = [];
+	const otherReasoningDetails: unknown[] = [];
+	const anthropicBlocks = new Map<number, { type: string; id?: string; name?: string; text?: string; thinking?: string; signature?: string; inputJson?: string }>();
 
 	const consumeData = async (dataText: string) => {
 		if (!dataText || dataText === '[DONE]') return;
@@ -763,8 +780,38 @@ async function readStreamingText(
 		providerRequestId = optionalString(record.id) ?? optionalString(asRecord(record.message).id) ?? providerRequestId;
 		let chunk = '';
 		if (useAnthropic) {
+			const blockIndex = typeof record.index === 'number' && Number.isInteger(record.index) ? record.index : null;
+			if (record.type === 'content_block_start' && blockIndex !== null) {
+				const cb = asRecord(record.content_block);
+				const cbType = optionalString(cb.type) ?? 'text';
+				if (cbType === 'tool_use') {
+					anthropicBlocks.set(blockIndex, { type: 'tool_use', id: optionalString(cb.id) ?? '', name: optionalString(cb.name) ?? '', inputJson: '' });
+				} else if (cbType === 'thinking') {
+					anthropicBlocks.set(blockIndex, { type: 'thinking', thinking: typeof cb.thinking === 'string' ? cb.thinking : '', signature: typeof cb.signature === 'string' ? cb.signature : '' });
+				} else {
+					anthropicBlocks.set(blockIndex, { type: 'text', text: typeof cb.text === 'string' ? cb.text : '' });
+				}
+			}
 			const delta = record.delta && typeof record.delta === 'object' ? record.delta as Record<string, unknown> : {};
-			if (typeof delta.text === 'string') chunk = delta.text;
+			if (typeof delta.text === 'string') {
+				chunk = delta.text;
+				if (blockIndex !== null) {
+					const existing = anthropicBlocks.get(blockIndex) ?? { type: 'text', text: '' };
+					existing.text = `${existing.text ?? ''}${delta.text}`;
+					anthropicBlocks.set(blockIndex, existing);
+				}
+			} else if (delta.type === 'thinking_delta' && typeof delta.thinking === 'string' && blockIndex !== null) {
+				const existing = anthropicBlocks.get(blockIndex) ?? { type: 'thinking', thinking: '', signature: '' };
+				existing.thinking = `${existing.thinking ?? ''}${delta.thinking}`;
+				anthropicBlocks.set(blockIndex, existing);
+			} else if (delta.type === 'signature_delta' && typeof delta.signature === 'string' && blockIndex !== null) {
+				const existing = anthropicBlocks.get(blockIndex) ?? { type: 'thinking', thinking: '', signature: '' };
+				existing.signature = `${existing.signature ?? ''}${delta.signature}`;
+				anthropicBlocks.set(blockIndex, existing);
+			} else if (delta.type === 'input_json_delta' && typeof delta.partial_json === 'string' && blockIndex !== null) {
+				const existing = anthropicBlocks.get(blockIndex);
+				if (existing) existing.inputJson = `${existing.inputJson ?? ''}${delta.partial_json}`;
+			}
 			finishReason = optionalString(delta.stop_reason) ?? optionalString(record.stop_reason) ?? finishReason;
 			if (record.type === 'message_start' || record.type === 'message_delta') {
 				const nextUsage = asRecord(record.type === 'message_start' ? asRecord(record.message).usage : record.usage);
@@ -776,6 +823,33 @@ async function readStreamingText(
 			const firstChoice = choices[0] && typeof choices[0] === 'object' ? choices[0] as Record<string, unknown> : {};
 			const delta = firstChoice.delta && typeof firstChoice.delta === 'object' ? firstChoice.delta as Record<string, unknown> : {};
 			if (typeof delta.content === 'string') chunk = delta.content;
+			if (Array.isArray(delta.tool_calls)) {
+				let batchMaxIndex = -1;
+				for (let i = 0; i < delta.tool_calls.length; i += 1) {
+					const tc = asRecord(delta.tool_calls[i]);
+					const rawIdx = typeof tc.index === 'number' && Number.isInteger(tc.index) && tc.index >= 0 ? tc.index : i;
+					const existingAtRaw = openAiToolCalls.get(rawIdx);
+					const isDistinctNewCall = Boolean(tc.id && existingAtRaw?.id && existingAtRaw.id !== tc.id);
+					const idx = isDistinctNewCall ? openAiToolIndexOffset + rawIdx : rawIdx;
+					batchMaxIndex = Math.max(batchMaxIndex, idx);
+					const entry = openAiToolCalls.get(idx) ?? { id: '', name: '', arguments: '' };
+					if (typeof tc.id === 'string' && tc.id) entry.id = tc.id;
+					const fn = asRecord(tc.function);
+					if (typeof fn.name === 'string' && fn.name) entry.name += fn.name;
+					if (typeof fn.arguments === 'string') entry.arguments += fn.arguments;
+					openAiToolCalls.set(idx, entry);
+				}
+				if (batchMaxIndex >= openAiToolIndexOffset) openAiToolIndexOffset = batchMaxIndex + 1;
+			}
+			if (typeof delta.reasoning_content === 'string') reasoningContent += delta.reasoning_content;
+			if (typeof delta.reasoning === 'string') reasoningText += delta.reasoning;
+			if (Array.isArray(delta.reasoning_details)) {
+				for (const detail of delta.reasoning_details) {
+					const item = asRecord(detail);
+					if (item.type === 'gemini.parts' && Array.isArray(item.parts)) geminiParts.push(...item.parts);
+					else otherReasoningDetails.push(detail);
+				}
+			}
 			finishReason = optionalString(firstChoice.finish_reason) ?? finishReason;
 			if (firstChoice.native_finish_reason) nativeFinishReason = optionalString(firstChoice.native_finish_reason);
 			if (record.error || firstChoice.error) streamError = asRecord(firstChoice.error ?? record.error);
@@ -816,7 +890,34 @@ async function readStreamingText(
 	}
 	buffer += decoder.decode();
 	if (buffer.trim()) await consumeEvent(buffer);
-	return { text, usage, finishReason, timeToFirstTokenMs, providerRequestId, serviceTier, error: streamError, nativeFinishReason };
+	const toolCalls: NativeToolCall[] = [];
+	const providerContinuation: Record<string, unknown> = {};
+	if (useAnthropic) {
+		const ordered = [...anthropicBlocks.entries()].sort((a, b) => a[0] - b[0]).map(([, block]) => block);
+		const anthropicContent: Array<Record<string, unknown>> = [];
+		for (const block of ordered) {
+			if (block.type === 'tool_use') {
+				const parsed = block.inputJson?.trim() ? JSON.parse(block.inputJson) : {};
+				toolCalls.push({ id: block.id ?? '', name: block.name ?? '', arguments: parsed });
+				anthropicContent.push({ type: 'tool_use', id: block.id ?? '', name: block.name ?? '', input: parsed });
+			} else if (block.type === 'thinking') {
+				anthropicContent.push({ type: 'thinking', thinking: block.thinking ?? '', ...(block.signature ? { signature: block.signature } : {}) });
+			} else if (block.text) {
+				anthropicContent.push({ type: 'text', text: block.text });
+			}
+		}
+		if (anthropicContent.length) providerContinuation.anthropicContent = anthropicContent;
+	} else {
+		for (const [, entry] of [...openAiToolCalls.entries()].sort((a, b) => a[0] - b[0])) {
+			const parsed = entry.arguments.trim() ? JSON.parse(entry.arguments) : {};
+			toolCalls.push({ id: entry.id, name: entry.name, arguments: parsed });
+		}
+		if (reasoningContent) providerContinuation.reasoning_content = reasoningContent;
+		if (reasoningText) providerContinuation.reasoning = reasoningText;
+		const details = [...(geminiParts.length ? [{ type: 'gemini.parts', parts: geminiParts }] : []), ...otherReasoningDetails];
+		if (details.length) providerContinuation.reasoning_details = details;
+	}
+	return { text, toolCalls, providerContinuation, usage, finishReason, timeToFirstTokenMs, providerRequestId, serviceTier, error: streamError, nativeFinishReason };
 }
 
 function generationTimeoutMs(value: unknown): number {
@@ -992,7 +1093,7 @@ async function dispatchServerText(options: ServerGenerationOptions): Promise<Ser
 		: useGeminiNative ? geminiNativeEndpoint(options.profile.baseUrl, model)
 		: `${baseUrl}/chat/completions`;
 	const inputChars = promptChars({ ...options, systemDynamic, prompt, messages });
-	const shouldStream = Boolean(options.onTextDelta) && options.responseFormat !== 'json_object' && !options.responseSchema && (!tools.length || toolsForbidden);
+	const shouldStream = Boolean(options.onTextDelta) && options.responseFormat !== 'json_object' && !options.responseSchema && (!tools.length || toolsForbidden || options.streamWithTools === true);
 	const dialogue = [...messages, ...(options.appendPrompt === false ? [] : [{ role: 'user' as const, content: prompt }])];
 	// Where the cache needs the system prompt unchanged, the growing history leaves it and opens the conversation.
 	const history = !useAnthropic && options.systemHistory && historyAsMessages(options.profile, model)
@@ -1081,7 +1182,7 @@ async function dispatchServerText(options: ServerGenerationOptions): Promise<Ser
 		let scopedComplete: ServerProviderRequestCompletion | undefined;
 		// Both Pi and direct accounting persist attempt errors. A provider may echo the
 		// whole request, even in a streaming/transport failure. Keep status, not its text.
-		const privateRequest = serializedBody.includes('<secrets_surfacing>');
+		const privateRequest = serializedBody.includes('<secrets_surfacing>') || serializedBody.includes('<private_standing>');
 		const safeFailure = (error: unknown) => privateRequest
 			? `Private GM request failed${receipt?.statusCode ? ` (${receipt.statusCode})` : ''}.`
 			: generationErrorMessage(error, attemptTimeout);
@@ -1139,7 +1240,9 @@ async function dispatchServerText(options: ServerGenerationOptions): Promise<Ser
 					...errorResult(), statusCode: response.status, ...(retryDelay ? { retryAfterMs: retryDelay } : {}),
 				});
 			}
-			const streamed = shouldStream && options.onTextDelta
+			const contentType = (response.headers.get('content-type') ?? '').toLowerCase();
+			const isEventStream = !contentType.includes('application/json');
+			const streamed = shouldStream && options.onTextDelta && isEventStream
 				? await readStreamingText(response, useAnthropic, options.onTextDelta, startTime, state => {
 					receipt!.usage = state.usage; receipt!.finishReason = state.finishReason;
 					receipt!.responseChars = state.text.length;
@@ -1158,8 +1261,9 @@ async function dispatchServerText(options: ServerGenerationOptions): Promise<Ser
 			const text = streamed ? streamed.text.trim() : useAnthropic
 				? (data.content ?? []).map((block: { text?: string }) => block.text ?? '').join('').trim()
 				: String(data.choices?.[0]?.message?.content ?? '').trim();
+			if (!streamed && shouldStream && options.onTextDelta && text) await options.onTextDelta(text);
 			receipt.responseChars = text.length;
-			const toolCalls: NativeToolCall[] = streamed ? [] : useAnthropic
+			const toolCalls: NativeToolCall[] = streamed ? streamed.toolCalls : useAnthropic
 				? (data.content ?? []).filter((block: { type?: string }) => block.type === 'tool_use').map((block: { id: string; name: string; input: Record<string, unknown> }) => ({ id: block.id, name: block.name, arguments: block.input }))
 				: (data.choices?.[0]?.message?.tool_calls ?? []).map((call: { id: string; function: { name: string; arguments: string } }) => ({ id: call.id, name: call.function.name, arguments: JSON.parse(call.function.arguments) }));
 			if (toolCalls.some(call => !call.id || !call.name || !call.arguments || typeof call.arguments !== 'object' || Array.isArray(call.arguments))) throw new Error('Provider returned an invalid tool call.');
@@ -1184,7 +1288,8 @@ async function dispatchServerText(options: ServerGenerationOptions): Promise<Ser
 				}
 			}
 			const native = streamed || useAnthropic ? {} : asRecord(data.choices?.[0]?.message);
-			const providerContinuation = useAnthropic && !streamed ? { anthropicContent: data.content ?? [] }
+			const providerContinuation = streamed ? streamed.providerContinuation
+				: useAnthropic ? { anthropicContent: data.content ?? [] }
 				: Object.fromEntries(['reasoning_content', 'reasoning', 'reasoning_details'].filter(key => native[key] != null).map(key => [key, native[key]]));
 			await finishAttempt('success');
 			// NanoGPT has cut replies off with finish 'length' far below max_tokens and replayed the same cut-off

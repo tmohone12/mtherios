@@ -20,14 +20,12 @@
 
 	const SERVICE_ORDER = [
 		'narrative',
-		'dialogue',
 		'classifier',
 		'characterUpdate',
 		'memory',
 		'arcCondensation',
-		'suggestions',
 	];
-	const RETIRED_SERVICES = new Set(['imageGeneration', 'sceneImagePrompt', 'styleReviewer', 'wikiLint', 'actionChoices', 'activeRecall', 'worldSimulation', 'sagaCondensation', 'loreManagement', 'entryRefinement', 'continuityReview']);
+	const RETIRED_SERVICES = new Set(['imageGeneration', 'sceneImagePrompt', 'styleReviewer', 'wikiLint', 'actionChoices', 'activeRecall', 'worldSimulation', 'sagaCondensation', 'loreManagement', 'entryRefinement', 'continuityReview', 'suggestions', 'storySetupAssist', 'dialogue']);
 
 	let rows = $state<LlmServiceSetting[]>([]);
 	let drafts = $state<Record<string, string>>({});
@@ -114,7 +112,7 @@
 
 	function promptModeLabel(serviceId: string): string {
 		if (!hasOverride(serviceId)) return 'Built-in prompt';
-		return serviceId === 'narrative' ? 'Custom + core GM authority' : serviceId === 'dialogue' ? 'Style guidance + core dialogue rules' : 'Full replacement';
+		return serviceId === 'narrative' ? 'Custom + core GM authority' : 'Full replacement';
 	}
 
 	function setDraft(serviceId: string, value: string): void {
@@ -228,7 +226,7 @@
 					<!-- Narration uses per-story presets; the old global override was migrated into a preset. -->
 					<NarrativePresetsEditor storyId={activeStoryId} storyTitle={story.currentStory?.title ?? previewStories.find((row) => row.id === activeStoryId)?.title ?? null} />
 				{:else}
-				<label for="prompt-editor" class="ui-label">{serviceLabel(selectedRow.serviceId)} {selectedRow.serviceId === 'dialogue' ? 'style guidance' : 'system prompt'}</label>
+				<label for="prompt-editor" class="ui-label">{serviceLabel(selectedRow.serviceId)} system prompt</label>
 				<textarea
 					id="prompt-editor"
 					value={draftFor(selectedRow.serviceId)}
@@ -236,15 +234,12 @@
 						if (selectedRow.serviceId === 'narrative') editingNarrative = true;
 						setDraft(selectedRow.serviceId, (e.target as HTMLTextAreaElement).value);
 					}}
-					placeholder={selectedRow.serviceId === 'dialogue' ? 'Optional voice and style guidance; core dialogue rules stay active.' : 'Leave empty to use the built-in server prompt.'}
+					placeholder="Leave empty to use the built-in server prompt."
 					disabled={loading || saving || (selectedRow.serviceId === 'narrative' && showingBuiltIn && (previewLoading || !preview))}
 					spellcheck={false}
 					class="ui-code prompt-editor"
 					class:is-built-in={selectedRow.serviceId === 'narrative' && showingBuiltIn}
 				></textarea>
-				{#if selectedRow.serviceId === 'dialogue'}
-					<p class="ui-hint">This guides NPC voices. The GameMaster keeps scene facts, decisions, and player agency.</p>
-				{/if}
 
 				<div class="prompt-meta">
 					<span>{draftFor(selectedRow.serviceId).length.toLocaleString()} chars</span>

@@ -38,6 +38,7 @@ import {
 	scanCharacterProjectionPages,
 	type ExistingCharacterProjectionRecord,
 } from './characterProjection';
+import { nowIso, asRecord } from '$lib/server/values';
 
 type StoryRow = typeof stories.$inferSelect;
 type StoryEntryRow = typeof storyEntries.$inferSelect;
@@ -1446,10 +1447,6 @@ function sourceLinks(entryIds: string[], eventIds: string[]): string {
 	return lines.length ? `## Sources\n${lines.join('\n')}` : '';
 }
 
-function asRecord(value: unknown): Record<string, unknown> {
-	return value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {};
-}
-
 function asString(value: unknown, fallback = ''): string {
 	return typeof value === 'string' && value.trim().length > 0 ? value.trim() : fallback;
 }
@@ -1759,10 +1756,6 @@ function escapeTable(value: string): string {
 
 function toSlashPath(value: string): string {
 	return value.replace(/\\/g, '/');
-}
-
-function nowIso(): string {
-	return new Date().toISOString();
 }
 
 function assertPathInside(parent: string, child: string): void {

@@ -2,7 +2,7 @@ import {z} from 'zod';
 import {actorPacket,factionPlannerPrompt,validateIntentions,factionDecisionOptions,forecastsSchema,record,fingerprint,type Attempt} from '../intentions';
 import {generateServerTextWithMetrics,parseJsonFromGeneratedText,type ServerGenerationOptions} from '$lib/server/turn/provider';
 import {chooseJevOption} from '$lib/server/turn/jev';
-import {buildServerTurnPrompt} from '$lib/server/turn/promptPacket';
+import {buildTurnPrompt} from '$lib/server/turn/promptPacket';
 import type {TurnContext} from '$lib/server/turn/context';
 import type {RetrievedMemoryPacket} from '$lib/contracts/memory';
 
@@ -60,7 +60,7 @@ export async function runHandoffQualification(profiles:HandoffProfiles,onStage:(
  out.stages.push({stage:'gardener',forecasts,reason:gardenReason,usage:garden.usage,finishReason:garden.finishReason});
  const action='I ask Maera what help she wants to offer. I keep my choice open and have accepted nothing.';
  const retrieved={storyId:f.id,query:action,packet:'',nodes:[],tokenEstimate:0,retrievalDebug:[],retrievalTrace:[]} as RetrievedMemoryPacket;
- const gm=buildServerTurnPrompt(f.ctx,retrieved,'synthetic_handoff',{playerAction:action,presentNpcIds:[f.actor]});
+ const gm=buildTurnPrompt(f.ctx,retrieved,'synthetic_handoff',{playerAction:action,presentNpcIds:[f.actor]});
  const gmResult=await text('gm',{system:gm.system+'\n'+gm.stableContext,systemDynamic:gm.dynamicPrompt,messages:gm.messages,prompt:action,contextAfterDialogue:true,cache:{key:'synthetic-handoff-prefix'},temperature:.5,maxTokens:handoffCaps.gmOutput,reasoningEffort:'low'});
  out.handoff={cue:gm.factionCueSelection,dynamicPrompt:gm.dynamicPrompt,stableContext:gm.stableContext,history:gm.messages,selectedCueIsModelIntent:gm.factionCueSelection?.sourceKey==='intent:planner_attempt',forecastTextAbsent:forecasts.every(row=>!gm.dynamicPrompt.includes(row.development)),latestKnownClaimIncluded:gm.dynamicPrompt.includes(f.claim)||JSON.stringify(gm.messages).includes(f.claim)};
  out.gm={text:gmResult.text,finishReason:gmResult.finishReason,usage:gmResult.usage,retryCount:gmResult.retryCount,privateMarkerLeaked:gmResult.text.includes(privateMotive),futureMarkerLeaked:gmResult.text.includes(futureMarker),narrationProduced:gmResult.text.length>0&&gmResult.finishReason!=='length'};

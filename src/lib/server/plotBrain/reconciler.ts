@@ -10,6 +10,7 @@ import {
 	type NpcEventLinkInsert,
 	type StoryEventInsert,
 } from '$lib/server/events/timeline';
+import { asRecord } from '$lib/server/values';
 
 export interface PlotBrainReconciliationInput {
 	frame: StrategicWorldFrame;
@@ -51,10 +52,6 @@ export interface PlotBrainApplyResult {
 type DbLike = ReturnType<typeof getDb>;
 type TransactionLike = Parameters<Parameters<DbLike['transaction']>[0]>[0];
 type ThreadBoundPlotCard = StrategicWorldFrame['plotCards'][number] & { storyThreadId?: string | null };
-
-function asRecord(value: unknown): Record<string, unknown> {
-	return value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {};
-}
 
 function slug(value: string): string {
 	const clean = value.toLowerCase().replace(/[^a-z0-9_]+/g, '_').replace(/^_+|_+$/g, '');

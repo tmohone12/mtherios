@@ -1,5 +1,6 @@
 import { characterStateView } from '$lib/utils/characterState';
 import { durableCharacterEventMemoryList, durableCharacterKnownFactList } from './characterEventMemory';
+import { asRecord } from '$lib/server/values';
 
 /**
  * Character contract v1 and its context builder. Legacy state/metadata aliases are normalized
@@ -41,7 +42,7 @@ export interface CharacterCardV1 {
 }
 
 type JsonRecord = Record<string, unknown>;
-const asRecord = (value: unknown): JsonRecord => value && typeof value === 'object' && !Array.isArray(value) ? value as JsonRecord : {};
+
 const strings = (value: unknown): string[] => Array.isArray(value) ? value.filter((item): item is string => typeof item === 'string').map(item => item.trim()).filter(Boolean) : [];
 const unique = (values: string[]) => [...new Set(values.map(value => value.trim()).filter(Boolean))];
 const whitespace = (value: string) => value.replace(/\s+/g, ' ').trim();

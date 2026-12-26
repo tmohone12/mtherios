@@ -7,7 +7,7 @@ import { randomUUID } from 'node:crypto';
 import { pathToFileURL } from 'node:url';
 
 const DEFAULT_URL = resolveAppUrl();
-const BOOLEAN_FLAGS = new Set(['json', 'includeSecret', 'execute']);
+const BOOLEAN_FLAGS = new Set(['json', 'includeSecret']);
 
 export async function main(argv = process.argv.slice(2)) {
 	const payload = buildEngineCommandPayload(argv);
@@ -44,7 +44,7 @@ export function buildEngineCommandPayload(argv = []) {
 		url: String(flags.url || DEFAULT_URL).replace(/\/$/, ''),
 		requestPath: '/api/engine/command',
 		json: flags.json === true,
-		timeoutMs: command === 'turn.submit' || command === 'orchestrator.run' ? 180_000 : 60_000,
+		timeoutMs: command === 'turn.submit' ? 180_000 : 60_000,
 		body: {
 			storyId,
 			command,
@@ -63,7 +63,6 @@ export function formatEngineHelp() {
   npm run app:engine -- timeline:brief --story <storyId> [--present-npc-ids npc_a,npc_b] [--include-secret]
   npm run app:engine -- timeline:schedule --story <storyId> --type alliance --title "Marriage alliance" --body "Two factions bind themselves." [--delay-turns 2]
   npm run app:engine -- timeline:advance --story <storyId> [--delta 1]
-  npm run app:engine -- orchestrate --story <storyId> --goal "Prepare the next response" [--execute] "player action"
   npm run app:engine -- prepare --story <storyId> "player action"
   npm run app:engine -- turn --story <storyId> "player action"
   npm run app:engine -- command --story <storyId> --command timeline.brief --args '{"includeSecret":true}'
@@ -153,30 +152,6 @@ function buildCommandArgs(command, flags, positional, clientCommandId) {
 				npcEventLimit: readNumber(flags.npcEventLimit),
 				serverVersion: readNumber(flags.serverVersion),
 			});
-		case 'orchestrator.run': {
-			const playerText = optionalString(flags.text) || positional.join(' ').trim();
-			return compactObject({
-				mode: optionalString(flags.mode),
-				goal: requiredString(flags.goal, 'goal'),
-				playerText,
-				clientTurnId: optionalString(flags.clientTurnId) || (playerText ? clientCommandId : undefined),
-				roles: splitCsv(flags.roles),
-				execute: flagBoolean(flags.execute),
-				maxToolCalls: readNumber(flags.maxToolCalls),
-				context: compactObject({
-					locationId: optionalString(flags.locationId),
-					sceneEntityIds: splitCsv(flags.sceneEntityIds),
-					presentNpcIds: splitCsv(flags.presentNpcIds),
-					threadIds: splitCsv(flags.threadIds),
-					currentFactionId: optionalString(flags.currentFactionId),
-					memoryTokenBudget: readNumber(flags.memoryTokenBudget),
-					contextBudget: readNumber(flags.contextBudget),
-					includeSecret: flags.includeSecret === true ? true : undefined,
-					currentTurn: readNumber(flags.currentTurn),
-					entryLimit: readNumber(flags.entryLimit),
-				}),
-			});
-		}
 		case 'turn.prepare': {
 			const playerText = optionalString(flags.text) || positional.join(' ').trim();
 			if (!playerText) throw new Error('prepare requires player text.');
@@ -248,10 +223,6 @@ function normalizeCommand(rawCommand, flags) {
 		case 'advance':
 		case 'timeline:advance':
 			return 'timeline.advance';
-		case 'orchestrate':
-		case 'orchestrator':
-		case 'orchestrator:run':
-			return 'orchestrator.run';
 		case 'prepare':
 		case 'turn:prepare':
 			return 'turn.prepare';

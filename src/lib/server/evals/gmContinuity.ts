@@ -1,7 +1,7 @@
 // Completely synthetic. Capture the real provider serialization, stopping before any dispatch.
 import type { TurnContext } from '../turn/context';
 import type { RetrievedMemoryPacket } from '$lib/contracts/memory';
-import { buildServerTurnPrompt, type ServerTurnPromptOptions } from '../turn/promptPacket';
+import { buildTurnPrompt, type TurnPromptOptions } from '../turn/promptPacket';
 import { generateServerTextWithMetrics, type ServerGenerationOptions, type ServerGenerationRequest } from '../turn/provider';
 import { compactGmTurnReminder, gmLedInstruction, gmLedTurnContext, GM_LED_TURN_REMINDER } from '../turn/gmLed';
 import { gmToolDefinitions } from '../engine/agentRuns';
@@ -85,9 +85,9 @@ export function recall(query = action): RetrievedMemoryPacket {
 }
 
 const dice = [gmToolDefinitions.gmRollDice, gmToolDefinitions.askPlayerToRoll];
-export async function capture(ctx: TurnContext, options: ServerTurnPromptOptions, query = action, memory = recall(query), tools = dice,
+export async function capture(ctx: TurnContext, options: TurnPromptOptions, query = action, memory = recall(query), tools = dice,
 	route: { providerType: ServerGenerationOptions['profile']['providerType']; model: string } = { providerType: 'openai', model: 'gpt-4.1' }) {
-	const packet = buildServerTurnPrompt(ctx, memory, 'new', { playerAction: query, playerActionType: 'do', presentNpcIds: ['mara'], ...options });
+	const packet = buildTurnPrompt(ctx, memory, 'new', { playerAction: query, playerActionType: 'do', presentNpcIds: ['mara'], ...options });
 	const instruction = gmLedInstruction({ compactScene: packet.compactScene, tools: tools.map(tool => tool.name) });
 	const system = packet.system + '\n\n<context_data>\n' + packet.stableContext + '\n</context_data>\n' + instruction;
 	const input = ['Player action:\n' + query, packet.continuity ? compactGmTurnReminder(packet.handoffHint, packet.questionHint) : GM_LED_TURN_REMINDER].join('\n\n');
@@ -105,8 +105,8 @@ export async function capture(ctx: TurnContext, options: ServerTurnPromptOptions
 	} };
 }
 
-export const classic: ServerTurnPromptOptions = { appendOnlyDialogue: true, inputCap: { capTokens: 80_000, charsPerToken: 3.8, reservedChars: 9_000 } };
-export const compact: ServerTurnPromptOptions = { continuityTarget: 8000 };
+export const classic: TurnPromptOptions = { appendOnlyDialogue: true, inputCap: { capTokens: 80_000, charsPerToken: 3.8, reservedChars: 9_000 } };
+export const compact: TurnPromptOptions = { continuityTarget: 8000 };
 
 /** Matched probes. Inspect the entire passage as well as the individual checks. */
 export function continuityCases() {

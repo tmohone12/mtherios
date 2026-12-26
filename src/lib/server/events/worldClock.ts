@@ -17,6 +17,7 @@ import { createHash } from 'node:crypto';
 import { and, eq, inArray, sql } from 'drizzle-orm';
 import { getDb } from '$lib/server/db/client';
 import { stories, storyEvents, worldClocks, worldTimeChanges } from '$lib/server/db/schema';
+import { nowIso, asRecord } from '$lib/server/values';
 
 export const WORLD_CLOCK_BRANCH = 'primary';
 /** A single explicit duration may not exceed a year; a header-derived step may not exceed a week. */
@@ -85,8 +86,6 @@ const NUMBER_WORDS: Record<string, number> = { a: 1, an: 1, one: 1, two: 2, thre
 const UNIT_MINUTES: Record<string, number> = { minute: 1, min: 1, hour: 60, hr: 60, day: 1440, week: 10080, month: 43200, year: 525600 };
 
 const normalized = (value: string) => value.normalize('NFKD').toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
-const asRecord = (value: unknown): Record<string, unknown> => value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {};
-const nowIso = () => new Date().toISOString();
 
 export function minutesPerDay(calendar: WorldCalendar): number {
 	return Math.max(1, Math.round(calendar.hoursPerDay || 24)) * 60;

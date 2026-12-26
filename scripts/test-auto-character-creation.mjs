@@ -141,9 +141,9 @@ try {
 	assert.deepEqual(importedMove.actorEntityIds, [importedActor.id]);
 	assert(importedMove.sourceEntryIds.every(id => id !== 'agency_narration'));
 	const { loadTurnContext } = await load('server/turn/context');
-	const { buildServerTurnPrompt } = await load('server/turn/promptPacket');
+	const { buildTurnPrompt } = await load('server/turn/promptPacket');
 	const ctx = await loadTurnContext(imported.storyId, [importedActor.id], [importedActor.id]);
-	const prompt = buildServerTurnPrompt(ctx, { storyId: imported.storyId, query: 'I ask Tala Venn about her brother.', packet: '', nodes: [], tokenEstimate: 0, retrievalDebug: [], retrievalTrace: [] }, 'next_action', { presentNpcIds: [importedActor.id] });
+	const prompt = buildTurnPrompt(ctx, { storyId: imported.storyId, query: 'I ask Tala Venn about her brother.', packet: '', nodes: [], tokenEstimate: 0, retrievalDebug: [], retrievalTrace: [] }, 'next_action', { presentNpcIds: [importedActor.id] });
 	for (const value of Object.values(agency)) assert(prompt.prompt.includes(value), `Missing NPC context: ${value}`);
 	await mkdir(reportDirectory, { recursive: true });
 	await writeFile(resolve(reportDirectory, 'npc-belief-packet.txt'), prompt.prompt);

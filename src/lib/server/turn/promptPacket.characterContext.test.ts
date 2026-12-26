@@ -1,8 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import type { RetrievedMemoryPacket } from '$lib/contracts/memory';
 import type { TurnContext } from './context';
-import { buildServerTurnPrompt, renderCanonTimeline, unchapteredDialogueEntries } from './promptPacket';
-import { buildArcMemoryFields, buildArcSummary } from '$lib/server/jobs/processor';
+import { buildTurnPrompt, renderCanonTimeline, unchapteredDialogueEntries } from './promptPacket';
+import { buildArcMemoryFields } from '$lib/server/jobs/processor';
 import { applyPromptContextBudget } from './orchestrator';
 import { countTokens } from '$lib/utils/tokens';
 import { MAX_RECENT_DIALOGUE_TOKENS } from '$lib/services/memorySettings';
@@ -120,7 +120,7 @@ describe('server turn prompt character context', () => {
 	it('places one sourced faction intention in the dynamic tail without moving cached history or forecasts into canon', () => {
 		const ctx = context();
 		ctx.story.metadata = { factionWorkflow: { version: 1, attempts: [{ id: 'grateful_offer', status: 'intended', factionName: 'Belaerys household', actorEntityIds: ['npc_maera'], locationId: 'loc_study', intention: { action: 'Offer shelter to an old ally.', motive: 'PRIVATE_GRATITUDE', manner: 'Warm and wry.', basis: ['old_kindness'], limits: ['The ally may decline.'], opposition: 'Consent is unresolved.' } }], forecasts: [{ development: 'FORECAST_IS_NOT_CANON' }] } };
-		const prepared = buildServerTurnPrompt(ctx, packet('I ask Maera about the offer.'), 'entry_current', { playerAction: 'I ask Maera about the offer.', presentNpcIds: ['npc_maera'] });
+		const prepared = buildTurnPrompt(ctx, packet('I ask Maera about the offer.'), 'entry_current', { playerAction: 'I ask Maera about the offer.', presentNpcIds: ['npc_maera'] });
 		expect(prepared.dynamicPrompt).toContain('PRIVATE_GRATITUDE');
 		expect(prepared.stableContext).not.toContain('PRIVATE_GRATITUDE');
 		expect(prepared.dynamicPrompt).not.toContain('FORECAST_IS_NOT_CANON');
@@ -128,7 +128,7 @@ describe('server turn prompt character context', () => {
 		expect(prepared.dynamicContextRecords.filter(row => row.kind === 'factionCue')).toHaveLength(1);
 		const prefix = prepared.stableContext;
 		(ctx.story.metadata.factionWorkflow as any).attempts[0].intention.motive = 'CHANGED_PRIVATE_MOTIVE';
-		const changed = buildServerTurnPrompt(ctx, packet('I ask Maera about the offer.'), 'entry_current', { playerAction: 'I ask Maera about the offer.', presentNpcIds: ['npc_maera'] });
+		const changed = buildTurnPrompt(ctx, packet('I ask Maera about the offer.'), 'entry_current', { playerAction: 'I ask Maera about the offer.', presentNpcIds: ['npc_maera'] });
 		expect(changed.stableContext).toBe(prefix);
 	});
 	it('does not borrow the primary scene’s faction cue for an unresolved parallel POV', () => {
@@ -139,10 +139,10 @@ describe('server turn prompt character context', () => {
 			intention: { action: 'Offer shelter.', motive: 'PRIMARY_ONLY_MOTIVE', manner: 'Quietly.', basis: ['old_kindness'], limits: ['The ally may decline.'], opposition: 'Consent is unresolved.' },
 		}] } };
 		const options = { playerAction: 'Continue Addam’s scene.', presentNpcIds: ['npc_maera'] };
-		expect(buildServerTurnPrompt(ctx, packet(), 'entry_current', options).factionCueSelection?.cardId).toBe('study_offer');
+		expect(buildTurnPrompt(ctx, packet(), 'entry_current', options).factionCueSelection?.cardId).toBe('study_offer');
 		ctx.scenePov = { character: 'Addam Velaryon', direction: null };
 		ctx.sceneLocationId = null;
-		const parallel = buildServerTurnPrompt(ctx, packet(), 'entry_current', options);
+		const parallel = buildTurnPrompt(ctx, packet(), 'entry_current', options);
 		expect(parallel.factionCueSelection).toBeUndefined();
 		expect(parallel.dynamicPrompt).not.toContain('PRIMARY_ONLY_MOTIVE');
 	});
@@ -154,7 +154,7 @@ describe('server turn prompt character context', () => {
 		ctx.beliefs = [row({ id: 'belief_addam', storyId: ctx.story.id, believerEntityId: 'npc_addam',
 			subjectEntityId: null, belief: 'The harbor ledger is hidden in the study.', confidence: 0.9,
 			visibility: 'secret', evidenceEventIds: [], sourceEntryIds: [], sourceEventIds: [], sourcePatchIds: [] })] as TurnContext['beliefs'];
-		const prompt = buildServerTurnPrompt(ctx, packet('I ask Maera about Volantis.'), 'entry_current', {
+		const prompt = buildTurnPrompt(ctx, packet('I ask Maera about Volantis.'), 'entry_current', {
 			playerAction: 'I ask Maera about Volantis.', presentNpcIds: ['npc_maera', 'npc_addam'] });
 		expect(prompt.prompt).toContain('Character npc_maera / Maera Belaerys');
 		expect(prompt.prompt).not.toContain('Character npc_addam / Addam Velaryon');
@@ -168,7 +168,7 @@ describe('server turn prompt character context', () => {
 		ctx.recentControlEntries = [row({ id: 'entry_correction', storyId: ctx.story.id, type: 'user_action',
 			content: 'No, her eyes are green.', position: 3, parentId: null, branchId: null,
 			metadata: { nonCanon: true } })] as TurnContext['recentEntries'];
-		const prompt = buildServerTurnPrompt(ctx, packet('I ask Maera about her eyes.'), 'entry_current', {
+		const prompt = buildTurnPrompt(ctx, packet('I ask Maera about her eyes.'), 'entry_current', {
 			playerAction: 'I ask Maera about her eyes.' });
 		const selection = buildContextSelection({ packet: prompt, ranges: [{ start: 0, end: prompt.prompt.length }],
 			loaded: { playerCorrections: 1 }, includeDialogue: true });
@@ -180,7 +180,7 @@ describe('server turn prompt character context', () => {
 		ctx.threads = [row({ id: 'remote_dispute', storyId: ctx.story.id,
 			description: 'A distant faction dispute demands a messenger.', status: 'open',
 			significance: 'major', relatedEntityIds: ['remote_harbor'] })] as TurnContext['threads'];
-		const prompt = buildServerTurnPrompt(ctx, packet('I have breakfast with Maera.'), 'entry_current', {
+		const prompt = buildTurnPrompt(ctx, packet('I have breakfast with Maera.'), 'entry_current', {
 			playerAction: 'I have breakfast with Maera.', presentNpcIds: ['npc_maera'] });
 		expect(prompt.prompt).not.toContain('A distant faction dispute demands a messenger.');
 	});
@@ -195,10 +195,10 @@ describe('server turn prompt character context', () => {
 		ctx.story.currentTurn = 2;
 		ctx.story.metadata = { plotBrain: { lastFrame: frame, lastFrameId: frame.id, lastFrameTurn: 2 } };
 		const presentNpcIds = ['npc_maera', 'npc_addam'];
-		const personal = buildServerTurnPrompt(ctx, packet('I examine Maera Belaerys’s blue scarf.'), 'entry_current', {
+		const personal = buildTurnPrompt(ctx, packet('I examine Maera Belaerys’s blue scarf.'), 'entry_current', {
 			playerAction: 'I examine Maera Belaerys’s blue scarf.', presentNpcIds });
 		expect(personal.factionCueSelection).toBeUndefined();
-		const involved = buildServerTurnPrompt(ctx, packet('I show Addam Velaryon the blue scarf.'), 'entry_current', {
+		const involved = buildTurnPrompt(ctx, packet('I show Addam Velaryon the blue scarf.'), 'entry_current', {
 			playerAction: 'I show Addam Velaryon the blue scarf.', presentNpcIds });
 		expect(involved.factionCueSelection).toMatchObject({ cardId: 'remote_scarf', mode: 'ambient' });
 	});
@@ -214,14 +214,14 @@ describe('server turn prompt character context', () => {
 		const presentation = { sceneKey: 'previous_scene', observedSceneKey: 'previous_scene',
 			attemptedSourceKey: sourceKey, attemptEntryId: 'narration_1', attemptStatus: 'selected' };
 		ctx.story.metadata = { plotBrain: { lastFrame: frame, lastFrameId: frame.id, lastFrameTurn: 2 }, factionPresentation: presentation };
-		const prompt = () => buildServerTurnPrompt(ctx, packet('I book passage.'), 'entry_current', { playerAction: 'I book passage.' });
+		const prompt = () => buildTurnPrompt(ctx, packet('I book passage.'), 'entry_current', { playerAction: 'I book passage.' });
 		expect(prompt().factionCueSelection).toBeUndefined();
 		presentation.attemptStatus = 'uncertain';
 		expect(prompt().factionCueSelection).toBeUndefined();
 		presentation.attemptStatus = 'not_surfaced';
 		expect(prompt().factionCueSelection).toMatchObject({ cardId: 'levy', sourceKey });
 		presentation.attemptStatus = 'selected';
-		expect(buildServerTurnPrompt(ctx, packet('I ask who ordered the levy.'), 'entry_current', {
+		expect(buildTurnPrompt(ctx, packet('I ask who ordered the levy.'), 'entry_current', {
 			playerAction: 'I ask who ordered the levy.' }).factionCueSelection).toMatchObject({ cardId: 'levy', mode: 'direct' });
 	});
 	it('prioritizes a current-place plot thread over older unrelated threads', () => {
@@ -236,7 +236,7 @@ describe('server turn prompt character context', () => {
 				status: 'open', significance: 'moderate', relatedEntityIds: ['loc_study'], relatedFactionIds: [],
 				sourceEntryIds: [], sourceEventIds: [], sourcePatchIds: [], closedAt: null, closureReason: null }),
 		] as TurnContext['threads'];
-		const prompt = buildServerTurnPrompt(ctx, packet('I ask about the local pilots.'), 'entry_current');
+		const prompt = buildTurnPrompt(ctx, packet('I ask about the local pilots.'), 'entry_current');
 		expect(prompt.prompt).toContain('The harbor pilot contest begins here.');
 		expect(prompt.prompt).not.toContain('Remote dispute 11');
 	});
@@ -264,9 +264,9 @@ describe('server turn prompt character context', () => {
 		];
 		ctx.recentEntries = Array.from({ length: 12 }, (_, index) => exchange(index + 1)).flat() as TurnContext['recentEntries'];
 		const options = { recentDialogueTurns: 20 };
-		const firstPacket = buildServerTurnPrompt(ctx, packet(), 'entry_current', options);
+		const firstPacket = buildTurnPrompt(ctx, packet(), 'entry_current', options);
 		ctx.recentEntries.push(...(exchange(13) as TurnContext['recentEntries']));
-		const nextPacket = buildServerTurnPrompt(ctx, packet(), 'entry_current', options);
+		const nextPacket = buildTurnPrompt(ctx, packet(), 'entry_current', options);
 		expect(firstPacket.messages).toHaveLength(24);
 		expect(nextPacket.stableContext).toBe(firstPacket.stableContext);
 		expect(nextPacket.messages.slice(0, firstPacket.messages.length)).toEqual(firstPacket.messages);
@@ -275,12 +275,12 @@ describe('server turn prompt character context', () => {
 			relationshipChanges: [], factionChanges: [], openThreads: [], sourceEntryIds: ['narration_12'],
 			sourceEventIds: [], metadata: { endPosition: 24 } })] as TurnContext['chapters'];
 		ctx.recentEntries = ctx.recentEntries.filter(entry => entry.position <= 24);
-		expect(buildServerTurnPrompt(ctx, packet(), 'entry_current', options).messages.map(message => message.content))
+		expect(buildTurnPrompt(ctx, packet(), 'entry_current', options).messages.map(message => message.content))
 			.toEqual(['Action 11', 'Narration 11', 'Action 12', 'Narration 12']);
 		ctx.recentEntries.push(...(exchange(13) as TurnContext['recentEntries']));
-		expect(buildServerTurnPrompt(ctx, packet(), 'entry_current', options).messages.map(message => message.content))
+		expect(buildTurnPrompt(ctx, packet(), 'entry_current', options).messages.map(message => message.content))
 			.toEqual(['Action 11', 'Narration 11', 'Action 12', 'Narration 12', 'Action 13', 'Narration 13']);
-		expect(buildServerTurnPrompt(ctx, packet(), 'entry_current', { recentDialogueTurns: 1 }).messages.map(message => message.content))
+		expect(buildTurnPrompt(ctx, packet(), 'entry_current', { recentDialogueTurns: 1 }).messages.map(message => message.content))
 			.toEqual(['Action 13', 'Narration 13']);
 	});
 	it('keeps the production dialogue prefix append-only beyond 20 turns despite checkpoint and budget changes', () => {
@@ -293,7 +293,7 @@ describe('server turn prompt character context', () => {
 		] as TurnContext['recentEntries'];
 		ctx.recentEntries = Array.from({ length: 21 }, (_, index) => exchange(index + 1)).flat();
 		const options = { appendOnlyDialogue: true, recentDialogueTurns: 20, recentDialogueTokens: 512 };
-		const first = buildServerTurnPrompt(ctx, packet('Look.'), 'entry_current', options);
+		const first = buildTurnPrompt(ctx, packet('Look.'), 'entry_current', options);
 		expect(first.messages).toHaveLength(42);
 		expect(first.messages[0].content).toBe(' Action 1. ');
 		ctx.recentEntries.push(...exchange(22));
@@ -301,7 +301,7 @@ describe('server turn prompt character context', () => {
 			scene: 'Changed scene', branchId: null, pov: 'primary', sourceStart: 1, sourceEnd: 44,
 			sourceEntryIds: ['stable_reply_21'], sourceHash: 'a'.repeat(32), createdAt: now,
 			notes: [{ sourceEntryId: 'stable_reply_21', position: 42, kind: 'statement', text: 'A refreshed scene note.' }] };
-		const next = buildServerTurnPrompt(ctx, packet('Search elsewhere.'), 'entry_current', options);
+		const next = buildTurnPrompt(ctx, packet('Search elsewhere.'), 'entry_current', options);
 		expect(next.messages.slice(0, first.messages.length)).toEqual(first.messages);
 		expect(next.messages.slice(first.messages.length)).toEqual([
 			{ role: 'user', content: ' Action 22. ' }, { role: 'assistant', content: ' Narration 22. ' },
@@ -325,20 +325,20 @@ describe('server turn prompt character context', () => {
 		// Chapter 2 (turns 21-40) is still being summarized; the dialogue restarts after it anyway.
 		ctx.plannedChapterEnd = 80;
 		const options = { appendOnlyDialogue: true };
-		const first = buildServerTurnPrompt(ctx, packet('Look.'), 'entry_current', options);
+		const first = buildTurnPrompt(ctx, packet('Look.'), 'entry_current', options);
 		expect(first.messages.map(message => message.content)).toEqual([
 			'Action 39', 'Narration 39', 'Action 40', 'Narration 40',
 			...[41, 42, 43, 44, 45].flatMap(turn => [`Action ${turn}`, `Narration ${turn}`]),
 		]);
 		expect(first.prompt).toContain('Turns after position 40 through position 80 are not in the canon timeline yet');
 		// Every dialogue path restarts at the planned window, so the sliding one is told too.
-		expect(buildServerTurnPrompt(ctx, packet('Look.'), 'entry_current').prompt).toContain('not in the canon timeline yet');
+		expect(buildTurnPrompt(ctx, packet('Look.'), 'entry_current').prompt).toContain('not in the canon timeline yet');
 		ctx.recentEntries.push(...exchange(46));
-		const next = buildServerTurnPrompt(ctx, packet('Look again.'), 'entry_current', options);
+		const next = buildTurnPrompt(ctx, packet('Look again.'), 'entry_current', options);
 		expect(next.messages.slice(0, first.messages.length)).toEqual(first.messages);
 		// Once chapter 2 commits, the notice goes away and the dialogue is unchanged.
 		ctx.chapters.push(row({ ...ctx.chapters[0], id: 'chapter_2', number: 2, sourceEntryIds: ['window_reply_40'], metadata: { endPosition: 80 } }) as TurnContext['chapters'][number]);
-		const committed = buildServerTurnPrompt(ctx, packet('Look again.'), 'entry_current', options);
+		const committed = buildTurnPrompt(ctx, packet('Look again.'), 'entry_current', options);
 		expect(committed.messages).toEqual(next.messages);
 		expect(committed.prompt).not.toContain('not in the canon timeline yet');
 	});
@@ -351,7 +351,7 @@ describe('server turn prompt character context', () => {
 			row({ id: `huge_reply_${index}`, storyId: ctx.story.id, type: 'narration', content: `Narration ${index} ${'word '.repeat(30_000)}`,
 				position: index * 2 + 2, parentId: `huge_action_${index}`, branchId: null, metadata: {} }),
 		]).flat() as TurnContext['recentEntries'];
-		const built = buildServerTurnPrompt(ctx, packet('Look.'), 'entry_current', { appendOnlyDialogue: true });
+		const built = buildTurnPrompt(ctx, packet('Look.'), 'entry_current', { appendOnlyDialogue: true });
 		const tokens = built.messages.reduce((sum, message) => sum + countTokens(message.content), 0);
 		expect(tokens).toBeLessThanOrEqual(MAX_RECENT_DIALOGUE_TOKENS);
 		expect(built.messages.at(-1)?.content).toContain('Narration 2');
@@ -367,7 +367,7 @@ describe('server turn prompt character context', () => {
 			irreversibleChanges: [], npcKnowledgeChanges: [], promisesDebtsOaths: [], discoveredClues: [],
 			relationshipChanges: [], factionChanges: [], openThreads: [], sourceEntryIds: [],
 			sourceEventIds: [], metadata: { endPosition: 20 } })] as TurnContext['chapters'];
-		expect(buildServerTurnPrompt(ctx, packet(), 'entry_current', { recentDialogueTurns: 2 }).messages.map(message => message.content))
+		expect(buildTurnPrompt(ctx, packet(), 'entry_current', { recentDialogueTurns: 2 }).messages.map(message => message.content))
 			.toEqual(['I ask Mira about the promise.', 'Mira confirms the promise was kept.']);
 	});
 	it('keeps a called NPC profile and their own remembered belief', () => {
@@ -377,7 +377,7 @@ describe('server turn prompt character context', () => {
 			bio: 'Once captained the harbor watch.', goals: ['Find the missing harbor ledger.'] };
 		ctx.beliefs = [row({ id: 'belief_addam', believerEntityId: 'npc_addam', subjectEntityId: null,
 			belief: 'The watch captain hid the ledger.', confidence: 0.8 })] as TurnContext['beliefs'];
-		const prompt = buildServerTurnPrompt(ctx, packet('I call for Addam Velaryon.'), 'entry_current');
+		const prompt = buildTurnPrompt(ctx, packet('I call for Addam Velaryon.'), 'entry_current');
 		expect(prompt.prompt).toContain('A scar across his brow.');
 		expect(prompt.prompt).toContain('Dry and guarded.');
 		expect(prompt.prompt).toContain('Once captained the harbor watch.');
@@ -400,10 +400,10 @@ describe('server turn prompt character context', () => {
 			notes: [{ sourceEntryId: 'narration_9', position: 20, kind: 'statement', text: 'Mara promised to wait.' }],
 			createdAt: now,
 		};
-		const withNote = buildServerTurnPrompt(ctx, packet(), 'entry_current', { recentDialogueTokens: 15_000 });
+		const withNote = buildTurnPrompt(ctx, packet(), 'entry_current', { recentDialogueTokens: 15_000 });
 		expect(withNote.prompt).toContain('Mara promised to wait.');
 		ctx.sceneCheckpoint.notes = [];
-		const withoutNote = buildServerTurnPrompt(ctx, packet(), 'entry_current', { recentDialogueTokens: 15_000 });
+		const withoutNote = buildTurnPrompt(ctx, packet(), 'entry_current', { recentDialogueTokens: 15_000 });
 		expect(withoutNote.messages.length).toBeGreaterThan(withNote.messages.length);
 	});
 	it('keeps a remote checkpoint thread out of a quiet scene but retains direct inquiry and commitments', () => {
@@ -424,17 +424,17 @@ describe('server turn prompt character context', () => {
 					{ id: 'agreement_maera', kind: 'agreement', summary: 'Maera promised to wait until dusk.', sourceEntryIds: ['narration_old'], sourceEventIds: [] },
 				], commitments: [], factIds: [], beliefIds: [] }, createdAt: now,
 		};
-		const quiet = buildServerTurnPrompt(ctx, packet('I drink tea with Maera.'), 'entry_current', { playerAction: 'I drink tea with Maera.' });
+		const quiet = buildTurnPrompt(ctx, packet('I drink tea with Maera.'), 'entry_current', { playerAction: 'I drink tea with Maera.' });
 		expect(quiet.prompt).not.toContain('The Saffron Coup remains unfinished');
 		expect(quiet.prompt).toContain('Maera promised to wait until dusk.');
-		const asked = buildServerTurnPrompt(ctx, packet('I ask about the Saffron Coup.'), 'entry_current', { playerAction: 'I ask about the Saffron Coup.' });
+		const asked = buildTurnPrompt(ctx, packet('I ask about the Saffron Coup.'), 'entry_current', { playerAction: 'I ask about the Saffron Coup.' });
 		expect(asked.prompt).toContain('The Saffron Coup remains unfinished');
 	});
 	it('places sourced campaign facts ahead of history and retains complete bullets under budget', () => {
 		const ctx = context();
 		ctx.story.metadata = { campaignState: [{ key: 'yin_betrothal', kind: 'current', statement: 'The Yin betrothal was annulled.', evidence: 'The Yin betrothal was annulled.', sourceEntryId: 'entry_annulment', sourcePosition: 20 }] };
 		const retrieved = { ...packet(), packet: 'Older history: the betrothal was sealed.' };
-		const result = buildServerTurnPrompt(ctx, retrieved, 'entry_current');
+		const result = buildTurnPrompt(ctx, retrieved, 'entry_current');
 		expect(result.prompt.indexOf('The Yin betrothal was annulled.')).toBeLessThan(result.prompt.indexOf('Older history'));
 		expect(result.contextRecords).toContainEqual(expect.objectContaining({ kind: 'campaignState', id: 'yin_betrothal' }));
 		expect(buildContextSelection({ packet: result, ranges: [{ start: 0, end: result.prompt.length }], loaded: { campaignState: 1 }, includeDialogue: true }).groups[0]).toMatchObject({ sent: 1, sentIds: ['yin_betrothal'], omitted: 0 });
@@ -447,10 +447,10 @@ describe('server turn prompt character context', () => {
 			{ key: 'skiff', kind: 'open_thread', statement: 'An empty skiff remains at the customs pier.', evidence: 'An empty skiff remains at the customs pier.', sourceEntryId: 'narration_old', sourcePosition: 20 },
 			{ key: 'ruler', kind: 'current', statement: 'Aurion rules Volantis as Archon.', evidence: 'Aurion rules Volantis as Archon.', sourceEntryId: 'narration_old', sourcePosition: 20 },
 		] };
-		const general = buildServerTurnPrompt(ctx, packet('What is happening around the city?'), 'entry_current');
+		const general = buildTurnPrompt(ctx, packet('What is happening around the city?'), 'entry_current');
 		expect(general.prompt).toContain('Aurion rules Volantis as Archon.');
 		expect(general.prompt).not.toContain('An empty skiff remains at the customs pier.');
-		const specific = buildServerTurnPrompt(ctx, packet('What happened to the skiff?'), 'entry_current');
+		const specific = buildTurnPrompt(ctx, packet('What happened to the skiff?'), 'entry_current');
 		expect(specific.prompt).toContain('An empty skiff remains at the customs pier.');
 	});
 	it('keeps a fact established since the last chapter out of the cached prefix until that chapter lands', () => {
@@ -464,18 +464,18 @@ describe('server turn prompt character context', () => {
 		const fact = (key: string, statement: string, sourcePosition: number) => ({ key, kind: 'current', statement, evidence: statement, sourceEntryId: `narration_${sourcePosition}`, sourcePosition });
 		const ruler = fact('ruler', 'Aurion rules Volantis as Archon.', 120);
 		ctx.story.metadata = { campaignState: [ruler] };
-		const before = buildServerTurnPrompt(ctx, packet('I walk the quay.'), 'entry_current');
+		const before = buildTurnPrompt(ctx, packet('I walk the quay.'), 'entry_current');
 		expect(before.stableContext).toContain('Aurion rules Volantis as Archon.');
 		// A new fact from this chapter's turns: the prefix is unchanged, and the fact is in the turn's own context.
 		ctx.story.metadata = { campaignState: [ruler, fact('seal', 'Aurion sealed the war-prize attestation.', 296)] };
-		const after = buildServerTurnPrompt(ctx, packet('I walk the quay.'), 'entry_current');
+		const after = buildTurnPrompt(ctx, packet('I walk the quay.'), 'entry_current');
 		expect(after.stableContext).toBe(before.stableContext);
 		expect(after.dynamicPrompt).toContain('Campaign state established since the last chapter');
 		expect(after.dynamicPrompt).toContain('Aurion sealed the war-prize attestation.');
 		expect(after.contextRecords.filter(record => record.kind === 'campaignState').map(record => record.id).sort()).toEqual(['ruler', 'seal']);
 		// Once the chapter that covers it is committed, it joins the settled list in the prefix.
 		ctx.chapters[0].metadata = { endPosition: 298 };
-		const landed = buildServerTurnPrompt(ctx, packet('I walk the quay.'), 'entry_current');
+		const landed = buildTurnPrompt(ctx, packet('I walk the quay.'), 'entry_current');
 		expect(landed.stableContext).toContain('Aurion sealed the war-prize attestation.');
 		expect(landed.dynamicPrompt).not.toContain('Campaign state established since the last chapter');
 	});
@@ -488,7 +488,7 @@ describe('server turn prompt character context', () => {
 		ctx.entities.find(entity => entity.id === 'pc_aurion')!.state = { relationship: 'self', currentPlan: 'PRIVATE_PLAYER_INTENT' };
 		ctx.entities.find(entity => entity.id === 'npc_addam')!.state = { present: false, currentPlan: 'UNRELATED_OFFSTAGE_PLAN' };
 		ctx.beliefs = [row({ id: 'belief_maera', storyId: ctx.story.id, believerEntityId: 'npc_maera', subjectEntityId: null, belief: 'The appointment is still unannounced.', confidence: 0.8, visibility: 'secret', evidenceEventIds: [], sourceEntryIds: [], sourceEventIds: [], sourcePatchIds: [] })];
-		const result = buildServerTurnPrompt(ctx, packet('I ask Maera about her brother.'), 'entry_current');
+		const result = buildTurnPrompt(ctx, packet('I ask Maera about her brother.'), 'entry_current');
 		for (const value of Object.values(agency)) expect(result.prompt).toContain(value);
 		expect(result.prompt).toContain('recorded at Evening, September 10');
 		expect(result.prompt).toContain('The appointment is still unannounced.');
@@ -506,7 +506,7 @@ describe('server turn prompt character context', () => {
 		const maera = ctx.entities.find(entity => entity.id === 'npc_maera')!;
 		maera.state = { present: true, currentGoal: 'Protect her brother.', currentPlan: null };
 		maera.metadata = { currentPlan: 'OBSOLETE_PLAN' };
-		const result = buildServerTurnPrompt(ctx, packet('I ask Maera about her brother.'), 'entry_current');
+		const result = buildTurnPrompt(ctx, packet('I ask Maera about her brother.'), 'entry_current');
 		expect(result.prompt).toContain('Current plan: not established');
 		expect(result.prompt).toContain('Last independent action: not established');
 		expect(result.prompt).not.toContain('OBSOLETE_PLAN');
@@ -516,12 +516,12 @@ describe('server turn prompt character context', () => {
 		const player = ctx.entities.find(row => row.id === 'pc_aurion')!;
 		player.state = { ...player.state, playerCapabilities: { abilities: ['Keen senses — tracks faint sounds'], buffs: ['Cold ward — until dawn'] } };
 		player.metadata = { originalMetadata: { playerCapabilities: { abilities: ['Obsolete power'], buffs: ['Expired blessing'] } } };
-		const prompt = buildServerTurnPrompt(ctx, packet('I listen at the door.'), 'entry_current');
+		const prompt = buildTurnPrompt(ctx, packet('I listen at the door.'), 'entry_current');
 		expect(prompt.prompt).toContain('[Abilities]:\n- Keen senses — tracks faint sounds');
 		expect(prompt.prompt).toContain('[Active buffs]:\n- Cold ward — until dawn');
 		expect(prompt.prompt).not.toContain('Expired blessing');
 		player.state = { ...player.state, playerCapabilities: { abilities: [], buffs: [] } };
-		const cleared = buildServerTurnPrompt(ctx, packet('I listen at the door.'), 'entry_current');
+		const cleared = buildTurnPrompt(ctx, packet('I listen at the door.'), 'entry_current');
 		expect(cleared.prompt).not.toContain('[Active buffs]:');
 		expect(cleared.prompt).not.toContain('Obsolete power');
 	});
@@ -538,10 +538,10 @@ describe('server turn prompt character context', () => {
 		const fields = buildArcMemoryFields(ctx.chapters);
 		ctx.arcs = [row({ id: 'arc_1', storyId: 'story_test', number: 1, title: 'The river journey', chapterIds: ctx.chapters.map((chapter) => chapter.id),
 			// A long overview must preserve the sourced character history after it.
-			summary: `${'A long atmospheric overview of the river journey. '.repeat(90)}${buildArcSummary(ctx.chapters)}`,
+			summary: `${'A long atmospheric overview of the river journey. '.repeat(90)}\n\nCharacter movement:\n- Maera Belaerys: The silver chapel key must stay hidden from the harbor watch.\n- Relationships: Maera trusts Aurion because he rescued her daughter at the bridge.`,
 			openThreadIds: [], sourceEventIds: [], metadata: { characterArcs: fields.characterArcs },
 		})];
-		const prompt = buildServerTurnPrompt(ctx, packet('I ask Maera about the silver chapel key and the bridge rescue.'), 'entry_current');
+		const prompt = buildTurnPrompt(ctx, packet('I ask Maera about the silver chapel key and the bridge rescue.'), 'entry_current');
 		expect(prompt.prompt).not.toContain('- Chapter 1:');
 		expect(prompt.prompt).toContain('The silver chapel key must stay hidden from the harbor watch.');
 		expect(prompt.prompt).toContain('Maera trusts Aurion because he rescued her daughter at the bridge.');
@@ -570,7 +570,7 @@ describe('server turn prompt character context', () => {
 				turnsUntilDue: 0, worldTime: null, npcEntityIds: [], factionIds: [], locationIds: ['loc_study'],
 				visibility: 'player_known',
 			})), recentEvents: [], scheduledEvents: [], npcEvents: [] };
-		const prompt = buildServerTurnPrompt(ctx, packet('I speak with Maera.'), 'entry_current', { playerAction: 'I speak with Maera.' });
+		const prompt = buildTurnPrompt(ctx, packet('I speak with Maera.'), 'entry_current', { playerAction: 'I speak with Maera.' });
 		expect(countTokens(prompt.prompt)).toBeGreaterThan(600);
 		expect(prompt.requiredDueEventIds).toEqual(['local_due_0', 'local_due_1']);
 		const whole = prompt.contextRecords.filter(record => ['campaignState', 'locationLore', 'locationPlaces', 'entities', 'chapters', 'arcs', 'timelineEvents', 'playerCorrections', 'requiredPlayer', 'requiredScene', 'requiredActors', 'requiredBeliefs', 'contentPinned', 'contentPartial'].includes(record.kind));
@@ -594,7 +594,7 @@ describe('server turn prompt character context', () => {
 		] as TurnContext['chapters'];
 		ctx.arcs = [row({ id: 'arc_1', storyId: 'story_test', number: 1, title: 'Harbor', chapterIds: ['chapter_1'],
 			summary: 'The old toll was abolished.', openThreadIds: [], sourceEventIds: [], metadata: {} })] as TurnContext['arcs'];
-		const prompt = buildServerTurnPrompt(ctx, packet(), 'entry_current');
+		const prompt = buildTurnPrompt(ctx, packet(), 'entry_current');
 		expect(prompt.prompt).toContain('The old toll was abolished.');
 		expect(prompt.prompt).toContain('The new harbor toll is in force.');
 		expect(prompt.prompt).not.toContain('Covered chapter duplicate.');
@@ -639,7 +639,7 @@ describe('server turn prompt character context', () => {
 			id: 'arc_1', storyId: 'story_test', number: 1, title: 'The full campaign', chapterIds: ctx.chapters.map(chapter => chapter.id),
 			summary: `Arc account. ${'historical detail '.repeat(6_000)}`, openThreadIds: [], sourceEventIds: [], metadata: {},
 		})];
-		const prompt = buildServerTurnPrompt(ctx, packet('What does Maera know?'), 'entry_current');
+		const prompt = buildTurnPrompt(ctx, packet('What does Maera know?'), 'entry_current');
 		// Complete arc history is mandatory context; the arc stands in for its chapters.
 		expect(prompt.contextRecords.filter(record => record.kind === 'chapters')).toEqual([]);
 		expect(prompt.stableHistoryContext).toContain(ctx.arcs[0].summary.trim());
@@ -655,7 +655,7 @@ describe('server turn prompt character context', () => {
 			row({ id: 'belief_absent', believerEntityId: 'npc_addam', subjectEntityId: null, belief: 'An absent actor knows the secret tunnel.', confidence: 1 }),
 		] as unknown as TurnContext['beliefs'];
 
-		const prompt = buildServerTurnPrompt(ctx, packet('I follow Maera into the corridor.'), 'entry_current');
+		const prompt = buildTurnPrompt(ctx, packet('I follow Maera into the corridor.'), 'entry_current');
 		expect(prompt.prompt).toContain(`Maera Belaerys: NPC learned: ${learned}`);
 		expect(prompt.prompt).not.toContain('An absent actor knows the secret tunnel.');
 		expect(prompt.prompt).not.toContain('A long discussion of court manners.');
@@ -673,7 +673,7 @@ describe('server turn prompt character context', () => {
 				{ description: '[+1] They shared a quiet supper.', entryId: 'entry_supper', timestamp: 2 },
 			] },
 		};
-		const prompt = buildServerTurnPrompt(ctx, packet('I ask why she trusted me after the rescue at the bridge.'), 'entry_current');
+		const prompt = buildTurnPrompt(ctx, packet('I ask why she trusted me after the rescue at the bridge.'), 'entry_current');
 		const block = prompt.prompt.split('Character npc_maera / Maera Belaerys')[1].split('\n\n')[0];
 		expect(block).toContain('Aurion rescued her daughter at the bridge, earning her trust despite their earlier quarrel.');
 		expect(block).toContain('[entry:entry_rescue]');
@@ -688,7 +688,7 @@ describe('server turn prompt character context', () => {
 			row({ id: 'agreement_maera', parties: ['pc_aurion', 'npc_maera'], category: 'oath', status: 'active', terms: 'Maera will shelter Aurion until the magistrate is brought to trial.', updatedAt: now }),
 			row({ id: 'agreement_fulfilled', parties: ['npc_maera'], category: 'oath', status: 'fulfilled', terms: 'Already fulfilled: return the silver bell.' }),
 		] as unknown as TurnContext['agreements'];
-		const prompt = buildServerTurnPrompt(ctx, packet('I follow her into the corridor.'), 'entry_current');
+		const prompt = buildTurnPrompt(ctx, packet('I follow her into the corridor.'), 'entry_current');
 		expect(prompt.prompt).toContain('Maera will shelter Aurion until the magistrate is brought to trial.');
 		expect(prompt.prompt).not.toContain('Already fulfilled: return the silver bell.');
 		expect(prompt.prompt.match(/^- active (?:debt|oath):/gm)).toHaveLength(8);
@@ -715,7 +715,7 @@ describe('server turn prompt character context', () => {
 			},
 		};
 
-		const prompt = buildServerTurnPrompt(ctx, packet('I follow her into the corridor.'), 'entry_current');
+		const prompt = buildTurnPrompt(ctx, packet('I follow her into the corridor.'), 'entry_current');
 		const block = prompt.prompt.split('Character npc_maera / Maera Belaerys')[1].split('\n\n')[0];
 
 		expect(block).toContain('known fact: The silver key opens the chapel crypt.');
@@ -742,7 +742,7 @@ describe('server turn prompt character context', () => {
 			},
 		};
 
-		const prompt = buildServerTurnPrompt(ctx, packet('I ask her about the silver chapel key.'), 'entry_current');
+		const prompt = buildTurnPrompt(ctx, packet('I ask her about the silver chapel key.'), 'entry_current');
 		const block = prompt.prompt.split('Character npc_maera / Maera Belaerys')[1].split('\n\n')[0];
 
 		expect(block).toContain(completeFact);
@@ -764,7 +764,7 @@ describe('server turn prompt character context', () => {
 			row({ id: 'belief_scout', believerEntityId: 'npc_scout', subjectEntityId: null, belief: 'The distant scout knows the watch password.', confidence: 1 }),
 		] as unknown as TurnContext['beliefs'];
 
-		const prompt = buildServerTurnPrompt(ctx, packet('I answer her.'), 'entry_current');
+		const prompt = buildTurnPrompt(ctx, packet('I answer her.'), 'entry_current');
 
 		expect(prompt.prompt).toContain('Actor belief limits:');
 		expect(prompt.prompt).toContain('Aurion entrusted her with the silver key.');
@@ -788,7 +788,7 @@ describe('server turn prompt character context', () => {
 			row({ id: 'narration_think', storyId: 'story_test', type: 'narration', content: '[ Maera\'s Study ] Maera folds the map without looking up.', position: 8, parentId: 'entry_think', branchId: null, metadata: { actionType: 'think' } }),
 		);
 
-		const prompt = buildServerTurnPrompt(ctx, packet('I wait.'), 'entry_current');
+		const prompt = buildTurnPrompt(ctx, packet('I wait.'), 'entry_current');
 		const history = prompt.messages.map((message) => message.content).join('\n');
 
 		expect(history).not.toContain('stop making the port mystical');
@@ -810,7 +810,7 @@ describe('server turn prompt character context', () => {
 	it('guards against over-broad client sceneEntityIds from loading unrelated active NPCs', () => {
 		const ctx = context();
 		const allEntityIds = ctx.entities.map((item) => item.id);
-		const prompt = buildServerTurnPrompt(ctx, packet('I ask Maera what comes next'), 'entry_1', {
+		const prompt = buildTurnPrompt(ctx, packet('I ask Maera what comes next'), 'entry_1', {
 			sceneEntityIds: allEntityIds,
 			presentNpcIds: allEntityIds.filter((id) => id.startsWith('npc_')),
 		});
@@ -836,7 +836,7 @@ describe('server turn prompt character context', () => {
 			row({ id: 'event_signal', storyId: 'story_test', type: 'political', title: 'The harbor pact fractures', body: 'Maera receives proof that the pact was altered.', status: 'committed', metadata: {} }),
 		] as TurnContext['events'];
 
-		const prompt = buildServerTurnPrompt(ctx, packet('I ask Maera about the altered pact'), 'entry_1', {
+		const prompt = buildTurnPrompt(ctx, packet('I ask Maera about the altered pact'), 'entry_1', {
 			sceneEntityIds: ['pc_aurion', 'npc_maera', 'npc_first_self_stub'],
 			presentNpcIds: ['npc_maera', 'npc_first_self_stub'],
 		});
@@ -856,7 +856,7 @@ describe('server turn prompt character context', () => {
 		ctx.entities[0] = entity('loc_study', 'location', 'Maera Belaerys private study', 'The authoritative room.', { current: false });
 		ctx.entities.unshift(entity('loc_stale', 'location', 'Old Harbor', 'A stale location.', { current: true }));
 
-		const prompt = buildServerTurnPrompt(ctx, packet(), 'entry_1');
+		const prompt = buildTurnPrompt(ctx, packet(), 'entry_1');
 
 		expect(prompt.prompt).toContain('Current location:\nMaera Belaerys private study');
 		expect(prompt.prompt).not.toContain('Current location:\nOld Harbor');
@@ -879,7 +879,7 @@ describe('server turn prompt character context', () => {
 			position: 2, parentId: 'entry_1', branchId: null, metadata: {},
 		});
 
-		const prompt = buildServerTurnPrompt(ctx, packet('I answer her.'), 'entry_1', {
+		const prompt = buildTurnPrompt(ctx, packet('I answer her.'), 'entry_1', {
 			sceneEntityIds: ['pc_aurion', ...stale.map((character) => character.id)],
 			presentNpcIds: stale.map((character) => character.id),
 		});
@@ -902,7 +902,7 @@ describe('server turn prompt character context', () => {
 			position: 2, parentId: 'entry_1', branchId: null, metadata: {},
 		});
 
-		const prompt = buildServerTurnPrompt(ctx, packet('I remain beside her.'), 'entry_1');
+		const prompt = buildTurnPrompt(ctx, packet('I remain beside her.'), 'entry_1');
 
 		expect(prompt.prompt).toContain('Character npc_amaterasu / Amaterasu');
 		expect(prompt.prompt).not.toContain('Character npc_sona / Sona Sitri');
@@ -921,7 +921,7 @@ describe('server turn prompt character context', () => {
 			position: 2, parentId: 'entry_1', branchId: null, metadata: {},
 		});
 
-		const prompt = buildServerTurnPrompt(ctx, packet('I answer Amaterasu.'), 'entry_1');
+		const prompt = buildTurnPrompt(ctx, packet('I answer Amaterasu.'), 'entry_1');
 
 		expect(prompt.prompt).toContain('Character npc_amaterasu / Amaterasu');
 		expect(prompt.prompt).not.toContain('Character npc_great_red / Great Red');
@@ -935,7 +935,7 @@ describe('server turn prompt character context', () => {
 			partyRole: 'Scout',
 		}));
 
-		const prompt = buildServerTurnPrompt(ctx, packet('I ask Maera about the map.'), 'entry_1');
+		const prompt = buildTurnPrompt(ctx, packet('I ask Maera about the map.'), 'entry_1');
 
 		expect(prompt.prompt).toContain('Character npc_scout / Nessa Vale');
 		expect(prompt.prompt).toContain('active party member (Scout)');
@@ -953,7 +953,7 @@ describe('server turn prompt character context', () => {
 			position: 2, parentId: 'entry_1', branchId: null, metadata: {},
 		});
 
-		const prompt = buildServerTurnPrompt(ctx, packet('I study the room.'), 'entry_1');
+		const prompt = buildTurnPrompt(ctx, packet('I study the room.'), 'entry_1');
 
 		expect(prompt.prompt.match(/^Character npc_actor_/gm)).toHaveLength(4);
 		expect(prompt.prompt).not.toContain('Character npc_actor_4 / Scene Actor 4');
@@ -978,7 +978,7 @@ describe('server turn prompt character context', () => {
 			position: 2, parentId: 'entry_1', branchId: null, metadata: {},
 		});
 
-		const prompt = buildServerTurnPrompt(ctx, packet('I answer Mei-Lin.'), 'entry_1');
+		const prompt = buildTurnPrompt(ctx, packet('I answer Mei-Lin.'), 'entry_1');
 
 		expect(prompt.prompt).toContain('A young Valyrian noble of House Belaerys');
 		expect(prompt.prompt).not.toContain('sailing toward Asshai');
@@ -1001,7 +1001,7 @@ describe('server turn prompt character context', () => {
 			position: 2, parentId: 'entry_1', branchId: null, metadata: {},
 		});
 
-		const prompt = buildServerTurnPrompt(ctx, packet('I answer Mei-Lin.'), 'entry_1', {
+		const prompt = buildTurnPrompt(ctx, packet('I answer Mei-Lin.'), 'entry_1', {
 			sceneEntityIds: ['pc_aurion', 'npc_mei_lin', 'npc_bu_gai'],
 			presentNpcIds: ['npc_mei_lin', 'npc_bu_gai'],
 		});
@@ -1014,7 +1014,7 @@ describe('server turn prompt character context', () => {
 
  it('retains detailed lore beyond the old 4000-character cap in the actual GM packet', () => {
 	const lore = '# Wiki Context\n' + 'A city custom with its condition. '.repeat(220) + '\nOnly invited guests are exempt.';
-	const prompt = buildServerTurnPrompt(context(), packet(), 'lore_test', { wikiContextMarkdown: lore });
+	const prompt = buildTurnPrompt(context(), packet(), 'lore_test', { wikiContextMarkdown: lore });
 	expect(prompt.prompt).toContain('Only invited guests are exempt.');
 	expect(prompt.contextRecords.find(record => record.kind === 'wikiBlocks')).toBeDefined();
  });

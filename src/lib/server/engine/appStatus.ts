@@ -7,6 +7,7 @@ import { getBackendJobStats } from '$lib/server/jobs/processor';
 import { getStoryVaultFreshnessSummary } from '$lib/server/wiki/storyVault';
 import { legacyStoryScopedCollection, storyScopedCollection } from '$lib/server/wiki/storyIdentity';
 import packageJson from '../../../../package.json';
+import { asRecord } from '$lib/server/values';
 
 export interface AppStatusInput {
 	storyId?: string | null;
@@ -193,10 +194,6 @@ async function qdrantCollectionInfo(
 			legacy,
 		};
 	}
-}
-
-function asRecord(value: unknown): Record<string, unknown> {
-	return value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {};
 }
 
 function asNullableNumber(value: unknown): number | null {

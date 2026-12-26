@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { sceneCheckpointSchema, type SceneCheckpoint } from '$lib/contracts/sceneCheckpoint';
 import { advanceSceneNotes, buildSceneProjection, extractSceneNotes, sceneCheckpointSources, selectSceneCheckpointNotes } from './sceneCheckpoint';
-import { buildServerTurnPrompt } from '$lib/server/turn/promptPacket';
+import { buildTurnPrompt } from '$lib/server/turn/promptPacket';
 import { emptyRetrievedMemoryPacket } from '$lib/server/turn/promptHarness';
 import { buildContextSelection } from '$lib/server/turn/promptReceipt';
 import { applyPromptContextBudget } from '$lib/server/turn/orchestrator';
@@ -123,8 +123,8 @@ describe('source-linked scene continuity', () => {
 		const ctx = { ...context(memory), recentEntries: rows } as unknown as TurnContext;
 		const saved = structuredClone(ctx);
 		const retrieved = emptyRetrievedMemoryPacket('story_test', 'Continue.');
-		const large = buildServerTurnPrompt(ctx, retrieved, 'next', { recentDialogueTokens: 12_000 });
-		const small = buildServerTurnPrompt(ctx, retrieved, 'next', { recentDialogueTokens: 4_000 });
+		const large = buildTurnPrompt(ctx, retrieved, 'next', { recentDialogueTokens: 12_000 });
+		const small = buildTurnPrompt(ctx, retrieved, 'next', { recentDialogueTokens: 4_000 });
 		// A token-only allowance has no turn cap: the whole history fits in 12,000 tokens, so the
 		// opening promise stays verbatim; at 4,000 tokens it survives only as a checkpoint note.
 		expect(rows.reduce((total, row) => total + countTokens(row.content), 0)).toBeLessThan(8_000);
@@ -150,7 +150,7 @@ describe('source-linked scene continuity', () => {
 		const correction = { ...entry(301, 'GM the wedding is today.'), type: 'user_action' };
 		const research = { ...entry(302, '/pov GM research the necklace.'), type: 'user_action' };
 		const ctx = { ...context(), recentControlEntries: [correction, research] } as unknown as TurnContext;
-		const packet = buildServerTurnPrompt(ctx, emptyRetrievedMemoryPacket('story_test', 'Continue.'), 'next', { recentDialogueTokens: 100 });
+		const packet = buildTurnPrompt(ctx, emptyRetrievedMemoryPacket('story_test', 'Continue.'), 'next', { recentDialogueTokens: 100 });
 		expect(packet.prompt).toContain('GM the wedding is today.');
 		expect(packet.prompt).not.toContain('GM research the necklace.');
 		expect(packet.contextRecords).toContainEqual(expect.objectContaining({ kind: 'playerCorrections', id: correction.id }));
@@ -180,15 +180,15 @@ describe('source-linked scene continuity', () => {
 		expect(projection.commitments.map(commitment => commitment.agreementId)).toEqual(['agreement_1']);
 		expect(projection.factIds).toEqual(['fact_1']);
 		expect(projection.beliefIds).toEqual(['belief_1']);
-		const packet = buildServerTurnPrompt(context({ ...checkpoint(), projection }), emptyRetrievedMemoryPacket('story_test', 'Continue.'), 'next');
+		const packet = buildTurnPrompt(context({ ...checkpoint(), projection }), emptyRetrievedMemoryPacket('story_test', 'Continue.'), 'next');
 		expect(packet.prompt).toContain('Structured scene participants (source-linked IDs only): mara [actor], warden [target]');
 		expect(packet.sceneCheckpoint?.projection?.commitments[0].agreementId).toBe('agreement_1');
 	});
 	it('adds older evidence while preserving exact dialogue and reports final clipping per excerpt', () => {
 		const ctx = context(checkpoint());
 		const retrieved = emptyRetrievedMemoryPacket('story_test', 'Continue.');
-		const packet = buildServerTurnPrompt(ctx, retrieved, 'next');
-		const fallback = buildServerTurnPrompt(context(), retrieved, 'next');
+		const packet = buildTurnPrompt(ctx, retrieved, 'next');
+		const fallback = buildTurnPrompt(context(), retrieved, 'next');
 		expect(packet.messages).toEqual(fallback.messages);
 		expect(packet.prompt).toContain('[entry:entry_1 position:1]');
 		expect(packet.prompt).toContain('Questions may already be answered');
@@ -199,7 +199,7 @@ describe('source-linked scene continuity', () => {
 		expect(selection.sceneCheckpoint?.notes[0].sourceEntryId).toBe('entry_1');
 		const budgeted = applyPromptContextBudget(packet.prompt, 220);
 		expect(countTokens(budgeted.value)).toBeLessThanOrEqual(220);
-		const interlude = buildServerTurnPrompt(ctx, emptyRetrievedMemoryPacket('story_test', '/pov Traitor'), 'next');
+		const interlude = buildTurnPrompt(ctx, emptyRetrievedMemoryPacket('story_test', '/pov Traitor'), 'next');
 		expect(interlude.sceneCheckpoint).toBeUndefined();
 		expect(interlude.prompt).not.toContain('return the silver bell');
 	});

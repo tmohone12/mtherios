@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { formatProposalDescription, formatProposalSubline, formatProposalSummary, proposalRecordView } from './canonProposalDisplay';
+import { formatProposalDescription, formatProposalSummary, proposalRecordView } from './canonProposalDisplay';
 
 describe('canon proposal display helpers', () => {
 	it('reads SQL proposal rows for candidate filtering and readable review labels without changing editor data', () => {
@@ -16,7 +16,6 @@ describe('canon proposal display helpers', () => {
 		});
 		expect(formatProposalSummary(row)).toBe('Unidentified Envoy (not yet canon)');
 		expect(formatProposalSummary({ ...row, operations: [] })).toBe('Unidentified Envoy (not yet canon)');
-		expect(formatProposalSubline(row)).toBe('needs_review / character_reference_review / source entry_arrival');
 		expect(formatProposalDescription(row)).toBe('An envoy arriving at the gate.');
 		expect(proposalRecordView({ ...row, targetRecordId: 'Resolved Envoy' }).targetRecordId).toBe('Resolved Envoy');
 		expect(row).toEqual(before);
@@ -93,7 +92,6 @@ describe('canon proposal display helpers', () => {
 		expect(formatProposalSummary(agreement)).toBe('Unknown Envoy (not yet canon, agreement_party/oath)');
 		expect(formatProposalSummary(faction)).toBe('Oath Witness (not yet canon, faction_member/The Watch)');
 		expect(formatProposalSummary(timeline)).toBe('Hooded Envoy (not yet canon, timeline_actor/Oath witness hunted)');
-		expect(formatProposalSubline(agreement)).toBe('needs_review / character_reference_review / source entry_oath');
 	});
 
 	it('labels character context update proposals with readable state changes', () => {
@@ -128,6 +126,5 @@ describe('canon proposal display helpers', () => {
 		expect(formatProposalSummary(proposal)).toBe('Mira of the Harbor context update');
 		expect(formatProposalDescription(proposal)).toContain('location: Yin harbor counting room');
 		expect(formatProposalDescription(proposal)).toContain('knows: the ledger names Zhen');
-		expect(formatProposalSubline(proposal)).toBe('pending / character_context_update / source entry_harbor');
 	});
 });

@@ -9,6 +9,14 @@ import {assistantConnectionCommands,assistantConnectionContext,parseAssistantCon
 export const POST: RequestHandler = async (event) => {
 	try {
 		const command = await readJson(event, engineCommandRequestSchema);
+		if (command.command === 'world.delivery' || command.command === 'world.rival') {
+			// Direct local author CLI only, not a browser, forwarded request or model tool.
+			const headers = event.request.headers;
+			const localDeliveryAuthor = event.url.hostname === '127.0.0.1'
+				&& ['127.0.0.1', '::ffff:127.0.0.1', '::1'].includes(event.getClientAddress())
+				&& !['origin', 'sec-fetch-site', 'forwarded', 'x-forwarded-for', 'x-forwarded-host'].some(key => headers.has(key));
+			return json(await executeEngineCommand(command, { localDeliveryAuthor }));
+		}
 		const cookie=event.cookies.get(ownerCookie);
 		let owner=cookie?ownerHash(cookie):undefined;
 		if(command.command.startsWith('assistant.'))owner=localBrowserOwner(event,!['assistant.conversation.list','assistant.conversation.read'].includes(command.command));

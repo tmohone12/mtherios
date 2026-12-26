@@ -52,12 +52,27 @@ function eligibleSubject({ metadata }: Subject) {
 	return metadata != null && publicFields(metadata) && metadata.nonCanon !== true && !metadata.mergedInto;
 }
 
+const portraitNoise = /\b(?:ignore previous|system prompt)\b|[<>={}]/i;
+
 function detail(key: string, value: unknown) {
 	if (Array.isArray(value)) value = value.slice(0, 8).filter(item => typeof item === 'string').join(', ');
 	if (typeof value !== 'string') return '';
 	const prefix = publicPrefix(value);
 	if (noise.test(prefix) || !plainArtText(prefix)) return '';
 	const text = fit(prefix, 160);
+	return text ? `${key.replace(/[A-Z]/g, letter => ` ${letter.toLowerCase()}`)}: ${text}` : '';
+}
+
+function portraitText(value: unknown, max: number) {
+	if (Array.isArray(value)) value = value.slice(0, 8).filter(item => typeof item === 'string').join(', ');
+	if (typeof value !== 'string') return '';
+	const prefix = publicPrefix(value);
+	if (!prefix.trim() || portraitNoise.test(prefix) || !plainArtText(prefix)) return '';
+	return fit(prefix, max).replace(/\.$/, '');
+}
+
+function portraitDetail(key: string, value: unknown, max: number) {
+	const text = portraitText(value, max);
 	return text ? `${key.replace(/[A-Z]/g, letter => ` ${letter.toLowerCase()}`)}: ${text}` : '';
 }
 
@@ -96,18 +111,20 @@ function biographyVisual(subject: Subject, hasWardrobe: boolean) {
 	return '';
 }
 
-function visual(subject: Subject) {
+function visual(subject: Subject, portrait = false) {
 	const place = subject.type === 'location';
 	const name = plainArtText(subject.name) ? fit(publicPrefix(subject.name), 120) : '';
 	if (!publicFields(subject.state)) return name;
 	const keys = place ? landscape : characterFields;
 	const facts: string[] = [];
 	let hasBody = false;
+	let hasAppearance = false;
 	function collect(key: string, value: unknown) {
-		const fact = detail(key, value);
+		const fact = portrait ? portraitDetail(key, value, key === 'appearance' ? 700 : 300) : detail(key, value);
 		if (!fact) return;
 		// Classify the visible leaf, not its container: appearance may contain only attire.
 		if (!wardrobe.includes(key)) hasBody = true;
+		if (key === 'appearance') hasAppearance = true;
 		facts.push(fact);
 	}
 	for (const key of keys) {
@@ -117,8 +134,23 @@ function visual(subject: Subject) {
 			if (publicFields(nested)) for (const field of keys) collect(field, nested[field]);
 		} else collect(key, value);
 	}
+	if (portrait && !hasAppearance && typeof subject.metadata.appearance === 'string') {
+		collect('appearance', subject.metadata.appearance);
+	}
+	if (portrait) {
+		const about = portraitText(subject.description, 700);
+		const bio = portraitText(subject.state.bio, about ? 500 : 700);
+		if (about) facts.push(`about: ${about}`);
+		if (bio && (!about || !about.toLowerCase().includes(bio.toLowerCase()))) {
+			if (about && bio.toLowerCase().includes(about.toLowerCase())) {
+				facts[facts.length - 1] = `bio: ${portraitText(subject.state.bio, 700)}`;
+			} else {
+				facts.push(`bio: ${bio}`);
+			}
+		}
+	}
 	if (place && subject.description) facts.unshift(...beats(subject.description).slice(0, 2));
-	if (!place && !hasBody) {
+	if (!place && !portrait && !hasBody) {
 		const body = biographyVisual(subject, facts.length > 0);
 		if (body) facts.unshift(body);
 	}
@@ -134,7 +166,7 @@ function uniqueSubjects(rows: Subject[], text: string) {
 		return literal.length > 1 && new RegExp(`(?<![\\p{L}\\p{N}])${literal}(?![\\p{L}\\p{N}])`, 'iu').test(text);
 	});
 	return matches.filter(row => eligibleSubject(row) && !row.alias_conflict && !matches.some(other => other !== row && other.name.toLowerCase().includes(row.name.toLowerCase())))
-		.slice(0, 5).map(visual);
+		.slice(0, 5).map(row => visual(row));
 }
 
 async function placeVisual(storyId: string, locationId: string, atTurn: number, subject: Subject) {
@@ -173,8 +205,10 @@ export async function imageEvidence(storyId: string, target: DreaminaEntity | { 
 		const [subject] = await db.execute<Subject & { current_turn: number }>(sql`select ${fields} ${turn} ${visible}
 			and id = ${target.entityId} and type = ${target.kind === 'portrait' ? 'character' : 'location'}`);
 		if (!subject || !eligibleSubject(subject)) return null;
-		const details = target.kind === 'location' ? await placeVisual(storyId, target.entityId, subject.current_turn, subject) : visual(subject);
-		return details ? { kind: target.kind, shots: [], subjects: [fit(details, 1200)] } : null;
+		const details = target.kind === 'location'
+			? await placeVisual(storyId, target.entityId, subject.current_turn, subject)
+			: visual(subject, target.kind === 'portrait');
+		return details ? { kind: target.kind, shots: [], subjects: [fit(details, target.kind === 'portrait' ? 1380 : 1200)] } : null;
 	}
 	const [entry] = await db.execute<{ content: string }>(sql`select content from story_entries where story_id = ${storyId} and id = ${target.entryId}
 		and type = 'narration' and ${playerTranscriptCondition()}`);

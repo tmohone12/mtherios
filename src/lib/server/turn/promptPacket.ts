@@ -47,8 +47,9 @@ import { EXTRACTION_SHAPE_INSTRUCTION } from './extractionShape';
 import { gmLedInstruction, NARRATION_ONLY_INSTRUCTION } from './gmLed';
 import { carryPageDelta, carryPageOptions, renderContextCarry, replayWithContextCarry, sentCarryLines, CONTEXT_CARRY_VERSION, type ContextCarryRecord } from './contextCarry';
 import type { PromptPresetDocument, PromptPresetUse } from '$lib/contracts/promptPresets';
+import { asRecord, asStringArray } from '$lib/server/values';
 
-export interface ServerTurnPromptOptions {
+export interface TurnPromptOptions {
 	/** First request target. Omit for classic chapter-window rendering. */
 	continuityTarget?: number;
 	/** Model input room after output reservation, limited by any explicit input cap. */
@@ -115,7 +116,7 @@ export interface PromptSectionTrace {
 	sourceIdCount: number;
 }
 
-export interface ServerTurnPromptPacket {
+export interface TurnPromptPacket {
 	continuity?: WindowReceipt;
 	/** Only the action and latest beat can trigger optional rules. Never use recalled history for this. */
 	compactScene?: string;
@@ -143,6 +144,7 @@ export interface ServerTurnPromptPacket {
 	stableContextRecords: Array<{ kind: string; id: string; start: number; end: number }>;
 	dynamicContextRecords: Array<{ kind: string; id: string; start: number; end: number }>;
 	requiredDueEventIds: string[];
+	standingOwnerId?: string;
 	dialogueActorCards: Array<{ id: string; name: string; text: string; requiresLiveChannel?: boolean }>;
 	/** Characters (not the player) the context places in this scene, carded ones first; the floor's candidates. */
 	sceneCast: Array<{ id: string; name: string }>;
@@ -218,14 +220,6 @@ const DEFAULT_CHARACTER_TEMPLATE = [
 	'[Affiliations]: {{affiliations}}',
 	'[Voice]: {{speechStyle}}',
 ].join('\n');
-
-function asStringArray(value: unknown): string[] {
-	return Array.isArray(value) ? value.filter((item): item is string => typeof item === 'string') : [];
-}
-
-function asRecord(value: unknown): Record<string, unknown> {
-	return value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {};
-}
 
 function compact(value: string | null | undefined, max = 360): string {
 	const text = toWellFormedText(value ?? '').replace(/\s+/g, ' ').trim();
@@ -1022,7 +1016,7 @@ function effectiveSceneEntityIds(input: {
 	sceneText: string;
 	protagonistId?: string | null;
 	currentLocationId?: string | null;
-	options: ServerTurnPromptOptions;
+	options: TurnPromptOptions;
 	/** The scene's cast as the records and the latest narrations show it (sceneCast.ts). */
 	cast?: SceneCast;
 	locationNames?: LocationNames;
@@ -1579,7 +1573,7 @@ function selectRelevantFactions(
 	ctx: TurnContext,
 	retrieved: RetrievedMemoryPacket,
 	presentEntityIds: Set<string>,
-	options: ServerTurnPromptOptions,
+	options: TurnPromptOptions,
 ) {
 	const tokens = queryTokens(retrieved.query);
 	const sceneText = latestSceneText(ctx);
@@ -1694,12 +1688,12 @@ export function buildServerSituationalRules(
 	return compileNarrativePreset(preset?.document ?? BUILT_IN_NARRATIVE_PRESET, story).situationalRules;
 }
 
-export function buildServerTurnPrompt(
+export function buildTurnPrompt(
 	ctx: TurnContext,
 	retrieved: RetrievedMemoryPacket,
 	currentEntryId: string,
-	options: ServerTurnPromptOptions = {},
-): ServerTurnPromptPacket {
+	options: TurnPromptOptions = {},
+): TurnPromptPacket {
 	let inputRoom = options.continuityInputRoom;
 	if (options.inputCap) inputRoom = Math.min(inputRoom ?? options.inputCap.capTokens, options.inputCap.capTokens);
 	const target = options.continuityTarget && Math.max(1, Math.min(options.continuityTarget, inputRoom ?? options.continuityTarget));
@@ -2523,6 +2517,7 @@ export function buildServerTurnPrompt(
 		stableContextRecords,
 		dynamicContextRecords,
 		requiredDueEventIds,
+		...(actionActors.length === 1 ? { standingOwnerId: actionActors[0].id } : {}),
 		dialogueActorCards,
 		sceneCast: uniqueEntities([...cardEntities, ...presentEntities.filter(entity => entity.type === 'character' && isUsableEntity(entity) && entity.id !== protagonist?.id)])
 			.slice(0, 8).map(entity => ({ id: entity.id, name: entity.name })),

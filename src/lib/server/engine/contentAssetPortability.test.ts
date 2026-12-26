@@ -8,7 +8,6 @@ import { getMtheriosAppConfig } from '$lib/server/app/config';
 import type { ContentItem, ContentType } from '$lib/contracts/content';
 import { exportContent, history, importContent, restoreContentHistory, saveContentType, updateContent } from './content';
 import { readImageAsset, selectContentCover, storeImageAsset } from './imageAssets';
-import { migrateGame } from './gameMigration';
 import { exportBackendStory } from '$lib/server/memory/canonical';
 import { importWorldDatabaseBundle } from '$lib/server/db/worldDatabaseImport';
 import { getAgentRunHistory } from './agentRuns';
@@ -176,65 +175,72 @@ integration('keeps prior cover assets and remaps retained document revisions on 
   }
 });
 
-integration('moves a game and its cover asset to another project without losing the image', async () => {
+integration('keeps an already-moved save cover asset, revisions, chat image, sync receipt and portability in its destination project', async () => {
   const db = getDb();
-  const sourceProject = `shelf_move_${randomUUID()}`;
-  const targetProject = `shelf_move_${randomUUID()}`;
+  const sourceProject = `shelf_move_from_${randomUUID()}`;
+  const targetProject = `shelf_move_to_${randomUUID()}`;
   const gameId = `story_move_${randomUUID()}`;
   const typeId = randomUUID();
   const itemId = randomUUID();
-  const sharedItemId = randomUUID();
-  let key: string | null = null;
-  const sharedKeys: string[] = [];
+  const keys: string[] = [];
+  let freshProject: string | null = null;
   try {
     await db.execute(sql`insert into shelves(id,name,slug) values(${sourceProject},'Move source',${sourceProject}),(${targetProject},'Move target',${targetProject})`);
-    await db.execute(sql`insert into stories(id,shelf_id,title) values(${gameId},${sourceProject},'Move game')`);
-    await db.execute(sql`insert into content_types(id,project_id,key,extension,name,definition) values(${typeId},${sourceProject},'portrait','monster','Portrait','{"fields":{},"layout":[],"defaults":{},"gmContextMode":"searchable"}'::jsonb)`);
-    await db.execute(sql`insert into content_items(id,project_id,game_id,type_id,title,slug,data,visibility) values(${itemId},${sourceProject},${gameId},${typeId},'Goblin','goblin','{}'::jsonb,'public')`);
-    await db.execute(sql`insert into content_items(id,project_id,type_id,title,slug,data,visibility) values(${sharedItemId},${sourceProject},${typeId},'Bestiary','bestiary','{}'::jsonb,'public')`);
-    const priorAsset = await storeImageAsset({ projectId: sourceProject, gameId, bytes: png, visibility: 'public' });
-    sharedKeys.push(priorAsset.storage_key);
-    await selectContentCover({ projectId: sourceProject, gameId, itemId, assetId: priorAsset.id, expectedCoverRevision: 0 });
-    const asset = await storeImageAsset({ projectId: sourceProject, gameId, bytes: png, visibility: 'public' });
-    key = asset.storage_key;
-    await selectContentCover({ projectId: sourceProject, gameId, itemId, assetId: asset.id, expectedCoverRevision: 1 });
-    const sharedAsset = await storeImageAsset({ projectId: sourceProject, bytes: png, visibility: 'public' });
-    sharedKeys.push(sharedAsset.storage_key);
-    await selectContentCover({ projectId: sourceProject, itemId: sharedItemId, assetId: sharedAsset.id, expectedCoverRevision: 0 });
-    const chatAsset = await storeImageAsset({ projectId: sourceProject, gameId, bytes: png, visibility: 'public' });
-    sharedKeys.push(chatAsset.storage_key);
+    await db.execute(sql`insert into stories(id,shelf_id,title) values(${gameId},${targetProject},'Moved game')`);
+    await db.execute(sql`insert into content_types(id,project_id,key,extension,name,definition) values(${typeId},${targetProject},'portrait','monster','Portrait','{"fields":{},"layout":[],"defaults":{},"gmContextMode":"searchable"}'::jsonb)`);
+    const priorAsset = await storeImageAsset({ projectId: targetProject, gameId, bytes: png, visibility: 'public' });
+    keys.push(priorAsset.storage_key);
+    const asset = await storeImageAsset({ projectId: targetProject, gameId, bytes: png, visibility: 'public' });
+    keys.push(asset.storage_key);
+    await db.execute(sql`insert into content_items(id,project_id,game_id,type_id,title,slug,data,visibility,cover_asset_id,cover_revision,revision)
+      values(${itemId},${targetProject},${gameId},${typeId},'Goblin','goblin','{}'::jsonb,'public',${asset.id},2,2)`);
+    const snapshot = (revision: number, title: string, coverAssetId: string) => ({ id: itemId, project_id: targetProject, game_id: gameId,
+      type_id: typeId, title, description: '', folder: '', slug: 'goblin', data: {}, gm_context_mode: null, branch_id: null, pov_character: null,
+      visibility: 'public', revision, cover_asset_id: coverAssetId, cover_revision: revision, deleted_at: null });
+    await db.execute(sql`insert into content_revisions(id,project_id,target_kind,target_id,revision,prior_revision,type_revision,snapshot,actor,reason) values
+      (${randomUUID()},${targetProject},'item',${itemId},1,null,1,${JSON.stringify(snapshot(1, 'Goblin Scout', priorAsset.id))}::jsonb,'{"role":"client","id":"local-client"}'::jsonb,'Create document'),
+      (${randomUUID()},${targetProject},'item',${itemId},2,1,1,${JSON.stringify(snapshot(2, 'Goblin', asset.id))}::jsonb,'{"role":"client","id":"local-client"}'::jsonb,${'Move game from project ' + sourceProject})`);
+    const chatAsset = await storeImageAsset({ projectId: targetProject, gameId, bytes: png, visibility: 'public' });
+    keys.push(chatAsset.storage_key);
     await db.execute(sql`insert into story_entries(id,story_id,type,content,position,metadata,server_version)
       values(${randomUUID()},${gameId},'user_action','Show the cover',1,'{"clientTurnId":"image-move-turn"}'::jsonb,1)`);
     await db.execute(sql`insert into story_image_cards(id,project_id,game_id,client_turn_id,call_id,tool,asset_id,applied)
-      values(${`story_image_${randomUUID()}`},${sourceProject},${gameId},'image-move-turn','image-move-call','generateImage',${chatAsset.id},false)`);
-    const preview = await migrateGame({ projectId: sourceProject, gameId, destinationProjectId: targetProject, sharedItemIds: [sharedItemId] }, true);
-    expect(preview.compatible).toBe(true);
-    expect(preview.counts.storyImages).toBe(1);
-    const result = await migrateGame({ projectId: sourceProject, gameId, destinationProjectId: targetProject, sharedItemIds: [sharedItemId], expectedSnapshot: preview.expectedSnapshot });
-    if (!('moved' in result)) throw new Error('Game move returned only a preview.');
-    expect(result.moved).toBe(true);
-    const [moved] = await db.execute(sql`select project_id,type_id,cover_asset_id from content_items where id=${itemId}`);
-    expect(moved).toMatchObject({ project_id: targetProject, cover_asset_id: asset.id });
-    expect(Buffer.from((await readImageAsset({ projectId: targetProject, gameId, assetId: asset.id })).bytes)).toEqual(png);
-    expect(Buffer.from((await readImageAsset({ projectId: targetProject, gameId, assetId: priorAsset.id })).bytes)).toEqual(png);
-    const [priorRevision] = await db.execute(sql`select snapshot from content_revisions where target_kind='item' and target_id=${itemId} and revision=2`);
-    expect(priorRevision.snapshot).toMatchObject({ project_id: targetProject, type_id: moved.type_id, cover_asset_id: priorAsset.id });
+      values(${`story_image_${randomUUID()}`},${targetProject},${gameId},'image-move-turn','image-move-call','generateImage',${chatAsset.id},false)`);
+    await db.execute(sql`insert into sync_ops(id,story_id,type,payload,client_version,status)
+      values(${randomUUID()},${gameId},'project_migration',${JSON.stringify({ sourceProjectId: sourceProject, destinationProjectId: targetProject, sharedIds: {}, typeIds: {}, expectedSnapshot: 'a'.repeat(64) })}::jsonb,2,'applied')`);
+    await db.execute(sql`insert into backend_jobs(id,project_id,story_id,type,payload,status,max_attempts)
+      values(${randomUUID()},${targetProject},${gameId},'sync_story_vault',${JSON.stringify({ serverVersion: 3, reason: 'project-migration' })}::jsonb,'completed',3)`);
+
     const movedBundle = await exportContent({ projectId: targetProject, gameId });
-    expect(movedBundle.assets?.map(image => image.id)).toContain(priorAsset.id);
-    await expect(readImageAsset({ projectId: sourceProject, gameId, assetId: asset.id })).rejects.toThrow();
-    const [copiedShared] = await db.execute(sql`select cover_asset_id from content_items where id=${result.sharedIds[sharedItemId]}`);
-    expect(copiedShared.cover_asset_id).not.toBe(sharedAsset.id);
-    const copiedSharedAsset = await readImageAsset({ projectId: targetProject, assetId: String(copiedShared.cover_asset_id) });
-    sharedKeys.push(copiedSharedAsset.asset.storage_key);
-    expect(Buffer.from(copiedSharedAsset.bytes)).toEqual(png);
+    expect(movedBundle.assets?.map(image => image.id)).toEqual(expect.arrayContaining([priorAsset.id, asset.id]));
+    const [priorRevision] = await db.execute(sql`select project_id,snapshot,reason from content_revisions where target_kind='item' and target_id=${itemId} and revision=1`);
+    expect(priorRevision).toMatchObject({ project_id: targetProject, reason: 'Create document', snapshot: { project_id: targetProject, type_id: typeId, cover_asset_id: priorAsset.id } });
+    const historyPreview = await restoreContentHistory({ projectId: targetProject, gameId, targetKind: 'item', id: itemId, targetRevision: 1, expectedRevision: 2 }, true);
+    expect(historyPreview).toMatchObject({ compatible: true, changes: [{ field: 'title', from: 'Goblin', to: 'Goblin Scout' }] });
+    for (const assetId of [priorAsset.id, asset.id, chatAsset.id]) {
+      expect(Buffer.from((await readImageAsset({ projectId: targetProject, gameId, assetId })).bytes)).toEqual(png);
+    }
     const movedHistory = await getAgentRunHistory({ storyId: gameId, clientTurnIds: ['image-move-turn'] });
     expect(movedHistory.images).toMatchObject([{ call_id: 'image-move-call', job_status: 'complete' }]);
     expect(String((movedHistory.images[0].image_result as { url: string }).url)).toContain(`projectId=${targetProject}`);
-    expect(Buffer.from((await readImageAsset({ projectId: targetProject, gameId, assetId: chatAsset.id })).bytes)).toEqual(png);
+    expect(await db.execute(sql`select type,status,payload from sync_ops where story_id=${gameId} and type='project_migration'`))
+      .toMatchObject([{ type: 'project_migration', status: 'applied', payload: { sourceProjectId: sourceProject, destinationProjectId: targetProject } }]);
+    expect(await db.execute(sql`select project_id,payload,status from backend_jobs where story_id=${gameId} and type='sync_story_vault'`))
+      .toMatchObject([{ project_id: targetProject, payload: { reason: 'project-migration', serverVersion: 3 }, status: 'completed' }]);
+
+    freshProject = `shelf_move_fresh_${randomUUID()}`;
+    const freshGame = `story_move_fresh_${randomUUID()}`;
+    await db.execute(sql`insert into shelves(id,name,slug) values(${freshProject},'Move fresh',${freshProject})`);
+    await db.execute(sql`insert into stories(id,shelf_id,title) values(${freshGame},${freshProject},'Move fresh game')`);
+    const imported = await importContent({ projectId: freshProject, gameId: freshGame, bundle: movedBundle });
+    const [importedItem] = await db.execute(sql`select project_id,cover_asset_id from content_items where id=${imported.itemIds[itemId]}`);
+    expect(importedItem.project_id).toBe(freshProject);
+    for (const row of await db.execute(sql`select id,storage_key from assets where project_id=${freshProject}`)) keys.push(String(row.storage_key));
+    const importedCover = await readImageAsset({ projectId: freshProject, gameId: freshGame, assetId: String(importedItem.cover_asset_id) });
+    expect(Buffer.from(importedCover.bytes)).toEqual(png);
   } finally {
-    await db.execute(sql`delete from shelves where id in (${sourceProject},${targetProject})`);
-    if (key) await unlink(path.join(getMtheriosAppConfig().dataRoot, 'uploads', 'assets', key)).catch(() => undefined);
-    for (const sharedKey of sharedKeys) await unlink(path.join(getMtheriosAppConfig().dataRoot, 'uploads', 'assets', sharedKey)).catch(() => undefined);
+    await db.execute(sql`delete from shelves where id in (${sourceProject},${targetProject},${freshProject ?? targetProject})`);
+    for (const key of keys) await unlink(path.join(getMtheriosAppConfig().dataRoot, 'uploads', 'assets', key)).catch(() => undefined);
   }
 });
 

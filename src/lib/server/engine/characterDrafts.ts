@@ -21,6 +21,7 @@ import {
 	parseJsonFromGeneratedText,
 	type ServerGenerationResult,
 } from '$lib/server/turn/provider';
+import { nowIso, asRecord } from '$lib/server/values';
 
 type JsonRecord = Record<string, unknown>;
 type ResolvedServiceGeneration = Awaited<ReturnType<typeof resolveServiceGeneration>>;
@@ -105,16 +106,8 @@ interface CharacterUpdateServiceResolution {
 	reason: string | null;
 }
 
-function nowIso(): string {
-	return new Date().toISOString();
-}
-
 function id(prefix: string): string {
 	return `${prefix}_${globalThis.crypto?.randomUUID?.() ?? `${Date.now()}_${Math.random().toString(36).slice(2)}`}`;
-}
-
-function asRecord(value: unknown): JsonRecord {
-	return value && typeof value === 'object' && !Array.isArray(value) ? value as JsonRecord : {};
 }
 
 function stringArray(value: unknown): string[] {

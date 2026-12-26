@@ -44,7 +44,8 @@ describe('taking a turn back', () => {
 	});
 
 	it('logs every table the undo knows how to restore, and nothing else', () => {
-		const migration = readFileSync('drizzle/0059_turn_undo.sql', 'utf8');
+		const migration = ['0059_turn_undo', '0068_delivery_agreements']
+			.map(name => readFileSync(`drizzle/${name}.sql`, 'utf8')).join('\n');
 		const triggered = [...migration.matchAll(/create trigger turn_undo_capture after [a-z ]+ on ([a-z_]+)/g)].map(match => match[1]).sort();
 		const restored = [...readFileSync('src/lib/server/turn/turnUndo.ts', 'utf8').matchAll(/\{ name: '([a-z_]+)', key: \[([^\]]+)\] \}/g)]
 			.map(match => ({ name: match[1], key: match[2].replace(/'/g, '').split(', ') }));
@@ -55,6 +56,15 @@ describe('taking a turn back', () => {
 			expect(args.slice(1), table.name).toEqual(table.key);
 		}
 	});
+});
+
+it('keeps turn writes in one transaction owner without statically importing the run guard', () => {
+	const coordinator = readFileSync('src/lib/server/turn/orchestrator.ts', 'utf8');
+	expect(coordinator.includes('await persistTurnEntries(')).toBe(true);
+	const save = readFileSync('src/lib/server/turn/turnPersistence.ts', 'utf8');
+	expect(save).not.toMatch(/from\s+['"][^'"]*agentRunGuard['"]/);
+	expect(save).toContain('db.transaction(');
+	expect(coordinator).not.toContain('tx.insert(storyEntries)');
 });
 
 it('does not import the run guard statically', () => {

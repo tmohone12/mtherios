@@ -22,7 +22,7 @@
 <script lang="ts">
 	import { onMount, tick } from 'svelte';
 	import {
-		Archive, ArrowLeft, ArrowRightLeft, ChevronDown, ChevronRight, Copy, Download, Ellipsis, ExternalLink, Eye, FileText, Flag, Folder,
+		Archive, ArrowLeft, ChevronDown, ChevronRight, Copy, Download, Ellipsis, ExternalLink, Eye, FileText, Flag, Folder,
 		FolderCog, FolderInput, FolderPlus, History, Library, List, MapPin, Package, Plus, RotateCcw, Shapes, Sparkles, Upload, Users, X,
 	} from 'lucide-svelte';
 	import { app } from '$lib/stores/app.svelte';
@@ -32,7 +32,6 @@
 		Button, ConfirmDialog, EmptyState, Field, IconButton, Menu, MenuItem, MenuLabel, MenuSeparator, Notice, PageHeader, Pill, ReviewPanel,
 		SearchInput, Section, Segmented, Switch, media, type IconComponent, type Tone,
 	} from '$lib/components/ui';
-	import GameMigration from './GameMigration.svelte';
 	import AssistantPanel from './AssistantPanel.svelte';
 	import FolderManager from './FolderManager.svelte';
 	import CanonicalTypeEditor from './CanonicalTypeEditor.svelte';
@@ -52,7 +51,7 @@
 	let contextMode = $state<GmContextValue>(''), branchId = $state(''), povCharacter = $state('');
 	let typeImpact = $state<{ total: number; inherited: number; pinned: number; partial: number; estimatedTokens: number } | null>(null);
 	let typeDraft = $state(''), editingType = $state<ContentType | null>(null);
-	let editor = $state<'none' | 'item' | 'type' | 'canonical' | 'canonical-type' | 'folders' | 'migration'>('none');
+	let editor = $state<'none' | 'item' | 'type' | 'canonical' | 'canonical-type' | 'folders'>('none');
 	let baseline = $state(''), busy = $state(false), message = $state(''), messageTone = $state<'info' | 'success' | 'warning' | 'danger'>('info'), query = $state('');
 	let nextOffset = $state<number | null>(null), offset = $state(0);
 	let includeDeleted = $state(false), restoreConfirmation = $state(false);
@@ -73,7 +72,7 @@
 	let pendingDiscard = $state<(() => void) | null>(null);
 	let importInput = $state<HTMLInputElement | null>(null), folderInput = $state<HTMLInputElement | null>(null);
 	const itemSnapshot = () => JSON.stringify({ typeId, title, description, folder, slug, dataText, visibility, contextMode, branchId, povCharacter });
-	const dirty = $derived(editor === 'item' ? itemSnapshot() !== baseline : editor === 'type' ? typeDraft !== baseline : (editor === 'canonical' || editor === 'canonical-type' || editor === 'folders' || editor === 'migration') ? canonicalDirty : false);
+	const dirty = $derived(editor === 'item' ? itemSnapshot() !== baseline : editor === 'type' ? typeDraft !== baseline : (editor === 'canonical' || editor === 'canonical-type' || editor === 'folders') ? canonicalDirty : false);
 	const selectedType = $derived(types.find(type => type.id === typeId));
 	let savedFolderPaths = $state<string[]>([]);
 	const folders = $derived([...new Set([...savedFolderPaths, ...items.map(item => item.folder)])].sort());
@@ -230,7 +229,6 @@
 	function backToCanonicalList() { if (busy || canonicalBusy) return; confirmDiscard(() => { sourceRevision = null; canonicalId = ''; canonicalDirty = false; canonicalOffset = 0; void loadCanonical(); }); }
 	function openTypeSettings(kind: CanonicalKind) { if (leave()) { closeEditor(); canonicalKind = kind; editor = 'canonical-type'; } }
 	function openFolders() { if (leave()) { closeEditor(); editor = 'folders'; } }
-	function openMigration() { if (leave()) { closeEditor(); editor = 'migration'; } }
 	function openInLore(recordId: string) { if (!gameId || !leave()) return; app.openLore({ storyId: gameId, section: canonicalKind, recordId }); }
 	const recordMode = (record: Record<string, unknown>) => String((record.content_metadata as Record<string, unknown>)?.gm_context_mode ?? '');
 	function display(value: unknown) { return typeof value === 'string' ? value : JSON.stringify(value, null, 2) ?? '—'; }
@@ -293,8 +291,7 @@
 		editor === 'item' ? (selected ? selected.title : 'New document')
 		: editor === 'type' ? (editingType ? editingType.name : 'New content type')
 		: editor === 'folders' ? 'Manage folders'
-		: editor === 'migration' ? 'Move story to another shelf'
-		: editor === 'canonical-type' ? `${kindLabel(canonicalKind)} · Layout & defaults`
+		: editor === 'canonical-type' ? `${kindLabel(canonicalKind)} · GM context & history`
 		: editor === 'canonical' ? kindLabel(canonicalKind) : '',
 	);
 	const editorPills = $derived.by(() => {
@@ -308,8 +305,6 @@
 			pills.push({ label: `.${editingType.extension}`, tone: 'neutral' }, { label: `Rev ${editingType.revision}`, tone: 'neutral' });
 		} else if (editor === 'folders') {
 			pills.push({ label: gameId ? 'This story' : 'Shared documents', tone: 'neutral' });
-		} else if (editor === 'migration' && storyTitle) {
-			pills.push({ label: storyTitle, tone: 'neutral' });
 		} else if (editor === 'canonical-type') {
 			pills.push({ label: 'Built-in', tone: 'neutral' });
 		} else if (editor === 'canonical') {
@@ -348,7 +343,6 @@
 					<Menu label="Document tools">
 						{#snippet trigger({ props })}<IconButton {...props} label="More document tools" icon={Ellipsis} disabled={locked || !projectId} />{/snippet}
 						<MenuItem label="Manage folders" icon={FolderCog} onselect={openFolders} />
-						{#if gameId}<MenuItem label="Move story to another shelf" icon={ArrowRightLeft} onselect={openMigration} />{/if}
 						<MenuSeparator />
 						<MenuItem label="Export content" icon={Download} onselect={() => void downloadContent()} />
 						<MenuItem label="Import content snapshot…" icon={Upload} onselect={() => importInput?.click()} />
@@ -479,7 +473,7 @@
 								<li class="row" class:is-selected={(editor === 'canonical-type' || editor === 'canonical') && canonicalKind === entry.kind}>
 									<button type="button" class="row-main" disabled={locked} onclick={() => openTypeSettings(entry.kind)}>
 										<entry.icon size={16} class="row-icon" aria-hidden="true" />
-										<span class="row-text"><span class="row-title">{entry.label}</span><span class="row-meta ui-meta"><span>Layout & defaults</span></span></span>
+										<span class="row-text"><span class="row-title">{entry.label}</span><span class="row-meta ui-meta"><span>GM context & history</span></span></span>
 									</button>
 									{#if gameId}<IconButton size="sm" label="Browse {entry.label.toLowerCase()} in this story" icon={List} disabled={locked} onclick={() => browseCanonical(entry.kind)} />{/if}
 								</li>
@@ -611,8 +605,6 @@
 											</aside>
 										{/if}
 									</div>
-								{:else if editor === 'migration'}
-									<GameMigration {projectId} {gameId} {projects} onDirtyChange={value => canonicalDirty = value} onBusyChange={value => canonicalBusy = value} onMoved={async destination => { projectId = destination; await selectProject(); }} />
 								{:else if editor === 'folders'}
 									{#key projectId + gameId}<FolderManager {projectId} gameId={gameId || undefined} onChanged={async () => { offset = 0; await loadItems(); canonicalRows = []; }} onDirtyChange={(value) => canonicalDirty = value} onBusyChange={(value) => canonicalBusy = value} />{/key}
 								{:else if editor === 'canonical-type'}

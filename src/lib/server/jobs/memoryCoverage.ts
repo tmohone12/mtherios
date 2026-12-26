@@ -1,3 +1,5 @@
+import { asRecord } from '$lib/server/values';
+
 export type MemoryCoverageEntry = {
 	id: string;
 	type: string;
@@ -39,10 +41,6 @@ export type MemoryCoverageGap = {
 	job: MemoryCoverageJob | null;
 	reason: NonNullable<MemoryCoverage['oldestUnresolvedReason']>;
 };
-
-function asRecord(value: unknown): Record<string, unknown> {
-	return value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {};
-}
 
 function isNonCanon(entry: Pick<MemoryCoverageEntry, 'metadata'>): boolean {
 	const metadata = asRecord(entry.metadata);

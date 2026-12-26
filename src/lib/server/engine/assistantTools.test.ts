@@ -2,27 +2,38 @@ import { describe, expect, it } from 'vitest';
 import { assertAssistantReplySupported, assistantToolDefinitions, assistantToolSchema } from './assistantTools';
 
 describe('Assistant tool arguments', () => {
-  it('browses, searches and reads exact scoped source ranges without provider-owned mounts or scope', () => {
-    const list = { tool: 'list', callId: 'sources', args: { kind: 'source', sourceKind: 'mounted', mountId: 'selected', path: 'lore', limit: 10 } };
-    const read = { tool: 'read', callId: 'source-read', args: { kind: 'source', sourceRef: 'mount:selected:lore%2Fpromise.md', startLine: 10, lineCount: 20, expectedHash: 'a'.repeat(64), expectedRevision: '1:hash' } };
+  it('browses, searches and reads exact scoped logical source ranges while rejecting stale mounted folders', () => {
+    const list = { tool: 'list', callId: 'sources', args: { kind: 'source', sourceKind: 'canonical', path: 'lore', limit: 10 } };
+    const read = { tool: 'read', callId: 'source-read', args: { kind: 'source', sourceRef: 'content:promise', startLine: 10, lineCount: 20, expectedHash: 'a'.repeat(64), expectedRevision: '1:hash' } };
     expect(assistantToolSchema.parse(list)).toMatchObject(list);
     expect(assistantToolSchema.parse(read)).toMatchObject(read);
     expect(assistantToolSchema.parse({ tool: 'search', callId: 'find', args: { kind: 'source', sourceKind: 'content', query: 'bridge promise' } })).toBeTruthy();
+    const stale = [
+      { tool: 'list', callId: 'old-list', args: { kind: 'source', sourceKind: 'mounted', mountId: 'selected', path: 'lore', limit: 10 } },
+      { tool: 'list', callId: 'old-mounts', args: { kind: 'source', sourceKind: 'mounts' } },
+      { tool: 'list', callId: 'old-mount-id', args: { kind: 'source', mountId: 'selected' } },
+      { tool: 'search', callId: 'old-search', args: { kind: 'source', sourceKind: 'mounted', mountId: 'selected', query: 'promise' } },
+      { tool: 'search', callId: 'old-mounts-search', args: { kind: 'source', sourceKind: 'mounts', query: 'promise' } },
+      { tool: 'list', callId: 'old-read-mount-id', args: { kind: 'source', mountId: 'selected' } },
+    ];
+    for (const call of stale) expect(assistantToolSchema.safeParse(call).success, call.callId).toBe(false);
+    expect(assistantToolSchema.safeParse({ ...read, args: { ...read.args, mountId: 'selected' } }).success).toBe(false);
     expect(() => assistantToolSchema.parse({ ...read, args: { ...read.args, projectId: 'other' } })).toThrow();
     expect(() => assistantToolSchema.parse({ ...list, args: { ...list.args, rootPath: 'C:/Users' } })).toThrow();
     expect(() => assistantToolSchema.parse({ ...read, args: { ...read.args, lineCount: 201 } })).toThrow();
     expect(assistantToolDefinitions.search.parameters).toMatchObject({ type: 'object' });
+    for (const tool of ['read', 'list', 'search'] as const) {
+      expect(assistantToolDefinitions[tool].description).not.toMatch(/mount/i);
+    }
   });
-  it('keeps batch scope server-owned and separates plan from dispatch', () => {
+  it('retires the batch authoring tool schema and definition while keeping story and edit tools', () => {
     const plan = { tool: 'subagent', callId: 'batch-plan', args: { action: 'plan', typeId: 'gear', expectedTypeRevision: 1,
       objective: 'Update the catalog notes for every Gear item.', instructions: 'Keep other fields exactly as they are.',
       allowedFields: ['notes'], maxTargets: 100 } };
-    expect(assistantToolSchema.parse(plan)).toMatchObject(plan);
-    expect(() => assistantToolSchema.parse({ ...plan, args: { ...plan.args, projectId: 'other' } })).toThrow();
-    expect(() => assistantToolSchema.parse({ ...plan, args: { ...plan.args, maxTargets: 501 } })).toThrow();
-    expect(assistantToolSchema.parse({ tool: 'subagent', callId: 'batch-dispatch', args: { action: 'dispatch', batchId: 'batch-id' } })).toBeTruthy();
-    expect(() => assistantToolSchema.parse({ tool: 'subagent', callId: 'batch-dispatch',
-      args: { action: 'dispatch', batchId: 'batch-id', typeId: 'other' } })).toThrow();
+    expect(assistantToolSchema.safeParse(plan).success).toBe(false);
+    expect(assistantToolSchema.safeParse({ tool: 'subagent', callId: 'batch-dispatch', args: { action: 'dispatch', batchId: 'batch-id' } }).success).toBe(false);
+    expect(Object.keys(assistantToolDefinitions)).not.toContain('subagent');
+    expect(Object.keys(assistantToolDefinitions)).toEqual(expect.arrayContaining(['read', 'update', 'storyContent', 'revert', 'clearLayout']));
   });
   it('requires current item and type revisions for partial updates', () => {
     const call = { tool: 'update', callId: 'one', args: { id: 'item', expectedRevision: 2, expectedTypeRevision: 3, changes: { data: { notes: 'Revised' } } } };

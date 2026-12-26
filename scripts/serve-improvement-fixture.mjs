@@ -85,8 +85,8 @@ try {
 	await db.insert(schema.patchProposals).values({ id: 'ui_neris_candidate', storyId, proposalType: 'character_reference_review', targetTable: 'entities', targetRecordId: 'unresolved_neris', proposedBy: 'chapter_summary', status: 'needs_review', reason: 'Recurring named harbor clerk', suggestion: 'Build supported details from the story, then review.', sourceEntryIds: [sourceId], operations: [{ op: 'review', path: '/entities/character', value: { storyId, type: 'character', name: 'Neris', state: {} } }], metadata: { sourceName: 'Neris' } });
 	await db.insert(schema.backendJobs).values({ id: 'ui_retry_job', storyId, type: 'create_memory_nodes_from_events', status: 'failed', attemptCount: 3, maxAttempts: 3, payload: { eventIds: [] }, lastError: 'Fixture interruption after a saved result.', metadata: {} });
 	await db.insert(schema.llmServiceSettings).values(['narrative', 'classifier', 'characterUpdate'].map(serviceId => ({ serviceId, providerType: 'openai', baseUrl: 'http://fixture.invalid/v1', model: `fixture-${serviceId}`, apiKeyRef: 'UI_FIXTURE_API_KEY', contextBudget: 12000, maxTokens: 2048, temperature: 0 })));
-	const { processServerTurn } = await load('turn/orchestrator');
-	await processServerTurn({ storyId, clientTurnId: 'ui_fixture_turn', playerText: 'I hand Mara the sealed letter.', actionType: 'do', localVersion: 0, clientContext: { deferStateExtraction: false, contextBudget: 12000, chapterThreshold: 200 } });
+	const { processTurn } = await load('turn/orchestrator');
+	await processTurn({ storyId, clientTurnId: 'ui_fixture_turn', playerText: 'I hand Mara the sealed letter.', actionType: 'do', localVersion: 0, clientContext: { deferStateExtraction: false, contextBudget: 12000, chapterThreshold: 200 } });
 	console.log(`UI_FIXTURE_READY http://127.0.0.1:5174/ story=${storyId} container=${containerId}`);
 	console.log(`Create this stop file to clean up: ${stopFile}`);
 	await new Promise(resolveStop => {

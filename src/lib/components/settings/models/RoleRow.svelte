@@ -31,7 +31,7 @@
 		classifier: 'Records what each turn established',
 		summaries: 'Writes chapter and arc histories (backup in GM-led stories)',
 		decisions: 'NPC and faction choices; who speaks before the GM writes',
-		authoring: 'Assistant and batch helpers',
+		authoring: 'Assistant authoring',
 		image: 'Scene, portrait and cover images',
 	};
 	const STATUS = {

@@ -2,7 +2,7 @@ import {worldStateUpdateSchema} from '$lib/services/ai/tools/schemas';
 import {resolveLocationLore,renderLocationLore} from '$lib/server/memory/locationLore';
 import {parseTurnMemoryEnvelope,mergeTurnMemoryUpdates} from '$lib/server/turn/turnMemoryEnvelope';
 import {parseTurnUpdate} from '$lib/server/turn/patchValidator';
-import {buildServerTurnPrompt} from '$lib/server/turn/promptPacket';
+import {buildTurnPrompt} from '$lib/server/turn/promptPacket';
 import type {TurnContext} from '$lib/server/turn/context';
 import type {RetrievedMemoryPacket} from '$lib/contracts/memory';
 import type {Attempt,actorPacket} from '$lib/server/factions/intentions';
@@ -14,7 +14,7 @@ import type {Adapters,Proposal,Snapshot} from './runtime';
 export function mythPrototypeAdapters(input:{ctx:TurnContext;actorId:string;playerId:string;packet:()=>ReturnType<typeof actorPacket>;attempt:Attempt;playerAction:string}){
  const {ctx,actorId,playerId,packet,attempt,playerAction}=input;
  const retrieved={storyId:ctx.story.id,query:playerAction,packet:'',nodes:[],tokenEstimate:0,retrievalDebug:[],retrievalTrace:[]} as RetrievedMemoryPacket;
- const gm=buildServerTurnPrompt(ctx,retrieved,'pi_prototype_synthetic',{playerAction,presentNpcIds:[actorId]});
+ const gm=buildTurnPrompt(ctx,retrieved,'pi_prototype_synthetic',{playerAction,presentNpcIds:[actorId]});
  const snapshot:Snapshot={storyId:ctx.story.id,version:ctx.story.serverVersion,sceneId:ctx.story.currentLocationId??'',playerId,allowedActorIds:[actorId],system:gm.system+'\n'+gm.stableContext,dynamicTail:gm.dynamicPrompt,
   history:gm.messages.map(message=>message.role==='assistant'?assistantMessage(syntheticModel,[{type:'text',text:message.content}]):{role:'user',content:message.content,timestamp:Date.now()})};
  const parseProposal=(proposal:Proposal)=>{

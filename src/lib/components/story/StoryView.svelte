@@ -3,7 +3,6 @@
 	import { app, type StoryTab } from '$lib/stores/app.svelte';
 	import { settings } from '$lib/stores/settings.svelte';
 	import { storyUi } from '$lib/stores/storyUi.svelte';
-	import { ai } from '$lib/services/ai';
 	import { displayText } from '$lib/utils/displayText';
 	import { publicCharacterDescription } from '$lib/utils/characterText';
 	import { imageUsageCostLabel } from '$lib/utils/imageUsage';
@@ -26,7 +25,7 @@
 	import { dialogueSpeakerNames, dropBrokenSpeakerPortrait, releaseSpeakerPortraitUrls, speakerPortraitOptions } from './sceneCast';
 	import { entityVisibilityIndex } from './world/playerVisibility';
 	import { exportChapterMemory, exportStoryJson, exportWikiVault } from './storyExports';
-	import { SCROLL_FOLLOW_THRESHOLD, arrivalScrollTop, firstNewEntryId, nextTuckState, pickReadingAnchor, readingAnchorShift, type ReadingAnchor, type TurnStartMark } from './readerScroll';
+	import { SCROLL_FOLLOW_THRESHOLD, arrivalScrollTop, firstNewEntryId, nextTuckState, pickReadingAnchor, readingAnchorShift, turnEndShouldScroll, type ReadingAnchor, type TurnStartMark } from './readerScroll';
 	import { DEFAULT_CONTROL_SURFACE_ENTRY_WINDOW } from '$lib/stores/promptEntries';
 	import { deleteStoryEverywhere } from '$lib/services/serverStories';
 	import { formatNarrative, type FormatNarrativeOptions } from '$lib/utils/narrativeHtml';
@@ -35,7 +34,6 @@
 	import { ArrowLeft, ArrowDown, PanelRight, Compass, Dices, Loader2, Image, Download, FileArchive, Focus, Minimize2, PenLine, Trash2, EllipsisVertical, ScrollText, Settings, Sparkles } from 'lucide-svelte';
 	import { MediaQuery } from 'svelte/reactivity';
 	import { tick, onDestroy, onMount, untrack } from 'svelte';
-	import type { Suggestion } from '$lib/services/ai/sdk/schemas/suggestions';
 	import type { StoryEntry } from '$lib/types';
 
 
@@ -44,10 +42,6 @@
 	let turnStarting = $state(false);
 	let readerNearBottom = $state(true);
 	let showLatestButton = $state(false);
-	let suggestions = $state<Suggestion[]>([]);
-	let suggestionsLoading = $state(false);
-	let suggestionRequestId = 0;
-	let enrichmentStoryId = '';
 	let activeTurnStoryId = '';
 	/** The last passage on screen when a turn was sent; the turn's own text starts right after it. Null until a turn is sent from this page. */
 	let turnStartMark: TurnStartMark = null;
@@ -123,12 +117,6 @@
 		void focusStorySource(entryId);
 	}
 	let online = $state(true);
-
-	function invalidateEnrichments(): void {
-		suggestionRequestId += 1;
-		suggestions = [];
-		suggestionsLoading = false;
-	}
 
 	/** The three ⋮ › Export items; a failure shows as a danger notice under the header. */
 	async function handleExport(kind: 'json' | 'wiki' | 'chapters') {
@@ -243,7 +231,6 @@
 		try {
 			if (pending.scope === 'one') await story.deleteEntry(pending.entry.id);
 			else await story.deleteEntriesFromPosition(pending.entry.position);
-			invalidateEnrichments();
 		} catch (e) {
 			messageControlError = e instanceof Error ? e.message : pending.scope === 'one' ? 'Failed to delete message.' : 'Failed to delete transcript range.';
 		} finally {
@@ -549,59 +536,55 @@
 		const firstNewOffsetTop = element ? element.getBoundingClientRect().top - container.getBoundingClientRect().top + container.scrollTop : null;
 		const top = arrivalScrollTop({ clientHeight: container.clientHeight, scrollHeight: container.scrollHeight, firstNewOffsetTop });
 		suppressTuckUntil = performance.now() + 1000;
-		// Set before the scroll events arrive, so the follow-up scroll after images and suggestions does not jump to the end.
+		// Set before the scroll events arrive, so the follow-up scroll after images does not jump to the end.
 		readerNearBottom = container.scrollHeight - container.clientHeight - top <= SCROLL_FOLLOW_THRESHOLD;
 		showLatestButton = !readerNearBottom;
 		container.scrollTo({ top, behavior: media.reducedMotion ? 'auto' : 'smooth' });
 	}
 
+	let streamedCurrentTurn = false;
+	const liveStreamingNarration = $derived.by(() => {
+		const live = storyUi.streamingNarration;
+		if (!live?.text) return null;
+		if (live.clientTurnId && story.entries.some(entry => entry.id === `narration_${live.clientTurnId}`)) return null;
+		return live;
+	});
+
+	$effect(() => {
+		const liveText = liveStreamingNarration?.text;
+		if (!liveText) return;
+		streamedCurrentTurn = true;
+		untrack(() => {
+			if (readerNearBottom) void scrollToBottom('auto');
+		});
+	});
+
 	function handleTurnStart() {
 		activeTurnStoryId = story.currentStory?.id ?? '';
 		turnStartMark = { lastEntryId: story.entries.at(-1)?.id ?? null };
-		suggestionRequestId += 1;
-		suggestions = [];
-		suggestionsLoading = false;
+		streamedCurrentTurn = false;
 		turnStarting = true;
 		story.beginGmActivity();
 		scrollToBottom('auto');
 	}
 
-	async function handleTurnEnd(fullText: string) {
+	function handleTurnEnd(fullText: string) {
 		const originStoryId = activeTurnStoryId;
+		const wasStreamed = streamedCurrentTurn;
+		activeTurnStoryId = '';
+		streamedCurrentTurn = false;
 		turnStarting = false;
 		story.clearGmActivity();
-		if (fullText.trim()) void scrollToTurnStart();
-		else scrollToBottom('auto');
-		if (!fullText.trim() || !originStoryId || story.currentStory?.id !== originStoryId) return;
-		// Artwork is always a separate, explicitly approved request.
-		const suggestionsConfig = settings.getServiceConfig('suggestions');
-		if (isAdventure && !settings.uiSettings.disableSuggestions && suggestionsConfig.enabled) {
-			const requestId = ++suggestionRequestId;
-			suggestionsLoading = true;
-			try {
-				const result = await ai.suggestions.suggest(story.entries, story.protagonist, story.storyMode, story.pov);
-				if (requestId === suggestionRequestId) suggestions = result.suggestions.slice(0, 3);
-			} catch (error) {
-				console.warn('[StoryView] Suggestions unavailable:', error);
-			} finally {
-				if (requestId === suggestionRequestId) suggestionsLoading = false;
-			}
+		// Only the story that started the turn may move its reader; a recovered turn has no origin and still scrolls.
+		if (turnEndShouldScroll({ wasStreamed, originStoryId, currentStoryId: story.currentStory?.id })) {
+			if (fullText.trim()) void scrollToTurnStart();
+			else scrollToBottom('auto');
 		}
 	}
 
 	function handleTurnClear() {
 		turnStarting = false;
 		story.clearGmActivity();
-	}
-
-	function handleSuggestionSelect(suggestion: Suggestion) {
-		window.dispatchEvent(new CustomEvent('mtherios:inject-input', {
-			detail: {
-				text: suggestion.text,
-				actionType: suggestion.type === 'thought' ? 'think' : 'do',
-			},
-		}));
-		suggestions = [];
 	}
 
 	function goBack() {
@@ -660,10 +643,6 @@
 
 	$effect(() => {
 		const storyId = story.currentStory?.id ?? '';
-		if (storyId !== enrichmentStoryId) {
-			enrichmentStoryId = storyId;
-			invalidateEnrichments();
-		}
 		const ready = storyId && !story.loading && story.entries.length > 0;
 		if (!ready || initialScrollStoryId === storyId) return;
 		initialScrollStoryId = storyId;
@@ -813,7 +792,7 @@
 		</div>
 	{/if}
 	{#if workspaceTab === 'memory'}
-		{#await import('$lib/components/memory/MemoryGraph.svelte')}
+		{#await import('$lib/components/memory/MemoryEvidence.svelte')}
 			<div class="reader-loading"><Loader2 size={22} class="animate-spin" aria-hidden="true" /> Loading memory</div>
 		{:then module}
 			<module.default />
@@ -971,6 +950,12 @@
 					{/if}
 				{/each}
 
+				{#if liveStreamingNarration}
+					<div class="story-entry narration-passage streaming-passage" aria-live="polite" aria-busy={!liveStreamingNarration.done}>
+						<div class="prose-mtherios" onerrorcapture={dropBrokenSpeakerPortrait}>{@html formatNarrative(liveStreamingNarration.text, dialogueSpeakers, narrativeOptions)}{#if !liveStreamingNarration.done}<span class="streaming-cursor" aria-hidden="true"></span>{/if}</div>
+					</div>
+				{/if}
+
 				<!-- "In this scene": who is present, at the foot of the transcript. Focus mode keeps to the prose. -->
 				{#if !focusActive && !journalVisible}<SceneCast />{/if}
 			</div>
@@ -984,25 +969,9 @@
 	{/if}
 	</div>
 
-	<!-- Composer dock: suggestion chips over the field, both on the reader column -->
+	<!-- Composer dock on the reader column -->
 	<div class="composer-dock" class:pad-safe={!tabBarShowing} onfocusin={() => { storyUi.chromeTucked = false; }}>
 		<div class="composer-column">
-			{#if isAdventure && !focusActive && (suggestionsLoading || suggestions.length > 0)}
-				<div class="suggestion-row ui-scroll-x">
-					{#if suggestionsLoading}
-						<span class="suggestion-loading"><Loader2 size={14} class="animate-spin" aria-hidden="true" />Considering the scene…</span>
-					{/if}
-					{#each suggestions as suggestion, index (index)}
-						<button
-							type="button"
-							class="chip suggestion-chip"
-							onclick={() => handleSuggestionSelect(suggestion)}
-							title={suggestion.text}
-							aria-label={`Use suggestion: ${suggestion.text}`}
-						>{suggestion.brief ?? suggestion.text}</button>
-					{/each}
-				</div>
-			{/if}
 			<ActionInput
 				onTurnStart={handleTurnStart}
 				onTurnEnd={handleTurnEnd}
@@ -1141,16 +1110,11 @@
 	.latest-pill { position: absolute; bottom: var(--space-3); left: 50%; z-index: var(--z-sticky); display: inline-flex; align-items: center; gap: 6px; min-height: var(--control-h); padding: 0 14px; transform: translateX(-50%); border-radius: var(--r-full); background: var(--bg-elevated); box-shadow: var(--elevation-overlay); color: var(--text-primary); font: var(--weight-medium) var(--fs-13) / var(--lh-tight) var(--font-ui); transition: background-color var(--dur-1) var(--ease-out); }
 	.latest-pill:hover { background: color-mix(in srgb, var(--bg-elevated) 88%, var(--text-primary)); }
 
-	/* Composer dock: the field card and suggestion chips share the reader column. */
+	/* Composer dock on the reader column. */
 	.composer-dock { flex-shrink: 0; padding: var(--space-2) var(--gutter) var(--space-3); background: linear-gradient(180deg, transparent, var(--bg-reader) 15%); }
 	/* Safe-area padding only while the phone tab bar is not below the composer. */
 	.composer-dock.pad-safe { padding-bottom: max(env(safe-area-inset-bottom, 0px), 12px); }
 	.composer-column { max-width: var(--reader-column); margin: 0 auto; }
-	.suggestion-row { display: flex; align-items: center; gap: var(--space-2); margin-bottom: var(--space-2); }
-	.suggestion-row > * { flex-shrink: 0; }
-	.suggestion-chip { display: inline-block; max-width: min(20rem, 80vw); overflow: hidden; color: var(--text-secondary); line-height: calc(var(--control-h) - 14px); text-overflow: ellipsis; white-space: nowrap; }
-	.suggestion-chip:hover { color: var(--text-primary); }
-	.suggestion-loading { display: inline-flex; align-items: center; gap: 6px; padding: 0 var(--space-1); color: var(--text-muted); font: var(--weight-regular) var(--fs-12) / var(--lh-ui) var(--font-ui); }
 	@media (min-width: 640px) {
 		/* The same gutters as .reader-scroll (none where scrollbars overlay), so the field matches the reader column. */
 		.composer-dock { overflow: hidden; scrollbar-gutter: stable both-edges; padding-bottom: var(--space-4); }
@@ -1188,6 +1152,9 @@
 	.move-label { display: flex; gap: 7px; align-items: center; color: var(--text-accent); margin-bottom: 5px; font-weight: var(--weight-medium); font-size: var(--fs-12); }
 	.passage-footer { align-items: center; }
 	.passage-footer-spacer { height: 1px; background: linear-gradient(90deg, var(--story-rule), transparent 92%); }
+	.streaming-passage { opacity: 0.96; }
+	.streaming-cursor { display: inline-block; width: 2px; height: 1.05em; margin-left: 2px; vertical-align: -0.15em; background: var(--text-accent); animation: streaming-blink 1s steps(2, start) infinite; }
+	@keyframes streaming-blink { to { opacity: 0; } }
 	.focus-mode .reader-frame { background: var(--bg-reader); }
 	.focus-mode .player-move { background: transparent; padding-block: 3px; }
 	.focus-mode .move-label { display: none; }

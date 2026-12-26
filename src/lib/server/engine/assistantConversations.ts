@@ -11,7 +11,7 @@ import { requireResolvedServiceProfile, resolveServiceGeneration } from './llmSe
 import { agentRunHash } from './agentRunHash';
 import { allowedAgentTools } from './agentPolicy';
 import { getAgentSettings } from './agentSettings';
-import { assertAssistantReplySupported, assistantToolDefinitions, assistantToolSchema, executeAssistantTool, implementedAssistantTools } from './assistantTools';
+import { assertAssistantReplySupported, assistantToolDefinitions, assistantToolSchema, executeAssistantTool, implementedAssistantTools, isRetiredAssistantSourceCall, rejectRetiredAssistantSourceCall, rejectRetiredAssistantTool, retiredAssistantToolDefinition } from './assistantTools';
 import { prepareAssistantConversationContext } from './assistantContextDigest';
 import { assistantRunUsage, summarizeAssistantUsage, type AssistantUsageRow } from './assistantUsage';
 import { restoreContentHistoryInTransaction, saveContentTypeInTransaction } from './content';
@@ -19,7 +19,7 @@ import { storyEditRequest } from '$lib/contracts/assistantStoryContent';
 import { applyAssistantStoryEdit, undoAssistantStoryEdit } from './assistantStoryContent';
 import { MutationError } from './mutationSafety';
 import { observedAssistantSources } from './assistantSources';
-import { cancelAssistantBatch, cancelAssistantBatchInTransaction, reconcileAssistantBatchFailures } from './assistantBatchPlan';
+import { cancelAssistantBatch, cancelAssistantBatchInTransaction, retireAssistantBatchesInConversation } from './assistantBatchPlan';
 import { publishAssistantBatchReports } from './assistantBatchReport';
 import { readSourceFile } from './sourceFiles';
 import { AGENT_RUNTIME_VERSION, configuredAgentRuntimeLimits, createAgentRuntimeBudget, runAgentRuntime, type AgentRuntimeLimits, type AgentRuntimeState } from './agentRuntime';
@@ -112,7 +112,7 @@ export async function readAssistantConversation(input: unknown) {
   const scope = conversationSchema.parse(input);
   const conversation = await scopedConversation(scope);
   await getDb().execute(sql`update assistant_runs set status='failed',error='Assistant reply was interrupted before completion.',lease_until=null,updated_at=now() where conversation_id=${conversation.id} and status='running' and lease_until<now() and coalesce(result->>'runtimeVersion','legacy')<>${AGENT_RUNTIME_VERSION}`);
-  await reconcileAssistantBatchFailures({ projectId: scope.projectId, ...(scope.gameId ? { gameId: scope.gameId } : {}), conversationId: scope.conversationId });
+  await retireAssistantBatchesInConversation({ projectId: scope.projectId, ...(scope.gameId ? { gameId: scope.gameId } : {}), conversationId: scope.conversationId });
   await publishAssistantBatchReports(scope);
   const messages = await getDb().execute(sql`select * from (select id,role,content,status,source_refs,usage,created_at from assistant_messages where conversation_id=${conversation.id} order by created_at desc,id desc limit 100) recent order by created_at,id`);
   const [run] = await getDb().execute(sql`select id,status,error,result,lease_until,created_at from assistant_runs where conversation_id=${conversation.id} order by created_at desc,id desc limit 1`);
@@ -364,7 +364,7 @@ async function advanceAssistantRun(request: z.infer<typeof sendSchema>, conversa
           try {
             result = await executeAssistantTool({ runId, conversationId: request.conversationId, projectId: request.projectId, gameId: request.gameId ?? null, signal, leaseOwner }, call);
           } catch (error) {
-            if (error instanceof MutationError && ['REVISION_CONFLICT', 'SCHEMA_CONFLICT', 'INVALID_FIELD', 'SOURCE_CHANGED', 'SOURCE_RANGE_INVALID'].includes(error.code)) {
+            if (error instanceof MutationError && ['REVISION_CONFLICT', 'SCHEMA_CONFLICT', 'INVALID_FIELD', 'SOURCE_CHANGED', 'SOURCE_RANGE_INVALID', 'SOURCE_UNAVAILABLE'].includes(error.code)) {
               return { content: JSON.stringify({ error: error.code, message: error.message, callId: call.callId }), isError: true };
             }
             throw error;
@@ -373,6 +373,28 @@ async function advanceAssistantRun(request: z.infer<typeof sendSchema>, conversa
           const pause = !!result && typeof result === 'object' && ['pendingQuestionId', 'pendingRestoreId', 'pendingApprovalId'].some(key => key in result);
           return { content: JSON.stringify(result), details: result, pause };
         },
+        hiddenTools: [{
+          definition: retiredAssistantToolDefinition,
+          execute: async (nativeCall, signal) => {
+            signal.throwIfAborted();
+            await assertConnection();
+            if (chatgptBinding) await assertCurrentChatgptBinding(chatgptBinding);
+            try {
+              const result = await rejectRetiredAssistantTool({ runId, conversationId: request.conversationId, projectId: request.projectId, gameId: request.gameId ?? null, signal, leaseOwner },
+                { tool: nativeCall.name, callId: nativeCall.id, args: nativeCall.arguments ?? {} });
+              if (!observations.some(row => row.callId === nativeCall.id)) observations.push({ tool: nativeCall.name, callId: nativeCall.id, result });
+              return { content: JSON.stringify(result), details: result, isError: true };
+            } catch (error) {
+              if (error instanceof MutationError && ['REVISION_CONFLICT', 'SCHEMA_CONFLICT', 'INVALID_FIELD'].includes(error.code)) {
+                return { content: JSON.stringify({ error: error.code, message: error.message, callId: nativeCall.id }), isError: true };
+              }
+              if (error instanceof z.ZodError) {
+                return { content: JSON.stringify({ error: 'INVALID_FIELD', message: 'Retired batch call arguments were invalid.', callId: nativeCall.id }), isError: true };
+              }
+              throw error;
+            }
+          },
+        }],
       });
       runtime = { messages: outcome.messages, budget: outcome.budget };
       if (outcome.status === 'paused') return readAssistantConversation(readScope);
@@ -400,7 +422,36 @@ async function advanceAssistantRun(request: z.infer<typeof sendSchema>, conversa
       if (generation.finishReason === 'length') throw new Error('Assistant provider reached its output limit before completing a decision.');
       if (generation.toolCalls?.length) {
         if (round === 6 || generation.toolCalls.length !== 1) throw new Error('Assistant tool-round limit reached.');
-        const toolCall = assistantToolSchema.parse({ tool: generation.toolCalls[0].name, callId: generation.toolCalls[0].id, args: generation.toolCalls[0].arguments });
+        const rawCall = { tool: generation.toolCalls[0].name, callId: generation.toolCalls[0].id, args: generation.toolCalls[0].arguments };
+        if (rawCall.tool === 'subagent') {
+          let result: unknown;
+          try {
+            result = await rejectRetiredAssistantTool({ runId, conversationId: request.conversationId, projectId: request.projectId, gameId: request.gameId ?? null, signal: abort.signal }, rawCall);
+          } catch (error) {
+            if (error instanceof MutationError && ['REVISION_CONFLICT', 'SCHEMA_CONFLICT', 'INVALID_FIELD'].includes(error.code)) {
+              result = { error: error.code, message: error.message, callId: rawCall.callId };
+            } else if (error instanceof z.ZodError) {
+              result = { error: 'INVALID_FIELD', message: 'Retired batch call arguments were invalid.', callId: rawCall.callId };
+            } else throw error;
+          }
+          observations.push({ tool: 'subagent', callId: rawCall.callId, result });
+          continue;
+        }
+        if (isRetiredAssistantSourceCall(rawCall)) {
+          let result: unknown;
+          try {
+            result = await rejectRetiredAssistantSourceCall({ runId, conversationId: request.conversationId, projectId: request.projectId, gameId: request.gameId ?? null, signal: abort.signal }, rawCall);
+          } catch (error) {
+            if (error instanceof MutationError && ['REVISION_CONFLICT', 'SCHEMA_CONFLICT', 'INVALID_FIELD'].includes(error.code)) {
+              result = { error: error.code, message: error.message, callId: rawCall.callId };
+            } else if (error instanceof z.ZodError) {
+              result = { error: 'INVALID_FIELD', message: 'Retired source folder call arguments were invalid.', callId: rawCall.callId };
+            } else throw error;
+          }
+          observations.push({ tool: rawCall.tool, callId: rawCall.callId, result });
+          continue;
+        }
+        const toolCall = assistantToolSchema.parse(rawCall);
         const signature = agentRunHash({ tool: toolCall.tool, args: toolCall.args });
         if (requestedTools.has(signature)) throw new Error(`Assistant repeated the same ${toolCall.tool} call instead of continuing from its result.`);
         requestedTools.add(signature);

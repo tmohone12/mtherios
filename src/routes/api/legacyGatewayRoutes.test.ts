@@ -175,7 +175,7 @@ vi.mock('$lib/server/turn/context', () => ({
 }));
 
 vi.mock('$lib/server/turn/promptPacket', () => ({
-	buildServerTurnPrompt: vi.fn(() => {
+	buildTurnPrompt: vi.fn(() => {
 		throw new Error('legacy prompt packet path should not run');
 	}),
 	buildStateExtractionPrompt: vi.fn(() => {
@@ -546,6 +546,53 @@ describe('legacy API route gateway compatibility', () => {
 				args: { entryLimit: 33 },
 			},
 		]);
+	});
+
+	it('shares one transcript page handler across both URLs', async () => {
+		const entries = await import('./stories/[id]/entries/+server');
+		const transcript = await import('./stories/[id]/transcript/+server');
+		expect(entries.GET).toBe(transcript.GET);
+	});
+
+	describe.each([
+		{ path: 'entries', load: () => import('./stories/[id]/entries/+server') },
+		{ path: 'transcript', load: () => import('./stories/[id]/transcript/+server') },
+	])('$path paging', ({ path, load }) => {
+		async function page(query: string, params: { id?: string } = { id: 'story_alpha' }) {
+			const { GET } = await load();
+			return GET({
+				params,
+				url: new URL(`http://localhost/api/stories/story_alpha/${path}?${query}`),
+			} as Parameters<typeof GET>[0]);
+		}
+
+		it.each([
+			{ query: 'beforePosition=0&cursor=9&limit=12px&branchId=side', beforePosition: 0, limit: 12, branchId: 'side' },
+			{ query: 'beforePosition=7&cursor=9&limit=0', beforePosition: 7, limit: 80, branchId: null },
+			{ query: 'beforePosition=bad&cursor=9&limit=-1', beforePosition: 9, limit: 80, branchId: null },
+			{ query: 'cursor=9&limit=bad', beforePosition: 9, limit: 80, branchId: null },
+			{ query: '', beforePosition: null, limit: 80, branchId: null },
+		])('forwards paging arguments for ?$query', async ({ query, ...args }) => {
+			const response = await page(query);
+			expect(response.status).toBe(200);
+			expect(await readJson(response)).toEqual({ routedThroughGateway: true });
+			expect(commandCalls).toStrictEqual([{ storyId: 'story_alpha', command: 'campaign.transcriptPage', args }]);
+		});
+
+		it('rejects a missing story id without dispatching', async () => {
+			const response = await page('', {});
+			expect(response.status).toBe(400);
+			expect(await readJson(response)).toEqual({ error: 'Missing story id.' });
+			expect(commandCalls).toEqual([]);
+		});
+
+		it('maps a backend failure to a JSON error', async () => {
+			const { executeEngineCommand } = await import('$lib/server/engine/command');
+			vi.mocked(executeEngineCommand).mockRejectedValueOnce(new Error('Page read failed.'));
+			const response = await page('cursor=9');
+			expect(response.status).toBe(500);
+			expect(await readJson(response)).toEqual({ error: 'Page read failed.' });
+		});
 	});
 
 	it('wraps transcript page reads in the engine command envelope', async () => {

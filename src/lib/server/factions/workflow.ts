@@ -11,7 +11,7 @@ import { chooseJevOption, isJevModel } from '$lib/server/turn/jev';
 import { generationAttemptResult, recordGenerationApiCalls } from '$lib/server/engine/generationAccounting';
 import { readableMemorySummary } from '$lib/services/ai/context/mtheriosSummaryFormat';
 import { actorPacket, factionActorGoals, factionDecisionOptions, factionPlannerPrompt, FACTION_PLANNER_PROMPT, fingerprint, forecastsSchema, record, strings, validateIntentions, worldDay, type Attempt } from './intentions';
-import { isWorldSimEligibleFaction } from './autonomy';
+import { isWorldSimEligibleFaction } from '$lib/services/ai/context/factionEligibility';
 import { negotiationCanonicalTerms,negotiationSandboxSchema, RELIEF_NEGOTIATION_INFERENCE_TIMEOUT_MS, runNegotiationStep, type NegotiationAdapters } from './negotiationPrototype';
 import { validateForecasts } from './forecastValidation';
 import { decisionClock, factionKnowledgeActors, resolveDecisionAuthority, selectFactionReviews } from './decisionContext';

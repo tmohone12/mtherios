@@ -12,6 +12,7 @@ import {
 } from '$lib/server/memory/embeddings';
 import { WORLD_RECORD_TYPES, listWorldRecords } from './worldRecords';
 import { storyScopedCollection } from '$lib/server/wiki/storyIdentity';
+import { nowIso, asRecord, asStringArray } from '$lib/server/values';
 
 type JsonRecord = Record<string, unknown>;
 
@@ -52,10 +53,6 @@ const UNUSABLE_STATUSES: Record<string, ReadonlySet<string>> = {
 	threads: new Set(['closed']),
 };
 
-function nowIso(): string {
-	return new Date().toISOString();
-}
-
 function q(identifier: string): string {
 	return `"${identifier.replace(/"/g, '""')}"`;
 }
@@ -72,14 +69,6 @@ function hashText(value: string): string {
 function uuidFromHash(hash: string): string {
 	const clean = hash.padEnd(32, '0').slice(0, 32);
 	return `${clean.slice(0, 8)}-${clean.slice(8, 12)}-4${clean.slice(13, 16)}-a${clean.slice(17, 20)}-${clean.slice(20, 32)}`;
-}
-
-function asStringArray(value: unknown): string[] {
-	return Array.isArray(value) ? value.filter((item): item is string => typeof item === 'string') : [];
-}
-
-function asRecord(value: unknown): JsonRecord {
-	return value && typeof value === 'object' && !Array.isArray(value) ? value as JsonRecord : {};
 }
 
 function firstString(row: JsonRecord, keys: string[]): string {

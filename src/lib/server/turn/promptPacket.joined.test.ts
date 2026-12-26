@@ -1,6 +1,6 @@
 import { expect, it } from 'vitest';
 import { capture, coast } from '../evals/gmContinuity';
-import { buildNpcDialoguePrompt, npcDialogueSpans } from './dialoguePass';
+import { npcDialogueSpans } from './dialoguePass';
 
 // The same synthetic request can be captured on the pre-integration snapshot.
 it.each([6000, 8000, 10000, 15000, 30000])('keeps the answer and sparse partner, not the letter writer, at %i', async continuityTarget => {
@@ -34,12 +34,10 @@ it.each([6000, 8000, 10000, 15000, 30000])('keeps the answer and sparse partner,
 	const cards = packet.dialogueActorCards;
 	const draft = 'A letter from Orven says, “Report.” Rhea says, “Why?”';
 	const spans = npcDialogueSpans(draft, action, cards);
-	const rewrite = buildNpcDialoguePrompt({ draft, spans, playerAction: action, context: packet.prompt,
-		contextRecords: packet.contextRecords, actorCards: cards, messages: packet.messages, gmToolObservations: '' });
 	const cue = '[Play]: Protect the ferryman';
 	const actions = text.split(action).length - 1;
 	if (process.env.NPC_CAPTURE) process.stdout.write(JSON.stringify({ continuityTarget, tokens, dialogue: breakdown.dialogue, pairs, actions,
-		lead: cards[0]?.id, cue: text.includes(cue), rewriteCue: rewrite.includes(cue), publicFact: text.includes('eastern fleet'),
+		lead: cards[0]?.id, cue: text.includes(cue), publicFact: text.includes('eastern fleet'),
 		senderVoice: text.includes('VOICE_Orven'), privateBelief: text.includes('PRIVATE_ORVEN') }) + '\n');
 	expect(current?.role).toBe('user');
 	expect(current?.content.includes(action)).toBe(true);
@@ -51,7 +49,7 @@ it.each([6000, 8000, 10000, 15000, 30000])('keeps the answer and sparse partner,
 	expect(cards[0].id).toBe('rhea');
 	expect(cards.map(c => c.id)).not.toContain('orven');
 	expect(spans.map(s => s.speakerId)).toEqual(['rhea']);
-	for (const surface of [text, cards[0].text, rewrite]) {
+	for (const surface of [text, cards[0].text]) {
 		expect(surface.includes(cue)).toBe(true);
 		expect(/VOICE_Orven|PRIVATE_ORVEN/.test(surface)).toBe(false);
 	}

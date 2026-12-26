@@ -19,6 +19,7 @@ import { classifyBackendJobFailure } from './failureClassification';
 import { findMemoryCoverageGaps, type MemoryCoverageEntry } from './memoryCoverage';
 import { SummaryGenerationError } from './summaryCheckpoints';
 import { enqueueChapterFollowUpJobs } from './outbox';
+import { nowIso, asRecord } from '$lib/server/values';
 
 export const CHAPTER_WINDOW_STATES = ['waiting', 'ready', 'generating', 'validated', 'committed',
 	'retryable_failure', 'needs_configuration', 'uncertain_dispatch', 'invalidated'] as const;
@@ -52,8 +53,6 @@ type Tx = Parameters<Parameters<Db['transaction']>[0]>[0];
 export type ChapterWindowDb = Db | Tx;
 type TranscriptRow = Pick<ChapterSourceEntry, 'id' | 'type' | 'content' | 'position' | 'parentId' | 'branchId' | 'metadata'>;
 
-const nowIso = () => new Date().toISOString();
-const asRecord = (value: unknown): Record<string, unknown> => value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {};
 function stable(value: unknown): unknown {
 	if (Array.isArray(value)) return value.map(stable);
 	if (value && typeof value === 'object') return Object.fromEntries(Object.entries(value).filter(([, item]) => item !== undefined).sort(([a], [b]) => a.localeCompare(b)).map(([key, item]) => [key, stable(item)]));

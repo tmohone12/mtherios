@@ -14,6 +14,7 @@ import {
 	type SecretListItem,
 	type SecretListResult,
 } from '$lib/contracts/secretLeaks';
+import { nowIso, asRecord } from '$lib/server/values';
 
 type FactRow = typeof facts.$inferSelect;
 type Db = ReturnType<typeof getDb>;
@@ -24,9 +25,8 @@ const SECRET_STATUSES = ['active', 'contested', 'disputed'];
 const MAX_LEAKABLE_SECRETS = 100;
 const QUESTION_WORDS = /\b(?:ask|asks|asked|asking|question|questions|questioned|interrogate|interrogates|demand|demands|demanded|press|presses|pressed|confront|confronts|confronted|tell me|what do you know|who are you|is it true)\b/i;
 
-const asRecord = (value: unknown): Record<string, unknown> => value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {};
 const asStringArray = (value: unknown): string[] => Array.isArray(value) ? value.filter((item): item is string => typeof item === 'string' && item.trim().length > 0) : [];
-const nowIso = () => new Date().toISOString();
+
 const compact = (value: string, max: number): string => {
 	const text = value.replace(/\s+/g, ' ').trim();
 	return text.length <= max ? text : `${text.slice(0, max - 1).trimEnd()}…`;

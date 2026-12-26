@@ -244,18 +244,30 @@ export function fromGeminiResponse(data: unknown, model: string): Json {
 export function fromGeminiStreamEvent(data: unknown, model: string): Json | null {
 	const source = record(data);
 	if (source.error) return { choices: [{ index: 0, delta: {}, finish_reason: 'error', error: record(source.error) }], error: record(source.error) };
-	const { text, native } = candidateParts(source);
+	const { parts, text, calls, native } = candidateParts(source);
 	const blocked = record(source.promptFeedback).blockReason;
 	const usage = openAiUsage(source.usageMetadata);
-	if (!text && !native && !usage && !blocked) return null;
+	const keepParts = calls.length > 0 || parts.some(part => part.thoughtSignature != null || part.thought_signature != null);
+	if (!text && !calls.length && !keepParts && !native && !usage && !blocked) return null;
 	const failure = blocked && !list(source.candidates).length ? { code: 422, message: `Google blocked the prompt (${String(blocked)}).` } : null;
+	const toolCalls = calls.map((call, index) => ({
+		index,
+		id: typeof call.id === 'string' && call.id ? call.id : `call_${randomUUID()}`,
+		type: 'function',
+		function: { name: String(call.name ?? ''), arguments: JSON.stringify(record(call.args)) },
+	}));
 	// Whether any text came is known only to the reader; a filtered or cut-off stream still ends as a reply there.
-	const reason = failure ? 'error' : native ? finishReason(native, true, false) : null;
+	const reason = failure ? 'error' : native ? finishReason(native, true, toolCalls.length > 0) : null;
+	const delta: Json = {
+		...(text ? { content: text } : {}),
+		...(toolCalls.length ? { tool_calls: toolCalls } : {}),
+		...(keepParts ? { reasoning_details: [{ type: NATIVE_PARTS, parts }] } : {}),
+	};
 	return {
 		id: typeof source.responseId === 'string' ? source.responseId : null,
 		object: 'chat.completion.chunk',
 		model: typeof source.modelVersion === 'string' ? source.modelVersion : model,
-		choices: [{ index: 0, delta: text ? { content: text } : {}, finish_reason: reason, ...(native ? { native_finish_reason: String(native) } : {}), ...(failure ? { error: failure } : {}) }],
+		choices: [{ index: 0, delta, finish_reason: reason, ...(native ? { native_finish_reason: String(native) } : {}), ...(failure ? { error: failure } : {}) }],
 		...(usage ? { usage } : {}),
 		...(failure ? { error: failure } : {}),
 	};

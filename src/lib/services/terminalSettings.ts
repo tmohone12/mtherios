@@ -1,15 +1,9 @@
-import { SERVICE_DEFINITIONS, settings } from '$lib/stores/settings.svelte';
+import { settings } from '$lib/stores/settings.svelte';
 import { PROVIDERS } from '$lib/services/ai/sdk/providers/config';
 import type { APIProfile, ProviderType, ReasoningEffort } from '$lib/types';
 import { llmServiceSettingSchema } from '$lib/contracts/engine';
 import type { EngineCommandResponse, LlmServiceSettingPatch } from '$lib/contracts/engine';
 import { catalogApiKeyRef } from '$lib/contracts/providerKeyRefs';
-
-function serviceDefaultKey(serviceId: string): 'narrative' | 'classification' {
-	return serviceId === 'classifier' || serviceId === 'characterUpdate' || serviceId === 'worldSimulation' || serviceId === 'smallBrain' || serviceId === 'activeRecall' || serviceId === 'actorDecision' || serviceId === 'continuityReview'
-		? 'classification'
-		: 'narrative';
-}
 
 export function defaultTerminalApiKeyRef(providerType: ProviderType): string {
 	return catalogApiKeyRef(providerType, PROVIDERS[providerType]?.requiresApiKey ?? true);
@@ -45,88 +39,6 @@ export async function patchTerminalLlmSettings(payload: LlmServiceSettingPatch[]
 	}
 }
 
-/** A task without its own saved model or profile inherits its role on the server. */
-export function browserServiceIsExplicit(serviceId: string): boolean {
-	const raw = settings.serviceConfigs[serviceId];
-	return serviceId === 'narrative' || Boolean(raw?.model || raw?.profileId);
-}
-
-function terminalSettingForService(serviceId: string): LlmServiceSettingPatch | null {
-	const config = settings.getServiceConfig(serviceId);
-	const profile = settings.getServiceProfile(serviceId) ?? settings.activeProfile;
-	if (!profile) return null;
-
-	const providerType = profile.providerType as ProviderType;
-	const provider = PROVIDERS[providerType];
-	if (!provider) return null;
-	const serviceDefaults = provider.services?.[serviceDefaultKey(serviceId)] ?? provider.services?.narrative;
-	const model = config.model || serviceDefaults?.model || provider.fallbackModels[0] || null;
-	// Never send a resolved inherited model as though the user chose it for this task.
-	const connection = browserServiceIsExplicit(serviceId) ? {
-		providerType,
-		baseUrl: profile.baseUrl ?? provider.baseUrl ?? null,
-		model,
-		apiKeyRef: terminalApiKeyRefForProfile(profile),
-	} : {};
-
-	return {
-		serviceId,
-		...connection,
-		temperature: config.temperature,
-		maxTokens: config.maxTokens,
-		enabled: config.enabled,
-		systemPromptOverride: config.systemPromptOverride?.trim() || null,
-		metadata: {
-			source: 'frontend_settings',
-			profileId: profile.id,
-			profileName: profile.name,
-			profileProviderType: profile.providerType,
-			browserProfileHasLocalKey: Boolean(profile.apiKey),
-			...(serviceId === 'dialogue' ? { dialogueMode: config.dialogueMode === 'important' ? 'important' : 'all' } : {}),
-			...(serviceId === 'batchAuthoring' && config.batchMaxCostUsd != null && config.batchInputUsdPerMillion != null && config.batchOutputUsdPerMillion != null
-				? { batchBudget: { maxCostUsd: config.batchMaxCostUsd, inputUsdPerMillion: config.batchInputUsdPerMillion,
-					outputUsdPerMillion: config.batchOutputUsdPerMillion } } : {}),
-			syncedAt: new Date().toISOString(),
-		},
-	};
-}
-
-function terminalSecretForService(serviceId: string): TerminalSecretRef | null {
-	const profile = settings.getServiceProfile(serviceId) ?? settings.activeProfile;
-	const ref = terminalApiKeyRefForProfile(profile);
-	const value = profile?.apiKey?.trim();
-	if (!ref || !value) return null;
-	return { ref, value };
-}
-
-function uniqueSecrets(items: Array<TerminalSecretRef | null>): TerminalSecretRef[] {
-	const byRef = new Map<string, TerminalSecretRef>();
-	for (const item of items) {
-		if (item?.ref && item.value) byRef.set(item.ref, item);
-	}
-	return [...byRef.values()];
-}
-
-export async function syncTerminalLlmSettingsFromBrowser(serviceIds = Object.keys(SERVICE_DEFINITIONS), saveSecrets = false): Promise<void> {
-	const activeIds = serviceIds.filter(serviceId => Object.hasOwn(SERVICE_DEFINITIONS, serviceId));
-	const payload = activeIds
-		.map(terminalSettingForService)
-		.filter((item): item is LlmServiceSettingPatch => Boolean(item));
-	const secrets = saveSecrets ? uniqueSecrets(activeIds.map(terminalSecretForService)) : [];
-	await patchTerminalLlmSettings(payload, secrets);
-}
-
-/** Anthropic model IDs for a saved server setting; the server uses the key, which stays there. */
-export async function fetchSavedAnthropicModels(apiKeyRef: string, baseUrl: string | null): Promise<string[]> {
-	const response = await fetch('/api/engine/command', {
-		method: 'POST', headers: { 'Content-Type': 'application/json' },
-		body: JSON.stringify({ storyId: '__app__', command: 'settings.llm.models', args: { apiKeyRef, baseUrl } }),
-	});
-	const body = await response.json();
-	if (!response.ok || body.status !== 'succeeded') throw new Error(body.error || 'Could not fetch Anthropic models.');
-	return Array.isArray(body.result?.models) ? body.result.models.filter((id: unknown): id is string => typeof id === 'string') : [];
-}
-
 /** Server settings are authoritative. Secret values are never fetched into the browser. */
 export async function refreshTerminalLlmSettings(): Promise<void> {
 	const response = await fetch('/api/engine/command', {
@@ -144,16 +56,10 @@ export async function refreshTerminalLlmSettings(): Promise<void> {
 		profiles.set(id, { ...previous, id, name: `Server ${PROVIDERS[row.providerType as ProviderType].name ?? row.providerType}`, providerType: row.providerType as ProviderType,
 			apiKey: '', terminalApiKeyRef: row.apiKeyRef, baseUrl: row.baseUrl ?? undefined,
 			customModels: previous?.customModels ?? [], fetchedModels: previous?.fetchedModels ?? [], reasoningModels: previous?.reasoningModels ?? [], hiddenModels: previous?.hiddenModels ?? [], favoriteModels: previous?.favoriteModels ?? [], createdAt: previous?.createdAt ?? Date.now() });
-		const batchBudget = row.serviceId === 'batchAuthoring' && row.metadata?.batchBudget && typeof row.metadata.batchBudget === 'object'
-			? row.metadata.batchBudget as Record<string, unknown> : null;
 		// Inherited rows stay inherited in the browser; only explicit task overrides become browser overrides.
 		const inherited = row.metadata?.inherited === true && row.serviceId !== 'narrative';
 		settings.serviceConfigs[row.serviceId] = { model: inherited ? '' : row.model ?? '', effectiveModel: row.model ?? '', inherited,
-			temperature: row.temperature, maxTokens: row.maxTokens, enabled: row.enabled, systemPromptOverride: row.systemPromptOverride ?? '', profileId: inherited ? '' : id,
-			...(row.serviceId === 'dialogue' ? { dialogueMode: row.metadata?.dialogueMode === 'important' ? 'important' as const : 'all' as const } : {}),
-			...(batchBudget ? { batchMaxCostUsd: typeof batchBudget.maxCostUsd === 'number' ? batchBudget.maxCostUsd : null,
-				batchInputUsdPerMillion: typeof batchBudget.inputUsdPerMillion === 'number' ? batchBudget.inputUsdPerMillion : null,
-				batchOutputUsdPerMillion: typeof batchBudget.outputUsdPerMillion === 'number' ? batchBudget.outputUsdPerMillion : null } : {}) };
+			temperature: row.temperature, maxTokens: row.maxTokens, enabled: row.enabled, systemPromptOverride: row.systemPromptOverride ?? '', profileId: inherited ? '' : id };
 		if (row.serviceId === 'narrative') {
 			settings.activeProfileId = id;
 			Object.assign(settings.narrativeSettings, { model: row.model ?? '', temperature: row.temperature, maxTokens: row.maxTokens, reasoningEffort: (row.reasoningEffort ?? 'off') as ReasoningEffort });

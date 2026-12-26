@@ -34,24 +34,15 @@ export interface ServiceConfig {
 	/** Server-resolved model when this task inherits its role; never saved as an override. */
 	effectiveModel?: string;
 	inherited?: boolean;
-	dialogueMode?: 'all' | 'important';
-	batchMaxCostUsd?: number | null;
-	batchInputUsdPerMillion?: number | null;
-	batchOutputUsdPerMillion?: number | null;
 }
 
 export const SERVICE_DEFINITIONS: Record<string, { label: string; description: string; profile: string; defaultTemp: number; defaultMaxTokens: number; defaultEnabled?: boolean }> = {
 	assistant: { label: 'Authoring Assistant', description: 'Separate model for project and game authoring conversations', profile: 'assistant', defaultTemp: 0.5, defaultMaxTokens: 4096, defaultEnabled: false },
-	batchAuthoring: { label: 'Batch Authoring', description: 'Separate model and spend ceiling for bounded authoring helpers', profile: 'batchAuthoring', defaultTemp: 0.3, defaultMaxTokens: 4096, defaultEnabled: false },
 	narrative: { label: 'GameMaster', description: 'Main story generation and turn authority', profile: 'narrative', defaultTemp: 1.0, defaultMaxTokens: 4096 },
-	dialogue: { label: 'NPC Dialogue', description: 'Optional second model that revises NPC speech after the GameMaster sets the scene', profile: 'dialogue', defaultTemp: 0.7, defaultMaxTokens: 2048, defaultEnabled: false },
-	storySetupAssist: { label: 'Story Setup Assist', description: 'Helps draft new-story titles, worlds, protagonists, and lore seeds', profile: 'narrative', defaultTemp: 0.8, defaultMaxTokens: 2048 },
 	classifier: { label: 'Turn Memory Extraction', description: 'Extract world state from completed turns for Memory & Context', profile: 'memoryContext', defaultTemp: 0.3, defaultMaxTokens: 4096 },
-	smallBrain: { label: 'Lore Master', description: 'Read-only cited context synthesis and canon review', profile: 'narrative', defaultTemp: 0.3, defaultMaxTokens: 1200 },
 	actorDecision: { label: 'Actor Decisions', description: 'Propose evidence-bound NPC responses for pivotal interactions', profile: 'narrative', defaultTemp: 0.2, defaultMaxTokens: 700, defaultEnabled: false },
 	continuityReview: { label: 'Continuity Review', description: 'Shadow-review completed narration for source-linked continuity risks', profile: 'narrative', defaultTemp: 0.1, defaultMaxTokens: 900, defaultEnabled: false },
 	characterUpdate: { label: 'Character Update', description: 'Refresh known character continuity from completed chapters', profile: 'narrative', defaultTemp: 0.2, defaultMaxTokens: 4096 },
-	suggestions: { label: 'Suggestions', description: 'Generate action suggestions', profile: 'guidance', defaultTemp: 0.8, defaultMaxTokens: 2048 },
 	memory: { label: 'Memory', description: 'Chapter summarization & retrieval', profile: 'memoryContext', defaultTemp: 0.3, defaultMaxTokens: 4096 },
 	loreManagement: { label: 'Lore Management', description: 'Discover and curate lorebook entries automatically', profile: 'memoryContext', defaultTemp: 0.3, defaultMaxTokens: 4096 },
 	entryRefinement: { label: 'Entry Refinement', description: 'Refine an entry with the memory and lore context', profile: 'memoryContext', defaultTemp: 0.4, defaultMaxTokens: 4096 },
@@ -77,11 +68,9 @@ export interface ServiceProfile {
 }
 
 export const SERVICE_PROFILES: ServiceProfile[] = [
-	{ id: 'narrative', label: 'GameMaster', description: 'Story model; expand services for World State and other tools', icon: '✍️', serviceIds: ['narrative', 'storySetupAssist', 'smallBrain', 'actorDecision', 'characterUpdate', 'strategicWorldBrain'] },
-	{ id: 'dialogue', label: 'NPC Dialogue', description: 'Optional model for spoken lines after the GameMaster draft', icon: '💬', serviceIds: ['dialogue'] },
+	{ id: 'narrative', label: 'GameMaster', description: 'Story model; expand services for World State and other tools', icon: '✍️', serviceIds: ['narrative', 'actorDecision', 'characterUpdate', 'strategicWorldBrain'] },
 	{ id: 'memoryContext', label: 'Memory & Context', description: 'Turn memory extraction and chapter/arc history', icon: '🧠', serviceIds: ['classifier', 'memory', 'arcCondensation'] },
-	{ id: 'guidance', label: 'Player Guidance', description: 'Optional player-visible suggestions', icon: '🧭', serviceIds: ['suggestions'] },
-	{ id: 'assistant', label: 'Authoring Assistant', description: 'Authoring model and bounded batch helpers', icon: 'A', serviceIds: ['assistant', 'batchAuthoring'] },
+	{ id: 'assistant', label: 'Authoring Assistant', description: 'Authoring model for project and game conversations', icon: 'A', serviceIds: ['assistant'] },
 ];
 
 /** Preserve old profile selections as explicit task overrides before changing group ownership. */
@@ -89,9 +78,8 @@ export function migrateConsolidatedProfiles(configs: Record<string, ServiceConfi
 	const nextConfigs = { ...configs };
 	const nextModels = { ...models };
 	for (const [oldGroup, services] of Object.entries({
-		worldState: ['classifier', 'smallBrain', 'actorDecision', 'continuityReview', 'characterUpdate'],
+		worldState: ['classifier', 'actorDecision', 'continuityReview', 'characterUpdate'],
 		deepSimulation: ['strategicWorldBrain'],
-		batchAuthoring: ['batchAuthoring'],
 		lorebook: ['loreManagement', 'entryRefinement'],
 	})) {
 		const model = models[oldGroup];
@@ -153,7 +141,6 @@ class SettingsStore {
 		autoSave: true,
 		spellcheckEnabled: false,
 		debugMode: false,
-		disableSuggestions: false,
 		disableActionPrefixes: false,
 		showReasoning: false,
 		sidebarWidth: 380,
@@ -382,7 +369,7 @@ class SettingsStore {
 		const def = SERVICE_DEFINITIONS[serviceId];
 		// Resolve model: per-service override → profile model → empty (provider default)
 		const profileModel = def ? (this.profileModels[def.profile] ?? '') : '';
-		const narrativeFallback = def && ['narrative', 'memoryContext', 'guidance'].includes(def.profile) && !existing?.profileId
+		const narrativeFallback = def && ['narrative', 'memoryContext'].includes(def.profile) && !existing?.profileId
 			? this.narrativeSettings.model
 			: '';
 		const fallbackModel = profileModel || narrativeFallback || '';

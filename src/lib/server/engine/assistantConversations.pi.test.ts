@@ -15,7 +15,6 @@ vi.mock('./llmSettings', () => ({
 }));
 vi.mock('./assistantContextDigest', () => ({ prepareAssistantConversationContext: async () => ({ recent: [], historical: '', sources: [] }) }));
 vi.mock('./assistantTools', async original => ({ ...await original<typeof import('./assistantTools')>(), executeAssistantTool: mocks.tool }));
-vi.mock('./assistantBatchPlan', async original => ({ ...await original<typeof import('./assistantBatchPlan')>(), reconcileAssistantBatchFailures: async () => undefined }));
 vi.mock('./assistantBatchReport', () => ({ publishAssistantBatchReports: async () => undefined }));
 
 import { answerAssistantQuestion, cancelAssistantRun, reconcileAssistantRuntimeMessages, resumeAssistantRun, sendAssistantMessage } from './assistantConversations';

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 
 // Source-text checks for the Settings and PWA surface (Quiet Ink stage 3F). Rendering is checked in the browser.
 const read = (path: string) => readFileSync(`src/lib/components/${path}`, 'utf8');
@@ -8,9 +8,7 @@ const OWNED = [
 	'settings/SettingsModal.svelte',
 	'settings/AgentSettingsPanel.svelte',
 	'settings/NarrativePresetsEditor.svelte',
-	'settings/PromptInspector.svelte',
 	'settings/PromptsPanel.svelte',
-	'settings/SourceMountSettings.svelte',
 	'settings/models/AdvancedModels.svelte',
 	'settings/models/ConnectionForm.svelte',
 	'settings/models/ConnectionsStrip.svelte',
@@ -56,8 +54,59 @@ describe('settings modal', () => {
 		expect(modal).toContain('label="Reader text size"');
 		expect(modal).toContain('settings.setFontSize(');
 		expect(modal).toContain('<Switch class="setting-switch" label="Auto-scroll to new content"');
-		expect(modal).toContain('label="Hide suggestions on this device"');
+		expect(modal).not.toContain('Hide suggestions');
 		expect(modal).not.toContain('type="checkbox"');
+	});
+
+	it('removes the removed browser helper surface from Settings', () => {
+		expect(modal).not.toContain('PromptInspector');
+		expect(modal).not.toContain("id: 'inspector'");
+		expect(modal).not.toContain('Suggestion and story-setup');
+		const prompts = read('settings/PromptsPanel.svelte');
+		const order = prompts.slice(prompts.indexOf('const SERVICE_ORDER'), prompts.indexOf('];', prompts.indexOf('const SERVICE_ORDER')));
+		expect(order).not.toContain("'suggestions'");
+		expect(order).not.toContain("'storySetupAssist'");
+		expect(order).not.toContain("'dialogue'");
+		const retired = prompts.slice(prompts.indexOf('const RETIRED_SERVICES'), prompts.indexOf(';', prompts.indexOf('const RETIRED_SERVICES')));
+		expect(retired).toContain("'dialogue'");
+		expect(prompts).not.toContain("serviceId === 'dialogue'");
+		expect(prompts).not.toContain('Style guidance + core dialogue rules');
+		const advanced = read('settings/models/AdvancedModels.svelte');
+		expect(advanced).not.toContain('Dialogue coverage');
+		expect(advanced).not.toContain('dialogueMode');
+		expect(advanced).not.toContain('setDialogueMode');
+	});
+
+	it('removes the retired adaptive GM research and batch authoring controls while keeping GM research controls', () => {
+		const panel = read('settings/AgentSettingsPanel.svelte');
+		expect(panel).not.toContain('gmAdaptiveResearch');
+		expect(panel).not.toContain('Adaptive GM research');
+		expect(panel).toContain("'gmResearch'");
+		expect(panel).toContain("'gmInvestigation'");
+		expect(panel).not.toContain('assistantSubagents');
+		expect(panel).not.toContain('Batch helpers');
+		expect(panel).not.toContain('batchAuthoring');
+		const drawer = read('settings/models/RoleDrawer.svelte');
+		for (const removed of ['BATCH_FIELDS', 'batchBudgetProblem', 'commitBatchBudget', 'Batch helpers',
+			'Max batch spend', 'Input USD per million tokens', 'Output USD per million tokens', 'batchEnabled']) {
+			expect(drawer, removed).not.toContain(removed);
+		}
+		expect(drawer).toContain('Agent run limits');
+		const advanced = read('settings/models/AdvancedModels.svelte');
+		expect(advanced).not.toContain('batchBudget');
+		expect(advanced).not.toContain('batch spend ceiling');
+		expect(read('settings/models/RoleRow.svelte')).not.toMatch(/authoring:\s*'[^']*batch/i);
+	});
+
+	it('removes local source folder settings while keeping agent preference saves and scoped tools', () => {
+		const panel = read('settings/AgentSettingsPanel.svelte');
+		expect(panel).not.toContain('SourceMountSettings');
+		expect(panel).not.toContain('Local source folders');
+		expect(panel).not.toContain('source.mounts');
+		expect(panel).toContain("command('settings.agent.save'");
+		expect(panel).toContain("command('settings.agent.get'");
+		expect(panel).toContain('Save tool preferences');
+		expect(existsSync('src/lib/components/settings/SourceMountSettings.svelte')).toBe(false);
 	});
 
 	it('keeps MemoryProcessingStatus in the Memory tab and drops the filler copy', () => {

@@ -63,13 +63,6 @@ function characterReferenceContext(proposal: JsonRecord): string {
 	return detail ? `${referenceContext}/${compact(detail, 60)}` : referenceContext;
 }
 
-function firstSourceEntry(proposal: JsonRecord): string {
-	const sourceEntryIds = Array.isArray(proposal.sourceEntryIds)
-		? proposal.sourceEntryIds.filter((value): value is string => typeof value === 'string' && value.trim().length > 0)
-		: [];
-	return sourceEntryIds[0] ?? '';
-}
-
 function characterContextName(proposal: JsonRecord): string {
 	const metadata = asRecord(proposal.metadata);
 	return asString(metadata.characterName, asString(proposal.targetRecordId, 'Character'));
@@ -114,17 +107,6 @@ export function formatProposalSummary(proposal: JsonRecord): string {
 		return `${characterContextName(proposal)} context update`;
 	}
 	return compact(proposal.proposalType, 120) || compact(proposal.id, 120) || 'Patch proposal';
-}
-
-export function formatProposalSubline(proposal: JsonRecord): string {
-	proposal = proposalRecordView(proposal);
-	const parts = [
-		asString(proposal.status),
-		asString(proposal.proposalType),
-		firstSourceEntry(proposal) ? `source ${firstSourceEntry(proposal)}` : '',
-	].filter(Boolean);
-	if (parts.length > 0) return parts.join(' / ');
-	return [asString(proposal.targetTable), asString(proposal.targetRecordId)].filter(Boolean).join(' / ');
 }
 
 export function formatProposalDescription(proposal: JsonRecord): string {

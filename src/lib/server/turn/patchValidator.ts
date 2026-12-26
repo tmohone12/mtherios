@@ -33,6 +33,7 @@ import { enqueueFactionCadenceJob, enqueueTurnProjectionJobs } from '$lib/server
 import { entityResolutionSummary, isCharacterTitleOnlyName, resolveEntityIdentity, shouldReuseResolvedEntity } from '$lib/server/memory/entityResolver';
 import { worldStateUpdateSchema, worldStateTimelineEventSchema, type WorldStateTimelineEvent, type WorldStateUpdate } from '$lib/services/ai/tools/schemas';
 import { isParallelPovEntry } from '$lib/services/ai/context/parallelPov';
+import { isReferenceFaction } from '$lib/services/ai/context/factionEligibility';
 import { durableCharacterEventMemoryList } from './characterEventMemory';
 import { knownPlaceForHeader, localKey, newLocationNameForHeader, parseHeaderPlace, planScenePath, scenePath } from './locationHeader';
 import { validateLocationParent } from '$lib/server/engine/locationRecords';
@@ -44,15 +45,14 @@ import { appendCharacterDevelopments, readCharacterDevelopments } from '$lib/con
 import { placementWriteTouches, settleCharacterPlacement, type PlacementIndex } from '$lib/contracts/characterPlacement';
 import { loadPlacementIndex, movePlayerToStoryLocation, settlePlacementForWrite } from '$lib/server/engine/characterPlacement';
 
-type TurnPersistenceDb = Pick<ReturnType<typeof getDb>, 'delete' | 'insert' | 'select' | 'update'>;
+import { creditRival, mayParticipate, rivalAtBoundary } from '../events/rivalPreparation';
+import { nowIso } from '$lib/server/values';
+
+type TurnPersistenceDb = Pick<ReturnType<typeof getDb>, 'delete' | 'insert' | 'select' | 'update' | 'execute'>;
 
 const extractedUpdateSchema = z.object({
 	update: worldStateUpdateSchema.default(() => worldStateUpdateSchema.parse({})),
 });
-
-function nowIso(): string {
-	return new Date().toISOString();
-}
 
 function id(prefix: string): string {
 	return `${prefix}_${globalThis.crypto?.randomUUID?.() ?? `${Date.now()}_${Math.random().toString(36).slice(2)}`}`;
@@ -872,6 +872,11 @@ async function applyCharacterAffiliations(db: TurnPersistenceDb, input: {
 }): Promise<void> {
 	if (!input.updates.length) return;
 	const factionRows = await db.select().from(factions).where(eq(factions.storyId, input.storyId)).limit(1000);
+	const linkedEntityIds = [...new Set(factionRows.map(faction => faction.entityId).filter((entityId): entityId is string => Boolean(entityId)))].slice(0, 1000);
+	const linkedEntities = linkedEntityIds.length
+		? await db.select().from(entities).where(and(eq(entities.storyId, input.storyId), inArray(entities.id, linkedEntityIds))).limit(linkedEntityIds.length)
+		: [];
+	const linkedEntityById = new Map(linkedEntities.map(entity => [entity.id, entity]));
 	const aliases = await db.select().from(entityAliases).where(eq(entityAliases.storyId, input.storyId)).limit(3000);
 	const factionNames = (faction: typeof factions.$inferSelect) => [faction.name, ...aliases.filter(alias => alias.entityId === faction.entityId).map(alias => alias.alias)];
 	const membershipRows = await db.select().from(factionMemberships).where(eq(factionMemberships.storyId, input.storyId)).limit(3000);
@@ -886,7 +891,8 @@ async function applyCharacterAffiliations(db: TurnPersistenceDb, input: {
 				const metadata = recordValue(faction.metadata);
 				return (factionNames(faction).some(name => normalizeName(name) === key) || faction.id === evidence.faction)
 					&& !metadata.mergedInto && !metadata.archived && metadata.activeEra !== false
-					&& !['archived', 'inactive', 'historical', 'retired'].includes(String(metadata.status ?? ''));
+					&& !['archived', 'inactive', 'historical', 'retired'].includes(String(metadata.status ?? ''))
+					&& !isReferenceFaction(faction, faction.entityId ? linkedEntityById.get(faction.entityId) : null);
 			});
 			const faction = matches.length === 1 ? matches[0] : null;
 			if (!faction || !supportedCharacterQuote(evidence.quote, character.name, input.narration)
@@ -1043,6 +1049,7 @@ export interface ApplyTurnUpdateInput {
 	 * the narration is enough, since the author is saying whom it introduced. Every other check still applies.
 	 */
 	authoredByGm?: boolean;
+	sceneHints?: readonly string[];
 	locallyNamedCharacters?: readonly string[];
 	memorySettings?: {
 		chapterThreshold?: number;
@@ -1074,6 +1081,7 @@ export async function applyValidatedTurnUpdate(
 	const eventIds: string[] = [];
 	const memoryNodeIds: string[] = [];
 	const affectedEntityIds: string[] = [];
+	const gameplayParticipants = new Set<string>();
 	const effectReceipts: GameplayEffectReceipt[] = [];
 	const warnings = [...input.parseWarnings];
 	const operations = makeOperations(input.update);
@@ -1092,7 +1100,7 @@ export async function applyValidatedTurnUpdate(
 			.limit(1);
 		if (!story) throw new Error(`Story not found: ${input.storyId}`);
 		// Read persisted source scope here so deferred extraction cannot bypass the guard.
-		const sourceEntries = await tx.select({ id: storyEntries.id, type: storyEntries.type, content: storyEntries.content, metadata: storyEntries.metadata, position: storyEntries.position })
+		const sourceEntries = await tx.select({ id: storyEntries.id, type: storyEntries.type, content: storyEntries.content, metadata: storyEntries.metadata, position: storyEntries.position, branchId: storyEntries.branchId, parentId: storyEntries.parentId })
 			.from(storyEntries)
 			.where(and(eq(storyEntries.storyId, input.storyId), inArray(storyEntries.id, [input.playerEntryId, input.assistantEntryId])))
 			.limit(2);
@@ -1173,6 +1181,12 @@ export async function applyValidatedTurnUpdate(
 				if (clockChange.interrupted) warnings.push(`World clock stopped at ${clockChange.label}: ${clockChange.dueEventIds.length} scheduled event(s) became due.`);
 			}
 		}
+		// Only the synchronous GM update owns both scene endpoints. Empty/header fallback and
+		// deferred extraction must not replay elapsed time against a later cast.
+		const rival = clockChange?.status === 'applied' && clockChange.appliedMinutes > 0 && primaryScene && !isSupplemental
+			&& input.authoredByGm && !input.parseWarnings.length && canonicalNarration && playerSource?.type === 'user_action'
+			&& narrationSource?.parentId === playerSource.id && sourceEntries.every(e => (e.branchId ?? 'main') === 'main')
+			? await rivalAtBoundary(tx, input.storyId, true) : null;
 		// The parallel-POV header labels its own events, whether it moved the clock or sits before it.
 		const nextWorldTime = primaryScene
 			? (clockChange && clockChange.status === 'applied' ? clockChange.label : currentWorldTime)
@@ -1989,6 +2003,7 @@ export async function applyValidatedTurnUpdate(
 			});
 			effectReceipts.push(...applied.receipts);
 			warnings.push(...applied.warnings);
+			for (const id of applied.participants) gameplayParticipants.add(id);
 			affectedEntityIds.push(...applied.receipts.flatMap(receipt => receipt.status === 'applied' && receipt.targetKind !== 'campaign' && receipt.targetId ? [receipt.targetId] : []));
 		}
 
@@ -2558,6 +2573,10 @@ export async function applyValidatedTurnUpdate(
 			}
 		}
 
+		// Resolved turn changes (including agreement parties and applied gameplay participants)
+		// contradict certain absence. Snapshot before timeline processing: future proposals also
+		// populate affectedEntityIds.
+		let rivalConflict = rival !== null && (affectedEntityIds.includes(rival.entity_id) || gameplayParticipants.has(rival.entity_id));
 		for (const { event: timelineEvent, npcActionEntityId } of timelineEvents) {
 			const eventId = npcActionEntityId
 				? `event_npc_action_${createHash('sha256').update(JSON.stringify([input.storyId, input.assistantEntryId, npcActionEntityId])).digest('hex').slice(0, 32)}`
@@ -2647,6 +2666,7 @@ export async function applyValidatedTurnUpdate(
 			const uniqueTargetIds = sourceIds(...targetEntityIds);
 			const uniqueFactionIds = sourceIds(...factionIds);
 			const affectedIds = sourceIds(...uniqueActorIds, ...uniqueTargetIds);
+			if (rival && status === 'committed' && affectedIds.includes(rival.entity_id)) rivalConflict = true;
 			affectedEntityIds.push(...affectedIds);
 
 			const occurredTurn = status === 'committed' ? timelineTurn : null;
@@ -2852,6 +2872,12 @@ export async function applyValidatedTurnUpdate(
 			await tx.insert(patchProposals).values(continuityBundleCombined.patchProposals).onConflictDoNothing();
 		}
 
+		if (rival && extractedCurrentLocationCount <= 1 && (!narrationAnchor?.location || samePlaceName(rival.here, narrationAnchor.location))
+			&& currentLocationId === nextCurrentLocationId && !input.sceneHints?.includes(rival.entity_id)
+			&& !rivalConflict && !input.update.characters.some(c => c.entityId === rival.entity_id)
+			&& !mayParticipate(rival, `${playerSource?.content}\n${canonicalNarration}\n${input.update.characters.map(c => c.name).join(' ')}`)) {
+			await creditRival(tx, input.storyId, rival, clockChange);
+		}
 		// The story label follows the clock: a POV scene that moved it moves the story's time too.
 		const storyWorldTime = clockChange?.status === 'applied' ? clockChange.label : primaryScene ? nextWorldTime : currentWorldTime;
 		const selectedName = input.update.locations[currentLocationIndex]?.name;

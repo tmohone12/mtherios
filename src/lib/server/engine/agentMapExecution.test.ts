@@ -7,11 +7,11 @@ import { emptyLocationMap } from '$lib/contracts/locationMap';
 
 vi.mock('$lib/server/turn/orchestrator', async (importOriginal) => ({
   ...await importOriginal<typeof import('$lib/server/turn/orchestrator')>(),
-  prepareServerTurnContext: vi.fn(async () => ({
+  prepareTurnContext: vi.fn(async () => ({
     prompt: { prompt: '', messages: [], contextRecords: [], dialogueSourceIds: [] }, narrativeSystemDynamic: '', narrativePrompt: '',
     narrativeProfile: {}, narrativeGeneration: { model: null },
   })),
-  processServerTurn: vi.fn(async () => ({ serverVersion: 2 })),
+  processTurn: vi.fn(async () => ({ serverVersion: 2 })),
 }));
 vi.mock('$lib/server/turn/provider', async (importOriginal) => ({
   ...await importOriginal<typeof import('$lib/server/turn/provider')>(),

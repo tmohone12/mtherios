@@ -15,6 +15,7 @@ import { getDb } from '$lib/server/db/client';
 import { entities, stories } from '$lib/server/db/schema';
 import { loadPlacementIndex } from './characterPlacement';
 import { patchWorldRecord } from './worldRecords';
+import { asRecord } from '$lib/server/values';
 
 type State = Record<string, unknown>;
 type CharacterRow = { id: string; name: string; status?: string | null; state?: unknown; metadata?: unknown; serverVersion: number };
@@ -38,10 +39,6 @@ export type PlacementReconcileRow = {
 	patch: State | null;
 	serverVersion: number;
 };
-
-function asRecord(value: unknown): State {
-	return value && typeof value === 'object' && !Array.isArray(value) ? value as State : {};
-}
 
 /**
  * One row per character: what is recorded, what the shared rule arrives at, and whether that is a safe repair.

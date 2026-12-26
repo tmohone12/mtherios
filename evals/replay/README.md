@@ -1,6 +1,6 @@
 # Executable turn replays
 
-Run `npm run eval:turns` with Docker and the existing `pgvector/pgvector:pg16` image available. The command creates its own temporary database, applies repository migrations, and executes the real `processServerTurn` pipeline. It has no live-database or live-story option. Config, data, vault, and Vite cache directories are isolated and removed with the disposable database in `finally`. A forced process termination can leave its uniquely labeled container behind.
+Run `npm run eval:turns` with Docker and the existing `pgvector/pgvector:pg16` image available. The command creates its own temporary database, applies repository migrations, and executes the real `processTurn` pipeline. It has no live-database or live-story option. Config, data, vault, and Vite cache directories are isolated and removed with the disposable database in `finally`. A forced process termination can leave its uniquely labeled container behind.
 
 The default uses synthetic OpenAI-compatible responses through the real provider adapter. It performs no paid calls. The fixture covers a returning NPC with stale presence, letter delivery, narrator-private knowledge, another story's excluded fact, extraction validation, persisted ownership, and idempotent repeat. Background jobs are persisted but no worker runs; vault evidence stays inside the disposable directory.
 

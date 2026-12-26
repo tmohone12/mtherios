@@ -436,10 +436,6 @@ export async function putStoryEntry(entry: StoryEntry): Promise<void> {
 	await putRecord(db.storyEntries, entry);
 }
 
-export async function getStoryEntry(id: string): Promise<StoryEntry | undefined> {
-	return db.storyEntries.get(id);
-}
-
 export async function getStoryEntries(storyId: string, branchId?: string | null): Promise<StoryEntry[]> {
 	let entries: StoryEntry[];
 	if (branchId) {
@@ -479,27 +475,6 @@ export async function getRecentStoryEntries(
 	return entries.sort((a, b) => a.position - b.position || a.createdAt - b.createdAt);
 }
 
-export async function getStoryEntriesAfterPosition(
-	storyId: string,
-	afterPosition: number,
-	limit: number,
-	branchId?: string | null,
-): Promise<StoryEntry[]> {
-	if (limit <= 0) return [];
-	const entries = branchId
-		? await db.storyEntries
-			.where('[storyId+branchId+position]')
-			.between([storyId, branchId, afterPosition], [storyId, branchId, Dexie.maxKey], false, true)
-			.limit(limit)
-			.toArray()
-		: await db.storyEntries
-			.where('[storyId+position]')
-			.between([storyId, afterPosition], [storyId, Dexie.maxKey], false, true)
-			.limit(limit)
-			.toArray();
-	return entries.sort((a, b) => a.position - b.position || a.createdAt - b.createdAt);
-}
-
 export async function getStoryEntriesBeforePosition(
 	storyId: string,
 	beforePosition: number,
@@ -526,10 +501,6 @@ export async function getStoryEntriesBeforePosition(
 export async function getLastStoryEntryPosition(storyId: string, branchId?: string | null): Promise<number> {
 	const latest = await getRecentStoryEntries(storyId, 1, branchId);
 	return latest[0]?.position ?? -1;
-}
-
-export async function updateStoryEntry(id: string, updates: Partial<StoryEntry>): Promise<void> {
-	await updateRecord(db.storyEntries, id, updates);
 }
 
 export async function deleteStoryEntry(id: string): Promise<void> {
@@ -560,21 +531,9 @@ export async function getCharacters(storyId: string): Promise<Character[]> {
 	return db.characters.where('storyId').equals(storyId).toArray();
 }
 
-export async function updateCharacter(id: string, updates: Partial<Character>): Promise<void> {
-	await updateRecord(db.characters, id, updates);
-}
-
-export async function deleteCharacter(id: string): Promise<void> {
-	await db.characters.delete(id);
-}
-
 // ============================================================================
 // Locations CRUD
 // ============================================================================
-
-export async function createLocation(location: Location): Promise<void> {
-	await addRecord(db.locations, location);
-}
 
 export async function putLocation(location: Location): Promise<void> {
 	await putRecord(db.locations, location);
@@ -582,14 +541,6 @@ export async function putLocation(location: Location): Promise<void> {
 
 export async function getLocations(storyId: string): Promise<Location[]> {
 	return db.locations.where('storyId').equals(storyId).toArray();
-}
-
-export async function updateLocation(id: string, updates: Partial<Location>): Promise<void> {
-	await updateRecord(db.locations, id, updates);
-}
-
-export async function deleteLocation(id: string): Promise<void> {
-	await db.locations.delete(id);
 }
 
 // ============================================================================
@@ -608,14 +559,6 @@ export async function getItems(storyId: string): Promise<Item[]> {
 	return db.items.where('storyId').equals(storyId).toArray();
 }
 
-export async function updateItem(id: string, updates: Partial<Item>): Promise<void> {
-	await updateRecord(db.items, id, updates);
-}
-
-export async function deleteItem(id: string): Promise<void> {
-	await db.items.delete(id);
-}
-
 // ============================================================================
 // Story Beats CRUD
 // ============================================================================
@@ -628,21 +571,9 @@ export async function getStoryBeats(storyId: string): Promise<StoryBeat[]> {
 	return db.storyBeats.where('storyId').equals(storyId).toArray();
 }
 
-export async function updateStoryBeat(id: string, updates: Partial<StoryBeat>): Promise<void> {
-	await updateRecord(db.storyBeats, id, updates);
-}
-
-export async function deleteStoryBeat(id: string): Promise<void> {
-	await db.storyBeats.delete(id);
-}
-
 // ============================================================================
 // Chapters CRUD
 // ============================================================================
-
-export async function createChapter(chapter: Chapter): Promise<void> {
-	await addRecord(db.chapters, chapter);
-}
 
 export async function putChapter(chapter: Chapter): Promise<void> {
 	await putRecord(db.chapters, chapter);
@@ -650,10 +581,6 @@ export async function putChapter(chapter: Chapter): Promise<void> {
 
 export async function getChapters(storyId: string): Promise<Chapter[]> {
 	return db.chapters.where('storyId').equals(storyId).sortBy('number');
-}
-
-export async function updateChapter(id: string, updates: Partial<Chapter>): Promise<void> {
-	await updateRecord(db.chapters, id, updates);
 }
 
 export async function deleteChapter(id: string): Promise<void> {
@@ -664,20 +591,12 @@ export async function deleteChapter(id: string): Promise<void> {
 // Arcs CRUD
 // ============================================================================
 
-export async function createArc(arc: Arc): Promise<void> {
-	await addRecord(db.arcs, arc);
-}
-
 export async function putArc(arc: Arc): Promise<void> {
 	await putRecord(db.arcs, arc);
 }
 
 export async function getArcs(storyId: string): Promise<Arc[]> {
 	return db.arcs.where('storyId').equals(storyId).sortBy('arcNumber');
-}
-
-export async function updateArc(id: string, updates: Partial<Arc>): Promise<void> {
-	await updateRecord(db.arcs, id, updates);
 }
 
 export async function deleteArc(id: string): Promise<void> {
@@ -688,24 +607,12 @@ export async function deleteArc(id: string): Promise<void> {
 // Sagas CRUD
 // ============================================================================
 
-export async function createSaga(saga: Saga): Promise<void> {
-	await addRecord(db.sagas, saga);
-}
-
 export async function putSaga(saga: Saga): Promise<void> {
 	await putRecord(db.sagas, saga);
 }
 
 export async function getSagas(storyId: string): Promise<Saga[]> {
 	return db.sagas.where('storyId').equals(storyId).sortBy('sagaNumber');
-}
-
-export async function updateSaga(id: string, updates: Partial<Saga>): Promise<void> {
-	await updateRecord(db.sagas, id, updates);
-}
-
-export async function deleteSaga(id: string): Promise<void> {
-	await db.sagas.delete(id);
 }
 
 // ============================================================================
@@ -783,34 +690,6 @@ export async function deleteEmbeddedImage(id: string): Promise<void> {
 }
 
 // ============================================================================
-// Procedural Rules CRUD (CASS-inspired)
-// ============================================================================
-
-export async function createProceduralRule(rule: ProceduralRule): Promise<void> {
-	await putRecord(db.proceduralRules, rule);
-}
-
-export async function getProceduralRules(storyId: string): Promise<ProceduralRule[]> {
-	return db.proceduralRules.where('storyId').equals(storyId).toArray();
-}
-
-export async function getProceduralRulesByCategory(storyId: string, category: string): Promise<ProceduralRule[]> {
-	return db.proceduralRules.where({ storyId, category }).toArray();
-}
-
-export async function updateProceduralRule(id: string, updates: Partial<ProceduralRule>): Promise<void> {
-	await updateRecord(db.proceduralRules, id, updates);
-}
-
-export async function deleteProceduralRule(id: string): Promise<void> {
-	await db.proceduralRules.delete(id);
-}
-
-export async function bulkPutProceduralRules(rules: ProceduralRule[]): Promise<void> {
-	await bulkPutRecords(db.proceduralRules, rules);
-}
-
-// ============================================================================
 // App Settings
 // ============================================================================
 
@@ -840,33 +719,13 @@ export async function getAllSettings(): Promise<Record<string, string>> {
 // Entry Relationships (Tier 2)
 // ============================================================================
 
-export async function createEntryRelationship(rel: EntryRelationship): Promise<void> {
-	await addRecord(db.entryRelationships, rel);
-}
-
 export async function getEntryRelationships(storyId: string): Promise<EntryRelationship[]> {
 	return db.entryRelationships.where('storyId').equals(storyId).toArray();
-}
-
-export async function getRelationshipsForEntry(storyId: string, entryId: string): Promise<EntryRelationship[]> {
-	return db.entryRelationships.where('[storyId+sourceEntryId]').equals([storyId, entryId]).toArray();
-}
-
-export async function updateEntryRelationship(id: string, updates: Partial<EntryRelationship>): Promise<void> {
-	await updateRecord(db.entryRelationships, id, updates);
-}
-
-export async function deleteEntryRelationship(id: string): Promise<void> {
-	await db.entryRelationships.delete(id);
 }
 
 // ============================================================================
 // Conversation Memory (Tier 2)
 // ============================================================================
-
-export async function createConversationMemory(entry: ConversationMemoryEntry): Promise<void> {
-	await addRecord(db.conversationMemory, entry);
-}
 
 export async function putConversationMemory(entry: ConversationMemoryEntry): Promise<void> {
 	await putRecord(db.conversationMemory, entry);
@@ -884,17 +743,9 @@ export async function getRecentBeliefs(storyId: string): Promise<ConversationMem
 		.limit(8).toArray();
 }
 
-export async function getNpcConversationMemory(storyId: string, npcEntryId: string): Promise<ConversationMemoryEntry[]> {
-	return db.conversationMemory.where('[storyId+npcEntryId]').equals([storyId, npcEntryId]).toArray();
-}
-
 // ============================================================================
 // World Events (Tier 2)
 // ============================================================================
-
-export async function createWorldEvent(event: WorldEvent): Promise<void> {
-	await addRecord(db.worldEvents, event);
-}
 
 export async function putWorldEvent(event: WorldEvent): Promise<void> {
 	await putRecord(db.worldEvents, event);
@@ -904,17 +755,9 @@ export async function getWorldEvents(storyId: string): Promise<WorldEvent[]> {
 	return db.worldEvents.where('storyId').equals(storyId).toArray();
 }
 
-export async function updateWorldEvent(id: string, updates: Partial<WorldEvent>): Promise<void> {
-	await updateRecord(db.worldEvents, id, updates);
-}
-
 // ============================================================================
 // Agreements (v8 — living-world commitments)
 // ============================================================================
-
-export async function createAgreement(agreement: Agreement): Promise<void> {
-	await addRecord(db.agreements, agreement);
-}
 
 export async function putAgreement(agreement: Agreement): Promise<void> {
 	await putRecord(db.agreements, agreement);
@@ -924,28 +767,9 @@ export async function getAgreements(storyId: string): Promise<Agreement[]> {
 	return db.agreements.where('storyId').equals(storyId).toArray();
 }
 
-export async function getAgreementsByStatus(
-	storyId: string,
-	status: Agreement['status'],
-): Promise<Agreement[]> {
-	return db.agreements.where({ storyId, status }).toArray();
-}
-
-export async function updateAgreement(id: string, updates: Partial<Agreement>): Promise<void> {
-	await updateRecord(db.agreements, id, updates);
-}
-
-export async function deleteAgreement(id: string): Promise<void> {
-	await db.agreements.delete(id);
-}
-
 // ============================================================================
 // Faction Actions (v8 — persisted WorldSim output)
 // ============================================================================
-
-export async function createFactionAction(action: FactionActionRecord): Promise<void> {
-	await addRecord(db.factionActions, action);
-}
 
 export async function bulkPutFactionActions(actions: FactionActionRecord[]): Promise<void> {
 	await bulkPutRecords(db.factionActions, actions);
@@ -955,31 +779,9 @@ export async function getFactionActions(storyId: string): Promise<FactionActionR
 	return db.factionActions.where('storyId').equals(storyId).toArray();
 }
 
-export async function getFactionActionsByFaction(
-	storyId: string,
-	factionName: string,
-): Promise<FactionActionRecord[]> {
-	return db.factionActions
-		.where('storyId')
-		.equals(storyId)
-		.and((a) => a.factionName === factionName)
-		.toArray();
-}
-
-export async function updateFactionAction(
-	id: string,
-	updates: Partial<FactionActionRecord>,
-): Promise<void> {
-	await updateRecord(db.factionActions, id, updates);
-}
-
 // ============================================================================
 // Rumors (v8 — persisted WorldSim output)
 // ============================================================================
-
-export async function createRumor(rumor: RumorRecord): Promise<void> {
-	await addRecord(db.rumors, rumor);
-}
 
 export async function bulkPutRumors(rumors: RumorRecord[]): Promise<void> {
 	await bulkPutRecords(db.rumors, rumors);
@@ -989,24 +791,9 @@ export async function getRumors(storyId: string): Promise<RumorRecord[]> {
 	return db.rumors.where('storyId').equals(storyId).toArray();
 }
 
-export async function getRumorsByStatus(
-	storyId: string,
-	status: RumorRecord['status'],
-): Promise<RumorRecord[]> {
-	return db.rumors.where({ storyId, status }).toArray();
-}
-
-export async function updateRumor(id: string, updates: Partial<RumorRecord>): Promise<void> {
-	await updateRecord(db.rumors, id, updates);
-}
-
 // ============================================================================
 // Schemes (v9 — multi-stage antagonist + player plans)
 // ============================================================================
-
-export async function createScheme(scheme: Scheme): Promise<void> {
-	await addRecord(db.schemes, scheme);
-}
 
 export async function bulkPutSchemes(schemes: Scheme[]): Promise<void> {
 	await bulkPutRecords(db.schemes, schemes);
@@ -1016,28 +803,9 @@ export async function getSchemes(storyId: string): Promise<Scheme[]> {
 	return db.schemes.where('storyId').equals(storyId).toArray();
 }
 
-export async function getActiveSchemes(storyId: string): Promise<Scheme[]> {
-	return db.schemes
-		.where('storyId').equals(storyId)
-		.and(s => s.status === 'active' || s.status === 'climaxing' || s.status === 'incubating')
-		.toArray();
-}
-
-export async function updateScheme(id: string, updates: Partial<Scheme>): Promise<void> {
-	await updateRecord(db.schemes, id, updates);
-}
-
-export async function deleteScheme(id: string): Promise<void> {
-	await db.schemes.delete(id);
-}
-
 // ============================================================================
 // Story Threads (v10 — structured plot thread lifecycle)
 // ============================================================================
-
-export async function createStoryThread(thread: StoryThread): Promise<void> {
-	await addRecord(db.storyThreads, thread);
-}
 
 export async function putStoryThread(thread: StoryThread): Promise<void> {
 	await putRecord(db.storyThreads, thread);
@@ -1045,21 +813,6 @@ export async function putStoryThread(thread: StoryThread): Promise<void> {
 
 export async function getStoryThreads(storyId: string): Promise<StoryThread[]> {
 	return db.storyThreads.where('storyId').equals(storyId).toArray();
-}
-
-export async function getStoryThreadsByStatus(
-	storyId: string,
-	status: StoryThread['status'],
-): Promise<StoryThread[]> {
-	return db.storyThreads.where({ storyId, status }).toArray();
-}
-
-export async function updateStoryThread(id: string, updates: Partial<StoryThread>): Promise<void> {
-	await updateRecord(db.storyThreads, id, updates);
-}
-
-export async function deleteStoryThread(id: string): Promise<void> {
-	await db.storyThreads.delete(id);
 }
 
 // ============================================================================

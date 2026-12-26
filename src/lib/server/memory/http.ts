@@ -3,6 +3,12 @@ import { json, type RequestEvent } from '@sveltejs/kit';
 import { ZodError, type ZodType } from 'zod';
 import { BackendNotConfiguredError } from '$lib/server/env';
 
+export function positiveInteger(value: string | null, fallback: number): number {
+	if (!value) return fallback;
+	const parsed = Number.parseInt(value, 10);
+	return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
+}
+
 export async function readJson<T>(event: RequestEvent, schema: ZodType<T>): Promise<T> {
 	const body = await event.request.json().catch(() => {
 		throw new Error('Request body must be valid JSON.');

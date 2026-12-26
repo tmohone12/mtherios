@@ -558,7 +558,7 @@ async function largeRoster({ db, schema, load }) {
 // Keep a claim shared with the POV character, even if the same underlying
 // evidence contains private details about the player or someone else.
 async function privateViewpoint({ db, schema, load }) {
-	const { prepareServerTurnContext } = await load('turn/orchestrator');
+	const { prepareTurnContext } = await load('turn/orchestrator');
 	const storyId = 'cutaway';
 	const data = fixture(storyId);
 	const { hall, player, mara } = data.ids;
@@ -594,7 +594,7 @@ async function privateViewpoint({ db, schema, load }) {
 			{ kind: 'learned', knownBy: [player], text: 'An assassin is aboard.' },
 		] },
 	});
-	const prepare = async (name, query) => prepareServerTurnContext({
+	const prepare = async (name, query) => prepareTurnContext({
 		storyId, clientTurnId: 'cut_' + name, playerText: query, actionType: 'pov', localVersion: 0,
 		clientContext: { locationId: hall, sceneEntityIds: [hall, player], presentNpcIds: [player] },
 	}, { inspection: true });
@@ -645,7 +645,7 @@ async function privateViewpoint({ db, schema, load }) {
 // a memory derived from that entry. A question must close all three routes.
 async function spokenQuestion({ db, schema, load }) {
 	const storyId = 'spoken_question';
-	const { prepareServerTurnContext } = await load('turn/orchestrator');
+	const { prepareTurnContext } = await load('turn/orchestrator');
 	const data = fixture(storyId);
 	data.entities[2].state.present = true;
 	await db.insert(schema.stories).values({ ...data.story, shelfId: 'project_compact', serverVersion: 1 });
@@ -662,7 +662,7 @@ async function spokenQuestion({ db, schema, load }) {
 		{ id: 'witnessed_lantern', storyId, type: 'episodic', title: 'Lantern procession',
 			content: 'The Lantern procession crossed the bridge at dawn.', sourceEntryIds: ['pause'] },
 	]);
-	const run = (id, playerText, actionType) => prepareServerTurnContext({ storyId, clientTurnId: id, playerText,
+	const run = (id, playerText, actionType) => prepareTurnContext({ storyId, clientTurnId: id, playerText,
 		actionType, localVersion: 1, clientContext: { presentNpcIds: [data.ids.mara] } });
 	const [spoken, internal] = await Promise.all([
 		run('spoken', 'I ask Mara about the Lantern procession.', 'say'),
@@ -682,7 +682,7 @@ async function spokenQuestion({ db, schema, load }) {
 // A new turn must also invalidate an old wiki cache without forcing a rebuild.
 async function currentLore({ db, schema, load }) {
 	const storyId = 'current_lore';
-	const { prepareServerTurnContext, loadServerWikiContextWithCache } = await load('turn/orchestrator');
+	const { prepareTurnContext, loadServerWikiContextWithCache } = await load('turn/orchestrator');
 	const { materializeStoryVault, getStoryVaultStatus, withStoryVaultLock } = await load('wiki/storyVault');
 	const data = fixture(storyId);
 	await db.insert(schema.stories).values({ ...data.story, shelfId: 'project_compact', serverVersion: 1 });
@@ -691,7 +691,7 @@ async function currentLore({ db, schema, load }) {
 	await db.insert(schema.memoryNodes).values({ id: 'brine', storyId, type: 'canonical', title: 'Salt Rite',
 		content: 'The Salt Rite uses brine to welcome a ship into the harbor.', sourceEntryIds: [data.entries[0].id] });
 	const query = 'Salt Rite';
-	const cold = await prepareServerTurnContext({ storyId, clientTurnId: 'cold_read',
+	const cold = await prepareTurnContext({ storyId, clientTurnId: 'cold_read',
 		playerText: 'I ask about the lore of the Salt Rite.', actionType: 'do', localVersion: 1 });
 	assert(cold.retrieved.packet.includes('brine'), 'Missing wiki lost the canonical answer');
 	assert(cold.contextReceipt.skipped.some(row => row.source === 'wiki_context' && row.reason === 'unavailable'));
@@ -704,7 +704,7 @@ async function currentLore({ db, schema, load }) {
 	const read = existingVersion => loadServerWikiContextWithCache(storyId, query, { existingVersion, maxChars: 2000, exact: true });
 	const ready = await read(1);
 	assert(ready.markdown.includes('copper basins'), 'Current wiki context missing: ' + JSON.stringify(ready));
-	const warm = await prepareServerTurnContext({ storyId, clientTurnId: 'ready_read',
+	const warm = await prepareTurnContext({ storyId, clientTurnId: 'ready_read',
 		playerText: 'I ask about the lore of the Salt Rite.', actionType: 'do', localVersion: 1 });
 	assert(warm.wikiContext?.markdown.includes('copper basins'), 'The ready setting page was lost from an automatic read');
 	assert(warm.narrativeSystemDynamic.includes('copper basins'), 'Setting lore did not reach the narrator');

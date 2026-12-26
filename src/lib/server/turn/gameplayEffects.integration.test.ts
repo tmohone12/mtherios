@@ -14,7 +14,7 @@ vi.mock('$lib/server/turn/provider', async original => ({
 }));
 import { applyValidatedTurnUpdate } from './patchValidator';
 import { loadTurnContext } from './context';
-import { buildServerTurnPrompt, buildStateExtractionPrompt } from './promptPacket';
+import { buildTurnPrompt, buildStateExtractionPrompt } from './promptPacket';
 import { getCampaignProjection } from '$lib/server/engine/projections';
 import { loadGameplayItems, loadCanonicalCharacters } from './context';
 import { unsettledStateNotice } from './orchestrator';
@@ -95,7 +95,7 @@ integration('gameplay effects in disposable PostgreSQL', () => {
 			expect(normalizePlayerSheet((projected.state as Record<string, unknown>).playerSheet).hitPoints).toEqual({ current: 11, max: 18 });
 			// Next GM turn reads canonical HP.
 			const ctx = await loadTurnContext(storyId, [], [], 'I bind the wound.');
-			const prompt = buildServerTurnPrompt(ctx, { storyId, query: '', packet: '', nodes: [], tokenEstimate: 0, retrievalDebug: [], retrievalTrace: [] } as any,
+			const prompt = buildTurnPrompt(ctx, { storyId, query: '', packet: '', nodes: [], tokenEstimate: 0, retrievalDebug: [], retrievalTrace: [] } as any,
 				'next', { playerAction: 'I bind the wound.' });
 			expect(JSON.stringify(prompt)).toContain('[Hit Points]: 11/18');
 			// The classifier's state packet for the next turn shows it too.

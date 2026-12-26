@@ -106,4 +106,13 @@ describe('service tier choice', () => {
 		expect(row(view(null), 'gameMaster')).not.toContain('tier-pill');
 		expect(row(view('flex', 'nanogpt'), 'gameMaster')).not.toContain('tier-pill');
 	});
+
+	it('keeps retired batch pricing and enablement out of the Authoring drawer while keeping agent run limits', () => {
+		const body = drawer(view(null), 'authoring');
+		for (const removed of ['Batch helpers', 'Max batch spend', 'Input USD per million tokens', 'Output USD per million tokens']) {
+			expect(body, removed).not.toContain(removed);
+		}
+		expect(body).toContain('Agent run limits');
+		expect(body).toContain('Assistant');
+	});
 });

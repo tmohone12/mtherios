@@ -45,7 +45,6 @@ const mira = { id: 'char_mira', type: 'character', name: 'Mira' };
 
 function engine() {
 	return vi.fn(async (_story: string, command: string) => {
-		if (command === 'jobs.status') return { jobs: [] };
 		if (command === 'world.record.get') return { record: mira };
 		if (command === 'world.search') return { results: [{ recordId: mira.id, title: 'Mira' }] };
 		return { records: [mira] };
@@ -63,14 +62,16 @@ describe('WorldExplorer Lore targets (app.openLore)', () => {
 		expect(effect).toContain('applyLoreTarget(target)');
 	});
 
-	it("lands System's 'Open jobs' on the Advanced Jobs section of the named story", async () => {
+	it('falls back safely when a stale Jobs deep link targets the removed section', async () => {
 		const page = explorer();
 		page.runEngineCommand = engine();
+		expect(page.sections.map((item: { id: string }) => item.id)).not.toContain('jobs');
 		await page.applyLoreTarget({ storyId: 'story_b', section: 'jobs' });
 		expect(page.selectedStoryId).toBe('story_b');
-		expect(page.showDiagnostics).toBe(true);
-		expect(page.activeSection).toBe('jobs');
-		expect(page.runEngineCommand).toHaveBeenCalledWith('story_b', 'jobs.status', { limit: 100, status: 'failed' });
+		expect(page.showDiagnostics).toBe(false);
+		expect(page.activeSection).toBe('characters');
+		expect(page.runEngineCommand).toHaveBeenCalledWith('story_b', 'world.records', expect.objectContaining({ type: 'characters' }));
+		expect(page.runEngineCommand.mock.calls.some((call: unknown[]) => String(call[1]).startsWith('jobs.'))).toBe(false);
 	});
 
 	it('opens a record target directly, without a back entry', async () => {
@@ -134,7 +135,7 @@ describe('WorldExplorer Lore targets (app.openLore)', () => {
 	it('refuses an unknown story and never replaces an unsaved edit', async () => {
 		const unknown = explorer();
 		unknown.runEngineCommand = engine();
-		await unknown.applyLoreTarget({ storyId: 'story_gone', section: 'jobs' });
+		await unknown.applyLoreTarget({ storyId: 'story_gone', section: 'factions' });
 		expect(unknown.status).toBe('That story is not in Lore.');
 		expect(unknown.selectedStoryId).toBe('story_a');
 		expect(unknown.runEngineCommand).not.toHaveBeenCalled();

@@ -8,10 +8,8 @@ import {
 	createBackendArc,
 	createBackendChapter,
 	createBackendLorebookEntry,
-	createBackendSaga,
 	deleteBackendArc,
 	deleteBackendChapter,
-	deleteBackendLorebookEntry,
 	deleteStoryEverywhere,
 	fetchBackendStoryBootstrap,
 	fetchBackendStoryEntriesPage,
@@ -26,9 +24,7 @@ import {
 	revertToContextCheckpoint,
 	upsertBackendArc,
 	upsertBackendChapter,
-	upsertBackendLivingMemory,
 	upsertBackendLorebookEntry,
-	upsertBackendSaga,
 } from './serverStories';
 import type { CampaignProjection, EngineCacheStatus } from '$lib/contracts/engine';
 import type { BootstrapResponse, StoryEntriesPageResponse } from '$lib/contracts/memory';
@@ -560,15 +556,12 @@ describe('server story control-surface client', () => {
 
 	it('writes lore entities through the engine command gateway', async () => {
 		const entityResult = { storyId: 'story_alpha', serverVersion: 9, entity: { id: 'npc_mira', name: 'Mira' } };
-		const deleteResult = { storyId: 'story_alpha', serverVersion: 10, entityId: 'npc_old', deleted: true };
 		const fetchMock = vi.spyOn(globalThis, 'fetch')
 			.mockResolvedValueOnce(jsonResponse(engineResponse('entity.upsert', 'story_alpha', entityResult)))
-			.mockResolvedValueOnce(jsonResponse(engineResponse('entity.create', 'story_alpha', entityResult)))
-			.mockResolvedValueOnce(jsonResponse(engineResponse('entity.delete', 'story_alpha', deleteResult)));
+			.mockResolvedValueOnce(jsonResponse(engineResponse('entity.create', 'story_alpha', entityResult)));
 
 		await expect(upsertBackendLorebookEntry('story_alpha', { id: 'npc_mira', name: 'Mira', type: 'character' } as never)).resolves.toEqual(entityResult);
 		await expect(createBackendLorebookEntry('story_alpha', { id: 'npc_mira', name: 'Mira', type: 'character' } as never)).resolves.toEqual(entityResult);
-		await expect(deleteBackendLorebookEntry('story_alpha', 'npc_old')).resolves.toEqual(deleteResult);
 
 		const payloads = fetchMock.mock.calls.map((call) => JSON.parse(String(call[1]?.body)));
 		expect(payloads).toEqual([
@@ -582,19 +575,12 @@ describe('server story control-surface client', () => {
 				command: 'entity.create',
 				args: { entry: { id: 'npc_mira', name: 'Mira', type: 'character' } },
 			},
-			{
-				storyId: 'story_alpha',
-				command: 'entity.delete',
-				args: { entityId: 'npc_old' },
-			},
 		]);
 	});
 
-	it('writes chapter arc saga and living-memory rows through the engine command gateway', async () => {
+	it('writes chapter and arc rows and manages context checkpoints through the engine command gateway', async () => {
 		const chapterResult = { storyId: 'story_alpha', serverVersion: 11, chapter: { id: 'chapter_1' } };
 		const arcResult = { storyId: 'story_alpha', serverVersion: 12, arc: { id: 'arc_1' } };
-		const sagaResult = { storyId: 'story_alpha', serverVersion: 13, saga: { id: 'saga_1' } };
-		const livingResult = { storyId: 'story_alpha', serverVersion: 14, kind: 'worldEvent', recordIds: ['event_1'], counts: { worldEvents: 1 } };
 		const chapterDeleteResult = {
 			storyId: 'story_alpha',
 			serverVersion: 15,
@@ -612,9 +598,6 @@ describe('server story control-surface client', () => {
 			.mockResolvedValueOnce(jsonResponse(engineResponse('chapter.create', 'story_alpha', chapterResult)))
 			.mockResolvedValueOnce(jsonResponse(engineResponse('arc.upsert', 'story_alpha', arcResult)))
 			.mockResolvedValueOnce(jsonResponse(engineResponse('arc.create', 'story_alpha', arcResult)))
-			.mockResolvedValueOnce(jsonResponse(engineResponse('saga.upsert', 'story_alpha', sagaResult)))
-			.mockResolvedValueOnce(jsonResponse(engineResponse('saga.create', 'story_alpha', sagaResult)))
-			.mockResolvedValueOnce(jsonResponse(engineResponse('livingMemory.upsert', 'story_alpha', livingResult)))
 			.mockResolvedValueOnce(jsonResponse(engineResponse('chapter.delete', 'story_alpha', chapterDeleteResult)))
 			.mockResolvedValueOnce(jsonResponse(engineResponse('arc.delete', 'story_alpha', arcDeleteResult)))
 			.mockResolvedValueOnce(jsonResponse(engineResponse('context.checkpoint.create', 'story_alpha', checkpointResult)))
@@ -625,9 +608,6 @@ describe('server story control-surface client', () => {
 		await expect(createBackendChapter('story_alpha', { id: 'chapter_1' } as never)).resolves.toEqual(chapterResult);
 		await expect(upsertBackendArc('story_alpha', { id: 'arc_1' } as never)).resolves.toEqual(arcResult);
 		await expect(createBackendArc('story_alpha', { id: 'arc_1' } as never)).resolves.toEqual(arcResult);
-		await expect(upsertBackendSaga('story_alpha', { id: 'saga_1' } as never)).resolves.toEqual(sagaResult);
-		await expect(createBackendSaga('story_alpha', { id: 'saga_1' } as never)).resolves.toEqual(sagaResult);
-		await expect(upsertBackendLivingMemory('story_alpha', 'worldEvent', [{ id: 'event_1' }])).resolves.toEqual(livingResult);
 		await expect(deleteBackendChapter('story_alpha', 'chapter_1')).resolves.toEqual(chapterDeleteResult);
 		await expect(deleteBackendArc('story_alpha', 'arc_1')).resolves.toEqual(arcDeleteResult);
 		await expect(createContextCheckpoint('story_alpha', { label: 'Before poison' })).resolves.toEqual(checkpointResult);
@@ -640,9 +620,6 @@ describe('server story control-surface client', () => {
 			'chapter.create',
 			'arc.upsert',
 			'arc.create',
-			'saga.upsert',
-			'saga.create',
-			'livingMemory.upsert',
 			'chapter.delete',
 			'arc.delete',
 			'context.checkpoint.create',

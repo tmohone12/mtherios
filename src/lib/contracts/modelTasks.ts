@@ -28,7 +28,7 @@ export const MODEL_ROLES: Record<ModelRoleId, ModelRoleDefinition> = {
 	classifier: { id: 'classifier', label: 'Classifier', description: 'Extracts established changes from accepted narration and maintains continuity records.', primary: true, primaryTaskId: 'classifier', requiresExplicitProfile: false },
 	summaries: { id: 'summaries', label: 'Summaries', description: 'Writes chapter and arc histories from source transcript; never establishes new events. In GM-led stories the GameMaster model writes them and this model is the backup.', primary: true, primaryTaskId: 'memory', requiresExplicitProfile: false },
 	decisions: { id: 'decisions', label: 'Decisions', description: 'Optional bounded NPC and faction choices and the per-turn scene floor, through a supported decision model.', primary: true, primaryTaskId: 'actorDecision', requiresExplicitProfile: true, capability: 'decisions' },
-	authoring: { id: 'authoring', label: 'Authoring', description: 'Optional authoring Assistant and bounded batch helpers.', primary: false, primaryTaskId: 'assistant', requiresExplicitProfile: true },
+	authoring: { id: 'authoring', label: 'Authoring', description: 'Optional authoring Assistant.', primary: false, primaryTaskId: 'assistant', requiresExplicitProfile: true },
 	image: { id: 'image', label: 'Legacy image settings', description: 'Kept for imported profiles. Manage artwork in Image generation.', primary: false, primaryTaskId: 'imageGeneration', requiresExplicitProfile: true, capability: 'image' },
 };
 
@@ -64,8 +64,8 @@ export const MODEL_TASKS: Record<string, ModelTaskDefinition> = Object.fromEntri
 		contract: { input: 'previous header + player action + narration', output: 'one header line' }, defaultEnabled: true, optional: true, parameterDefaults: { temperature: 0.1, maxTokens: 1500 }, budget: { maxRequests: 1 }, status: 'active' }),
 	task({ id: 'gmToolPlanner', label: 'GameMaster tool planner', description: 'Plans bounded GM tool reads before narration when the turn needs them.', role: 'classifier', owner: 'server/engine/agentRuns', trigger: 'turn_when_warranted',
 		contract: { input: 'turn context + tool catalog', output: 'tool calls' }, defaultEnabled: true, optional: true, parameterDefaults: {}, budget: { maxRequests: 6 }, status: 'active' }),
-	task({ id: 'nameGeneration', label: 'Name candidates', description: 'Validated name candidates for the GM tool; never creates canon.', role: 'classifier', owner: 'server/engine/agentRuns generateNames', trigger: 'on_demand',
-		contract: { input: 'naming request', output: 'name candidates' }, defaultEnabled: true, optional: true, parameterDefaults: {}, budget: { maxRequests: 1 }, status: 'active' }),
+	task({ id: 'nameGeneration', label: 'Name candidates (retired)', description: 'Retired GM name-candidate helper; no longer runs. Deterministic local NPC naming is separate.', role: 'classifier', owner: 'retired', trigger: 'explicit_tool',
+		contract: { input: 'none', output: 'none' }, defaultEnabled: false, optional: true, parameterDefaults: {}, budget: { maxRequests: 0 }, status: 'retired' }),
 	task({ id: 'sceneImagePrompt', label: 'Scene image prompt (retired)', description: 'Choose an image provider when illustrating the journal.', role: 'classifier', owner: 'retired', trigger: 'explicit_tool',
 		contract: { input: 'none', output: 'none' }, defaultEnabled: false, optional: true, parameterDefaults: {}, budget: { maxRequests: 0 }, status: 'retired' }),
 	task({ id: 'memory', label: 'Chapter summaries', description: 'Chronological chapter history from a frozen source window. A GM-led story asks the GameMaster model first.', role: 'summaries', owner: 'server/jobs/summaryGeneration', trigger: 'background_job',
@@ -80,26 +80,26 @@ export const MODEL_TASKS: Record<string, ModelTaskDefinition> = Object.fromEntri
 		contract: { input: 'none', output: 'none' }, defaultEnabled: false, optional: true, parameterDefaults: {}, budget: { maxRequests: 0 }, status: 'retired' }),
 	task({ id: 'entryRefinement', label: 'Entry refinement (retired)', description: 'Retired browser entry refinement.', role: 'classifier', owner: 'retired', trigger: 'explicit_tool',
 		contract: { input: 'none', output: 'none' }, defaultEnabled: false, optional: true, parameterDefaults: {}, budget: { maxRequests: 0 }, status: 'retired' }),
-	task({ id: 'smallBrain', label: 'Lore Master research', description: 'On-demand read-only cited synthesis and canon review.', role: 'gameMaster', owner: 'server/engine/smallBrain', trigger: 'on_demand',
-		contract: { input: 'question + scoped evidence', output: 'cited synthesis' }, defaultEnabled: true, optional: true, parameterDefaults: { temperature: 0.3, maxTokens: 1200 }, budget: { maxRequests: 2 }, status: 'active' }),
-	task({ id: 'activeRecall', label: 'Adaptive GM research', description: 'Optional research pass when deterministic reads leave an open question (legacy ID).', role: 'gameMaster', owner: 'server/turn/orchestrator', trigger: 'turn_when_warranted',
-		contract: { input: 'open question + read observations', output: 'research plan' }, defaultEnabled: false, optional: true, parameterDefaults: { temperature: 0.1, maxTokens: 900 }, budget: { maxRequests: 1 }, status: 'active' }),
+	task({ id: 'smallBrain', label: 'Lore Master research (retired)', description: 'Retired standalone cited synthesis and canon review; no longer runs.', role: 'gameMaster', owner: 'retired', trigger: 'explicit_tool',
+		contract: { input: 'none', output: 'none' }, defaultEnabled: false, optional: true, parameterDefaults: {}, budget: { maxRequests: 0 }, status: 'retired' }),
+	task({ id: 'activeRecall', label: 'Adaptive GM research (retired)', description: 'Retired separate adaptive research planner for direct CLI and script turns; no longer runs. Direct GM reads and Pi GM tools are separate.', role: 'gameMaster', owner: 'retired', trigger: 'explicit_tool',
+		contract: { input: 'none', output: 'none' }, defaultEnabled: false, optional: true, parameterDefaults: {}, budget: { maxRequests: 0 }, status: 'retired' }),
 	task({ id: 'strategicWorldBrain', label: 'World planning', description: 'Optional Director and faction planning and the World Chronicle off-screen job, each with its own domain rules and cadence.', role: 'gameMaster', owner: 'server/factions/workflow, server/plotBrain/planner, server/jobs/worldChronicle', trigger: 'background_job',
 		contract: { input: 'world snapshot', output: 'bounded plans/forecasts' }, defaultEnabled: true, optional: true, parameterDefaults: { temperature: 0.45, maxTokens: 8192 }, budget: { maxRequests: 2 }, status: 'active' }),
-	task({ id: 'dialogue', label: 'NPC dialogue pass', description: 'Optional second pass that revises quoted NPC speech; the GameMaster normally handles speech.', role: 'gameMaster', owner: 'server/turn/dialoguePass', trigger: 'turn_when_warranted',
-		contract: { input: 'GM draft + speaker cards', output: 'replacement lines' }, defaultEnabled: false, optional: true, parameterDefaults: { temperature: 0.7, maxTokens: 2048 }, budget: { maxRequests: 4 }, status: 'active' }),
+	task({ id: 'dialogue', label: 'NPC dialogue pass (retired)', description: 'Retired optional second voice pass; the GameMaster writes NPC speech directly.', role: 'gameMaster', owner: 'retired', trigger: 'explicit_tool',
+		contract: { input: 'none', output: 'none' }, defaultEnabled: false, optional: true, parameterDefaults: {}, budget: { maxRequests: 0 }, status: 'retired' }),
 	task({ id: 'continuityReview', label: 'Continuity audit (retired)', description: 'Retired shadow review of saved narration; no turn read its warnings.', role: 'gameMaster', owner: 'retired', trigger: 'background_job',
 		contract: { input: 'none', output: 'none' }, defaultEnabled: false, optional: true, parameterDefaults: {}, budget: { maxRequests: 0 }, status: 'retired' }),
-	task({ id: 'storySetupAssist', label: 'Story setup assist', description: 'Explicit new-story drafting help.', role: 'gameMaster', owner: 'server/engine/helperGeneration (browser-requested)', trigger: 'explicit_tool',
-		contract: { input: 'setup fields', output: 'draft fields' }, defaultEnabled: true, optional: true, parameterDefaults: { temperature: 0.8, maxTokens: 2048 }, budget: { maxRequests: 1 }, status: 'active' }),
-	task({ id: 'suggestions', label: 'Player suggestions', description: 'Optional player-visible action suggestions; never submits a turn.', role: 'gameMaster', owner: 'server/engine/helperGeneration (browser-requested)', trigger: 'explicit_tool',
-		contract: { input: 'recent visible transcript', output: 'suggestions' }, defaultEnabled: true, optional: true, parameterDefaults: { temperature: 0.8, maxTokens: 2048 }, budget: { maxRequests: 1 }, status: 'active' }),
+	task({ id: 'storySetupAssist', label: 'Story setup assist (retired)', description: 'Retired browser new-story drafting helper; no longer runs.', role: 'gameMaster', owner: 'retired', trigger: 'explicit_tool',
+		contract: { input: 'none', output: 'none' }, defaultEnabled: false, optional: true, parameterDefaults: {}, budget: { maxRequests: 0 }, status: 'retired' }),
+	task({ id: 'suggestions', label: 'Player suggestions (retired)', description: 'Retired browser action suggestions helper; no longer runs.', role: 'gameMaster', owner: 'retired', trigger: 'explicit_tool',
+		contract: { input: 'none', output: 'none' }, defaultEnabled: false, optional: true, parameterDefaults: {}, budget: { maxRequests: 0 }, status: 'retired' }),
 	task({ id: 'actorDecision', label: 'Decisions', description: 'Bounded NPC intentions and faction choices; never an applied outcome.', role: 'decisions', owner: 'server/turn/jev', trigger: 'turn_when_warranted',
 		contract: { input: 'actor-scoped evidence + options', output: 'abstention or proposed choice' }, defaultEnabled: false, optional: true, parameterDefaults: { maxTokens: 700 }, budget: { maxRequests: 4 }, status: 'active' }),
 	task({ id: 'assistant', label: 'Authoring Assistant', description: 'Project and game authoring conversations.', role: 'authoring', owner: 'server/engine/assistantConversations', trigger: 'explicit_tool',
 		contract: { input: 'conversation + scoped tools', output: 'reply + tool calls' }, defaultEnabled: false, optional: true, parameterDefaults: {}, budget: { maxRequests: 12 }, status: 'active' }),
-	task({ id: 'batchAuthoring', label: 'Batch authoring', description: 'Bounded batch helpers with a saved spend ceiling.', role: 'authoring', owner: 'server/engine/assistantBatchWorker', trigger: 'explicit_tool',
-		contract: { input: 'assigned record snapshots', output: 'validated decisions' }, defaultEnabled: false, optional: true, parameterDefaults: { temperature: 0.3, maxTokens: 4096 }, budget: { maxRequests: 1 }, status: 'active' }),
+	task({ id: 'batchAuthoring', label: 'Batch authoring (retired)', description: 'Retired bounded batch helpers; no longer plans, dispatches or runs.', role: 'authoring', owner: 'retired', trigger: 'explicit_tool',
+		contract: { input: 'none', output: 'none' }, defaultEnabled: false, optional: true, parameterDefaults: {}, budget: { maxRequests: 0 }, status: 'retired' }),
 	task({ id: 'imageGeneration', label: 'Image generation (retired)', description: 'Choose an image provider when illustrating the journal.', role: 'image', owner: 'retired', trigger: 'explicit_tool',
 		contract: { input: 'none', output: 'none' }, defaultEnabled: false, optional: true, parameterDefaults: {}, budget: { maxRequests: 0 }, status: 'retired' }),
 	task({ id: 'worldSimulation', label: 'World simulation (retired)', description: 'Retired browser world simulation.', role: 'gameMaster', owner: 'retired', trigger: 'background_job',
@@ -355,20 +355,3 @@ export const modelConnectionProbeResultSchema = z.object({
 	keySource: z.enum(['typed', 'environment', 'config_file', 'none']),
 }).strict();
 export type ModelConnectionProbeResult = z.infer<typeof modelConnectionProbeResultSchema>;
-
-// ── Browser-requested helpers (ai.helper.generate) ──
-
-/** The only tasks the browser may ask the server to run as free-form text helpers. */
-export const HELPER_TASK_IDS = ['suggestions', 'storySetupAssist'] as const;
-export type HelperTaskId = typeof HELPER_TASK_IDS[number];
-
-/** No model, key or parameters: the server uses the task's resolved settings. */
-export const helperGenerateArgsSchema = z.object({
-	taskId: z.enum(HELPER_TASK_IDS),
-	system: z.string().max(40000),
-	instructions: z.string().max(4000).default(''),
-	prompt: z.string().min(1).max(120000),
-	messages: z.array(z.object({ role: z.enum(['user', 'assistant']), content: z.string().max(40000) }).strict()).max(40).default([]),
-	responseFormat: z.literal('json_object').optional(),
-}).strict();
-export type HelperGenerateArgs = z.infer<typeof helperGenerateArgsSchema>;

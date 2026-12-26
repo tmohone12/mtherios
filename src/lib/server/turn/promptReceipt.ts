@@ -1,5 +1,5 @@
 import type { ContextSelection } from '$lib/contracts/memory';
-import type { ServerTurnPromptPacket } from './promptPacket';
+import type { TurnPromptPacket } from './promptPacket';
 import { countTokens } from '$lib/utils/tokens';
 
 export type RetainedRange = { start: number; end: number };
@@ -31,12 +31,12 @@ export function retainedBlockUsage(prompt: string, block: string, ranges: Retain
 
 /** Compare known renderer spans with the ranges retained by the final budget pass. */
 export function buildContextSelection(input: {
-	packet: ServerTurnPromptPacket;
+	packet: TurnPromptPacket;
 	ranges: RetainedRange[];
 	loaded: Record<string, number>;
 	includeDialogue: boolean;
 	includeStable?: boolean;
-	dynamicRecords?: ServerTurnPromptPacket['contextRecords'];
+	dynamicRecords?: TurnPromptPacket['contextRecords'];
 }): ContextSelection {
 	const records = new Map<string, { kind: string; id: string; retained: number; chars: number }>();
 	for (const item of input.dynamicRecords ?? input.packet.dynamicContextRecords ?? input.packet.contextRecords) {

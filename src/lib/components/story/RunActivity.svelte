@@ -1,6 +1,7 @@
 <script lang="ts">
 	import { story } from '$lib/stores/story.svelte';
 	import { readBackendAgentSource, type BackendAgentRun, type BackendAgentSource } from '$lib/services/backendAgentRuns';
+	import { isRetiredMountSourceRef, retiredSourceMountMessage } from '$lib/contracts/sourceFiles';
 	import { Button, Disclosure, Notice } from '$lib/components/ui';
 	import { agentActivityLabel } from './actionInput';
 
@@ -25,6 +26,7 @@
 		const projectId = current.projectId ?? story.currentStory?.shelfId;
 		if (!projectId) return;
 		sourceError = null;
+		if (isRetiredMountSourceRef(source.sourceRef)) { sourceError = retiredSourceMountMessage; return; }
 		try {
 			const read = await readBackendAgentSource(projectId, current.gameId, source);
 			if (run.id === current.id) inspectedAgentSource = { source, text: read.text };
@@ -61,7 +63,7 @@
 		<Disclosure quiet summary="Observed sources" meta={String(run.sources.length)}>
 			<ul class="run-list">
 				{#each run.sources as source (source.callId)}
-					<li><button type="button" class="ui-link run-source" onclick={() => openAgentSource(source)}>{source.path} · lines {source.startLine}–{source.endLine} · revision {source.revision}</button></li>
+					<li>{#if isRetiredMountSourceRef(source.sourceRef)}<span>{source.path} · lines {source.startLine}–{source.endLine} · revision {source.revision} · unavailable — external source folders are retired</span>{:else}<button type="button" class="ui-link run-source" onclick={() => openAgentSource(source)}>{source.path} · lines {source.startLine}–{source.endLine} · revision {source.revision}</button>{/if}</li>
 				{/each}
 			</ul>
 		</Disclosure>

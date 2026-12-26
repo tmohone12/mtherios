@@ -21,6 +21,7 @@ const UNDO_TABLES: ReadonlyArray<{ name: string; key: readonly string[] }> = [
 	{ name: 'entities', key: ['id'] },
 	{ name: 'factions', key: ['id'] },
 	{ name: 'agreements', key: ['id'] },
+	{ name: 'delivery_agreements', key: ['story_id', 'id'] },
 	{ name: 'story_threads', key: ['id'] },
 	{ name: 'story_events', key: ['id'] },
 	{ name: 'entity_aliases', key: ['id'] },

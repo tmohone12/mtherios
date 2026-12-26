@@ -74,11 +74,32 @@ beforeEach(() => {
 });
 
 describe('deferred extraction provider accounting', () => {
+	it.each([1, 3])('stops before dispatch on invalid source read %i', async read => {
+		invalidateAt = read;
+		mocks.generate.mockResolvedValueOnce(generation('invalid JSON', 'initial', 0.02));
+		const result = await extractTurnState(job);
+		expect(result.status).toBe('skipped_source_invalid');
+		expect(mocks.generate).toHaveBeenCalledTimes(read === 1 ? 0 : 1);
+		expect(mocks.log).toHaveBeenCalledTimes(read === 1 ? 0 : 1);
+		if (read === 1) expect(result).not.toHaveProperty('chapterSummaryJobId');
+		else expect(mocks.log.mock.calls[0][0].metadata.parseOutcome).toBe('error');
+	});
+
+	it('replays a stored apply without a second dispatch or write', async () => {
+		const receipt = { assistantEntryId: 'answer', serverVersion: 7, patchIds: ['once'] };
+		await expect(extractTurnState({ ...job, metadata: { deferredExtractionApplyReceipt: receipt } }))
+			.resolves.toMatchObject({ status: 'already_applied', ...receipt });
+		expect(mocks.getDb).not.toHaveBeenCalled();
+		expect(mocks.generate).not.toHaveBeenCalled();
+	});
+
 	it('retains invalid initial usage and distinct valid repair without double counting', async () => {
 		mocks.generate.mockResolvedValueOnce(generation('truncated invalid JSON', 'initial', 0.02))
 			.mockResolvedValueOnce(generation('{"update":{}}', 'repair', 0.03));
 		await expect(extractTurnState(job)).resolves.toMatchObject({ status: 'no_changes' });
 		expect(mocks.generate).toHaveBeenCalledTimes(2);
+		expect(mocks.generate.mock.calls[1][0]).toMatchObject({ temperature: 0, maxRetries: 0, maxTokens: 2000,
+			reasoningEffort: 'low', system: expect.stringContaining('Repair invalid extraction JSON. Return strict JSON only.') });
 		expect(mocks.log).toHaveBeenCalledTimes(2);
 		const rows = mocks.log.mock.calls.map(([row]) => row);
 		expect(rows.map(row => row.metadata.providerRequestId)).toEqual(['initial', 'repair']);

@@ -1,10 +1,5 @@
 import { executeLegacyEngineCommand } from './routeCompatibility';
-
-type JsonRecord = Record<string, unknown>;
-
-function asRecord(value: unknown): JsonRecord {
-	return value && typeof value === 'object' && !Array.isArray(value) ? value as JsonRecord : {};
-}
+import { asRecord } from '$lib/server/values';
 
 export function wikiCommandStoryId(input: unknown): string {
 	const record = asRecord(input);

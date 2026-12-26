@@ -48,6 +48,53 @@ async function fixture(run: (input: { storyId: string; shelfId: string; job: Job
 	}
 }
 
+integration('coverage reads', () => {
+	it('uses one latest extraction per narration in status and recovery, even on timestamp ties', async () => {
+		const { getBackendJobStats, recoverMemoryCoverage } = await import('./processor');
+		await fixture(async ({ storyId, shelfId }) => {
+			const db = getDb();
+			const [player, assistant] = turnRows(storyId, 0, 1);
+			const other = `${storyId}_other`;
+			await db.insert(stories).values({ id: other, shelfId, title: 'Other story' });
+			const payload = { assistantEntryId: assistant.id, narration: assistant.content, playerText: player.content };
+			const first = '2026-01-01T00:00:00Z', later = '2026-01-02T00:00:00Z';
+			const base = { storyId, projectId: shelfId, type: 'extract_turn_state', status: 'failed', payload, createdAt: first, updatedAt: later };
+			await db.insert(backendJobs).values([
+				{ ...base, id: `${storyId}_z`, status: 'complete', updatedAt: first, payload: { ...payload, narration: 'obsolete' } },
+				{ ...base, id: `${storyId}_a`, status: 'complete', payload: { ...payload, narration: 'obsolete' } },
+				{ ...base, id: `${storyId}_b`, status: 'complete' },
+				{ ...base, id: other, storyId: other, createdAt: later },
+				{ ...base, id: `${storyId}_missing`, payload: {} },
+			]);
+			const [p2, a2] = turnRows(storyId, 1, 1);
+			const reverse = { ...base, payload: { assistantEntryId: a2.id, narration: a2.content, playerText: p2.content } };
+			await db.insert(backendJobs).values([
+				{ ...reverse, id: `${storyId}_2b`, status: 'complete' },
+				{ ...reverse, id: `${storyId}_2a` },
+				{ ...reverse, id: `${storyId}_2z`, updatedAt: first },
+			]);
+			const stats = await getBackendJobStats(storyId);
+			expect(stats.memoryCoverage).toMatchObject({ completeSources: 2, failedSources: 0, missingSources: 18 });
+			expect(stats.total).toBe(7);
+			expect(await recoverMemoryCoverage({ storyId, limit: 1 })).toMatchObject({ inspectedGaps: 18, recoverableSources: 18,
+				manualReview: [], queued: [{ assistantEntryId: `${storyId}_answer_2` }] });
+		});
+	});
+
+	it('only accepts timestamp strings as story planning evidence within the selected project', async () => {
+		const { getBackendJobStats } = await import('./processor');
+		await fixture(async ({ storyId, shelfId }) => {
+			const db = getDb();
+			await db.insert(backendJobs).values({ id: storyId, storyId, projectId: shelfId, type: 'plan_plot_brain', status: 'failed', createdAt: '2020-01-01T00:00:00Z' });
+			for (const plotBrain of [null, {}, { lastPlanAt: '' }, { lastPlanAt: 2099 }, { lastPlanAt: '2026-01-01T00:00:00Z' }]) {
+				await db.update(stories).set({ metadata: { plotBrain } }).where(eq(stories.id, storyId));
+				expect((await getBackendJobStats(null, shelfId)).failed).toBe(typeof plotBrain?.lastPlanAt === 'string' && plotBrain.lastPlanAt ? 0 : 1);
+			}
+			expect((await getBackendJobStats(null, `${shelfId}_absent`)).total).toBe(0);
+		});
+	});
+});
+
 function summary(sources: Array<{ id: string; text: string }>) {
 	return { title: 'Envoy questions', narrative: 'Twenty answers build one chronological chapter from the supplied transcript.',
 		accounts: sources.map(source => ({ sourceId: source.id, summary: source.text })),

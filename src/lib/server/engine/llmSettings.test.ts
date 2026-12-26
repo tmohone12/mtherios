@@ -23,8 +23,12 @@ function setting(): LlmServiceSetting {
 }
 
 describe('LLM settings patches', () => {
-	it.each(['smallBrain', 'characterUpdate'])('uses classification provider defaults for %s', (serviceId) => {
+	it.each(['actorDecision', 'characterUpdate'])('uses classification provider defaults for %s', (serviceId) => {
 		expect(serviceDefaultKey(serviceId)).toBe('classification');
+	});
+
+	it('no longer gives the retired Lore Master task a classification default', () => {
+		expect(serviceDefaultKey('smallBrain')).toBe('narrative');
 	});
 
 	it('changes the model without clearing the existing provider settings', () => {

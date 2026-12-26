@@ -183,7 +183,9 @@ describe('world database import', () => {
 	] as const)('rolls back the replacement on a failed %s instead of skipping records', async (_label, failingTable) => {
 		let originalStoryExists = true;
 		const tx = {
-			execute: vi.fn().mockResolvedValue([]),
+			execute: vi.fn().mockResolvedValue([])
+				.mockResolvedValueOnce([{ id: 'shelf_default' }]) // Lock project, then destination.
+				.mockResolvedValueOnce([{ id: 'story_replace', server_version: 1 }]),
 			delete: vi.fn((table: unknown) => ({
 				where: vi.fn(async () => {
 					if (table === stories) originalStoryExists = false;
@@ -251,7 +253,9 @@ describe('world database import', () => {
 	it('cleans generated vault artifacts only after commit and reports cleanup failure without losing the import', async () => {
 		let committed = false;
 		const tx = {
-			execute: vi.fn().mockResolvedValue([]),
+			execute: vi.fn().mockResolvedValue([])
+				.mockResolvedValueOnce([{ id: 'shelf_default' }]) // Lock project, then destination.
+				.mockResolvedValueOnce([{ id: 'story_replace', server_version: 1 }]),
 			delete: vi.fn(() => ({ where: vi.fn().mockResolvedValue(undefined) })),
 			insert: vi.fn(() => ({
 				values: vi.fn(() => ({ onConflictDoNothing: vi.fn().mockResolvedValue(undefined) })),

@@ -121,6 +121,10 @@ export async function removeEntryTraces(tx: Tx, input: {
 	const earliest = span?.earliest ? new Date(String(span.earliest)).toISOString() : new Date(0).toISOString();
 
 	const records = input.memoryOnly !== true;
+	if (records) await tx.execute(sql`update standing_history set revision=gen_random_uuid(), acts=coalesce((
+		select jsonb_agg(a order by ord) from jsonb_array_elements(acts) with ordinality t(a,ord)
+		where not (a->>'entryId'=any(${idArray}) or a->>'parentId'=any(${idArray}))
+	), '[]'::jsonb) where story_id=${storyId}`);
 	if (records) report.exactUndo = await undoLatestTurn(tx, { storyId, deleted, serverVersion: input.serverVersion });
 
 	// From here on the changes are the deletion itself: an open undo scope must not log them, or a later

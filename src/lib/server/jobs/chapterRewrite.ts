@@ -15,13 +15,21 @@ export interface ChapterRewriteResult {
 	serverVersion: number;
 }
 
+type RewriteDigest = Pick<Awaited<ReturnType<typeof summarizeChapterMemoryFromInput>>,
+	'title' | 'summary' | 'source' | 'model' | 'sourceAccounts' | 'plotThreads' | 'keywords' | 'keyCharacters' | 'keyLocations'>;
+
+interface RewriteDependencies {
+	summarize: (entries: StoryEntryRow[]) => Promise<RewriteDigest>;
+	save: (...args: Parameters<typeof upsertBackendChapterFromLocal>) => Promise<{ serverVersion: number }>;
+}
+
 /**
  * Rewrites one saved chapter from its own transcript turns with the current chapter summarizer:
  * title, reader summary, per-turn accounts and threads. The previous title and text stay in
  * metadata.rewrite so the change can be reverted. A chapter already inside an arc is refused:
  * arcs are validated against their chapters, so those go through `jobs.rebuildSummaries`.
  */
-export async function rewriteChapterSummary(storyId: string, chapterId: string, deps = {
+export async function rewriteChapterSummary(storyId: string, chapterId: string, deps: RewriteDependencies = {
 	// Transcript turns only: the chapter's thread catalog and campaign facts are not revisited.
 	summarize: (entries: StoryEntryRow[]) => summarizeChapterMemoryFromInput(chapterMemoryInput(entries, [], [], []), entries),
 	save: upsertBackendChapterFromLocal,
@@ -54,22 +62,21 @@ export async function rewriteChapterSummary(storyId: string, chapterId: string, 
 		keywords: digest.keywords,
 		characters: digest.keyCharacters,
 		locations: digest.keyLocations,
-	});
-	const rewrite = {
-		at: new Date().toISOString(),
-		previousTitle: chapter.title,
-		previousSummary: chapter.sceneOutcome,
-		previousCompiler: (chapter.metadata as Record<string, unknown> | null)?.projectionCompiler ?? null,
-	};
-	await db.update(chapters).set({
-		metadata: sql`${chapters.metadata} || ${JSON.stringify({
+	}, {
+		expectedServerVersion: chapter.serverVersion,
+		metadata: {
 			sourceAccounts: digest.sourceAccounts ?? [],
 			summaryModel: digest.model ?? null,
 			summarySource: 'llm',
 			projectionCompiler: CHAPTER_PROJECTION_COMPILER,
-			rewrite,
-		})}::jsonb`,
-	}).where(and(eq(chapters.storyId, storyId), eq(chapters.id, chapter.id)));
+			rewrite: {
+				at: new Date().toISOString(),
+				previousTitle: chapter.title,
+				previousSummary: chapter.sceneOutcome,
+				previousCompiler: chapter.metadata.projectionCompiler ?? null,
+			},
+		},
+	});
 	return {
 		chapterId: chapter.id,
 		number: chapter.number,

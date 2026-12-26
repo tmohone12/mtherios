@@ -1,7 +1,7 @@
 import { countTokens } from '$lib/utils/tokens';
 import type { RetrievedMemoryPacket } from '$lib/contracts/memory';
 import type { TurnContext } from './context';
-import { buildServerTurnPrompt, buildPromptSectionTrace, buildStateExtractionPrompt, type CompiledPrompt, type PromptSectionTrace, type ServerTurnPromptOptions } from './promptPacket';
+import { buildTurnPrompt, buildPromptSectionTrace, buildStateExtractionPrompt, type CompiledPrompt, type PromptSectionTrace, type TurnPromptOptions } from './promptPacket';
 
 export interface TurnPromptHarnessScenario {
 	name: string;
@@ -9,7 +9,7 @@ export interface TurnPromptHarnessScenario {
 	ctx: TurnContext;
 	retrieved?: RetrievedMemoryPacket;
 	currentEntryId?: string;
-	options?: ServerTurnPromptOptions;
+	options?: TurnPromptOptions;
 	narrationForExtraction?: string;
 }
 
@@ -74,7 +74,7 @@ function countOccurrences(haystack: string, needle: string): number {
 export function buildPromptHarnessReport(scenario: TurnPromptHarnessScenario): PromptHarnessReport {
 	const currentEntryId = scenario.currentEntryId ?? 'entry_harness_current';
 	const retrieved = scenario.retrieved ?? emptyRetrievedMemoryPacket(scenario.ctx.story.id, scenario.playerText);
-	const promptPacket = buildServerTurnPrompt(scenario.ctx, retrieved, currentEntryId,
+	const promptPacket = buildTurnPrompt(scenario.ctx, retrieved, currentEntryId,
 		{ playerAction: scenario.playerText, ...scenario.options });
 	const extractionPrompt = buildStateExtractionPrompt(
 		scenario.playerText,
