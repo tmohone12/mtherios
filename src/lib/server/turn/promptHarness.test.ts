@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import type { GmTimelineBrief, MemoryNode, RetrievedMemoryPacket } from '$lib/contracts/memory';
 import type { TurnContext } from './context';
 import { buildPromptHarnessReport, evaluatePromptHarness } from './promptHarness';
-import { buildServerNarrativeSystemPrompt, buildTurnPrompt, buildStateExtractionPrompt, dialogueRhythmGuidance, shouldUseStrategicFrame } from './promptPacket';
+import { buildServerNarrativeSystemPrompt, buildTurnPrompt, buildStateExtractionPrompt, dialogueRhythmGuidance, renderCanonTimeline, shouldUseStrategicFrame } from './promptPacket';
 import { resolveLocationLore } from '$lib/server/memory/locationLore';
 import { applyNarrativePromptOverride } from '$lib/services/ai/context/gmAuthority';
 import { countTokens } from '$lib/utils/tokens';
@@ -48,7 +48,7 @@ function faction(id: string, name: string, overrides: Record<string, unknown> = 
 	return row({
 		id,
 		storyId: 'story_balaerys',
-		entityId: `entity_${id}`,
+		entityId: null,
 		name,
 		goals: ['protect current influence'],
 		resources: { wealth: 50, influence: 50 },
@@ -766,6 +766,8 @@ describe('turn prompt harness', () => {
 		expect(report.promptSectionTrace.find((section) => section.id === 'prompt_system')?.sourceIds).toEqual(['story_balaerys']);
 		expect(report.promptSectionTrace.find((section) => section.id === 'turn_context')?.sourceIds).toEqual(['story_balaerys', 'mem_old_blood', 'faction_balaerys', 'pc_balaerys', 'npc_vaelar', 'narration_old_1']);
 		expect(report.promptSectionTrace.find((section) => section.id === 'recent_dialogue')?.sourceIds).toEqual(['entry_old_1', 'narration_old_1']);
+		expect(report.compiledPrompt.dynamicTail[0].content).toContain('Faction canon:\n- House Balaerys:');
+		expect(report.compiledPrompt.stablePrefix[1].sourceIds).not.toContain('faction_balaerys');
 	});
 
 	it('keeps historical records byte-identical across actions and refreshes an edited chapter', () => {
@@ -829,7 +831,7 @@ describe('turn prompt harness', () => {
 		expect(next.stableContextRecords.map(record => record.id)).toEqual(expect.arrayContaining(['lore@1', 'chapter_new']));
 	});
 
-	it('keeps the World state behind the canon timeline, so a faction edit leaves the instructions and history cached', () => {
+	it('keeps a relevant faction edit in the dynamic tail without changing the cached prefix', () => {
 		const chapter = row({ id: 'chapter_one', storyId: 'story_balaerys', number: 1, title: 'The nameday',
 			sceneOutcome: 'The bridge opens.', openThreads: [], irreversibleChanges: [], npcKnowledgeChanges: [],
 			promisesDebtsOaths: [], discoveredClues: [], relationshipChanges: [], factionChanges: [],
@@ -840,16 +842,26 @@ describe('turn prompt harness', () => {
 			factions: [faction('faction_crown', 'The Crown', { entityId: 'entity_faction_crown' })],
 			factionMemberships: [],
 		});
-		const first = buildTurnPrompt(withCrown('King Tommen reigns.'), packet('Wait.', []), 'current');
-		const edited = buildTurnPrompt(withCrown('King Tommen is dead; the throne is empty.'), packet('Wait.', []), 'current');
+		const build = (description: string, playerAction: string) =>
+			buildTurnPrompt(withCrown(description), packet(playerAction, []), 'current', { playerAction });
+		const first = build('King Tommen reigns.', 'I ask about The Crown.');
+		const edited = build('King Tommen is dead; the throne is empty.', 'I ask about The Crown.');
+		const unrelated = build('King Tommen reigns.', 'I wait.');
 		expect(first.stableReferenceContext).not.toContain('World state');
 		expect(first.stableTimelineContext).toContain('The bridge opens.');
 		expect(first.stableTimelineContext).not.toContain('World state');
 		expect(first.stableHistoryContext.startsWith(first.stableTimelineContext)).toBe(true);
-		expect(first.stableHistoryContext.slice(first.stableTimelineContext.length)).toContain('- The Crown: King Tommen reigns.');
-		// Everything up to the end of the timeline is the same text after the edit; only what follows changed.
-		expect(edited.stableTimelineContext).toBe(first.stableTimelineContext);
-		expect(edited.stableHistoryContext).not.toBe(first.stableHistoryContext);
+		expect(first.stableContext).not.toMatch(/World state|The Crown|King Tommen/);
+		expect(first.dynamicPrompt).toContain('Faction canon:\n- The Crown: background: King Tommen reigns.');
+		expect(edited.dynamicPrompt).toContain('- The Crown: background: King Tommen is dead; the throne is empty.');
+		expect(edited.dynamicPrompt).not.toContain('King Tommen reigns.');
+		expect(unrelated.dynamicPrompt).not.toMatch(/The Crown|King Tommen/);
+		expect(first.dynamicContextRecords.map(record => record.id)).toContain('faction_crown');
+		for (const next of [edited, unrelated]) {
+			expect(next.system).toBe(first.system);
+			expect(next.stableContext).toBe(first.stableContext);
+			expect(next.stableTimelineContext).toBe(first.stableTimelineContext);
+		}
 	});
 
 	describe('input cap', () => {
@@ -1204,40 +1216,53 @@ describe('turn prompt harness', () => {
 		expect(report.compiledPrompt.dynamicTail[0].content).not.toContain('<canon_timeline>');
 	});
 
-	it('sends every chapter outside an arc whole, however long', () => {
+	it('renders full standalone chapters on demand while Classic keeps durable changes and recent outcomes', () => {
+		const ctx = baseContext({
+			chapters: Array.from({ length: 9 }, (_, index) => row({
+				id: `chapter_${index + 1}`,
+				storyId: 'story_balaerys',
+				number: index + 1,
+				title: `Budget Chapter ${index + 1}`,
+				sceneOutcome: `Chapter ${index + 1} sentinel. ${'An oath bound Alaric to deliver 37 chests at dawn; Mira learned the seal was false. '.repeat(250)}Chapter ${index + 1} final consequence.`,
+				irreversibleChanges: [`The seal of chapter ${index + 1} was destroyed.`],
+				npcKnowledgeChanges: [],
+				promisesDebtsOaths: [],
+				discoveredClues: [],
+				relationshipChanges: [],
+				factionChanges: [],
+				openThreads: [],
+				sourceEntryIds: [],
+				sourceEventIds: [],
+				metadata: {},
+			})),
+			arcs: [],
+			sagas: [],
+		});
 		const report = buildPromptHarnessReport({
 			name: 'chapter-memory-budget',
 			playerText: 'I ask what the latest chapter changed.',
-			ctx: baseContext({
-				chapters: Array.from({ length: 9 }, (_, index) => row({
-					id: `chapter_${index + 1}`,
-					storyId: 'story_balaerys',
-					number: index + 1,
-					title: `Budget Chapter ${index + 1}`,
-					sceneOutcome: `Chapter ${index + 1} sentinel. ${'An oath bound Alaric to deliver 37 chests at dawn; Mira learned the seal was false. '.repeat(250)}Chapter ${index + 1} final consequence.`,
-					irreversibleChanges: [],
-					npcKnowledgeChanges: [],
-					promisesDebtsOaths: [],
-					discoveredClues: [],
-					relationshipChanges: [],
-					factionChanges: [],
-					openThreads: [],
-					sourceEntryIds: [],
-					sourceEventIds: [],
-					metadata: {},
-				})),
-				arcs: [],
-				sagas: [],
-			}),
+			ctx,
 			retrieved: packet('latest chapter', []),
 		});
 
+		const fullHistory = renderCanonTimeline(ctx);
 		for (const number of [1, 5, 9]) {
-			expect(report.prompt).toContain(`Chapter ${number} sentinel.`);
-			expect(report.prompt).toContain(`Chapter ${number} final consequence.`);
+			expect(fullHistory).toContain(`Chapter ${number} sentinel.`);
+			expect(fullHistory).toContain(`Chapter ${number} final consequence.`);
 		}
-		expect(report.prompt).not.toContain('omitted');
-		expect(report.prompt.indexOf('- Chapter 1:')).toBeLessThan(report.prompt.indexOf('- Chapter 9:'));
+		expect(fullHistory).not.toContain('omitted');
+		expect(fullHistory.indexOf('- Chapter 1:')).toBeLessThan(fullHistory.indexOf('- Chapter 9:'));
+		const spine = report.compiledPrompt.stablePrefix.find(section => section.id === 'campaign_history')!.content;
+		expect(spine).toContain('Historical spine:');
+		expect(spine.length).toBeLessThan(4_500);
+		expect(spine.indexOf('- Chapter 1:')).toBeLessThan(spine.indexOf('- Chapter 9:'));
+		for (const number of [1, 5, 9]) expect(spine).toContain(`The seal of chapter ${number} was destroyed.`);
+		expect(spine).not.toContain('Chapter 1 sentinel.');
+		expect(spine).not.toContain('Chapter 5 final consequence.');
+		for (const number of [8, 9]) {
+			expect(spine).toContain(`Chapter ${number} sentinel.`);
+			expect(spine).toContain(`Chapter ${number} final consequence.`);
+		}
 	});
 
 	it('renders uncovered checkpoint chapters as readable chapter memory', () => {
@@ -1365,43 +1390,49 @@ describe('turn prompt harness', () => {
 		expect(report.prompt).not.toContain('Chapter 8: Xanda at Dinner');
 	});
 
-	it('retains the complete oversized arc and all character history and open threads', () => {
+	it('renders the complete oversized arc, character history and open threads on demand', () => {
+		const ctx = baseContext({
+			arcs: [
+				row({
+					id: 'arc_oversized',
+					storyId: 'story_balaerys',
+					number: 3,
+					title: 'Oversized Arc',
+					summary: `Arc opening fact survives. ${'raw chapter wall '.repeat(1000)} Arc middle fact survives. ${'raw chapter wall '.repeat(1000)} Arc prompt tail sentinel.`,
+					chapterIds: [],
+					sourceEventIds: [],
+					openThreadIds: Array.from({ length: 12 }, (_, i) => `Thread ${i + 1}: thread start ${'thread filler '.repeat(40)} thread middle sentinel ${i + 1}. thread tail sentinel`),
+					metadata: { characterArcs: Array.from({ length: 9 }, (_, i) => ({
+						name: `Character ${i + 1}`,
+						development: `Development start ${'character detail '.repeat(50)} development middle sentinel ${i + 1}. ${'character detail '.repeat(50)} development end.`,
+						sourceChapterIds: [],
+					})) },
+				}),
+			],
+		});
 		const report = buildPromptHarnessReport({
 			name: 'oversized-arc-summary',
 			playerText: 'Continue from the arc.',
-			ctx: baseContext({
-				arcs: [
-					row({
-						id: 'arc_oversized',
-						storyId: 'story_balaerys',
-						number: 3,
-						title: 'Oversized Arc',
-						summary: `Arc opening fact survives. ${'raw chapter wall '.repeat(1000)} Arc middle fact survives. ${'raw chapter wall '.repeat(1000)} Arc prompt tail sentinel.`,
-						chapterIds: [],
-						sourceEventIds: [],
-						openThreadIds: Array.from({ length: 12 }, (_, i) => `Thread ${i + 1}: thread start ${'thread filler '.repeat(40)} thread middle sentinel ${i + 1}. thread tail sentinel`),
-						metadata: { characterArcs: Array.from({ length: 9 }, (_, i) => ({
-							name: `Character ${i + 1}`,
-							development: `Development start ${'character detail '.repeat(50)} development middle sentinel ${i + 1}. ${'character detail '.repeat(50)} development end.`,
-							sourceChapterIds: [],
-						})) },
-					}),
-				],
-			}),
+			ctx,
 			retrieved: packet('oversized arc', []),
 		});
 
-		expect(report.prompt).toContain('- Arc 3: Oversized Arc');
-		expect(report.prompt).not.toContain('summary excerpt');
-		expect(report.prompt).toContain('Arc opening fact survives.');
-		expect(report.prompt).toContain('Arc middle fact survives.');
-		expect(report.prompt).toContain('Arc prompt tail sentinel');
-		expect(report.prompt).toContain('thread tail sentinel');
-		expect(report.prompt).toContain('thread middle sentinel 12.');
-		expect(report.prompt).toContain('development middle sentinel 9.');
+		const fullHistory = renderCanonTimeline(ctx);
+		expect(fullHistory).toContain('- Arc 3: Oversized Arc');
+		expect(fullHistory).not.toContain('summary excerpt');
+		expect(fullHistory).toContain('Arc opening fact survives.');
+		expect(fullHistory).toContain('Arc middle fact survives.');
+		expect(fullHistory).toContain('Arc prompt tail sentinel');
+		expect(fullHistory).toContain('thread tail sentinel');
+		expect(fullHistory).toContain('thread middle sentinel 12.');
+		expect(fullHistory).toContain('development middle sentinel 9.');
+		const spine = report.compiledPrompt.stablePrefix.find(section => section.id === 'campaign_history')!.content;
+		expect(spine).toContain('- Arc 3: Oversized Arc');
+		expect(spine.length).toBeLessThan(2_000);
+		expect(spine).not.toMatch(/raw chapter wall|Arc prompt tail sentinel|thread tail sentinel|development middle sentinel 9/);
 	});
 
-	it('loads every full arc chronologically beyond 30k tokens without repeating covered chapters', () => {
+	it('renders every full arc beyond 30k tokens on demand and keeps the Classic spine chronological', () => {
 		const arcs = Array.from({ length: 12 }, (_, index) => row({
 			id: `arc_${index + 1}`,
 			storyId: 'story_balaerys',
@@ -1413,41 +1444,51 @@ describe('turn prompt harness', () => {
 			openThreadIds: [],
 			metadata: {},
 		}));
+		const ctx = baseContext({
+			chapters: [
+				row({
+					id: 'chapter_1',
+					storyId: 'story_balaerys',
+					number: 1,
+					title: 'Covered Old Chapter',
+					sceneOutcome: 'Covered chapter sentinel should not render.',
+					irreversibleChanges: [],
+					npcKnowledgeChanges: [],
+					promisesDebtsOaths: [],
+					discoveredClues: [],
+					relationshipChanges: [],
+					factionChanges: [],
+					openThreads: [],
+					sourceEntryIds: [],
+					sourceEventIds: [],
+					metadata: {},
+				}),
+			],
+			arcs: [...arcs].reverse(),
+		});
 		const report = buildPromptHarnessReport({
 			name: 'all-arcs-covered-chapters',
 			playerText: 'Continue with the complete arc history.',
-			ctx: baseContext({
-				chapters: [
-					row({
-						id: 'chapter_1',
-						storyId: 'story_balaerys',
-						number: 1,
-						title: 'Covered Old Chapter',
-						sceneOutcome: 'Covered chapter sentinel should not render.',
-						irreversibleChanges: [],
-						npcKnowledgeChanges: [],
-						promisesDebtsOaths: [],
-						discoveredClues: [],
-						relationshipChanges: [],
-						factionChanges: [],
-						openThreads: [],
-						sourceEntryIds: [],
-						sourceEventIds: [],
-						metadata: {},
-					}),
-				],
-				arcs: [...arcs].reverse(),
-			}),
+			ctx,
 			retrieved: packet('compact memory', []),
 		});
 
 		const history = report.compiledPrompt.stablePrefix.find(section => section.id === 'campaign_history')!;
-		expect(countTokens(history.content)).toBeGreaterThan(30_000);
+		const fullHistory = renderCanonTimeline(ctx);
+		expect(countTokens(fullHistory)).toBeGreaterThan(30_000);
+		expect(countTokens(history.content)).toBeLessThan(3_000);
+		let previous = -1;
 		for (const arc of arcs) {
-			expect(history.content).toContain(arc.summary);
+			expect(fullHistory).toContain(arc.summary);
+			const position = history.content.indexOf(`- Arc ${arc.number}:`);
+			expect(position).toBeGreaterThan(previous);
+			previous = position;
 			expect(history.sourceIds).toContain(arc.id);
 		}
-		expect(history.content.indexOf('- Arc 1:')).toBeLessThan(history.content.indexOf('- Arc 12:'));
+		expect(fullHistory.indexOf('- Arc 1:')).toBeLessThan(fullHistory.indexOf('- Arc 12:'));
+		expect(fullHistory).not.toContain('Covered chapter sentinel should not render.');
+		expect(fullHistory).not.toContain('Historical summaries omitted for the context budget:');
+		expect(history.content).not.toContain('large arc detail');
 		expect(report.compiledPrompt.dynamicTail[0].content).not.toContain('Arc 1 summary sentinel.');
 		expect(report.prompt).not.toContain('Covered chapter sentinel should not render.');
 		expect(report.prompt).not.toContain('Historical summaries omitted for the context budget:');
@@ -2399,32 +2440,35 @@ describe('turn prompt harness', () => {
 
 	it('does not select distant factions because an NPC name is a fragment of a faction name', () => {
 		const ctx = baseContext({
-			entities: [entity('npc_mei_lin', 'character', 'Mei-Lin', 'An imperial princess.', { present: true, factionTags: ['Azure Throne'] })],
+			entities: [entity('npc_mei_lin', 'character', 'Flint', 'An imperial princess.', { present: true, factionTags: ['Azure Throne'] })],
 			factions: [faction('faction_flint', 'House Flint'), faction('faction_azure', 'Azure Throne')],
 			factionMemberships: [],
 		});
-		ctx.recentEntries[1].content = 'Mei-Lin waits beside you in the pavilion.';
-		const report = buildPromptHarnessReport({ name: 'faction-name-fragment', playerText: 'I answer Mei-Lin.', ctx });
-		const factionCanon = report.prompt.split('Faction canon:')[1] ?? '';
+		ctx.recentEntries[1].content = 'Flint waits beside you in the pavilion.';
+		const report = buildPromptHarnessReport({ name: 'faction-name-fragment', playerText: 'I answer Flint.', ctx });
+		const factionCanon = report.compiledPrompt.dynamicTail[0].content.split('Faction canon:')[1] ?? '';
 		expect(factionCanon).toContain('Azure Throne:');
 		expect(factionCanon).not.toContain('House Flint:');
 	});
 
-	it('rebuilds the world state from every live faction record, including ones the scene does not touch', () => {
+	it('includes the addressed faction once and excludes distant and inactive faction records', () => {
 		const ctx = baseContext({
 			entities: [
 				entity('entity_faction_crown', 'faction', 'The Crown', 'King Tommen reigns under his grandfather Tywin as Hand.'),
 				entity('entity_faction_far_isles', 'faction', 'Far Isles League', 'A distant league no scene has touched.'),
 				{ ...entity('entity_faction_gone', 'faction', 'Broken Pact', 'Dissolved long ago.'), status: 'inactive' },
 			],
-			factions: [faction('faction_crown', 'The Crown'), faction('faction_far_isles', 'Far Isles League'), faction('faction_gone', 'Broken Pact')],
+			factions: [
+				faction('faction_crown', 'The Crown', { entityId: 'entity_faction_crown' }),
+				faction('faction_far_isles', 'Far Isles League', { entityId: 'entity_faction_far_isles' }),
+				faction('faction_gone', 'Broken Pact', { entityId: 'entity_faction_gone' }),
+			],
 			factionMemberships: [],
 		});
-		const report = buildPromptHarnessReport({ name: 'world-state', playerText: 'I wait.', ctx });
-		const worldState = report.prompt.split('World state —')[1]?.split('\n\n')[0] ?? '';
-		expect(worldState).toContain('- Far Isles League: A distant league no scene has touched.');
-		expect(worldState).toContain('- The Crown: King Tommen reigns');
-		expect(worldState).not.toContain('Broken Pact');
+		const report = buildPromptHarnessReport({ name: 'scoped-faction-canon', playerText: 'I ask how The Crown and the Broken Pact stand.', ctx });
+		expect(report.prompt).toContain('- The Crown: background: King Tommen reigns');
+		expect(report.prompt.match(/King Tommen reigns/g)).toHaveLength(1);
+		expect(report.prompt).not.toMatch(/Far Isles League|Broken Pact:|Dissolved long ago/);
 	});
 
 	it('lists a faction whose record a retired duplicate row also points at, with its strength', () => {
@@ -2434,12 +2478,12 @@ describe('turn prompt harness', () => {
 				faction('faction_copy', 'The Thirteen', { entityId: 'entity_council', metadata: { historical: true } }),
 				faction('faction_council', 'The Thirteen', { entityId: 'entity_council' }),
 			],
-			factionResources: [{ id: 'r1', storyId: 'story_1', factionId: 'faction_council', kind: 'ships', name: 'Ships', amount: 40, status: 'available', locationId: null, visibility: 'player_known', metadata: { holding: true }, sourceEntryIds: [], sourceEventIds: [], sourcePatchIds: [], serverVersion: 1, createdAt: new Date(), updatedAt: new Date() }],
+			factionResources: [{ id: 'r1', storyId: 'story_balaerys', factionId: 'faction_council', kind: 'ships', name: 'Ships', amount: 40, status: 'available', locationId: null, visibility: 'player_known', metadata: { holding: true }, sourceEntryIds: [], sourceEventIds: [], sourcePatchIds: [], serverVersion: 1, createdAt: now, updatedAt: now }],
 			factionMemberships: [],
-		} as never);
-		const report = buildPromptHarnessReport({ name: 'world-state-duplicate', playerText: 'I wait.', ctx });
-		const worldState = report.prompt.split('World state —')[1]?.split('\n\n')[0] ?? '';
-		expect(worldState).toContain('- The Thirteen: The merchant council of Qarth. Strength: 40 ships.');
+		});
+		const report = buildPromptHarnessReport({ name: 'scoped-faction-duplicate', playerText: 'I ask The Thirteen about their fleet.', ctx });
+		expect(report.prompt).toContain('- The Thirteen: strength: 40 ships; background: The merchant council of Qarth.');
+		expect(report.prompt.match(/- The Thirteen:/g)).toHaveLength(1);
 	});
 
 	it('carries named and local faction background through a scene transition with a generic action', () => {
@@ -2452,19 +2496,20 @@ describe('turn prompt harness', () => {
 			],
 			factions: [
 				faction('faction_old_court', 'Old Court', { pressure: 100, territoryIds: ['loc_crimson_spire'] }),
-				faction('faction_wardens', 'Gate Wardens'),
-				faction('faction_dockhands', 'Dockhands Union', { territoryIds: ['loc_salt_quay'] }),
+				faction('faction_wardens', 'Gate Wardens', { entityId: 'entity_faction_wardens' }),
+				faction('faction_dockhands', 'Dockhands Union', { entityId: 'entity_faction_dockhands', territoryIds: ['loc_salt_quay'] }),
 			],
 			factionMemberships: [],
 		});
 		ctx.recentEntries[1].content = '[Salt Quay — morning]\nThe Quay Watch lifts the barrier. The cranes creak overhead.';
 		const report = buildPromptHarnessReport({ name: 'faction-scene-transition', playerText: 'I nod and continue.', ctx });
 		const factionCanon = report.prompt.split('Faction canon:')[1] ?? '';
-		// The description rides once, in the cached World state line; the per-turn sheet no longer repeats it.
-		expect(report.prompt).toContain('- Gate Wardens: An elected watch');
-		expect(factionCanon).not.toContain('An elected watch');
-		expect(report.prompt).toContain('- Dockhands Union (holds Salt Quay): Families who maintain the cranes');
-		expect(factionCanon).not.toContain('Old Court');
+		expect(factionCanon).toContain('- Gate Wardens: background: An elected watch');
+		expect(factionCanon).toContain('- Dockhands Union: background: Families who maintain the cranes and divide the dock wages.; territory: Salt Quay');
+		expect(report.prompt.match(/An elected watch/g)).toHaveLength(1);
+		expect(report.prompt.match(/Families who maintain the cranes/g)).toHaveLength(1);
+		expect(report.compiledPrompt.stablePrefix[1].content).not.toMatch(/Gate Wardens|Dockhands Union/);
+		expect(report.prompt).not.toContain('Old Court');
 	});
 
 	it('uses canonical affiliations and named memberships for faction recall without pulling in absent NPC factions', () => {
@@ -2474,7 +2519,11 @@ describe('turn prompt harness', () => {
 				entity('npc_old_envoy', 'character', 'Old Envoy', 'A distant envoy.', { present: false, factionTags: ['Mountain Court'] }),
 				entity('entity_faction_wardens', 'faction', 'Gate Wardens', 'An elected civic watch.', { aliases: ['Quay Watch'] }),
 			],
-			factions: [faction('faction_wardens', 'Gate Wardens'), faction('faction_pilots', 'Pilot Brotherhood'), faction('faction_mountain', 'Mountain Court', { pressure: 100 })],
+			factions: [
+				faction('faction_wardens', 'Gate Wardens', { entityId: 'entity_faction_wardens' }),
+				faction('faction_pilots', 'Pilot Brotherhood'),
+				faction('faction_mountain', 'Mountain Court', { pressure: 100 }),
+			],
 			factionMemberships: [row({
 				id: 'membership_mara', storyId: 'story_balaerys', factionId: 'faction_pilots', entityId: null,
 				role: 'member', rank: null, status: 'active', visibility: 'player_known', metadata: { memberNameOrId: 'Mara' },
@@ -2484,9 +2533,9 @@ describe('turn prompt harness', () => {
 		ctx.recentEntries[1].content = 'Captain Mara waits for your answer beside the bollard.';
 		const report = buildPromptHarnessReport({ name: 'faction-affiliation-recall', playerText: 'I agree.', ctx });
 		const factionCanon = report.prompt.split('Faction canon:')[1] ?? '';
-		expect(report.prompt).toContain('- Gate Wardens: An elected civic watch.');
+		expect(factionCanon).toContain('- Gate Wardens: background: An elected civic watch.');
 		expect(factionCanon).toContain('Pilot Brotherhood:');
-		expect(factionCanon).not.toContain('Mountain Court:');
+		expect(report.prompt).not.toContain('Mountain Court');
 	});
 
 	it('keeps local faction identity bounded and excludes hidden background and retired goals', () => {
@@ -2500,8 +2549,8 @@ describe('turn prompt harness', () => {
 				{ ...entity('entity_faction_hidden', 'faction', 'Hidden Cabal', 'The assassins meet beneath the harbor.'), visibility: 'secret' },
 			],
 			factions: [
-				faction('faction_wardens', 'Gate Wardens', { territoryIds: ['loc_crimson_spire'], goals: ['Recover the stolen charter.'] }),
-				faction('faction_hidden', 'Hidden Cabal', { territoryIds: ['loc_crimson_spire'] }),
+				faction('faction_wardens', 'Gate Wardens', { entityId: 'entity_faction_wardens', territoryIds: ['loc_crimson_spire'], goals: ['Recover the stolen charter.'] }),
+				faction('faction_hidden', 'Hidden Cabal', { entityId: 'entity_faction_hidden', territoryIds: ['loc_crimson_spire'] }),
 			],
 			factionMemberships: [],
 			factionGoals: [
@@ -2517,7 +2566,7 @@ describe('turn prompt harness', () => {
 		expect(factionCanon).toContain('Chosen by the quay assembly.');
 		expect(factionCanon).toContain('Maintain safe passage.');
 		for (const hidden of ['Hidden Cabal', 'secret captive', 'treasury is poisoned', 'Recover the stolen charter', 'Poison the rival factor']) {
-			expect(factionCanon).not.toContain(hidden);
+			expect(report.prompt).not.toContain(hidden);
 		}
 		const factionCard = factionCanon.split('\n').find((line) => line.startsWith('- Gate Wardens:')) ?? '';
 		expect(factionCard.length).toBeLessThanOrEqual(1000);
@@ -2540,7 +2589,7 @@ describe('turn prompt harness', () => {
 					['Azure Throne Auto Tag', { superseded: true }],
 					['YiTi Old Tag', { supersededByFactionId: 'faction_historical' }],
 				].map(([name, metadata], index) => faction(`faction_stale_${index}`, String(name), { metadata, territoryIds: ['loc_crimson_spire'] })),
-				faction('faction_linked_stale', 'Linked Stale Court', { territoryIds: ['loc_crimson_spire'] }),
+				faction('faction_linked_stale', 'Linked Stale Court', { entityId: 'entity_faction_linked_stale', territoryIds: ['loc_crimson_spire'] }),
 				faction('faction_historical', 'Historical Quay Assembly', {
 					entityId: null, territoryIds: ['loc_crimson_spire'], goals: [],
 					metadata: {

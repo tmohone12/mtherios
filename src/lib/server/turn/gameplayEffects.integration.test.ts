@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { afterAll, describe, expect, it, vi } from 'vitest';
 import { and, asc, eq, sql } from 'drizzle-orm';
 import { closeDb, getDb } from '$lib/server/db/client';
-import { backendJobs, entities, gameplayEffects, shelves, statePatches, stories, storyEntries } from '$lib/server/db/schema';
+import { backendJobs, entities, entityAliases, gameplayEffects, shelves, statePatches, stories, storyEntries, storyEvents } from '$lib/server/db/schema';
 import { enqueueTurnStateExtractionJob, releaseEarlierTurnStateExtractions, unsettledTurnStateExtractions } from '$lib/server/jobs/outbox';
 import { worldStateUpdateSchema } from '$lib/services/ai/tools/schemas';
 import { readCampaignMeters, readCharacterConditions } from '$lib/contracts/gameplayEffects';
@@ -12,7 +12,7 @@ import { projectItemState } from '$lib/utils/itemProjection';
 vi.mock('$lib/server/turn/provider', async original => ({
 	...await original<typeof import('$lib/server/turn/provider')>(), generateServerTextWithMetrics: vi.fn(() => { throw new Error('Provider calls forbidden'); }),
 }));
-import { applyValidatedTurnUpdate } from './patchValidator';
+import { applyValidatedTurnUpdate, type ApplyTurnUpdateOptions } from './patchValidator';
 import { loadTurnContext } from './context';
 import { buildTurnPrompt, buildStateExtractionPrompt } from './promptPacket';
 import { getCampaignProjection } from '$lib/server/engine/projections';
@@ -54,7 +54,7 @@ async function fixture(run: (f: Fixture) => Promise<void>) {
 }
 
 let position = 0;
-async function turn(storyId: string, narration: string, update: Record<string, unknown>, options: { metadata?: Record<string, unknown>; assistantEntryId?: string; at?: number } = {}) {
+async function turn(storyId: string, narration: string, update: Record<string, unknown>, options: { metadata?: Record<string, unknown>; assistantEntryId?: string; at?: number; transaction?: ApplyTurnUpdateOptions['transaction'] } = {}) {
 	let assistantEntryId = options.assistantEntryId;
 	let playerEntryId = assistantEntryId ? assistantEntryId.replace('_n_', '_p_') : '';
 	if (!assistantEntryId) {
@@ -67,7 +67,7 @@ async function turn(storyId: string, narration: string, update: Record<string, u
 		]);
 	}
 	const result = await applyValidatedTurnUpdate({ storyId, playerEntryId, assistantEntryId, narration, update: worldStateUpdateSchema.parse(update),
-		parseWarnings: [], retrievedMemoryIds: [], serverVersion: 2, mode: 'supplemental', timelineTurn: 4 }, { enqueueProjectionJobs: false });
+		parseWarnings: [], retrievedMemoryIds: [], serverVersion: 2, mode: 'supplemental', timelineTurn: 4 }, { enqueueProjectionJobs: false, transaction: options.transaction });
 	return { ...result, assistantEntryId };
 }
 
@@ -76,6 +76,72 @@ const entity = async (id: string) => (await getDb().select().from(entities).wher
 const hp = async (id: string) => (await entity(id)).state as Record<string, any>;
 const receipts = (storyId: string) => getDb().select().from(gameplayEffects).where(eq(gameplayEffects.storyId, storyId)).orderBy(asc(gameplayEffects.createdAt), asc(gameplayEffects.id));
 const items = async (storyId: string) => getDb().select().from(entities).where(and(eq(entities.storyId, storyId), eq(entities.type, 'item')));
+
+integration('cutaway sources in disposable PostgreSQL', () => {
+	describe.each([{ mode: 'Classic', compact: false }, { mode: 'Compact', compact: true }])('$mode', ({ compact }) => {
+		async function cutaway({ storyId, bram }: Fixture, action: string, retireParent = false) {
+			const db = getDb();
+			const place = `${storyId}_wharf`, ferryman = `${storyId}_vale`;
+			await db.insert(entities).values([
+				{ id: place, storyId, type: 'location', name: 'Tern Wharf', status: 'active', visibility: 'public' },
+				{ id: ferryman, storyId, type: 'character', name: 'Bram Vale', status: 'active', visibility: 'player_known', state: { currentLocationId: place } },
+			]);
+			await db.update(entities).set({ state: { currentLocationId: place } }).where(eq(entities.id, bram));
+			await db.insert(entityAliases).values({ id: `${storyId}_alias`, storyId, entityId: ferryman, alias: 'The Ferryman', normalizedAlias: 'the ferryman' });
+			const valid = '[Day 1 | Location: Tern Wharf]\nA brass bell rings over the water.';
+			const retired = '[Day 1 | Location: Tern Wharf]\nA violet lantern sinks beneath the water.';
+			async function prior(at: number, character: string, content: string) {
+				const id = `${storyId}_p_${at}`;
+				const metadata = { narrativeMode: 'parallel_pov', parallelPov: { character } };
+				await db.insert(storyEntries).values([
+					{ id, storyId, type: 'user_action', content: `/pov ${character}`, position: at, metadata },
+					{ id: `${storyId}_n_${at}`, storyId, type: 'narration', content, position: at + 1, parentId: id, metadata },
+				]);
+				return id;
+			}
+			await prior(0, action === '/pov Bram' ? 'Bram' : 'The Ferryman', valid);
+			if (retireParent) {
+				// The correction vetoes only the command, not the narration ID.
+				const parentId = await prior(2, action === '/pov Continue' ? bram : 'The Ferryman', retired);
+				await db.insert(storyEvents).values({ id: `${storyId}_correction`, storyId, type: 'correction',
+					title: 'Retired cutaway', body: 'The cutaway was superseded.', createdTurn: 4, metadata: { supersedesEntryId: parentId } });
+			}
+			const ctx = await loadTurnContext(storyId, [], [], action, compact);
+			const packet = buildTurnPrompt(ctx, { storyId, query: action, packet: '', nodes: [], tokenEstimate: 0, retrievalDebug: [], retrievalTrace: [] },
+				'next', { playerAction: action, ...(compact ? { continuityTarget: 12_000 } : { appendOnlyDialogue: true }) });
+			return { ctx, packet, ferryman, place, valid, retired };
+		}
+
+		it.each(['/pov The Ferryman', '/pov Continue'])('skips narration with a retired parent before %s', async action => {
+			await fixture(async f => {
+				const { ctx, packet, ferryman, place, valid, retired } = await cutaway(f, action, true);
+				expect(packet.messages).toEqual([{ role: 'assistant', content: valid }]);
+				expect(packet.prompt).not.toContain(retired.split('\n')[1]);
+				expect(ctx.sceneActorId).toBe(ferryman);
+				expect(ctx.sceneLocationId).toBe(place);
+			});
+		}, 30_000);
+
+		it('keeps valid same-place dialogue for a unique stored alias', async () => {
+			await fixture(async f => {
+				const { ctx, packet, ferryman, place, valid } = await cutaway(f, '/pov The Ferryman');
+				expect(ctx.sceneActorId).toBe(ferryman);
+				expect(ctx.sceneLocationId).toBe(place);
+				expect(packet.messages).toEqual([{ role: 'assistant', content: valid }]);
+			});
+		}, 30_000);
+
+		it('does not replay a cutaway when a short name collides with a full name', async () => {
+			await fixture(async f => {
+				const { ctx, packet, valid } = await cutaway(f, '/pov Bram');
+				expect(ctx.sceneActorId).toBeNull();
+				expect(ctx.sceneLocationId).toBeNull();
+				expect(packet.messages).toEqual([]);
+				expect(packet.prompt).not.toContain(valid.split('\n')[1]);
+			});
+		}, 30_000);
+	});
+});
 
 integration('gameplay effects in disposable PostgreSQL', () => {
 	it('18 HP takes 7 damage: canonical HP, receipt, API/UI projection and the next GM turn all show 11', async () => {
@@ -116,6 +182,155 @@ integration('gameplay effects in disposable PostgreSQL', () => {
 			expect(restarted.effects).toEqual([expect.objectContaining({ status: 'rejected', reason: expect.stringContaining('already settled') })]);
 			expect((await hp(mira)).playerSheet.hitPoints).toEqual({ current: 11, max: 18 });
 			expect((await receipts(storyId)).filter(row => row.status === 'applied')).toHaveLength(1);
+		});
+	}, 30_000);
+
+	it('applies a single HP delta for differently padded quotes of the same occurrence, including on retry', async () => {
+		await fixture(async ({ storyId, mira }) => {
+			const action = 'the arrow strikes Mira for 4 damage';
+			const narration = `A moment later, ${action}.`;
+			const effect = { op: 'resource_delta', target: 'Mira', resource: 'hp', delta: -4 };
+			const update = { effects: [{ ...effect, source: quote(narration) }, { ...effect, source: quote(action) }] };
+			const first = await turn(storyId, narration, update);
+			expect(first.effects.map(effect => effect.status)).toEqual(['applied', 'already_applied']);
+			expect(first.effects[0]).toMatchObject({ before: { current: 18 }, after: { current: 14 }, revision: 1 });
+			expect(first.effects[0].effectKey).not.toBe(first.effects[1].effectKey);
+			expect(await receipts(storyId)).toEqual(expect.arrayContaining([
+				expect.objectContaining({ status: 'applied', evidence: { quote: narration, mechanics: null, legacyMeter: false } }),
+				expect.objectContaining({ status: 'already_applied', evidence: { quote: action, mechanics: null, legacyMeter: false } }),
+			]));
+			const retry = await turn(storyId, narration, update, { assistantEntryId: first.assistantEntryId });
+			expect(retry.effects).toEqual([
+				expect.objectContaining({ status: 'already_applied', after: { current: 14, max: 18 } }),
+				expect.objectContaining({ status: 'rejected', reason: expect.stringContaining('already settled') }),
+			]);
+			expect((await hp(mira)).playerSheet.hitPoints.current).toBe(14);
+			expect((await receipts(storyId)).map(row => row.status).sort()).toEqual(['already_applied', 'already_applied', 'applied', 'rejected']);
+		});
+	}, 30_000);
+
+	it('does not merge separate actions, even with repeated or overlapping wording', async () => {
+		await fixture(async ({ storyId, mira }) => {
+			const hit = 'a dart hits Mira for 2 damage';
+			const first = `Then, ${hit}.`, second = `A moment later, ${hit}.`;
+			const effect = { op: 'resource_delta', target: 'Mira', resource: 'hp', delta: -2 };
+			const applyPair = async (narration: string, a: string, b: string) => {
+				const result = await turn(storyId, narration, { effects: [a, b].map(text => ({ ...effect, source: quote(text) })) });
+				expect(result.effects.map(effect => effect.status)).toEqual(['applied', 'applied']);
+			};
+			await applyPair(`${first} ${second}`, first, second);
+			// A unique padded quote cannot disambiguate a second quote found in both sentences.
+			await applyPair(`${first} ${second}`, first, hit);
+			// Containment alone is not enough: the surrounding words describe another hit.
+			const twoHits = `A stone hits Mira for 2 damage, then ${hit}.`;
+			await applyPair(twoHits, twoHits, hit);
+			expect((await hp(mira)).playerSheet.hitPoints.current).toBe(6);
+			expect((await receipts(storyId)).map(row => row.status)).toEqual(Array(6).fill('applied'));
+		});
+	}, 30_000);
+
+	it('rejects invalid proposals before deduplication and lets a later valid proposal apply', async () => {
+		await fixture(async ({ storyId, mira }) => {
+			const action = 'a dart hits Mira for 2 damage';
+			const narration = `Then, ${action}.`;
+			const effect = { op: 'resource_delta', target: 'Mira', resource: 'hp', delta: -2 };
+			const result = await turn(storyId, narration, { effects: [
+				{ ...effect, source: { quote: narration, entryId: 'wrong_turn' } },
+				{ ...effect, source: quote(action), modality: 'hypothetical' },
+				{ ...effect, source: quote(action) },
+				{ ...effect, source: { quote: narration, entryId: 'wrong_turn' } },
+				{ ...effect, source: quote(narration) },
+			] });
+			expect(result.effects).toEqual([
+				expect.objectContaining({ status: 'rejected', reason: expect.stringContaining('not this turn') }),
+				expect.objectContaining({ status: 'rejected', reason: expect.stringContaining('hypothetical') }),
+				expect.objectContaining({ status: 'applied', after: { current: 16, max: 18 } }),
+				expect.objectContaining({ status: 'rejected', reason: expect.stringContaining('not this turn') }),
+				expect.objectContaining({ status: 'already_applied' }),
+			]);
+			expect((await hp(mira)).playerSheet.hitPoints.current).toBe(16);
+			expect((await receipts(storyId)).map(row => row.status).sort()).toEqual(['already_applied', 'applied', 'rejected', 'rejected', 'rejected']);
+		});
+	}, 30_000);
+
+	it('does not replay a heal adjudicated at full HP after later damage in the same extraction', async () => {
+		await fixture(async ({ storyId, mira }) => {
+			const healing = 'the potion heals Mira for 4 HP';
+			const hit = 'A dart hits Mira for 5 damage.';
+			const heal = { op: 'resource_delta', target: 'Mira', resource: 'hp', delta: 4, source: quote(healing) };
+			const result = await turn(storyId, `First, ${healing}. ${hit}`, { effects: [
+				heal,
+				{ ...heal, delta: -5, source: quote(hit) },
+				heal,
+			] });
+			expect(result.effects).toEqual([
+				expect.objectContaining({ status: 'no_change', before: { current: 18, max: 18 }, after: { current: 18, max: 18 } }),
+				expect.objectContaining({ status: 'applied', after: { current: 13, max: 18 }, revision: 1 }),
+				expect.objectContaining({ status: 'already_applied' }),
+			]);
+			expect((await hp(mira)).playerSheet.hitPoints).toEqual({ current: 13, max: 18 });
+			expect((await receipts(storyId)).map(row => row.status).sort()).toEqual(['already_applied', 'applied', 'no_change']);
+		});
+	}, 30_000);
+
+	it('treats hp and health as the same resource for one occurrence without merging receipt keys', async () => {
+		await fixture(async ({ storyId, mira }) => {
+			const hit = 'Mira takes 4 damage from the archer’s arrow.';
+			const effect = { op: 'resource_delta', target: 'Mira', resource: 'hp', delta: -4, source: quote(hit) };
+			const result = await turn(storyId, hit, { effects: [effect, { ...effect, resource: 'health' }] });
+			expect(result.effects).toEqual([
+				expect.objectContaining({ status: 'applied', after: { current: 14, max: 18 }, revision: 1 }),
+				expect.objectContaining({ status: 'already_applied' }),
+			]);
+			expect(result.effects[0].effectKey).not.toBe(result.effects[1].effectKey);
+			expect((await hp(mira)).playerSheet.hitPoints).toEqual({ current: 14, max: 18 });
+			expect((await receipts(storyId)).map(row => row.status).sort()).toEqual(['already_applied', 'applied']);
+		});
+	}, 30_000);
+
+	it('rolls back deduplicated transfers, consumption, HP and receipts, then applies once on retry', async () => {
+		await fixture(async ({ storyId, mira, bram }) => {
+			const supplies = 'Mira buys four coils of rope and three potions.';
+			await turn(storyId, supplies, { effects: [
+				{ op: 'item_acquire', target: 'Mira', item: 'Rope', quantity: 4, source: quote(supplies) },
+				{ op: 'item_acquire', target: 'Mira', item: 'Potion', quantity: 3, source: quote(supplies) },
+			] });
+			const toss = 'Mira tosses a coil of rope to Bram';
+			const drink = 'Mira drinks a potion';
+			const hit = 'a dart hits Mira for 2 damage';
+			const narration = `Then, ${toss}. Then, ${drink}. Then, ${hit}.`;
+			const { assistantEntryId } = await turn(storyId, narration, {});
+			const pair = (effect: Record<string, unknown>, action: string) => [
+				{ ...effect, source: quote(action) }, { ...effect, source: quote(`Then, ${action}.`) },
+			];
+			const update = { effects: [
+				...pair({ op: 'item_transfer', target: 'Mira', item: 'Rope', to: 'Bram', quantity: 1 }, toss),
+				...pair({ op: 'item_consume', target: 'Mira', item: 'Potion', quantity: 1 }, drink),
+				...pair({ op: 'resource_delta', target: 'Mira', resource: 'hp', delta: -2 }, hit),
+			] };
+			const statuses = ['applied', 'already_applied', 'applied', 'already_applied', 'applied', 'already_applied'];
+			const balances = async (db: Pick<ReturnType<typeof getDb>, 'select'>) => {
+				const rows = await db.select().from(entities).where(and(eq(entities.storyId, storyId), eq(entities.type, 'item')));
+				return rows.map(row => `${row.name}:${(row.state as any).ownerId}:${(row.state as any).quantity}`).sort();
+			};
+			const after = [`Potion:${mira}:2`, `Rope:${bram}:1`, `Rope:${mira}:3`].sort();
+			const rollback = new Error('Deliberate rollback after turn update');
+			await expect(getDb().transaction(async transaction => {
+				const attempt = await turn(storyId, narration, update, { assistantEntryId, transaction });
+				expect(attempt.effects.map(effect => effect.status)).toEqual(statuses);
+				expect(await balances(transaction)).toEqual(after);
+				const [row] = await transaction.select().from(entities).where(eq(entities.id, mira));
+				expect(row.state).toMatchObject({ playerSheet: { hitPoints: { current: 16 } } });
+				throw rollback;
+			})).rejects.toBe(rollback);
+			expect(await balances(getDb())).toEqual([`Potion:${mira}:3`, `Rope:${mira}:4`]);
+			expect((await hp(mira)).playerSheet.hitPoints.current).toBe(18);
+			expect((await receipts(storyId)).filter(row => row.sourceEntryId === assistantEntryId)).toEqual([]);
+			const retry = await turn(storyId, narration, update, { assistantEntryId });
+			expect(retry.effects.map(effect => effect.status)).toEqual(statuses);
+			expect(await balances(getDb())).toEqual(after);
+			expect((await hp(mira)).playerSheet.hitPoints.current).toBe(16);
+			expect((await receipts(storyId)).filter(row => row.sourceEntryId === assistantEntryId).map(row => row.status).sort()).toEqual([...statuses].sort());
 		});
 	}, 30_000);
 

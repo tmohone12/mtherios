@@ -1,5 +1,4 @@
 import { and, asc, desc, eq, getTableColumns, inArray, ne, or, sql } from 'drizzle-orm';
-import { isNarrativeTimelineEvent } from '$lib/server/events/timeline';
 import { getDb } from '$lib/server/db/client';
 import { englishTsQuery } from '$lib/server/db/textSearch';
 import type { GmTimelineBrief } from '$lib/contracts/memory';
@@ -7,7 +6,7 @@ import type { SceneCheckpoint } from '$lib/contracts/sceneCheckpoint';
 import { loadSceneCheckpoint } from '$lib/server/memory/sceneCheckpoint';
 import { loadLocationLore } from '$lib/server/memory/locationLore';
 import type { LocationLoreContext } from '$lib/contracts/locationLore';
-import { isOpenParallelPov, isParallelPovEntry, latestNarrationForPov, parseParallelPovCommand, type ParallelPovRequest } from '$lib/services/ai/context/parallelPov';
+import { isParallelPovEntry, latestNarrationForPov, parseParallelPovCommand, type ParallelPovRequest } from '$lib/services/ai/context/parallelPov';
 import { isNarrativeCommandInput, isNarrativeControlInput } from '$lib/services/ai/context/controlInput';
 import { loadHistoryRetractions, RECENT_CHAPTERS } from './chapterEvidence';
 import { loadPovEvidence, loadPovReferences } from './povEvidence';
@@ -17,6 +16,7 @@ import { characterAliases, selectRelevantCharacters } from '$lib/utils/character
 import { sceneEvidenceExcerpt } from '$lib/utils/sceneEvidence';
 import { memoryQueryTokens, normalizeLookup } from '$lib/server/memory/ranking';
 import { recallNamePhrases } from '$lib/server/memory/retrieval';
+import { isEligibleNarrativeSource, resolvePovScene } from './sceneProjection';
 import { selectProtagonistEntity } from './promptPacket';
 import { pendingTimeSkip, TIME_SKIP_PROPOSERS, type PendingTimeSkip } from './timeSkip';
 import {
@@ -59,7 +59,7 @@ export interface TurnContext {
 	locationLore?: LocationLoreContext;
 	scenePov?: ParallelPovRequest | null;
 	/** Canonical actor for a cutaway, only when the request resolves unambiguously. */
-	sceneActorId?: string;
+	sceneActorId?: string | null;
 	sceneLocationId?: string | null;
 	entities: Array<typeof entities.$inferSelect>;
 	factions: Array<typeof factions.$inferSelect>;
@@ -116,29 +116,15 @@ export function filterNarrativeContextEntries(
 
 // Older imports can carry the viewpoint on the command alone. Attach it
 // to the in-memory narration before dropping commands from the dialogue.
-function compactNarrativeEntries(entries: TurnContext['recentEntries'], raw: TurnContext['recentEntries']) {
+function inheritPovMetadata(entries: TurnContext['recentEntries'], raw: TurnContext['recentEntries']) {
 	const parents = new Map(raw.filter(row => row.type === 'user_action').map(row => [row.id, row]));
-	return entries.filter(row => isNarrativeTimelineEvent({ status: 'committed', metadata: row.metadata ?? {} }))
-		.map(row => {
-			if (row.type !== 'narration' || !row.parentId || row.metadata?.parallelPov) return row;
-			const parent = parents.get(row.parentId);
-			if (!parent || !isParallelPovEntry(parent)) return row;
-			const parallelPov = parent.metadata?.parallelPov ?? parseParallelPovCommand(parent.content);
-			return { ...row, metadata: { ...row.metadata, narrativeMode: 'parallel_pov', parallelPov } };
-		});
-}
-
-function viewpointActorName(request: ParallelPovRequest, entries: TurnContext['recentEntries']) {
-	if (!isOpenParallelPov(request)) return request.character;
-	if (!request.direction?.startsWith('continue the latest parallel POV')) return '';
-	for (const row of [...entries].reverse()) {
-		if (row.type !== 'narration' || !isParallelPovEntry(row)) continue;
-		const prior = asRecord(row.metadata?.parallelPov);
-		if (typeof prior.character !== 'string') break;
-		if (!isOpenParallelPov({ character: prior.character })) return prior.character;
-		if (typeof prior.direction !== 'string' || !prior.direction.startsWith('continue the latest parallel POV')) break;
-	}
-	return '';
+	return entries.map(row => {
+		if (row.type !== 'narration' || !row.parentId || row.metadata?.parallelPov) return row;
+		const parent = parents.get(row.parentId);
+		if (!parent || !isParallelPovEntry(parent)) return row;
+		const parallelPov = parent.metadata?.parallelPov ?? parseParallelPovCommand(parent.content);
+		return { ...row, metadata: { ...row.metadata, narrativeMode: 'parallel_pov', parallelPov } };
+	});
 }
 
 function asStringArray(value: unknown): string[] {
@@ -207,6 +193,7 @@ export async function loadTurnContext(storyId: string, presentNpcIds: string[] =
 	const db = getDb();
 	const [story] = await db.select().from(stories).where(eq(stories.id, storyId)).limit(1);
 	if (!story) throw new Error(`Story not found: ${storyId}`);
+	const scenePov = parseParallelPovCommand(actionText);
 	const playerId = compact && typeof story.settings?.playerEntityId === 'string' ? story.settings.playerEntityId : '';
 	const requestedEntityIds = [...new Set([...presentNpcIds, ...sceneEntityIds, playerId, story.currentLocationId ?? ''].map((id) => id.trim()).filter((id) => id.length > 0))];
 
@@ -250,13 +237,14 @@ export async function loadTurnContext(storyId: string, presentNpcIds: string[] =
 		db.select().from(factionProjects).where(eq(factionProjects.storyId, storyId)).orderBy(asc(factionProjects.id)),
 		db.select().from(storyThreads).where(and(eq(storyThreads.storyId, storyId), inArray(storyThreads.status, ['open', 'imminent', 'stalled']))).limit(80),
 		db.select().from(storyEvents).where(eq(storyEvents.storyId, storyId)).orderBy(desc(storyEvents.updatedAt)).limit(80),
-		compact ? loadHistoryRetractions(storyId, story.currentTurn) : Promise.resolve([]),
+		compact || scenePov ? loadHistoryRetractions(storyId, story.currentTurn) : Promise.resolve([]),
 		compact
 			? db.select().from(chapters).where(eq(chapters.storyId, storyId)).orderBy(desc(chapters.number)).limit(RECENT_CHAPTERS).then(rows => rows.reverse())
 			: db.select().from(chapters).where(eq(chapters.storyId, storyId)).orderBy(asc(chapters.number)),
 		db.select().from(arcs).where(eq(arcs.storyId, storyId)).orderBy(asc(arcs.number)),
 		db.select().from(sagas).where(eq(sagas.storyId, storyId)).orderBy(asc(sagas.number)),
-		db.select().from(entityAliases).where(eq(entityAliases.storyId, storyId)).limit(500),
+		scenePov ? db.select().from(entityAliases).where(eq(entityAliases.storyId, storyId))
+			: db.select().from(entityAliases).where(eq(entityAliases.storyId, storyId)).limit(500),
 		db.select().from(worldTimeChanges).where(and(eq(worldTimeChanges.storyId, storyId), eq(worldTimeChanges.branch, 'primary'),
 			eq(worldTimeChanges.status, 'applied'), sql`${worldTimeChanges.appliedMinutes} > 0`,
 			inArray(worldTimeChanges.proposer, [...TIME_SKIP_PROPOSERS]))).orderBy(desc(worldTimeChanges.createdAt)).limit(12),
@@ -276,9 +264,15 @@ export async function loadTurnContext(storyId: string, presentNpcIds: string[] =
 		: recentEntriesTail;
 	// The recent list is only a fast path. Older named records, aliases and
 	// the local ruling faction may fall outside it in large imported worlds.
-	const crowded = compact && entityRows.length >= TURN_CONTEXT_ENTITY_LIMIT;
-	if (crowded) {
-		const latest = latestNarrationForPov(filterNarrativeContextEntries([...recentEntriesDesc].reverse()), parseParallelPovCommand(actionText), recentEntriesDesc);
+	const crowded = entityRows.length >= TURN_CONTEXT_ENTITY_LIMIT;
+	if (crowded && scenePov) {
+		// A bounded roster cannot prove a short name unique or locate a remote actor.
+		const sceneRows = await db.select().from(entities).where(and(eq(entities.storyId, storyId),
+			inArray(entities.type, ['character', 'location']), eq(entities.status, 'active'), ne(entities.visibility, 'secret')));
+		const loaded = new Set(entityRows.map(row => row.id));
+		entityRows.push(...sceneRows.filter(row => !loaded.has(row.id)));
+	} else if (crowded && compact) {
+		const latest = latestNarrationForPov(filterNarrativeContextEntries([...recentEntriesDesc].reverse()), null, recentEntriesDesc);
 		const phrases = [...new Set([...recallNamePhrases(actionText), ...recallNamePhrases(sceneEvidenceExcerpt(latest?.content ?? '', 900))])];
 		const labels = sql`array(select jsonb_array_elements_text(${JSON.stringify(phrases)}::jsonb))`;
 		const aliases = await db.select().from(entityAliases).where(and(eq(entityAliases.storyId, storyId),
@@ -306,9 +300,10 @@ export async function loadTurnContext(storyId: string, presentNpcIds: string[] =
 	const narrativeEntries = filterNarrativeContextEntries([...recentEntriesDesc].reverse());
 	const retired = new Set(retractedSourceIds);
 	const sceneAfter = clockChangeRows[0]?.createdAt;
-	const primaryCutoff = compact && sceneAfter && !parseParallelPovCommand(actionText) ? Date.parse(sceneAfter) : undefined;
-	const eligibleEntries = compact ? compactNarrativeEntries(narrativeEntries, recentEntriesDesc)
-		.filter(row => !retired.has(row.id) && !(row.parentId && retired.has(row.parentId))) : narrativeEntries;
+	const primaryCutoff = compact && sceneAfter && !scenePov ? Date.parse(sceneAfter) : undefined;
+	const eligibleEntries = compact || scenePov
+		? inheritPovMetadata(narrativeEntries.filter(row => isEligibleNarrativeSource(row, retired)), recentEntriesDesc)
+		: narrativeEntries;
 	// A primary narration closes earlier gaps even when a newer skip excludes it from dialogue.
 	const recentEntries = primaryCutoff === undefined ? eligibleEntries
 		: eligibleEntries.filter(row => Date.parse(row.createdAt) > primaryCutoff);
@@ -324,27 +319,18 @@ export async function loadTurnContext(storyId: string, presentNpcIds: string[] =
 		&& entry.position >= latestPosition - 60
 		&& (asRecord(entry.metadata).nonCanon === true || asRecord(entry.metadata).actionType === 'ooc'
 			|| isNarrativeControlInput(entry.content) || isNarrativeCommandInput(entry.content))).slice(-12);
-	const scenePov = parseParallelPovCommand(actionText);
-	let sceneLocationId = story.currentLocationId;
-	let sceneActorId: string | undefined;
-	if (scenePov) {
-		const name = normalizeLookup(compact ? viewpointActorName(scenePov, recentEntries) : scenePov.character);
-		const actors = canonicalEntities.filter(entity => entity.type === 'character' && (!compact
-			|| (name && entity.status === 'active' && !entity.metadata?.mergedInto && entity.visibility !== 'secret'))
-			&& [entity.id, entity.name, ...characterAliases(entity)].some(label => normalizeLookup(label) === name));
-		if (actors.length === 1) sceneActorId = actors[0].id;
-		const state = actors.length === 1 ? asRecord(actors[0].state) : {};
-		const reference = String(state.currentLocationId ?? state.currentLocation ?? state.current_location ?? '');
-		const locations = canonicalEntities.filter(entity => entity.type === 'location' && (entity.id === reference || normalizeLookup(entity.name) === normalizeLookup(reference)));
-		sceneLocationId = locations.length === 1 ? locations[0].id : null;
-	}
-	const scene = sceneEvidenceExcerpt(latestNarrationForPov(recentEntries, scenePov, recentEntriesDesc)?.content ?? '', 6000);
+	const viewpoint = scenePov ? resolvePovScene({ story, scenePov, entities: canonicalEntities, recentEntries }) : null;
+	const sceneActorId = scenePov ? viewpoint?.actor?.id ?? null : undefined;
+	const sceneLocationId = scenePov ? viewpoint?.location?.id ?? null : story.currentLocationId;
+	const scene = scenePov && !sceneActorId ? ''
+		: sceneEvidenceExcerpt(latestNarrationForPov(recentEntries, scenePov, recentEntriesDesc)?.content ?? '', 6000);
 	// Browser cast hints can lag a scene transition. Load beliefs for actors the
 	// server can see in canon or narration before the prompt selects its cast.
 	const narratedActorIds = new Set<string>();
 	const addressedActorIds = new Set<string>();
 	const normalizedAction = ` ${normalizeLookup(actionText)} `;
 	const beliefActors = canonicalEntities.filter((entity) => {
+		if (scenePov) return entity.id === sceneActorId;
 		if (entity.type !== 'character' || entity.status === 'deleted' || asRecord(entity.metadata).mergedInto) return false;
 		const state = asRecord(entity.state);
 		if ([entity.name, ...characterAliases(entity)].some((name) => containsSceneActorMention(scene, name))) narratedActorIds.add(entity.id);
@@ -400,7 +386,7 @@ export async function loadTurnContext(storyId: string, presentNpcIds: string[] =
 			desc(relationships.updatedAt), asc(relationships.id)).limit(48) : Promise.resolve([]),
 		loadLocationLore({ storyId, locationId: sceneLocationId, atTurn: story.currentTurn, db }),
 		loadSceneCheckpoint(story, recentEntries).catch(() => null),
-		crowded && !scenePov && focusIds.length ? db.select().from(entities).where(and(
+		compact && crowded && !scenePov && focusIds.length ? db.select().from(entities).where(and(
 			eq(entities.storyId, storyId), eq(entities.type, 'item'), eq(entities.status, 'active'),
 			or(inArray(sql<string>`${entities.state}->>'ownerId'`, focusIds), sql`${entities.state}->>'inInventory' = 'true'`,
 				sql`${entities.state}->>'location' = 'inventory' or ${entities.state}->>'currentLocation' = 'inventory'`),
@@ -416,19 +402,20 @@ export async function loadTurnContext(storyId: string, presentNpcIds: string[] =
 		.where(and(eq(entities.storyId, storyId), inArray(entities.id, missingLinks),
 			eq(entities.status, 'active'), inArray(entities.visibility, ['public', 'player_known']),
 			sql`${entities.metadata}->>'mergedInto' is null`)) : [];
-	const povReferences = crowded && sceneActorId
-		? await loadPovReferences(storyId, canonicalEntities.find(row => row.id === sceneActorId)!) : [];
+	const povReferences = compact && crowded && viewpoint?.actor ? await loadPovReferences(storyId, viewpoint.actor) : [];
 	return {
 		story,
 		recentEntries,
 		recentControlEntries,
 		plannedChapterEnd,
 		scenePov,
+		sceneActorId,
 		sceneLocationId,
 		locationLore,
 		sceneCheckpoint: sceneCheckpoint?.sceneAfter !== sceneAfter || sceneCheckpoint?.sourceEntryIds.some(id => retired.has(id))
 			? null : sceneCheckpoint,
-		...(compact ? { sceneActorId, relationships: relationshipRows, linkedNames, chapterFocus: focusIds, retractedSourceIds,
+		...(compact || scenePov ? { retractedSourceIds } : {}),
+		...(compact ? { relationships: relationshipRows, linkedNames, chapterFocus: focusIds,
 			povReferences, povEvidence: sceneActorId ? await loadPovEvidence(story, canonicalEntities, sceneActorId, retired, recentEntriesDesc, eventRows, povReferences) : [] } : {}),
 		entities: canonicalEntities,
 		factions: factionRows,

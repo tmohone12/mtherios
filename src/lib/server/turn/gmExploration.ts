@@ -3,7 +3,7 @@ import { actorPsychologySchema } from '$lib/contracts/actorPsychology';
 import { gmTurnReceiptSchema, type GmTurnReceipt, type TurnRequest } from '$lib/contracts/memory';
 import type { GameplayEffectSummary } from '$lib/contracts/gameplayEffects';
 import type { SceneFloor } from './sceneFloor';
-import { isOpenParallelPov, parseParallelPovCommand } from '$lib/services/ai/context/parallelPov';
+import { parseParallelPovCommand } from '$lib/services/ai/context/parallelPov';
 import { NPC_AGENCY_FIELDS } from '$lib/contracts/npcAgency';
 import { parseJsonFromGeneratedText } from './provider';
 import { sliceWellFormedText, toWellFormedText } from './wellFormedText';
@@ -16,9 +16,8 @@ import type { TurnContextReceipt } from './turnDiagnostics';
 
 
 export function shouldRunGmExploration(request: Pick<TurnRequest, 'playerText' | 'actionType'>): boolean {
-	if (isOutOfCharacterTurn(request) || request.actionType === 'think') return false;
+	if (isOutOfCharacterTurn(request) || request.actionType === 'think' || parseParallelPovCommand(request.playerText)) return false;
 	if (ROUTINE_STATUS_PATTERN.test(request.playerText)) return false;
-	if (parseParallelPovCommand(request.playerText)) return true;
 	return SOCIAL_STAKES_PATTERN.test(request.playerText)
 		|| ACTOR_CALL_PATTERN.test(request.playerText)
 		|| ACTOR_DEPTH_PATTERN.test(request.playerText)
@@ -125,7 +124,7 @@ function mostSpecificNamedWikiPage(paths: string[], text: string): string | unde
 
 export function buildDeterministicGmToolCalls(input: DeterministicGmToolPlanInput): GmExplorationToolCall[] {
 	const { request } = input;
-	if (isOutOfCharacterTurn(request) || request.actionType === 'think') return [];
+	if (isOutOfCharacterTurn(request) || request.actionType === 'think' || parseParallelPovCommand(request.playerText)) return [];
 	const text = request.playerText;
 	const entityById = new Map(input.entities.map((entity) => [entity.id, entity]));
 	const mentionedActors = input.entities.filter((entity) => entity.type === 'character'
@@ -139,22 +138,14 @@ export function buildDeterministicGmToolCalls(input: DeterministicGmToolPlanInpu
 		...sceneActorIds,
 	]).slice(0, 8);
 	const focusedActorIds = uniqueStrings(mentionedActors.map((entity) => entity.id));
-	const parallelPov = parseParallelPovCommand(text);
-	const openingLookback = input.researchEnabled === true && !parallelPov && STORY_OPENING_LOOKBACK_PATTERN.test(text);
+	const openingLookback = input.researchEnabled === true && STORY_OPENING_LOOKBACK_PATTERN.test(text);
 	const calls: GmExplorationToolCall[] = [];
 	const add = (command: GmExplorationCommand, args: Record<string, unknown>) => {
 		const key = `${command}:${stableJson(args)}`;
 		if (!calls.some((call) => `${call.command}:${stableJson(call.args)}` === key)) calls.push({ command, args });
 	};
 
-	if (parallelPov && !isOpenParallelPov(parallelPov)) {
-		const actor = input.entities.find((entity) => entity.type === 'character'
-			&& [entity.name, ...entityAliases(entity)].some((name) => normalizedReference(name) === normalizedReference(parallelPov.character)));
-		add('world.actor.brief', actor
-			? { actorId: actor.id, currentTurn: input.currentTurn, eventLimit: 10 }
-			: { name: parallelPov.character, currentTurn: input.currentTurn, eventLimit: 10 });
-	}
-	const requestedPagePath = input.researchEnabled === true && !parallelPov
+	const requestedPagePath = input.researchEnabled === true
 		? text.replaceAll('\\', '/').match(/\b((?:raw\/(?:turns|events)|characters|factions|lore|rules|schedules|chapters|arcs|memory)\/[a-z0-9_./-]+\.md)\b/i)?.[1]?.toLowerCase()
 		: undefined;
 	if (requestedPagePath) {
@@ -164,7 +155,7 @@ export function buildDeterministicGmToolCalls(input: DeterministicGmToolPlanInpu
 	}
 	if (openingLookback) {
 		add('campaign.entriesAround', { position: 0, radius: 8 });
-	} else if (input.researchEnabled === true && !parallelPov && MEMORY_LOOKBACK_PATTERN.test(text) && Number.isInteger(input.retrievedTranscriptPosition)) {
+	} else if (input.researchEnabled === true && MEMORY_LOOKBACK_PATTERN.test(text) && Number.isInteger(input.retrievedTranscriptPosition)) {
 		add('campaign.entriesAround', { position: input.retrievedTranscriptPosition, radius: 2 });
 	}
 
@@ -190,7 +181,7 @@ export function buildDeterministicGmToolCalls(input: DeterministicGmToolPlanInpu
 			locationId: request.clientContext?.locationId ?? input.currentLocationId ?? null,
 			threadIds: request.clientContext?.threadIds ?? [],
 			currentFactionId: request.clientContext?.currentFactionId ?? null,
-			includeSecret: !parallelPov,
+			includeSecret: true,
 		});
 	}
 
@@ -205,15 +196,15 @@ export function buildDeterministicGmToolCalls(input: DeterministicGmToolPlanInpu
 		? (input.wikiPagePaths ?? []).filter(path => !mentionedActors.some(actor =>
 			normalizedReference(wikiPageName(path)) === normalizedReference(actor.name)))
 		: input.wikiPagePaths ?? [];
-	const namedWikiPage = input.researchEnabled === true && !parallelPov && knowledgeInquiry && mentionedWorldEntityCount === 0
+	const namedWikiPage = input.researchEnabled === true && knowledgeInquiry && mentionedWorldEntityCount === 0
 		? mostSpecificNamedWikiPage(wikiPaths, text)
 		: undefined;
 	if (namedWikiPage) add('wiki.page', { path: namedWikiPage });
-	if (input.researchEnabled === true && !parallelPov && !requestedPagePath && !namedWikiPage && mentionedWorldEntityCount === 0
+	if (input.researchEnabled === true && !requestedPagePath && !namedWikiPage && mentionedWorldEntityCount === 0
 		&& /\b(?:lore|history|legend|customs?|traditions?|research|read|study|translate|origin)\b/i.test(text)) {
 		add('wiki.search', { query: text, limit: 6, exact: true });
 	}
-	if (input.researchEnabled === true && !parallelPov && knowledgeInquiry && !namedWikiPage
+	if (input.researchEnabled === true && knowledgeInquiry && !namedWikiPage
 		&& (mentionedWorldEntityCount > 0 || ((input.retrievedNodeCount ?? 0) === 0 && (input.wikiPageCount ?? 0) === 0))) {
 		add('world.search', { q: (mentionedWorldNames[0] ?? text).slice(0, 500), limit: 6, includeSemantic: false });
 	}

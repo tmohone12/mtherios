@@ -454,7 +454,7 @@ export async function prepareTurnContext(
 	const memoryTokenBudget = Math.min(target ? DEFAULT_RECALL_TOKENS : 2400,
 		clampInt(request.clientContext?.memoryTokenBudget, 160, 2400, DEFAULT_BACKEND_MEMORY_TOKEN_BUDGET));
 	// Context search operates on the whole GM vault. Never supply its private notes to a parallel scene.
-	const prefetchLore = !(target && parallelPov) && shouldPrefetchWikiContext(request, target ? { retrievedNodeCount: 0 } : undefined);
+	const prefetchLore = !parallelPov && shouldPrefetchWikiContext(request, target ? { retrievedNodeCount: 0 } : undefined);
 	const wikiLimit = prefetchLore ? target ? 2_000 : wikiContextMaxChars(request) : 0;
 	const wikiBudget = target ? 1_500 : WIKI_CONTEXT_BUDGET_MS;
 	const useSemanticRecall = !request.clientContext?.economyMode && (!target || prefetchLore
@@ -468,35 +468,35 @@ export async function prepareTurnContext(
 		storyId: request.storyId,
 		query: request.playerText,
 		includeSecret: !parallelPov,
-		sceneEntityIds: actorRecall ? [] : request.clientContext?.sceneEntityIds ?? [],
-		presentNpcIds: actorRecall ? [] : request.clientContext?.presentNpcIds ?? [],
-		locationId: actorRecall ? null : request.clientContext?.locationId ?? null,
-		threadIds: actorRecall ? [] : request.clientContext?.threadIds ?? [],
-		currentFactionId: actorRecall ? null : request.clientContext?.currentFactionId ?? null,
+		sceneEntityIds: parallelPov ? [] : request.clientContext?.sceneEntityIds ?? [],
+		presentNpcIds: parallelPov ? [] : request.clientContext?.presentNpcIds ?? [],
+		locationId: parallelPov ? null : request.clientContext?.locationId ?? null,
+		threadIds: parallelPov ? [] : request.clientContext?.threadIds ?? [],
+		currentFactionId: parallelPov ? null : request.clientContext?.currentFactionId ?? null,
 		tokenBudget: memoryTokenBudget,
 		...(!useSemanticRecall ? { includeSemantic: false } : {}),
 		// History is selected separately from recall in both modes.
 		excludeHistorySummaries: true,
 	};
 	const turnContextPromise = recorder.time('turn.context_load', {
-			presentNpcIds: request.clientContext?.presentNpcIds?.length ?? 0,
+			presentNpcIds: retrievalRequest.presentNpcIds.length,
 			sceneEntityIds: retrievalRequest.sceneEntityIds.length,
 		}, () => coalesceActiveRead(
 			inFlightTurnContexts,
 			turnContextReadKey({
 				compact: Boolean(target),
 				storyId: request.storyId,
-				presentNpcIds: request.clientContext?.presentNpcIds ?? [],
+				presentNpcIds: retrievalRequest.presentNpcIds,
 				sceneEntityIds: retrievalRequest.sceneEntityIds,
 				actionText: request.playerText,
 			}),
-			() => loadTurnContext(request.storyId, request.clientContext?.presentNpcIds ?? [], retrievalRequest.sceneEntityIds, request.playerText, Boolean(target)),
+			() => loadTurnContext(request.storyId, retrievalRequest.presentNpcIds, retrievalRequest.sceneEntityIds, request.playerText, Boolean(target)),
 		));
 	const [retrievalResult, ctx, gmBriefResult, wikiContextResult] = await recorder.time('turn.context_assembly', {
 		parallel: true,
 		memoryTokenBudget,
 	}, () => Promise.all([
-		oocMode && !oocResearchMode ? Promise.resolve({
+		((oocMode && !oocResearchMode) || (parallelPov && !actorRecall)) ? Promise.resolve({
 			ok: true as const,
 			value: emptyRetrievedMemoryPacket(request.storyId, request.playerText),
 			budgetExceeded: false,
@@ -535,7 +535,7 @@ export async function prepareTurnContext(
 			}
 		}),
 		turnContextPromise,
-		oocMode ? Promise.resolve({
+		oocMode || parallelPov ? Promise.resolve({
 			ok: true as const,
 			value: emptyGmTimelineBrief(request.storyId),
 			budgetExceeded: false,
@@ -552,13 +552,13 @@ export async function prepareTurnContext(
 							storyId: request.storyId,
 							sceneEntityIds: retrievalRequest.sceneEntityIds,
 							presentNpcIds: retrievalRequest.presentNpcIds,
-							includeSecret: !parallelPov,
+							includeSecret: true,
 						}),
 						() => loadGmTimelineBrief({
 							storyId: request.storyId,
 							sceneEntityIds: retrievalRequest.sceneEntityIds,
 							presentNpcIds: retrievalRequest.presentNpcIds,
-							includeSecret: !parallelPov,
+							includeSecret: true,
 						}),
 					),
 					GM_TIMELINE_BRIEF_BUDGET_MS,
@@ -615,7 +615,7 @@ export async function prepareTurnContext(
 		contextSkipped.push({ source: 'memory_retrieval', reason: 'unavailable' });
 		warnings.push(`Memory retrieval unavailable: ${error instanceof Error ? error.message : String(error)}`);
 	}
-	const gmBrief = oocMode
+	const gmBrief = oocMode || parallelPov
 		? emptyGmTimelineBrief(request.storyId, ctx.story.currentTurn, ctx.story.currentWorldTime)
 		: gmBriefResult.ok && !gmBriefResult.budgetExceeded
 		? gmBriefResult.value
@@ -653,7 +653,7 @@ export async function prepareTurnContext(
 		contextSkipped.push({ source: 'wiki_context', reason: 'unavailable' });
 		warnings.push(`Wiki context unavailable: ${error instanceof Error ? error.message : String(error)}`);
 	}
-	const authoredContext = await recorder.time('turn.authored_context', {}, () => loadAuthoredGmContext(ctxWithTimeline));
+	const authoredContext = await recorder.time('turn.authored_context', {}, () => loadTurnAuthoredContext(ctxWithTimeline));
 	// The story's explicitly selected (or default) preset revision; reads only.
 	const narrativePreset = oocMode ? null : await recorder.time('turn.narrative_preset', {}, () => resolveStoryNarrativePreset(request.storyId));
 	const contextCounts = turnContextCounts(ctxWithTimeline);
@@ -1039,8 +1039,14 @@ export async function prepareTurnContext(
 	return prepared;
 }
 
+function loadTurnAuthoredContext(ctx: TurnContext) {
+	if (!ctx.scenePov) return loadAuthoredGmContext(ctx);
+	const actor = ctx.entities.find(entity => entity.id === ctx.sceneActorId);
+	return loadAuthoredGmContext({ ...ctx, scenePov: actor ? { ...ctx.scenePov, character: actor.name } : null });
+}
+
 export async function assertAuthoredContextFresh(prepared: PreparedTurnContext) {
-	const current = await loadAuthoredGmContext(prepared.ctxWithTimeline);
+	const current = await loadTurnAuthoredContext(prepared.ctxWithTimeline);
 	if (current.fingerprint !== prepared.authoredContext.fingerprint)
 		throw new Error('Authored content or a shared type policy changed after prompt preparation. Retry the turn to build a fresh GM context.');
 }

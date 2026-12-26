@@ -3,6 +3,7 @@ import { worldStateUpdateSchema } from '$lib/services/ai/tools/schemas';
 import { checkCompactEvidence, COMPACT_GM_TURN_REMINDER, GM_WORLD_UPDATE_FIELDS, gmLedInstruction, recoverGmUpdateObject } from './gmLed';
 import { localRuleIds, selectSituationalRules } from './situationalRules';
 import { countTokens } from '$lib/utils/tokens';
+import { renderNarrationSpecialistContext, type NarrationSpecialists } from './turnDecisions';
 
 describe('situational GM contract', () => {
 	const instruction = (compactScene: string, tools: string[] = []) => gmLedInstruction({ compactScene, tools });
@@ -17,6 +18,21 @@ describe('situational GM contract', () => {
 		expect(quiet).not.toContain('campaign.entriesAround');
 		expect(instruction('I need the exact words.', ['recall'])).toContain('campaign.entriesAround');
 		expect(countTokens(quiet)).toBeLessThan(countTokens(gmLedInstruction({ tools: [] })) * 0.6);
+	});
+
+	it.each([undefined, 'I watch the gate.'])('respects an upstream player check while keeping GM dice (%s)', compactScene => {
+		const decided = gmLedInstruction({ compactScene, tools: ['gmRollDice'], playerCheckDecided: true });
+		expect(decided).toContain('<action_check>');
+		expect(decided).toContain('gmRollDice');
+		expect(decided).toContain('<update_world>');
+		expect(decided).not.toMatch(/No other model|askPlayerToRoll|\{\{check:/);
+	});
+
+	it.each([undefined, 'I watch the gate.'])('leaves an unusable check to GM judgment when dice are unavailable (%s)', compactScene => {
+		const specialists = { gmToolObservations: [], actorDecisions: [], actionCheckUnavailable: true } as unknown as NarrationSpecialists;
+		const prompt = gmLedInstruction({ compactScene, tools: [] }) + renderNarrationSpecialistContext(specialists);
+		expect(prompt).toContain('Judge the attempt yourself. Decide the outcome on plain sense.');
+		expect(prompt).not.toMatch(/gmRollDice|askPlayerToRoll|attempt is (?:settled|routine)/);
 	});
 
 	it('distinguishes handing something over from mentioning or refusing it', () => {

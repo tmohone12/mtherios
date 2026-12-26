@@ -5,8 +5,18 @@ vi.mock('$env/dynamic/private', () => ({ env: process.env }));
 vi.mock('$lib/server/engine/llmSettings', async original => ({ ...await original<typeof import('$lib/server/engine/llmSettings')>(), resolveServiceGeneration: mocks.resolve }));
 vi.mock('$lib/server/engine/gmTools', async original => ({ ...await original<typeof import('$lib/server/engine/gmTools')>(), getActorDecisionView: mocks.view }));
 
+vi.mock('./turnContext', async original => ({ ...await original<typeof import('./turnContext')>(), assertAuthoredContextFresh: vi.fn() }));
+vi.mock('./turnDiagnostics', async original => ({ ...await original<typeof import('./turnDiagnostics')>(), logGenerationCall: vi.fn() }));
+
+import { projectFloorPortrayals } from './sceneProjection';
+import { narrateTurn } from './turnNarration';
+import { withActionCheckMarker } from './actionCheck';
+import { emptyServerGenerationUsage } from './provider';
+import { cardedFloorActorIds, resolveTurnCheck } from './turnDecisions';
+import type { SceneFloor, SceneFloorActor } from './sceneFloor';
+import type { TurnContext } from './context';
 import { createHash } from 'node:crypto';
-import { agentJevEvidenceHash, decideTurnActorResponses } from './orchestrator';
+import { agentJevEvidenceHash, decideTurnActorResponses, renderNarrationSpecialistContext, type NarrationSpecialists } from './orchestrator';
 import { createTimingRecorder } from '$lib/server/performance/timing';
 
 const profile = { id: 'decisions', name: 'Decisions', providerType: 'openrouter', apiKey: 'test-key', customModels: [], fetchedModels: [], reasoningModels: [], hiddenModels: [], favoriteModels: [] };
@@ -88,5 +98,126 @@ describe('turn Decisions', () => {
 		mocks.fetch.mockImplementation(async () => Response.json({ model: 'typesafe/jev-1.13', answers: { reaction: { type: 'choice' } } }));
 		const result = await decide([{ id: 'npc_mira', name: 'Mira' }]);
 		expect(result.actorDecisions[0]).toMatchObject({ status: 'invalid', decision: { transport: 'completed', validation: 'invalid', outcome: 'unavailable', applied: false } });
+	});
+});
+
+
+it('does not start a roll continuation for a parallel POV', async () => {
+	const resolveService = vi.fn().mockResolvedValue(null);
+	const input = { ctx: { entities: [] }, playerText: '/pov Mira: Watch the gate.', storyId: 'story_d', resolveService };
+	const narration = 'Mira watches. {{check:Stealth:hard:cross the bridge unseen}}';
+	expect(await resolveTurnCheck(narration, input)).toBeNull();
+	expect(resolveService).not.toHaveBeenCalled();
+	expect(await resolveTurnCheck(narration, { ...input, playerText: 'I cross the bridge unseen.' })).not.toBeNull();
+	expect(resolveService).toHaveBeenCalledTimes(1);
+});
+
+describe('GM-led check consumption', () => {
+	const prose = 'Mira slips across the bridge unseen.';
+	const check = '{{check:Stealth:hard:cross the bridge unseen}}';
+	const recorded = { skill: 'Stealth', difficulty: 'hard', attempt: 'cross the bridge unseen', tier: 'success',
+		odds: { success: 0.85, success_cost: 0.05, failure: 0.05, failure_complication: 0.05 }, confidence: 0.95, model: 'test' } as const;
+
+	it.each(['settled check', 'settled legacy roll', 'accepted player roll', 'routine', 'ordinary', 'unavailable'] as const)('%s uses only the applicable resolution path', async mode => {
+		const decisions = mode.startsWith('settled');
+		const skipsContinuation = mode !== 'ordinary';
+		const marker = mode === 'settled legacy roll' ? '{{roll:1d20:DC16:Stealth:cross the bridge unseen}}' : check;
+		const passage = `${prose} ${marker}${mode === 'routine' ? ' {{odds:invented}} {{dice:invented}}' : ''}`;
+		const response = (text: string) => ({ text, usage: emptyServerGenerationUsage(), model: 'test', endpoint: 'fixture', durationMs: 1, promptChars: 4, responseChars: text.length });
+		const chunks: string[] = [];
+		const generateNarration = vi.fn<typeof import('./provider').generateServerTextWithMetrics>()
+			.mockImplementationOnce(async options => {
+				await options.onTextDelta?.(passage.slice(0, prose.length + 5));
+				await options.onTextDelta?.(passage.slice(prose.length + 5));
+				return response(passage);
+			}).mockResolvedValueOnce(response('The sentry turns away.'));
+		const outcome = await narrateTurn({
+			prepared: { narrativeProfile: profile, narrativeGeneration: { model: 'test' }, narrativeSystem: 'GM rules', narrativePromptCacheKey: 'test',
+				prompt: { messages: [] }, retrieved: { packet: '', nodes: [] }, ctxWithTimeline: { entities: [] }, contextReceipt: {} } as unknown as Parameters<typeof narrateTurn>[0]['prepared'],
+			request: { storyId: 'story_d', clientTurnId: 'turn_1', playerText: 'I cross the bridge unseen.', actionType: 'do', localVersion: 0 },
+			options: { generateNarration, onNarrationChunk: chunk => { chunks.push(chunk); } },
+			specialists: { gmToolObservations: [], actionCheckUnavailable: mode === 'unavailable' },
+			settledPlayerCheck: decisions ? { source: 'decisions', check: recorded }
+				: mode === 'accepted player roll' ? { source: 'player_roll' } : mode === 'routine' ? { source: 'routine' } : null,
+			assistantEntryId: 'narration', narrativeSystemDynamic: '', effectiveNarrativePrompt: 'Act', narrativeDebugPrompt: 'Act', gmObservationText: '',
+			inlineTurnMemoryEnabled: false, narratorChangesAsked: false, gmLed: true, narrationToolTokens: 0, requiredDueRecords: [],
+			stableSourceSpans: [], requestSourceSpans: [], contextAfterDialogue: false, warnings: [], generationTimings: [],
+			recorder: createTimingRecorder({ pipeline: 'test' }),
+		});
+		// A continuation invalidates the GM update; a redundant marker must not start one.
+		expect(outcome.rollContinued).toBe(!skipsContinuation);
+		expect(generateNarration).toHaveBeenCalledTimes(skipsContinuation ? 1 : 2);
+		if (skipsContinuation) {
+			expect(outcome.narration).toBe(prose);
+			expect(chunks.join('').trim()).toBe(prose);
+			if (decisions) {
+				const published = withActionCheckMarker(outcome.narration, recorded, false);
+				expect(published.match(/\{\{(?:odds|dice|check|roll):/g)?.length).toBe(1);
+				expect(published).toContain('|decisions}}');
+			}
+		} else {
+			expect(outcome.narration).toMatch(/\{\{odds:.*d20/);
+			expect(outcome.narration).toContain('The sentry turns away.');
+			expect(outcome.narration).not.toContain(check);
+		}
+	});
+});
+
+describe('final narrator floor portrayal', () => {
+	const floor: SceneFloor = { mode: 'on', status: 'decided', addresseeId: 'addressed', addressesRoom: false,
+		reason: null, model: 'test', adherence: null, actors: ([
+			{ id: 'addressed', name: 'Addressee', role: 'gesture' },
+			{ id: 'answer', name: 'Answerer', role: 'answer' },
+			{ id: 'speak', name: 'Speaker', role: 'speak' },
+			{ id: 'bystander', name: 'Bystander', role: 'gesture' },
+			{ id: 'hidden', name: 'Hidden', role: 'speak' },
+		] satisfies Array<Pick<SceneFloorActor, 'id' | 'name' | 'role'>>).map(actor => ({ ...actor, confidence: 0.9, reason: null, heldBack: false })) };
+	const entities: TurnContext['entities'] = floor.actors.map(({ id, name }) => ({ id, name, type: 'character',
+		storyId: 'story_d', status: 'active', visibility: id === 'hidden' ? 'secret' : 'player_known', description: null,
+		state: { personality: `Trait for ${id}`, speech_style: `Voice for ${id}`, emotionalState: 'MOOD',
+			developments: ['DEVELOPMENT'], knownFacts: ['PRIVATE_FACT'], motivations: ['PRIVATE_MOTIVE'], promptTemplate: 'CUSTOM' },
+		metadata: {}, sourceEntryIds: [], sourceEventIds: [], sourcePatchIds: [], serverVersion: 1, createdAt: '', updatedAt: '' }));
+
+	it('supplements only missing floor actors, once each, without private or transient material', () => {
+		const card = 'Character canon blocks:\nCharacter answer / Answerer\n[Voice]: Voice for answer';
+		const physical = 'GM physical state (visibility varies): Speaker carries a letter.';
+		const full = `${card}\n\n${physical}`;
+		const carded = cardedFloorActorIds({ prompt: full, contextRecords: [
+			{ kind: 'requiredActors', id: 'answer', start: 0, end: card.length },
+			{ kind: 'requiredActors', id: 'speak', start: card.length + 2, end: full.length },
+		] });
+		expect([...carded]).toEqual(['answer']);
+		const result = projectFloorPortrayals(floor, entities, carded);
+		expect(result.map(actor => actor.id)).toEqual(['addressed', 'speak']);
+		const text = result.map(actor => actor.text).join('\n');
+		for (const id of ['addressed', 'speak']) {
+			expect(text.split(`[Personality]: Trait for ${id}`)).toHaveLength(2);
+			expect(text.split(`[Voice]: Voice for ${id}`)).toHaveLength(2);
+		}
+		expect(text).not.toMatch(/answer|bystander|hidden|MOOD|DEVELOPMENT|PRIVATE|CUSTOM|\[Play\]/i);
+		expect(mocks.fetch).not.toHaveBeenCalled();
+	});
+
+	it('sends the portrayal with the floor and preserves the reaction without repeating its voice', () => {
+		const specialists: NarrationSpecialists = {
+			contextFingerprint: '', playerText: '', floorRequestsUsed: 1, warnings: [], generationTimings: [],
+			actorCandidates: [], actorDecisions: [], secretLeaks: null, secretSurfacingNote: null, gmToolObservations: [],
+			activeRecall: { status: 'not_requested', reason: null, model: null, searchedSourceIds: [], omissions: [] },
+			floor: { ...floor, reactions: [{ id: 'speak', name: 'Speaker', voice: 'Voice for speak', manner: 'warm',
+				stance: 'agree', strength: 'settled', alternative: null,
+				odds: { agree: 100, condition: 0, deflect: 0, refuse: 0, oppose: 0, none: 0 } }] },
+			floorPortrayals: projectFloorPortrayals(floor, entities, new Set(['answer'])),
+		};
+		const text = renderNarrationSpecialistContext(specialists);
+		expect(text).toContain('<floor_portrayal>');
+		expect(text).toContain('Manner: warm.');
+		expect(text.split('Voice for speak')).toHaveLength(2);
+		expect(text).not.toContain('Trait for answer');
+	});
+
+	it('does not supplement disabled, shadow or abstained floors', () => {
+		for (const disabled of [null, { ...floor, mode: 'shadow' }, { ...floor, status: 'abstained' }] as const) {
+			expect(projectFloorPortrayals(disabled, entities, new Set())).toEqual([]);
+		}
 	});
 });

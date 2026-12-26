@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { npcEventLinks, stories, storyEvents } from '$lib/server/db/schema';
+import { PgDialect } from 'drizzle-orm/pg-core';
+import { agreements, npcEventLinks, stories, storyEvents } from '$lib/server/db/schema';
 import {
 	acknowledgedDueEventIdsFromNarration,
 	advanceStoryTurn,
@@ -826,6 +827,40 @@ describe('timeline selection helpers', () => {
 				visibility: 'player_known',
 			},
 		]);
+	});
+
+	it('checks direct links to terminal agreements before bounded GM timeline and NPC queries', async () => {
+		const history = event({ id: 'history', type: 'agreement', metadata: { agreementId: 'closed' } });
+		const unlinked = event({ id: 'unlinked', status: 'due', title: 'Closed agreement', body: 'The same terms.' });
+		const active = event({ id: 'active', status: 'scheduled', scheduledTurn: 12,
+			metadata: { agreementId: 'open', agreementStatus: 'fulfilled' } });
+		const chains = [
+			[{ id: 'story_1', currentTurn: 8, currentWorldTime: 'Dawn court' }],
+			[unlinked], [history], [active], [link({ eventId: history.id })],
+			[{ id: 'npc_1', name: 'Harbor Envoy' }], [], [], [history],
+		].map(createSelectChain);
+		const select = vi.fn();
+		for (const chain of chains) select.mockReturnValueOnce(chain);
+		dbMocks.getDb.mockReturnValue({ select });
+
+		const brief = await loadGmTimelineBrief({ storyId: 'story_1', presentNpcIds: ['npc_1'], npcEventLimit: 2 });
+		expect(brief.dueEvents.map(row => row.id)).toEqual(['unlinked']);
+		expect(brief.scheduledEvents.map(row => row.id)).toEqual(['active']);
+		expect(brief.recentEvents.map(row => row.id)).toEqual(['history']);
+		expect(brief.npcEvents[0].eventIds).toEqual(['history']);
+
+		// The mock supplies query results; verify the real SQL predicate for each path that could expose a pending event.
+		const dialect = new PgDialect();
+		for (const index of [1, 3, 4, 7, 8]) {
+			const where = chains[index].where.mock.calls[0][0] as { conditions: Parameters<PgDialect['sqlToQuery']>[0][] };
+			const condition = where.conditions.find(value => sqlExpressionIncludes(value, agreements.id));
+			expect(condition, `missing agreement guard on query ${index}`).toBeDefined();
+			const query = dialect.sqlToQuery(condition!);
+			expect(query.sql.replace(/\s+/g, ' ').trim()).toMatch(
+				/^not exists \( select 1 from "agreements" where "agreements"\."story_id" = "story_events"\."story_id" and "story_events"\."status" in \('due', 'scheduled'\) and jsonb_typeof\("story_events"\."metadata"->'agreementId'\) = 'string' and "agreements"\."id" = "story_events"\."metadata"->>'agreementId' and "agreements"\."status" in \(\$1, \$2, \$3, \$4, \$5\) \)$/,
+			);
+			expect(query.params).toEqual(['broken', 'fulfilled', 'expired', 'annulled', 'superseded']);
+		}
 	});
 
 	it('loads present npc memory by conservative text match when old events lack npc links', async () => {

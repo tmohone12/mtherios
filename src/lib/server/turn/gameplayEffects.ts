@@ -4,6 +4,7 @@ import {
 	characterResourceKey,
 	isPlayerCharacterRecord,
 	isUnplacedItem,
+	normalizeEffectQuote,
 	normalizeEffectText,
 	quoteInSource,
 	readCampaignMeters,
@@ -55,6 +56,7 @@ export interface ApplyGameplayEffectsInput {
 
 const PLAYER_REFERENCES = new Set(['player', 'the player', 'you', 'protagonist', 'player character', 'pc', 'self']);
 const RESOLVED_CONDITION_HISTORY = 12;
+const OCCURRENCE_DEDUP_OPS = new Set(['resource_delta', 'item_transfer', 'item_consume']);
 
 export function gameplayEffectKey(storyId: string, sourceEntryId: string, effect: Record<string, unknown>): string {
 	const text = (value: unknown) => typeof value === 'string' ? normalizeEffectText(value) : value ?? null;
@@ -87,6 +89,8 @@ export async function applyGameplayEffects(db: Db, input: ApplyGameplayEffectsIn
 		.where(and(eq(gameplayEffects.storyId, input.storyId), eq(gameplayEffects.sourceEntryId, input.source.id), eq(gameplayEffects.status, 'applied')));
 	const earlierRun = settled.find(row => row.runId !== input.runId)?.runId ?? null;
 	const seen = new Set<string>();
+	const handledOccurrences = new Set<string>();
+	const narration = normalizeEffectQuote(input.source.content);
 
 	for (const [index, { effect, legacyMeter }] of proposals.entries()) {
 		const effectKey = gameplayEffectKey(input.storyId, input.source.id, effect);
@@ -109,8 +113,11 @@ export async function applyGameplayEffects(db: Db, input: ApplyGameplayEffectsIn
 			receipts.push(receipt);
 		};
 
-		if (seen.has(effectKey)) { await record({ status: 'already_applied', reason: 'Listed twice in this extraction.' }); continue; }
-		seen.add(effectKey);
+		const trackOccurrence = OCCURRENCE_DEDUP_OPS.has(op);
+		if (!trackOccurrence) {
+			if (seen.has(effectKey)) { await record({ status: 'already_applied', reason: 'Listed twice in this extraction.' }); continue; }
+			seen.add(effectKey);
+		}
 		const previous = settled.find(row => row.effectKey === effectKey);
 		if (previous) {
 			await record({ status: 'already_applied', after: previous.after ?? null, revision: previous.revision ?? null,
@@ -119,8 +126,23 @@ export async function applyGameplayEffects(db: Db, input: ApplyGameplayEffectsIn
 		}
 		const refusal = sourceRefusal(input.source, effect, legacyMeter, earlierRun);
 		if (refusal) { await record({ status: 'rejected', reason: refusal }); continue; }
+		if (trackOccurrence && seen.has(effectKey)) {
+			await record({ status: 'already_applied', reason: 'Listed twice in this extraction.' });
+			continue;
+		}
+		const occurrence = trackOccurrence ? occurrenceKey(input, effect, narration) : null;
+		if (occurrence !== null && handledOccurrences.has(occurrence)) {
+			await record({ status: 'already_applied', reason: 'Same operation and narration occurrence in this extraction.' });
+			continue;
+		}
 		try {
-			await record(await adjudicate(db, input, effect, legacyMeter));
+			const outcome = await adjudicate(db, input, effect, legacyMeter);
+			await record(outcome);
+			// A valid no-op has handled the action too; a later proposal must not replay it after state changes.
+			if (trackOccurrence && (outcome.status === 'applied' || outcome.status === 'no_change')) {
+				seen.add(effectKey);
+				if (occurrence !== null) handledOccurrences.add(occurrence);
+			}
 		} catch (error) {
 			// A database error has aborted the turn's transaction: nothing more can be written, so it
 			// fails the extraction (which retries) instead of being recorded as a rejected effect.
@@ -135,6 +157,27 @@ export async function applyGameplayEffects(db: Db, input: ApplyGameplayEffectsIn
 			.map(receipt => `${receipt.op}${receipt.targetName ? ` ${receipt.targetName}` : ''}: ${receipt.reason}`).join('; ')}`);
 	}
 	return { receipts, warnings, participants: [...participants] };
+}
+
+function occurrenceKey(input: ApplyGameplayEffectsInput, effect: Record<string, unknown>, narration: string): string | null {
+	const quote = normalizeEffectQuote(String(asRecord(effect.source).quote ?? ''));
+	const start = narration.indexOf(quote);
+	if (start < 0 || narration.indexOf(quote, start + 1) !== -1) return null;
+
+	// Deliberately not general substring matching: these prefixes add timing, not a second action.
+	const prefix = /^(?:then|next|a moment later|moments later|immediately), /.exec(quote)?.[0] ?? '';
+	const action = quote.slice(prefix.length).replace(/[.!?]+$/, '').trimEnd();
+	const actionStart = start + prefix.length;
+	if (action.length < 8 || narration.indexOf(action) !== actionStart || narration.indexOf(action, actionStart + 1) !== -1) return null;
+
+	// Canonicalize character resource aliases only for this comparison, not for persisted receipt keys.
+	const resource = effect.op === 'resource_delta' && effect.scope !== 'campaign' && typeof effect.resource === 'string'
+		? characterResourceKey(effect.resource) : effect.resource;
+	const operation = gameplayEffectKey(input.storyId, input.source.id, { ...effect, resource, source: undefined, reason: undefined });
+	// The stored key normalizes names and IDs, and does not encode fallback references or depletion mode.
+	// Keep those exact for this extra deduplication check; different lookups can resolve differently.
+	return JSON.stringify([operation, effect.entityId, effect.target, effect.itemId, effect.item,
+		effect.toEntityId, effect.to, effect.how, actionStart, action.length]);
 }
 
 interface Outcome {

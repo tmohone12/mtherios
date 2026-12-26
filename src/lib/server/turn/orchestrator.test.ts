@@ -566,13 +566,18 @@ describe('GM exploration harness', () => {
 		})).toEqual([]);
 	});
 
-	it('always anchors a parallel POV with the requested actor brief', () => {
-		const calls = buildDeterministicGmToolCalls({
-			request: { playerText: '/pov Mira', actionType: 'pov', clientContext: context() },
-			entities: [mira],
-			currentTurn: 44, retrievedTranscriptPosition: 47,
+	it.each(['Unknown', 'Mira'])('does not dispatch GM-wide initial calls for %s travel', async name => {
+		const runTool = vi.fn(async () => ({}));
+		const plan = (playerText: string) => buildDeterministicGmToolCalls({
+			request: { playerText, clientContext: context({ locationId: 'Place', sceneEntityIds: [mira.id] }) },
+			entities: [mira], researchEnabled: true,
 		});
-		expect(calls[0]).toEqual({ command: 'world.actor.brief', args: { actorId: 'npc_mira', currentTurn: 44, eventLimit: 10 } });
+		const choose = async () => ({ readyToNarrate: true, calls: [] });
+		await runGmExplorationLoop({ initialCalls: plan(`/pov ${name}: travel before dawn`), runTool, choose, maxRounds: 0 });
+		expect(runTool).not.toHaveBeenCalled();
+		await runGmExplorationLoop({ initialCalls: plan('I travel before dawn.'), runTool, choose, maxRounds: 0 });
+		expect(runTool).toHaveBeenCalledWith(expect.objectContaining({ command: 'world.scene.check',
+			args: { locationId: 'Place', actorIds: [mira.id], proposedAction: 'I travel before dawn.' } }));
 	});
 
 	it('parses bounded GM tool decisions and keeps canon writes out of the harness', () => {
@@ -637,7 +642,7 @@ describe('GM exploration harness', () => {
 		expect(activities).toEqual(['planning', 'tool', 'planning', 'tool', 'narrating']);
 	});
 
-	it('runs a required Parallel POV actor brief before optional planning and deduplicates it', async () => {
+	it('runs an initial ordinary actor brief before optional planning and deduplicates it', async () => {
 		const runTool = vi.fn(async (call: { command: string; round: number }) => ({ command: call.command, round: call.round, actor: 'Mira' }));
 		const choose = vi.fn(async () => parseGmExplorationPlan(JSON.stringify({
 			readyToNarrate: false,

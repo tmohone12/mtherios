@@ -1,9 +1,14 @@
 import { describe, expect, it } from 'vitest';
 import type { RetrievedMemoryPacket } from '$lib/contracts/memory';
 import type { TurnContext } from './context';
-import { buildTurnPrompt, renderCanonTimeline, unchapteredDialogueEntries } from './promptPacket';
+import { buildTurnPrompt, preparedNarratorRules, renderCanonTimeline, unchapteredDialogueEntries } from './promptPacket';
+import { BUILT_IN_NARRATIVE_PRESET, DICE_ROLL_INSTRUCTION } from './narrativePreset';
+import type { PreparedTurnContext } from './turnContext';
+import { applyNarrativePromptOverride } from '$lib/services/ai/context/gmAuthority';
 import { buildArcMemoryFields } from '$lib/server/jobs/processor';
 import { applyPromptContextBudget } from './orchestrator';
+import { capture, compact } from '../evals/gmContinuity';
+import { parseCharacterMarkdown } from '$lib/utils/characterMarkdown';
 import { countTokens } from '$lib/utils/tokens';
 import { MAX_RECENT_DIALOGUE_TOKENS } from '$lib/services/memorySettings';
 import { buildContextSelection } from './promptReceipt';
@@ -117,6 +122,183 @@ function context(): TurnContext {
 }
 
 describe('server turn prompt character context', () => {
+	it.each([undefined, 6800])('only removes generated parallel POV tool/check rules (target %s)', continuityTarget => {
+		const ctx = context();
+		const custom = `Keep my literal prose.\n\n${DICE_ROLL_INSTRUCTION}`;
+		const preset = { use: {} as NonNullable<PreparedTurnContext['narrativePresetUse']>, document: {
+			...BUILT_IN_NARRATIVE_PRESET, sections: [...BUILT_IN_NARRATIVE_PRESET.sections, {
+				kind: 'text' as const, id: 'authored-checks', label: 'Authored', template: custom, enabled: true, literal: true,
+			}],
+		} };
+		const options = { continuityTarget, narrativePreset: preset };
+		const ordinary = buildTurnPrompt(ctx, packet('I watch.'), 'current', options);
+		const pov = buildTurnPrompt(ctx, packet('recall evidence'), 'current', { ...options, playerAction: '/pov Maera: Watch.' });
+		expect(ordinary.system.split(DICE_ROLL_INSTRUCTION)).toHaveLength(3);
+		expect(pov.system.split(DICE_ROLL_INSTRUCTION)).toHaveLength(2);
+		expect(pov.system).toContain(custom);
+		expect(pov.system).not.toMatch(/Ask JEV|enabled tools|uncertain ones roll/);
+		expect(pov.dynamicPrompt).toContain('Requested POV character: Maera.');
+	});
+
+	it('keeps cached context and history splits aligned after switching generated check rules', () => {
+		const prompt = buildTurnPrompt(context(), packet('I watch.'), 'current');
+		const system = prompt.system;
+		const prepare = (override: string | null = null) => {
+			const prefix = applyNarrativePromptOverride(system, override);
+			const start = prefix.length + '\n\nREFERENCE'.length;
+			const end = start + 'TIMELINE'.length;
+			return { prompt, oocMode: false, narrativePresetUse: null, narrativeService: { systemPromptOverride: override } as PreparedTurnContext['narrativeService'],
+				narrativeSystem: `${prefix}\n\nREFERENCETIMELINEWORLD`, narrativeSystemCacheBoundary: end,
+				narrativeSystemCacheBoundaries: [start, end], narrativeSystemHistory: { start, end, splits: [start, end] } };
+		};
+		const original = prepare();
+		expect(preparedNarratorRules(original, null)).toBe(original);
+		const revised = preparedNarratorRules(original, 'decidedCheck');
+		expect(revised.narrativeSystem).not.toMatch(/\{\{check:|Ask JEV/);
+		const [start, end] = revised.narrativeSystemCacheBoundaries;
+		expect(revised.narrativeSystem.slice(start, end)).toBe('TIMELINE');
+		expect(revised.narrativeSystem.slice(revised.narrativeSystemCacheBoundary)).toBe('WORLD');
+		expect(revised.narrativeSystemHistory).toEqual({ start, end, splits: [start, end] });
+		const authored = `Leave this exact string: ${DICE_ROLL_INSTRUCTION}`;
+		const override = preparedNarratorRules(prepare(authored), 'parallel');
+		expect(override.narrativeSystem.startsWith(authored + '\n\n')).toBe(true);
+		expect(override.narrativeSystem).not.toMatch(/Ask JEV|uncertain ones roll/);
+	});
+
+	it('projects relevant faction canon once without varying the Classic cache prefix by action', () => {
+		const ctx = context();
+		const local = entity('entity_lantern', 'faction', 'Lantern Guild', `The guild issues harbor licenses. ${'OLD_GUILD_DETAIL '.repeat(50)}`);
+		const remote = entity('entity_reef', 'faction', 'Reef Assembly', 'Only the assembly can close the reef.');
+		ctx.entities.push(local, remote);
+		ctx.factions = [local, remote].map((record, i): TurnContext['factions'][number] => row({
+			id: `faction_${i}`, storyId: 'story_test', entityId: record.id, name: record.name, goals: [], resources: {},
+			territoryIds: i ? [] : ['loc_study'], memberEntityIds: [], allies: [], enemies: [], pressure: 0,
+			metadata: {}, sourceEntryIds: [], sourceEventIds: [], sourcePatchIds: [],
+		}));
+		ctx.factionResources = [row({ id: 'ships', storyId: 'story_test', factionId: 'faction_0', kind: 'ships', name: 'Ships', amount: 37,
+			status: 'available', locationId: null, visibility: 'public', metadata: { holding: true },
+			sourceEntryIds: [], sourceEventIds: [], sourcePatchIds: [],
+		})];
+		const build = (action: string) => buildTurnPrompt(ctx, packet(action), 'entry_current', { playerAction: action, appendOnlyDialogue: true });
+		const quiet = build('I wait in silence.');
+		const asked = build('I ask about the Reef Assembly.');
+		expect(quiet.prompt).not.toContain('Only the assembly can close the reef.');
+		expect(asked.dynamicPrompt).toContain('Only the assembly can close the reef.');
+		expect(asked.stableContext).toBe(quiet.stableContext);
+		expect(quiet.prompt.match(/The guild issues harbor licenses/g)).toHaveLength(1);
+		expect(quiet.prompt.match(/37 ships/gi)).toHaveLength(1);
+		expect(quiet.contextRecords.filter(record => record.kind === 'factionSheets').map(record => record.id)).toEqual(['faction_0']);
+	});
+
+	it.each([undefined, 8000])('projects only a uniquely resolved POV (target %s)', continuityTarget => {
+		const ctx = context();
+		ctx.entities.push(entity('mira_flint', 'character', 'Mira Flint', '', {
+			aliases: ['Harbor Envoy'], currentLocationId: 'remote_pier', goals: ['REMOTE_MIRA_GOAL'],
+		}), entity('remote_pier', 'location', 'Remote Pier', 'REMOTE_PIER_MARKER'));
+		const send = (character: string) => {
+			ctx.scenePov = { character, direction: 'travel before dawn' };
+			const query = `/pov ${character}: travel before dawn`;
+			const prompt = buildTurnPrompt(ctx, packet(query), 'current', { playerAction: query, continuityTarget });
+			return [prompt.prompt, ...prompt.messages.map(message => message.content)].join('\n');
+		};
+		expect(send('Mira')).toContain('REMOTE_PIER_MARKER');
+		ctx.entities.push(entity('mira', 'character', 'Mira', '', { currentLocationId: 'loc_study', goals: ['PRIMARY_MIRA_GOAL'] }));
+		expect(send('Mira')).not.toMatch(/REMOTE_PIER_MARKER|REMOTE_MIRA_GOAL|PRIMARY_MIRA_GOAL/);
+		expect(send('Unknown')).not.toMatch(/REMOTE_PIER_MARKER|REMOTE_MIRA_GOAL|PRIMARY_MIRA_GOAL/);
+		for (const label of ['Mira Flint', 'Harbor Envoy']) expect(send(label)).toContain('REMOTE_PIER_MARKER');
+	});
+
+	it('anchors remote POV in the actor’s canonical scene without primary or stale scene material', () => {
+		const ctx = context();
+		const actor = ctx.entities.find(record => record.id === 'npc_maera')!;
+		actor.state = { currentLocationId: 'loc_pier', currentLocation: 'New Pier', goals: ['Count the empty berths.'] };
+		ctx.scenePov = { character: actor.name, direction: null };
+		ctx.sceneLocationId = 'loc_study';
+		Object.assign(ctx.story, { currentLocationSpot: 'PRIMARY_WINDOW_MARKER' });
+		const player = ctx.entities.find(record => record.id === 'pc_aurion')!;
+		player.state = { ...(player.state as Record<string, unknown>), currentAction: 'PRIMARY_ACTION_MARKER' };
+		ctx.entities.push(entity('loc_pier', 'location', 'New Pier', 'Mooring posts line the pier.'),
+			entity('local_gear', 'item', 'PRIMARY_SATCHEL_MARKER', '', { ownerId: 'pc_aurion', current: true }),
+			entity('pier_gear', 'item', 'Brass sounding weight', '', { ownerId: actor.id }));
+		ctx.recentEntries.push(row({ ...ctx.recentEntries[1], id: 'stale_pov', parentId: null, position: 3,
+			content: '[ Time 7:56 PM | Location: Old Quarry ] STALE_QUARRY_BEAT.', metadata: { parallelPov: ctx.scenePov } }));
+		ctx.agreements = [row({ id: 'local_deal', parties: ['pc_aurion'], terms: 'PRIMARY_DEAL_MARKER',
+			category: 'oath', status: 'active', secrecy: 'public' }), row({ id: 'pier_deal', parties: [actor.id],
+			terms: 'Pay the pier watch at dawn.', category: 'oath', status: 'active', secrecy: 'public' })] as TurnContext['agreements'];
+		ctx.threads = [row({ id: 'study_thread', description: 'PRIMARY_THREAD_MARKER', relatedEntityIds: ['loc_study'],
+			status: 'open', significance: 'major' })] as TurnContext['threads'];
+		for (const continuityTarget of [undefined, 8000]) {
+			const query = `/pov ${actor.name}`;
+			const prompt = buildTurnPrompt(ctx, packet(query), 'entry_current', { continuityTarget,
+				playerAction: query, presentNpcIds: ['pc_aurion'], sceneEntityIds: ['loc_study', 'local_gear'] });
+			const sent = [prompt.prompt, ...prompt.messages.map(message => message.content)].join('\n');
+			expect(sent).toContain('New Pier');
+			const scene = prompt.contextRecords.find(record => record.kind === 'requiredScene')!;
+			expect(prompt.prompt.slice(scene.start, scene.end)).toContain('New Pier');
+			expect(sent).toContain('Brass sounding weight');
+			expect(sent).toContain('Pay the pier watch at dawn.');
+			expect(sent).toContain('Count the empty berths.');
+			for (const marker of ['PRIMARY_WINDOW_MARKER', 'PRIMARY_ACTION_MARKER', 'PRIMARY_SATCHEL_MARKER', 'PRIMARY_DEAL_MARKER',
+				'PRIMARY_THREAD_MARKER', 'STALE_QUARRY_BEAT', 'Maera Belaerys private study', 'I ask Maera about Volantis.']) {
+				expect(sent).not.toContain(marker);
+			}
+			expect(prompt.dialogueSourceIds).not.toContain('stale_pov');
+		}
+		ctx.recentEntries.at(-1)!.content = '[ Time 7:56 PM | Location: New Pier ] The watch lowers its lantern.';
+		const resumed = buildTurnPrompt(ctx, packet(`/pov ${actor.name}`), 'entry_current');
+		expect(resumed.dialogueSourceIds).toEqual(['stale_pov']);
+		expect(resumed.messages[0].content).toContain('The watch lowers its lantern.');
+	});
+
+	it('keeps a lean Classic historical spine with owned developments and recent sourced outcomes', () => {
+		const ctx = context();
+		const movement = 'The harbor clerk learned who changed the seals.';
+		const chapter = (number: number, sceneOutcome: string): TurnContext['chapters'][number] => row({ storyId: 'story_test', id: `chapter_${number}`, number,
+			title: `Campaign chapter ${number}`, sceneOutcome, irreversibleChanges: [], npcKnowledgeChanges: [], promisesDebtsOaths: [], discoveredClues: [],
+			relationshipChanges: [], factionChanges: [], openThreads: [], sourceEntryIds: [`source_${number}`], sourceEventIds: [], metadata: {} });
+		ctx.chapters = [chapter(1, 'COVERED_SAGA_CHAPTER'), chapter(2, 'COVERED_ARC_CHAPTER'),
+			chapter(3, 'OLD_LOOSE_ACCOUNT'), chapter(4, 'The port reopened at dawn.'), chapter(5, 'The last ferry reached port.')];
+		ctx.arcs = [row({ storyId: 'story_test', sourceEventIds: [], id: 'arc_saga', number: 1, title: 'Covered arc', chapterIds: ['chapter_1'], summary: 'COVERED_SAGA_ARC',
+			openThreadIds: [], metadata: {} }), row({ storyId: 'story_test', sourceEventIds: [], id: 'arc_seals', number: 2, title: 'Seals', chapterIds: ['chapter_2'],
+			summary: `Arc overview:\nThe port changed hands.\n\n${'OLD_ARC_ACCOUNT '.repeat(500)}\n\nCharacter movement:\nHarbor Clerk: ${movement}`,
+			openThreadIds: [], metadata: { characterArcs: [{ name: 'Harbor Clerk', development: movement, sourceChapterIds: ['chapter_2'] }] } })];
+		ctx.sagas = [row({ storyId: 'story_test', overallTone: '', keyFactionShifts: [], majorPowerChanges: [], lingeringThreads: [],
+			sourceEventIds: [], openThreadIds: [], id: 'saga_1', number: 1, title: 'Founding', arcIds: ['arc_saga'], metadata: { summarySource: 'llm' },
+			summary: `Founding account\n${'OLD_SAGA_ACCOUNT '.repeat(500)}\n\nSaga consequence: The port won its charter.` })];
+		const prompt = buildTurnPrompt(ctx, packet(), 'entry_current');
+		const history = prompt.stableHistoryContext;
+		for (const text of ['The port won its charter.', 'The port changed hands.', 'Campaign chapter 3',
+			'The port reopened at dawn.', 'The last ferry reached port.', `Harbor Clerk: ${movement}`, 'source chapters: 2']) expect(history).toContain(text);
+		for (const text of ['COVERED_SAGA_CHAPTER', 'COVERED_ARC_CHAPTER', 'COVERED_SAGA_ARC', 'OLD_LOOSE_ACCOUNT',
+			'OLD_ARC_ACCOUNT', 'OLD_SAGA_ACCOUNT']) expect(history).not.toContain(text);
+		expect(history.split(movement)).toHaveLength(2);
+		expect(prompt.contextRecords).toEqual(expect.arrayContaining([expect.objectContaining({ kind: 'chapters', id: 'chapter_5' }),
+			expect.objectContaining({ kind: 'arcs', id: 'arc_seals' }), expect.objectContaining({ kind: 'sagas', id: 'saga_1' })]));
+	});
+
+	it('serializes authored cues once for the addressed NPC without sharing private context', async () => {
+		const ctx = context();
+		const maera = ctx.entities.find(entity => entity.id === 'npc_maera')!;
+		const personality = 'Never mistakes silence for consent.';
+		const voice = '“Not without a witness.”';
+		const authored = parseCharacterMarkdown(`## Personality\n### Under pressure\n- ${personality}\n## Speech Style\n> ${voice}`, {});
+		if (!authored.ok) throw new Error(authored.error);
+		maera.state = { present: true, ...authored.patch, knownFacts: ['MAERA_PRIVATE_LEDGER.'] };
+		ctx.recentEntries[1].content += ' Addam Velaryon sits near the door.';
+		ctx.gmBrief = { storyId: 'story_test', currentTurn: 2, currentWorldTime: null, dueEvents: [], recentEvents: [], scheduledEvents: [],
+			npcEvents: [{ npcEntityId: 'npc_maera', eventIds: ['event_secret'], summary: 'GM_ONLY_LEDGER_PLOT.', visibility: 'secret' }] };
+		const { text, packet: prepared } = await capture(ctx, { ...compact, presentNpcIds: ['npc_maera', 'npc_addam'] }, 'I ask Maera Belaerys about the ledger.');
+		expect(text).toContain(`[Personality]: Under pressure: - ${personality}`);
+		expect(text).toContain(`[Voice]: > ${voice}`);
+		for (const cue of [personality, voice]) expect(text.split(cue)).toHaveLength(2);
+		expect(text).toContain('[secret narrator-only] linked: GM_ONLY_LEDGER_PLOT.');
+		const speaker = prepared.dialogueActorCards.find(card => card.id === 'npc_maera')!.text;
+		expect(speaker).toContain('MAERA_PRIVATE_LEDGER.');
+		expect(speaker).not.toContain('GM_ONLY_LEDGER_PLOT.');
+		const witness = prepared.dialogueActorCards.find(card => card.id === 'npc_addam')!.text;
+		for (const cue of [personality, voice, 'MAERA_PRIVATE_LEDGER.', 'GM_ONLY_LEDGER_PLOT.']) expect(witness).not.toContain(cue);
+	});
+
 	it('places one sourced faction intention in the dynamic tail without moving cached history or forecasts into canon', () => {
 		const ctx = context();
 		ctx.story.metadata = { factionWorkflow: { version: 1, attempts: [{ id: 'grateful_offer', status: 'intended', factionName: 'Belaerys household', actorEntityIds: ['npc_maera'], locationId: 'loc_study', intention: { action: 'Offer shelter to an old ally.', motive: 'PRIVATE_GRATITUDE', manner: 'Warm and wry.', basis: ['old_kindness'], limits: ['The ally may decline.'], opposition: 'Consent is unresolved.' } }], forecasts: [{ development: 'FORECAST_IS_NOT_CANON' }] } };
@@ -514,13 +696,13 @@ describe('server turn prompt character context', () => {
 	it('includes saved player capabilities and stops using explicitly cleared buffs', () => {
 		const ctx = context();
 		const player = ctx.entities.find(row => row.id === 'pc_aurion')!;
-		player.state = { ...player.state, playerCapabilities: { abilities: ['Keen senses — tracks faint sounds'], buffs: ['Cold ward — until dawn'] } };
+		player.state = { ...(player.state as Record<string, unknown>), playerCapabilities: { abilities: ['Keen senses — tracks faint sounds'], buffs: ['Cold ward — until dawn'] } };
 		player.metadata = { originalMetadata: { playerCapabilities: { abilities: ['Obsolete power'], buffs: ['Expired blessing'] } } };
 		const prompt = buildTurnPrompt(ctx, packet('I listen at the door.'), 'entry_current');
 		expect(prompt.prompt).toContain('[Abilities]:\n- Keen senses — tracks faint sounds');
 		expect(prompt.prompt).toContain('[Active buffs]:\n- Cold ward — until dawn');
 		expect(prompt.prompt).not.toContain('Expired blessing');
-		player.state = { ...player.state, playerCapabilities: { abilities: [], buffs: [] } };
+		player.state = { ...(player.state as Record<string, unknown>), playerCapabilities: { abilities: [], buffs: [] } };
 		const cleared = buildTurnPrompt(ctx, packet('I listen at the door.'), 'entry_current');
 		expect(cleared.prompt).not.toContain('[Active buffs]:');
 		expect(cleared.prompt).not.toContain('Obsolete power');
@@ -569,7 +751,11 @@ describe('server turn prompt character context', () => {
 				id: `local_due_${index}`, type: 'scheme', status: 'due', title, body: `${title} during this exchange.`,
 				turnsUntilDue: 0, worldTime: null, npcEntityIds: [], factionIds: [], locationIds: ['loc_study'],
 				visibility: 'player_known',
-			})), recentEvents: [], scheduledEvents: [], npcEvents: [] };
+			})), recentEvents: [{
+				id: 'study_preparation', type: 'scene_transition', status: 'committed', title: 'The study was prepared for the meeting',
+				body: 'The steward set fresh oil by the map table, brought in two extra chairs and closed the shutters to keep the wind out.',
+				turnsUntilDue: null, worldTime: null, npcEntityIds: [], factionIds: [], locationIds: ['loc_study'], visibility: 'player_known',
+			}], scheduledEvents: [], npcEvents: [] };
 		const prompt = buildTurnPrompt(ctx, packet('I speak with Maera.'), 'entry_current', { playerAction: 'I speak with Maera.' });
 		expect(countTokens(prompt.prompt)).toBeGreaterThan(600);
 		expect(prompt.requiredDueEventIds).toEqual(['local_due_0', 'local_due_1']);
@@ -627,7 +813,7 @@ describe('server turn prompt character context', () => {
 		expect(after).not.toContain('missing ledger');
 	});
 
-	it('sends an oversized arc whole in the cached history, never its covered chapters again', () => {
+	it('keeps the oversized full timeline available without sending it or its covered chapters to the GM', () => {
 		const ctx = context();
 		ctx.chapters = Array.from({ length: 10 }, (_, index) => row({
 			id: `chapter_${index + 1}`, storyId: 'story_test', number: index + 1, title: `Chapter ${index + 1}`,
@@ -637,12 +823,14 @@ describe('server turn prompt character context', () => {
 		}));
 		ctx.arcs = [row({
 			id: 'arc_1', storyId: 'story_test', number: 1, title: 'The full campaign', chapterIds: ctx.chapters.map(chapter => chapter.id),
-			summary: `Arc account. ${'historical detail '.repeat(6_000)}`, openThreadIds: [], sourceEventIds: [], metadata: {},
+			summary: `Arc account.\n\n${'historical detail '.repeat(6_000)}`, openThreadIds: [], sourceEventIds: [], metadata: {},
 		})];
 		const prompt = buildTurnPrompt(ctx, packet('What does Maera know?'), 'entry_current');
-		// Complete arc history is mandatory context; the arc stands in for its chapters.
+		// The full helper still renders the complete record; the live packet uses the arc spine.
 		expect(prompt.contextRecords.filter(record => record.kind === 'chapters')).toEqual([]);
-		expect(prompt.stableHistoryContext).toContain(ctx.arcs[0].summary.trim());
+		expect(renderCanonTimeline(ctx)).toContain(ctx.arcs[0].summary.trim());
+		expect(prompt.stableHistoryContext).toContain('Arc account.');
+		expect(prompt.stableHistoryContext).not.toContain('historical detail');
 		expect(prompt.dynamicPrompt).not.toContain('historical detail');
 		expect(countTokens(prompt.dynamicPrompt)).toBeLessThan(16_500);
 	});

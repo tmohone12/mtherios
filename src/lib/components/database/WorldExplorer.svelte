@@ -1,7 +1,8 @@
 <script lang="ts">
+	import { CHARACTER_MARKDOWN_TEMPLATE, exportCharacterMarkdown, parseCharacterMarkdown } from '$lib/utils/characterMarkdown';
 	import { characterStateView, editCharacterState } from '$lib/utils/characterState';
 	import { NPC_AGENCY_FIELDS } from '$lib/contracts/npcAgency';
-	import { onMount, onDestroy, untrack } from 'svelte';
+	import { onMount, onDestroy, tick, untrack } from 'svelte';
 	import LoreEntryPreview from './LoreEntryPreview.svelte';
 	import CharacterContinuityReview from '$lib/components/canon/CharacterContinuityReview.svelte';
 	import FactionProfileEditor from '$lib/components/content/FactionProfileEditor.svelte';
@@ -138,10 +139,17 @@
 	let isDetailLoading = $state(false);
 	let showMobileDetail = $state(false);
 	let editMode = $state(false);
+	const uid = $props.id();
+	const markdownHintId = `${uid}-portrayal-hint`;
+	let markdownInput = $state<HTMLTextAreaElement>();
+	let markdownBaseline = $state<string | null>(null);
+	let markdownDraft = $state('');
+	let markdownError = $state('');
+	const markdownPending = $derived(markdownBaseline !== null && markdownDraft !== markdownBaseline);
 	let locationWorkspaceDirty = $state(false);
 	let factionProfileDirty = $state(false);
 	let factionProfileBusy = $state(false);
-	const hasUnsavedChanges = $derived(editorText !== editorBaseline || locationWorkspaceDirty || factionProfileDirty || factionProfileBusy);
+	const hasUnsavedChanges = $derived(editorText !== editorBaseline || markdownPending || locationWorkspaceDirty || factionProfileDirty || factionProfileBusy);
 	let recordHistory = $state<Array<{ section: string; id: string; title: string }>>([]);
 	let focusedRecord = $state(false);
 	$effect(() => onDirtyChange?.(hasUnsavedChanges || saving));
@@ -252,6 +260,7 @@
 		}
 	});
 	const characterState = $derived.by(() => characterStateView(editorRecord?.state));
+	const characterMarkdownExport = $derived(exportCharacterMarkdown(asRecord(editorRecord?.state) ?? {}));
 	const characterRelationship = $derived.by(() => asRecord(characterState.relationship) ?? {});
 	const conceptState = $derived.by(() => asRecord(editorRecord?.state) ?? {});
 	const conceptRelatedIds = $derived.by(() => stringArrayValue(conceptState.relatedEntries));
@@ -522,12 +531,14 @@
 	}
 
 	function setEditor(value: unknown) {
+		closeCharacterMarkdown();
 		editorText = value == null ? '' : JSON.stringify(value, null, 2);
 		editorBaseline = editorText;
 	}
 
 	function resetEditor() {
 		if (saving) return;
+		closeCharacterMarkdown();
 		editorText = editorBaseline;
 		if (activeSection === 'llmSettings') {
 			llmSettings = JSON.parse(editorBaseline || '[]') as JsonRecord[];
@@ -553,6 +564,41 @@
 			const state = asRecord(record.state) ?? {};
 			record.state = editCharacterState(state, key, value);
 		});
+	}
+
+	async function openCharacterMarkdown() {
+		if (saving || editorRecord?.type !== 'character' || !characterMarkdownExport.ok) return;
+		markdownDraft = characterMarkdownExport.markdown;
+		markdownBaseline = markdownDraft;
+		markdownError = '';
+		await tick();
+		markdownInput?.focus();
+	}
+
+	function closeCharacterMarkdown() {
+		markdownBaseline = null;
+		markdownDraft = '';
+		markdownError = '';
+	}
+
+	async function copyCharacterMarkdown() {
+		if (markdownBaseline === null || !characterMarkdownExport.ok) return;
+		try {
+			await navigator.clipboard.writeText(markdownDraft);
+			status = 'Markdown copied.';
+		} catch {
+			status = 'Clipboard unavailable. Select and copy the text in the Markdown draft.';
+		}
+	}
+
+	function applyCharacterMarkdown() {
+		if (!markdownPending || saving || editorRecord?.type !== 'character') return;
+		const result = parseCharacterMarkdown(markdownDraft, asRecord(editorRecord.state) ?? {});
+		if (!result.ok) { markdownError = result.error; return; }
+		const changed = Object.keys(result.patch).length > 0;
+		if (changed) updateEditor(record => { record.state = { ...asRecord(record.state), ...result.patch }; });
+		closeCharacterMarkdown();
+		status = changed ? 'Portrayal applied to this entry draft. Save changes to keep it.' : 'No portrayal fields changed.';
 	}
 
 	function updateCharacterRelationship(key: string, value: unknown) {
@@ -885,7 +931,7 @@
 	}
 
 	async function saveRecord() {
-		if (!selectedRecord?.id || !isRecordSection || isReadOnlySection || isDetailLoading || saving || editorRecord?.id !== selectedRecord.id) return;
+		if (!selectedRecord?.id || !isRecordSection || isReadOnlySection || isDetailLoading || saving || markdownPending || editorRecord?.id !== selectedRecord.id) return;
 		const storyId = selectedStoryId;
 		const sectionId = activeSection;
 		const recordId = String(selectedRecord.id);
@@ -1454,7 +1500,7 @@
 							{:else if isRecordSection && selectedRecord && !isReadOnlySection}
 								{#if editMode}
 									<Button variant="ghost" size="sm" onclick={() => { resetEditor(); editMode = false; }} disabled={saving}>Discard</Button>
-									<Button variant="primary" size="sm" icon={Save} onclick={saveRecord} disabled={saving || isDetailLoading || !hasUnsavedChanges || !editorRecord}>{saving ? 'Saving…' : 'Save changes'}</Button>
+									<Button variant="primary" size="sm" icon={Save} onclick={saveRecord} disabled={saving || isDetailLoading || !hasUnsavedChanges || markdownPending || !editorRecord}>{saving ? 'Saving…' : 'Save changes'}</Button>
 								{:else}
 									<Button size="sm" icon={Pencil} onclick={() => { editMode = true; }} disabled={isDetailLoading || !editorRecord || hasUnsavedChanges}>Edit entry</Button>
 								{/if}
@@ -1771,6 +1817,31 @@
 										<Button variant="ghost" size="sm" icon={Sparkles} onclick={draftCharacterUpdate} disabled={draftingCharacter || hasUnsavedChanges || saving} title="Draft an update from recent story context">AI refinement</Button>
 									</div>
 
+									<div class="lore-block">
+										<div class="lore-card-actions">
+											{#if markdownBaseline === null}
+												<Button onclick={openCharacterMarkdown} disabled={saving || !characterMarkdownExport.ok}>Edit personality &amp; voice in Markdown</Button>
+											{:else}
+												<Button onclick={closeCharacterMarkdown} disabled={saving}>{markdownPending ? 'Discard Markdown draft' : 'Back to Classic fields'}</Button>
+											{/if}
+										</div>
+										{#if !characterMarkdownExport.ok}
+											<p class="ui-error" role="alert">{characterMarkdownExport.error}</p>
+										{:else if markdownBaseline !== null}
+											<label class="ui-label lore-field">
+												<span>Personality &amp; speech style Markdown draft</span>
+												<textarea class="ui-textarea" rows="10" bind:this={markdownInput} bind:value={markdownDraft} oninput={() => { markdownError = ''; }} placeholder={CHARACTER_MARKDOWN_TEMPLATE} aria-describedby={markdownHintId} aria-invalid={Boolean(markdownError)} disabled={saving}></textarea>
+											</label>
+											<p class="ui-hint" id={markdownHintId}>Type or paste under <code>## Personality</code> (temperament, reactions, boundaries) and <code>## Speech Style</code> (cadence, word choice, sample lines). Use <code>###</code> for nested headings. Only authored text is included, not legacy fallbacks. Omit a section to leave it unchanged; use Classic fields to clear it. Apply to the entry draft, then Save changes.</p>
+											{#if markdownError}<p class="ui-error" role="alert">{markdownError}</p>{/if}
+											<div class="lore-card-actions">
+												<Button onclick={() => { markdownDraft = CHARACTER_MARKDOWN_TEMPLATE; markdownError = ''; }} disabled={saving || Boolean(markdownDraft.trim())}>Insert template</Button>
+												<Button onclick={copyCharacterMarkdown} disabled={!markdownDraft.trim()}>Copy Markdown</Button>
+												<Button variant="primary" onclick={applyCharacterMarkdown} disabled={saving || !markdownPending}>Apply to draft</Button>
+											</div>
+										{/if}
+									</div>
+
 									<div class="lore-grid">
 										<label class="ui-label lore-field">
 											<span>Bio</span>
@@ -1780,18 +1851,22 @@
 											<span>Appearance (stable features)</span>
 											<textarea class="ui-textarea" rows="4" value={stringValue(characterState.appearance)} oninput={(event) => updateCharacterState('appearance', nullableTextValue(textValue(event)))}></textarea>
 										</label>
-										<label class="ui-label lore-field">
-											<span>Personality</span>
-											<textarea class="ui-textarea" rows="4" value={stringValue(characterState.personality)} oninput={(event) => updateCharacterState('personality', nullableTextValue(textValue(event)))}></textarea>
-										</label>
+										{#if markdownBaseline === null}
+											<label class="ui-label lore-field">
+												<span>Personality</span>
+												<textarea class="ui-textarea" rows="4" value={stringValue(characterState.personality)} oninput={(event) => updateCharacterState('personality', nullableTextValue(textValue(event)))}></textarea>
+											</label>
+										{/if}
 										<label class="ui-label lore-field">
 											<span>Current presentation (clothing / injuries)</span>
 											<textarea class="ui-textarea" rows="4" value={stringValue(characterState.presentation)} oninput={(event) => updateCharacterState('presentation', nullableTextValue(textValue(event)))}></textarea>
 										</label>
-										<label class="ui-label lore-field">
-											<span>Voice / speech style</span>
-											<textarea class="ui-textarea" rows="4" value={stringValue(characterState.speechStyle)} oninput={(event) => updateCharacterState('speechStyle', nullableTextValue(textValue(event)))}></textarea>
-										</label>
+										{#if markdownBaseline === null}
+											<label class="ui-label lore-field">
+												<span>Voice / speech style</span>
+												<textarea class="ui-textarea" rows="4" value={stringValue(characterState.speechStyle)} oninput={(event) => updateCharacterState('speechStyle', nullableTextValue(textValue(event)))}></textarea>
+											</label>
+										{/if}
 										<label class="ui-label lore-field">
 											<span>Known Facts</span>
 											<textarea class="ui-textarea" rows="4" value={linesValue(characterState.knownFacts)} oninput={(event) => updateCharacterState('knownFacts', lineArray(textValue(event)))}></textarea>
@@ -1883,7 +1958,7 @@
 									aria-label="Raw record JSON"
 									bind:value={editorText}
 									spellcheck="false"
-									readonly={isReadOnlySection || (!editMode && activeSection !== 'llmSettings')}
+									readonly={isReadOnlySection || markdownBaseline !== null || (!editMode && activeSection !== 'llmSettings')}
 									class="ui-code raw-json"
 								></textarea>
 							</Disclosure>

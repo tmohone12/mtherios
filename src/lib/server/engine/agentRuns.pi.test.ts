@@ -6,8 +6,15 @@ import { shippedAgentSettings } from '$lib/contracts/agentTools';
 
 const mocks = vi.hoisted(() => ({ db: { execute: vi.fn(), transaction: vi.fn() }, provider: vi.fn(), prepare: vi.fn(), process: vi.fn(), settings: vi.fn(), sources: vi.fn(), command: vi.fn(), resolveService: vi.fn(), logs: vi.fn() }));
 vi.mock('$lib/server/db/client', () => ({ getDb: () => mocks.db }));
+vi.mock('$lib/server/turn/jev', async original => {
+  const module = await original<typeof import('$lib/server/turn/jev')>();
+  return { ...module, requestSceneFloorDecision: vi.fn(module.requestSceneFloorDecision) };
+});
 vi.mock('$lib/server/turn/provider', async original => ({ ...await original<typeof import('$lib/server/turn/provider')>(), generateServerTextWithMetrics: mocks.provider }));
-vi.mock('$lib/server/turn/orchestrator', async original => ({ ...await original<typeof import('$lib/server/turn/orchestrator')>(), prepareTurnContext: mocks.prepare, processTurn: mocks.process }));
+vi.mock('$lib/server/turn/orchestrator', async original => {
+  const module = await original<typeof import('$lib/server/turn/orchestrator')>();
+  return { ...module, prepareTurnContext: mocks.prepare, processTurn: mocks.process, decideNarrationSpecialists: vi.fn(module.decideNarrationSpecialists) };
+});
 vi.mock('./agentSettings', () => ({ getAgentSettings: mocks.settings }));
 vi.mock('./localNpcNames', async original => {
   const module = await original<typeof import('./localNpcNames')>();
@@ -21,9 +28,12 @@ vi.mock('./llmSettings', () => ({ resolveServiceGeneration: mocks.resolveService
 import { boundedGmToolResult, cancelAgentRun, getAgentRun, gmCampaignStatus, gmToolDefinitions, gmToolResultForModel, refusesTools, repairGmToolArguments, respondAgentRun, retryFailedAgentRun, startAgentRun } from './agentRuns';
 import { validateToolArguments } from '@earendil-works/pi-ai';
 import { createAgentRuntimeBudget, DEFAULT_AGENT_RUNTIME_LIMITS } from './agentRuntime';
-import { OOC_CONTROL_SYSTEM, narrationGenerationOptions, narratorChangesInstruction, renderNarrationSpecialistContext } from '$lib/server/turn/orchestrator';
+import { decideNarrationSpecialists, OOC_CONTROL_SYSTEM, narrationGenerationOptions, narratorChangesInstruction, renderNarrationSpecialistContext } from '$lib/server/turn/orchestrator';
 // The turn's final message as processTurn builds it: the action, specialist blocks, then the change-list request.
 const narrationPrompt = (...parts: string[]) => [...parts, narratorChangesInstruction({ oocMode: false })].filter(Boolean).join('\n\n');
+import { requestSceneFloorDecision } from '$lib/server/turn/jev';
+import { buildTurnPrompt } from '$lib/server/turn/promptPacket';
+import { coast, recall } from '$lib/server/evals/gmContinuity';
 import { agentRunHash } from './agentRunHash';
 import { subscribeEngineEvents } from './events';
 import { generateLocalNpcName } from './localNpcNames';
@@ -540,6 +550,9 @@ describe('durable production GM Pi owner with scripted transport', () => {
     const resumed = mocks.provider.mock.calls[1][0] as ServerGenerationOptions;
     expect(JSON.parse(resumed.messages!.find(message => message.role === 'tool' && message.toolCallId === 'roll')!.content)).toMatchObject({ total: 3 });
     expect(resumed.messages!.find(message => message.role === 'tool' && message.toolCallId === 'later')).toMatchObject({ isError: true });
+    expect(resumed.tools?.map(tool => tool.name)).toContain('gmRollDice');
+    expect(resumed.tools?.map(tool => tool.name)).not.toContain('askPlayerToRoll');
+    expect(mocks.process.mock.calls[0][1].settledPlayerCheck).toEqual({ source: 'player_roll' });
     expect(mocks.sources).not.toHaveBeenCalled();
     const requests = mocks.provider.mock.calls.length;
     expect((await respondAgentRun(answer)).status).toBe('completed');
@@ -923,6 +936,8 @@ describe('GM reads of large results', () => {
 
 describe('GM-led turns', () => {
   const passage = '[ 09:50 | Day 3 | The Long Bridge ]\nKeeper Odo lifts the bar and waves them through. "A promise is a promise," he says, though his eyes stay on the river and the grey sails gathering there. Behind them the toll-bell rings twice, and a boy runs for the garrison with word that the bridge has opened to strangers.';
+  const actionCheck = { skill: 'Stealth', difficulty: 'hard', attempt: 'cross the bridge unseen', tier: 'success',
+    odds: { success: 0.85, success_cost: 0.05, failure: 0.05, failure_complication: 0.05 }, confidence: 0.95, model: 'typesafe/jev-1.13' } as const;
   const withUpdate = (update: Row) => `${passage}\n\n<update_world>\n${JSON.stringify(update)}\n</update_world>`;
   const seen: Row = {};
   const chunks: string[] = [];
@@ -946,6 +961,174 @@ describe('GM-led turns', () => {
       return { narration: generated.text, serverVersion: 1 };
     });
   });
+
+  it.each([false, true].flatMap(gmLed => [false, true].flatMap(compact =>
+    [false, true].map(known => ({ gmLed, compact, known })))))('isolates cutaway calls and messages ($gmLed, $compact, $known)', async ({ gmLed, compact, known }) => {
+    mocks.settings.mockResolvedValue({ effective: { ...shippedAgentSettings, gmLed, gmInvestigation: true }, sources: {} });
+    const request = { ...turn, playerText: `/pov ${known ? 'Mara' : 'Unknown'}: travel before dawn`,
+      clientContext: { locationId: 'bridge', sceneEntityIds: ['pc_primary'], presentNpcIds: ['pc_primary'] } };
+    const ctx = coast();
+    ctx.scenePov = { character: known ? 'Mara' : 'Unknown', direction: 'travel before dawn' };
+    ctx.sceneActorId = known ? 'mara' : undefined;
+    ctx.sceneLocationId = known ? 'quay' : null;
+    const packet = buildTurnPrompt(ctx, recall(request.playerText), 'turn', {
+      playerAction: request.playerText, continuityTarget: compact ? 8000 : undefined,
+    });
+    const prepared = await mocks.prepare();
+    Object.assign(prepared, { ctxWithTimeline: ctx, prompt: packet, narrativePrompt: request.playerText,
+      narrativeSystem: `${packet.system}\n${packet.stableContext}`, narrativeSystemDynamic: packet.dynamicPrompt });
+    mocks.command.mockResolvedValue({ status: 'succeeded', result: { packet: 'PERSONAL_QUAY_MEMORY', private: 'RAW_PRIVATE_ROW' } });
+    const personal = known && compact;
+    const passage = 'A lantern flickers in the predawn dark.';
+    scripted(...(personal ? [response('', [call('personal', 'recall', { command: 'memory.retrieve',
+      args: { query: 'the road' } })])] : []),
+    response(passage), ...(personal ? [response(passage)] : []));
+    mocks.process.mockImplementation(async (_request: unknown, options: Row) => {
+      const result = await options.generateNarration(narrationGenerationOptions(prepared, {
+        systemDynamic: prepared.narrativeSystemDynamic,
+        prompt: narrationPrompt(prepared.narrativePrompt, renderNarrationSpecialistContext(options.narrationSpecialists, options.agentRunObservations)),
+      }));
+      return { narration: result.text, serverVersion: 1 };
+    });
+    const completed = await startAgentRun({ turn: request }, 'game');
+    expect(mocks.command.mock.calls.map(([input]) => input.command)).toEqual(personal ? ['memory.retrieve'] : []);
+    expect(completed.status, String(completed.error)).toBe('completed');
+    expect(completed.result).toMatchObject({ turn: { narration: passage } });
+    if (personal) expect(mocks.command.mock.calls[0][0].args).toEqual({ query: 'the road', tokenBudget: 700,
+      anchor: 'actor', actorEntityId: 'mara', locationId: 'quay', sceneEntityIds: ['mara'], presentNpcIds: ['mara'],
+      includeSecret: false, includeSemantic: false });
+    const requests = mocks.provider.mock.calls.map(([options]) => options as ServerGenerationOptions);
+    expect(requests[0].tools?.map(tool => tool.name) ?? []).toEqual(personal ? ['recall'] : []);
+    const sent = JSON.stringify(requests.map(options => [options.system, options.systemDynamic, options.messages]));
+    expect(sent).toContain(`Requested POV character: ${ctx.scenePov.character}.`);
+    expect(sent).not.toMatch(/world\.scene\.check|pc_primary|RAW_PRIVATE_ROW|askPlayerToRoll|gmRollDice|askJev|\{\{check:/i);
+    if (personal) {
+      expect(JSON.stringify(requests.at(-1)?.messages)).toContain('PERSONAL_QUAY_MEMORY');
+      expect(requests.at(-1)?.toolChoice).toBe('none');
+    }
+    expect(interactions).toEqual([]);
+  });
+
+  it.each(['parallel', 'decided', 'ordinary'] as const)('serializes the Classic GM-led request in %s mode', async mode => {
+    const parallel = mode === 'parallel';
+    const prepared = await mocks.prepare();
+    const request = parallel ? { ...turn, playerText: '/pov Keeper Odo: Watch the river.' } : turn;
+    const ctx = { ...coast(), chapters: [], arcs: [], sagas: [], recentEntries: [] };
+    ctx.story.headerPrompt = 'Authored fixture: Keep Odo terse.';
+    const packet = buildTurnPrompt(ctx, recall('river evidence'), 'turn', { playerAction: request.playerText });
+    Object.assign(prepared, { prompt: packet, narrativePrompt: request.playerText,
+      narrativeSystem: `${packet.system}\n\n<context_data>\n${packet.stableContext}\n</context_data>`,
+      narrativeSystemDynamic: packet.dynamicPrompt, narrativeSystemCacheBoundaries: [packet.system.length] });
+    mocks.resolveService.mockResolvedValue({ profile, setting: { metadata: { gmLedReactions: 'off' } },
+      generation: { model: 'typesafe/jev-1.13' }, provenance: { enabled: true } });
+    if (mode === 'decided') {
+      const actual = await vi.importActual<typeof import('$lib/server/turn/orchestrator')>('$lib/server/turn/orchestrator');
+      vi.mocked(decideNarrationSpecialists).mockImplementationOnce(async args => ({ ...await actual.decideNarrationSpecialists(args), actionCheck }));
+    }
+    const actual = await vi.importActual<typeof import('$lib/server/turn/provider')>('$lib/server/turn/provider');
+    mocks.provider.mockImplementation(actual.generateServerTextWithMetrics);
+    const fetcher = vi.fn(async (_url: string, _init: RequestInit) => Response.json({ choices: [{
+      message: { content: parallel ? passage : withUpdate({}) }, finish_reason: 'stop',
+    }] }));
+    vi.stubEnv('MTHERIOS_NARRATOR_CHANGES', '1');
+    vi.stubGlobal('fetch', fetcher);
+    mocks.process.mockImplementation(async (_request: unknown, options: Row) => {
+      const prompt = parallel ? narrationPrompt(prepared.narrativePrompt, renderNarrationSpecialistContext(options.narrationSpecialists)) : prepared.narrativePrompt;
+      const result = await options.generateNarration(narrationGenerationOptions(prepared, { systemDynamic: prepared.narrativeSystemDynamic, prompt }));
+      return { narration: result.text, serverVersion: 1 };
+    });
+    try {
+      const completed = await startAgentRun({ turn: request }, 'game');
+      expect(completed.status, String(completed.error)).toBe('completed');
+      expect(completed.result).toMatchObject({ turn: { narration: passage } });
+      expect(fetcher).toHaveBeenCalledTimes(1);
+      const body = JSON.parse(String(fetcher.mock.calls[0][1].body));
+      const messages = JSON.stringify(body.messages);
+      expect(messages).toContain('Authored fixture: Keep Odo terse.');
+      if (parallel) {
+        expect(messages).toContain('Write the scene as prose');
+        expect(messages).toContain('<state_changes>');
+        expect(messages).toContain('Requested POV character: Keeper Odo.');
+        expect(messages).not.toMatch(/update_world|gmRollDice|askPlayerToRoll|askJev|askUserQuestion|Ask JEV|enabled tools|\{\{check/i);
+        expect(body.tools).toBeUndefined();
+        expect(mocks.process.mock.calls[0][1].gmLed).not.toBe(true);
+      } else {
+        expect(messages).toContain('<update_world>');
+        expect(messages).not.toContain('<state_changes>');
+        expect(messages).not.toContain('No other model');
+        expect(body.tools.map((tool: Row) => tool.function.name)).toContain('gmRollDice');
+        if (mode === 'decided') {
+          expect(messages).toContain("The player character's own attempt is settled");
+          expect(messages).not.toMatch(/\{\{check:|askPlayerToRoll|Ask JEV/);
+          expect(body.tools.map((tool: Row) => tool.function.name)).not.toContain('askPlayerToRoll');
+        } else {
+          expect(messages).toContain('{{check:');
+          expect(body.tools.map((tool: Row) => tool.function.name)).toContain('askPlayerToRoll');
+        }
+        expect(mocks.process.mock.calls[0][1].gmLed).toBe(true);
+      }
+    } finally { vi.unstubAllGlobals(); vi.unstubAllEnvs(); }
+  });
+
+  it.each(['Classic', 'Compact'].flatMap(style => (['routine', 'timeout', 'disabled'] as const).map(route => ({ style, route }))))(
+    '$style first-request check routing: $route', async ({ style, route }) => {
+      const request = { ...turn, playerText: 'I open my notebook.' };
+      const ctx = { ...coast(), chapters: [], arcs: [], sagas: [], recentEntries: [] };
+      const packet = buildTurnPrompt(ctx, recall(request.playerText), 'turn', {
+        playerAction: request.playerText, continuityTarget: style === 'Compact' ? 8000 : undefined,
+      });
+      expect(Boolean(packet.continuity)).toBe(style === 'Compact');
+      const prepared = await mocks.prepare();
+      Object.assign(prepared, { ctxWithTimeline: ctx, prompt: packet, narrativePrompt: request.playerText,
+        narrativeSystem: `${packet.system}\n${packet.stableContext}`, narrativeSystemDynamic: packet.dynamicPrompt,
+        narrativeSystemCacheBoundaries: [packet.system.length] });
+      mocks.resolveService.mockResolvedValue({ profile, setting: { metadata: { gmLedReactions: 'off',
+        ...(route === 'disabled' ? { actionCheck: 'off' } : {}) } },
+        generation: { model: 'typesafe/jev-1.13' }, provenance: { enabled: true } });
+      const decisions = vi.mocked(requestSceneFloorDecision);
+      // Inject the budget sentinel here; sceneFloor.test.ts drives the actual timer.
+      if (route !== 'disabled') decisions.mockResolvedValueOnce((route === 'timeout' ? null : { durationMs: 10,
+        json: { model: 'typesafe/jev-1.13', answers: { action_risk: { type: 'choice', choice: 'routine', confidence: 0.95,
+          probabilities: { routine: 0.95, uncertain: 0.05 } } } } }) as Awaited<ReturnType<typeof requestSceneFloorDecision>>);
+      const { generateServerTextWithMetrics } = await vi.importActual<typeof import('$lib/server/turn/provider')>('$lib/server/turn/provider');
+      mocks.provider.mockImplementationOnce(generateServerTextWithMetrics);
+      const fetcher = vi.fn(async (_url: string, _init: RequestInit) => Response.json({ choices: [{
+        message: { content: withUpdate({}) }, finish_reason: 'stop',
+      }] }));
+      vi.stubGlobal('fetch', fetcher);
+      try {
+        const completed = await startAgentRun({ turn: request }, 'game');
+        expect(completed.status, String(completed.error)).toBe('completed');
+        expect(completed.result).toMatchObject({ turn: { narration: passage } });
+        expect(decisions).toHaveBeenCalledTimes(route === 'disabled' ? 0 : 1);
+        if (route !== 'disabled') expect(decisions.mock.calls[0][0].questions).toHaveProperty('action_risk');
+        expect(mocks.provider).toHaveBeenCalledTimes(1);
+        expect(fetcher).toHaveBeenCalledTimes(1);
+        const body = JSON.parse(String(fetcher.mock.calls[0][1].body));
+        const messages = JSON.stringify(body.messages);
+        const tools = body.tools.map((tool: Row) => tool.function.name);
+        expect(tools).toContain('gmRollDice');
+        expect(messages).toContain('gmRollDice for the world and its people');
+        if (route === 'disabled') {
+          expect(tools).toContain('askPlayerToRoll');
+          expect(messages).toContain('askPlayerToRoll for the player character');
+          expect(messages).not.toContain('<action_check>');
+        } else {
+          expect.soft(tools).not.toContain('askPlayerToRoll');
+          expect.soft(messages).not.toMatch(/askPlayerToRoll|\{\{(?:check|roll):|uncertain ones roll/);
+          expect.soft(messages).toContain('<action_check>');
+          expect.soft(messages).not.toContain('Odds were');
+          if (route === 'routine') {
+            expect.soft(messages).toContain("Decisions assessed the player's attempt as routine.");
+            expect.soft(messages).toContain('Do not roll for it');
+          } else {
+            expect.soft(messages).toContain('Judge the attempt yourself');
+            expect.soft(messages).toMatch(/truly in doubt.*gmRollDice/);
+            expect.soft(messages).not.toMatch(/attempt is (?:settled|routine)|With none|Do not roll for it/);
+          }
+        }
+      } finally { vi.unstubAllGlobals(); }
+    });
 
   it.each([200, 400])('keeps secret guidance out of Pi receipts and accounting (HTTP %i)', async status => {
     const leaks = await import('$lib/server/turn/secretLeaks');
@@ -980,7 +1163,7 @@ describe('GM-led turns', () => {
     expect((sent.tools ?? []).map(tool => tool.name).sort()).toEqual(['askPlayerToRoll', 'gmRollDice']);
     expect(String(sent.system)).not.toContain('Look something up');
     expect(sent.maxTokens).toBe(1024 + 2000);
-    expect(String(sent.system)).toContain('you run this whole turn yourself');
+    expect(String(sent.system)).toContain('Narrate the scene and record its changes');
     const asked = String(sent.messages?.at(-1)?.content);
     expect(asked).toContain('"id":"event_sails"');
     expect(asked.endsWith('Do not stop after the passage.')).toBe(true);
@@ -1184,8 +1367,8 @@ describe('GM-led turns', () => {
     expect(completed.status, String(completed.error)).toBe('completed');
     const sent = mocks.provider.mock.calls[0][0] as ServerGenerationOptions;
     expect((sent.tools ?? []).length).toBeGreaterThan(0);
-    expect(String(sent.system)).toContain('you run this whole turn yourself');
-    expect(String(sent.messages?.at(-1)?.content)).not.toContain('you run this whole turn yourself');
+    expect(String(sent.system)).toContain('Narrate the scene and record its changes');
+    expect(String(sent.messages?.at(-1)?.content)).not.toContain('Narrate the scene and record its changes');
     expect(String(sent.messages?.at(-1)?.content).endsWith('Do not stop after the passage.')).toBe(true);
     expect(completed.result).toMatchObject({ turn: { narration: passage } });
   });
@@ -1286,6 +1469,71 @@ describe('GM-led turns', () => {
     expect(completed.status, String(completed.error)).toBe('completed');
     expect((mocks.provider.mock.calls.at(-1)![0] as ServerGenerationOptions).tools ?? []).toHaveLength(0);
     expect(String((mocks.provider.mock.calls.at(-1)![0] as ServerGenerationOptions).system)).not.toContain('Look something up');
+    expect(completed.result).toMatchObject({ turn: { narration: passage } });
+  });
+
+  it.each(['saved reply', 'saved GM output'])('consumes a settled check with a %s without exposing the marker or losing the update', async source => {
+    const marker = '{{check:Stealth:hard:cross the bridge unseen}}';
+    const draft = `${passage} ${marker}`;
+    const reply = npcReply(draft, { summary: 'The keeper let them cross.', characters: [{ name: 'Keeper Odo', present: true }] });
+    const playerText = 'I cross the bridge unseen.';
+    savedRun([{ role: 'user', content: playerText }, { role: 'assistant', content: reply }]);
+    run!.request = { ...turn, playerText };
+    run!.continuation.gmLed = { baseMessages: 1 };
+    run!.continuation.narrationSpecialists = { contextFingerprint: 'authored-fixture', playerText, actionCheck,
+      gmToolObservations: [], actorDecisions: [] };
+    if (source === 'saved GM output') {
+      run!.continuation.gmLedOutput = { narration: draft, update: { update: { characters: [{ name: 'Keeper Odo', present: true }] },
+        summaries: ['The keeper let them cross.'], operationCount: 1, warnings: [], dueEventFeedback: [] } };
+    }
+    // No configured Decisions service on resume: the saved result is still authoritative.
+    mocks.provider.mockRejectedValue(new Error('A finished GM-led run must not call the provider.'));
+    const completed = await recovered();
+    expect(completed.status, String(completed.error)).toBe('completed');
+    expect(mocks.provider).not.toHaveBeenCalled();
+    expect(completed.result).toMatchObject({ turn: { narration: passage } });
+    expect(chunks.join('')).toBe(passage);
+    expect(seen.options.narrationSpecialists.actionCheck).toEqual(actionCheck);
+    expect(seen.options.settledPlayerCheck).toEqual({ source: 'decisions', check: actionCheck });
+    expect(seen.options.gmWorldUpdate).toMatchObject({ summaries: ['The keeper let them cross.'],
+      update: { characters: [{ name: 'Keeper Odo', present: true }] } });
+    expect(run!.continuation.state.messages.at(-1).content).toBe(reply);
+    if (source === 'saved GM output') expect(run!.continuation.gmLedOutput.narration).toBe(draft);
+  });
+
+  it('rejects marker-only GM output on checkpoint replay rather than lending its summary to fresh narration', async () => {
+    const draft = '{{check:Stealth:hard:cross the bridge unseen}}';
+    const reply = npcReply(draft, { summary: 'The keeper let them cross.' });
+    savedRun([{ role: 'user', content: turn.playerText }, { role: 'assistant', content: reply }]);
+    run!.continuation.gmLed = { baseMessages: 1 };
+    run!.continuation.narrationSpecialists = { contextFingerprint: 'authored-fixture', playerText: turn.playerText, actionCheck,
+      gmToolObservations: [], actorDecisions: [] };
+    run!.continuation.gmLedOutput = { narration: draft, update: { update: {}, summaries: ['The keeper let them cross.'],
+      operationCount: 0, warnings: [], dueEventFeedback: [] } };
+    scripted(response(passage));
+    const completed = await recovered();
+    expect(completed.status).toBe('failed');
+    expect(completed.error).toMatch(/empty response/i);
+    expect(mocks.provider).not.toHaveBeenCalled();
+    expect(mocks.process).not.toHaveBeenCalled();
+    expect(canonicalCommits).toBe(0);
+  });
+
+  it.each(['answered roll', 'answered question', 'unavailable check'] as const)('hands off a GM run with no reply after an %s', async path => {
+    savedRun([{ role: 'user', content: turn.playerText }]);
+    run!.status = 'committing';
+    run!.continuation.gmLed = { baseMessages: 1 };
+    run!.continuation.narrationSpecialists = { contextFingerprint: 'authored-fixture', playerText: turn.playerText,
+      actionCheck: null, actionCheckUnavailable: true, gmToolObservations: [], actorDecisions: [] };
+    run!.observations = path === 'answered roll' ? [{ tool: 'askPlayerToRoll', callId: 'crossing', result: {
+      diceExpression: '1d1', groups: [{ kind: 'dice', notation: '1d1', label: null, sign: 1, rolls: [1], kept: [true], subtotal: 1 }], total: 1,
+    } }] : path === 'answered question' ? [{ tool: 'askUserQuestion', callId: 'route', result: { optionId: 'crossing' } }] : [];
+    scripted(response(passage));
+    const completed = await recovered();
+    expect(completed.status, String(completed.error)).toBe('completed');
+    expect(mocks.provider).toHaveBeenCalledTimes(1);
+    expect(seen.options.gmWorldUpdate).toBeNull();
+    expect(seen.options.settledPlayerCheck).toEqual(path === 'answered roll' ? { source: 'player_roll' } : undefined);
     expect(completed.result).toMatchObject({ turn: { narration: passage } });
   });
 

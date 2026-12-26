@@ -6,7 +6,7 @@
  * ask, and in practice it almost never does: the narrating model settles every risky action itself and the
  * player's sheet is not consulted. These questions ride in the scene-floor request, so they cost no extra call.
  * When the action is risky the server draws the outcome from the model's odds and hands the narrator a settled
- * result; a routine action, an abstention or a failed request leaves the narrator to decide as before.
+ * result. A positive routine assessment needs no roll; an unusable answer leaves judgment to the GM.
  */
 import {
 	CHECK_DIFFICULTIES, CHECK_TIER_LABELS, CHECK_TIERS, drawCheckTier, encodeOddsMarker, normalizeCheckOdds,
@@ -28,7 +28,7 @@ export interface ActionCheck {
 
 type ChoiceAnswer = { choice: string; confidence: number; probabilities: Record<string, number> };
 
-/** Below this the action is treated as routine: a missed check costs little, a needless one overrides the player. */
+/** Require a confident risk assessment before adopting it. */
 const RISK_CONFIDENCE = 0.75;
 const SKILL_CONFIDENCE = 0.5;
 const SKILL_LIMIT = 16;
@@ -97,6 +97,10 @@ export function actionCheckQuestions(skills: string[], playerName: string): Reco
 const sure = (answer: ChoiceAnswer | undefined, choice: string, min: number): boolean =>
 	Boolean(answer && answer.choice === choice && answer.confidence >= min && (answer.probabilities[choice] ?? 0) >= min);
 
+export function isRoutineActionCheck(answers: Record<string, ChoiceAnswer>): boolean {
+	return sure(answers.action_risk, 'routine', RISK_CONFIDENCE);
+}
+
 /** A drawn outcome when the model is sure the action is in doubt and gave usable odds; otherwise null. */
 export function interpretActionCheck(input: {
 	answers: Record<string, ChoiceAnswer>; skills: string[]; playerText: string; model: string | null; random?: number;
@@ -127,6 +131,53 @@ export function renderActionCheckNote(check: ActionCheck): string {
 		'The outcome of the player\'s attempt this turn was decided before you write, by the Decisions model, from the character\'s sheet and the scene. It is settled. Narrate this result and what follows from it; do not soften it, reverse it or decide it again, and do not write a {{check}} or {{roll}} marker for this action. It covers only the attempt itself: other characters still choose their own responses.',
 		`[Check Result: ${check.skill ?? 'Attempt'} (${check.attempt}), ${check.difficulty}: ${CHECK_TIER_LABELS[check.tier].toUpperCase()}. Odds were ${oddsText(check.odds)}. ${CHECK_TIER_DIRECTION[check.tier]}]`,
 	].join('\n');
+}
+
+/** A Decisions assessment or completed server roll owns this attempt. */
+export type SettledPlayerCheck = { source: 'decisions'; check: ActionCheck } | { source: 'routine' } | { source: 'player_roll' };
+
+export function settledDecisionsCheck(specialists?: { actionCheck?: ActionCheck | null; actionCheckRoutine?: boolean }): SettledPlayerCheck | undefined {
+	if (specialists?.actionCheck) return { source: 'decisions', check: specialists.actionCheck };
+	if (specialists?.actionCheckRoutine) return { source: 'routine' };
+}
+
+export const ROUTINE_ACTION_CHECK_CONTEXT = `<action_check>
+Decisions assessed the player's attempt as routine. Do not roll for it or write a check or dice marker. Narrate what follows from plain sense; independent actions by the world and its people are still yours to judge.
+</action_check>`;
+
+export const ACCEPTED_PLAYER_ROLL_CONTEXT = `<action_check>
+The server already rolled for the player's attempt. Use the accepted tool result and the game rules. Do not ask for that roll again or write another {{check}} or {{roll}} marker for the attempt. This does not settle independent actions by the world or its people.
+</action_check>`;
+
+const CHECK_REQUEST_START = /\{\{(?:check|roll):/i;
+const CHECK_MARKER_START = /\{\{(?:check|roll|odds|dice):/i;
+const CHECK_REQUEST_TAIL = '{{check:'.length - 1;
+
+/** Once the attempt is settled, a narrator-authored request is neither prose nor another result. */
+export function stripSettledCheckRequests(text: string, stripCards = false): string {
+	return text.replace(stripCards ? /\{\{(?:check|roll|odds|dice):[^}]*(?:\}\}|\}?$)/gi : /\{\{(?:check|roll):[^}]*(?:\}\}|\}?$)/gi, '');
+}
+
+/** Stream prose up to a stray request, holding its tail until the complete passage can be cleaned. */
+export function createSettledCheckStream(onText: (chunk: string) => void | Promise<void>, stripCards = false) {
+	let pending = '';
+	return {
+		async push(chunk: string) {
+			pending += chunk;
+			const marker = pending.search(stripCards ? CHECK_MARKER_START : CHECK_REQUEST_START);
+			const safeLength = marker < 0 ? Math.max(0, pending.length - CHECK_REQUEST_TAIL) : marker;
+			if (!safeLength) return;
+			const visible = pending.slice(0, safeLength);
+			pending = pending.slice(safeLength);
+			await onText(visible);
+		},
+		async finish() {
+			const visible = stripSettledCheckRequests(pending, stripCards);
+			pending = '';
+			if (visible) await onText(visible);
+		},
+		reset() { pending = ''; },
+	};
 }
 
 /** The {{odds:…}} marker the story view renders as a check card. */
