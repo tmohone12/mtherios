@@ -13,7 +13,7 @@ The two documents an agent or contributor starts with are at the repository root
 
 ## Guides
 
-- [Set races, bloodlines and cultures in Lore](guides/scene-evidence.md#set-a-race-and-cultures-in-lore). See the [Lore editor and live turn](history/lore-heritage-2026-12-28.md) for the latest checks and the [Jade Cup release report](history/scene-evidence-2026-12-27.md) for the original engine changes and model comparisons.
+- [Manage race, culture, religion, relationships and personal lore](guides/scene-evidence.md). See the [Lore editor checks](history/lore-editors-2026-12-28.md), [race and culture release](history/lore-heritage-2026-12-28.md) and [Jade Cup engine and model comparisons](history/scene-evidence-2026-12-27.md).
 - [Keeping the Game Master in context](guides/gm-continuity.md) covers recall, request sizes, costs and server settings.
 - [chapter-summary-runner.md](guides/chapter-summary-runner.md): the reviewed chapter-only runner.
 - [character-update-workflow.md](guides/character-update-workflow.md): how character records are updated.

@@ -1,4 +1,5 @@
 import { memoryQueryTokens } from '$lib/server/memory/ranking';
+import { loreKinship, loreSocial } from '$lib/contracts/loreRelationships';
 import { compileSceneLinks, datedSources, type SceneGraphInput, type SceneLink, type ScenePathEdge } from './graphRecords';
 
 export { reviewedLinkInputSchema, reviewedLinkSchema, sceneGraphSourceEntryIds } from './graphRecords';
@@ -10,6 +11,9 @@ export interface SceneGraphQuery {
 	position: number;
 	topics: readonly string[];
 	targetIds?: readonly string[];
+	/** Omit for a single actor's own graph. An empty list represents an
+	 * unconfirmed audience with no permission to introduce relationships. */
+	relationshipAudienceIds?: readonly string[];
 	maxChars?: number;
 	limit?: number;
 }
@@ -23,7 +27,14 @@ export interface ScenePath {
 	reason: string;
 }
 
-const kin = new Set(['sibling', 'parent', 'child', 'spouse']);
+const kin = new Set<string>(loreKinship);
+const social = new Set<string>(loreSocial);
+export function relationshipAudienceAllows(edge: SceneLink, recipients?: readonly string[]) {
+	// Native beliefs and witnessed claim receipts belong to a single holder.
+	// Reviewed assertions, including a manually mapped claim, are separate.
+	return edge.predicate === 'belief' || edge.id.startsWith('db:claim:') || recipients === undefined
+		|| recipients.length > 0 && recipients.every(id => edge.audienceIds.includes(id));
+}
 const familyTopics = new Set(['family', 'kin', 'kinship', 'inlaw', 'law', 'sister', 'brother', 'sibling', 'related']);
 const obligationTopics = new Set(['agreement', 'obligation', 'promise', 'oath', 'pledge', 'wedding', 'marriage', 'rite', 'ritual', 'vow']);
 const charterTopics = new Set(['charter', 'ships', 'ship', 'anchorage', 'truce', 'port', 'duty', 'duties', 'seal', 'harbor', 'treaty']);
@@ -36,7 +47,7 @@ const identified = (edge: SceneLink): ScenePathEdge => ({
 const scoreOrder = (a: { score: number; recent: number; id: string }, b: { score: number; recent: number; id: string }) =>
 	b.score - a.score || b.recent - a.recent || a.id.localeCompare(b.id);
 
-function relationLabel(predicate: ScenePath['predicate'], gender: unknown) {
+export function relationLabel(predicate: ScenePath['predicate'], gender: unknown) {
 	if (predicate !== 'sibling-in-law') return predicate;
 	if (gender === 'female' || gender === 'woman') return 'sister-in-law';
 	if (gender === 'male' || gender === 'man') return 'brother-in-law';
@@ -93,7 +104,10 @@ function indexSceneGraph(input: SceneGraphInput) {
 			const candidates = [];
 			for (const edge of adjacent.get(node) ?? []) {
 				if (edge.fromPosition > position || (edge.untilPosition != null && edge.untilPosition <= position)
-					|| !edge.audienceIds.includes(actorId)) { excluded.inaccessible++; continue; }
+					|| !edge.audienceIds.includes(actorId) || !relationshipAudienceAllows(edge, request.relationshipAudienceIds)) {
+					excluded.inaccessible++;
+					continue;
+				}
 				const topics = new Set([...edge.topics.map(s => s.toLowerCase()), ...memoryQueryTokens(edge.text)]);
 				const matches = [...topics].filter(word => words.has(word)).length;
 				ranks.set(edge, matches);
@@ -116,7 +130,7 @@ function indexSceneGraph(input: SceneGraphInput) {
 				: reverse && last.predicate === 'child' ? 'parent' : last.predicate);
 			const matches = ranks.get(last) ?? 0;
 			const direct = addressed(targetId);
-			if (!matches && !direct && !kin.has(predicate) && !(derived && family)
+			if (!matches && !direct && !kin.has(predicate) && !social.has(predicate) && !(derived && family)
 				&& !(route.length === 3 && charter) && words.size > 0) {
 				excluded.irrelevant++; return;
 			}
@@ -128,7 +142,8 @@ function indexSceneGraph(input: SceneGraphInput) {
 				: predicate === 'beneficiary' ? name(last.sourceId) + ' (beneficiary)'
 				: predicate === 'covers' ? name(route.length === 3 ? route[1].sourceId : last.sourceId) + ' charter covers ' + name(targetId)
 				: name(last.sourceId) + ' → ' + name(last.targetId) + ' (' + label + ')';
-			const handles = route.map(edge => edge.evidence.id + '@' + edge.fromPosition).join(' → ');
+			const handles = route.map(edge => edge.evidence.kind === 'author'
+				? 'author ' + edge.id + '@' + edge.fromPosition : edge.evidence.id + '@' + edge.fromPosition).join(' → ');
 			const details = derived ? '' : last.text;
 			const text = names + (details ? ': ' + details : '') + ' [' + handles + ']';
 			const reason = derived ? 'spouse and sibling' : route.length === 3 ? 'office, beneficiary and covered place'
@@ -172,7 +187,11 @@ function indexSceneGraph(input: SceneGraphInput) {
 		const perDirection = new Map<string, number>();
 		for (const { path, direction } of candidates.sort(scoreOrder)) {
 			const end = path.edges[path.edges.length - 1];
-			const identity = JSON.stringify([path.predicate, direction, end.evidence.entryId, end.evidence.start, end.evidence.end]);
+			// Two author decisions share the empty transcript span. Their independent
+			// proof IDs distinguish e.g. two different custom links on one pair.
+			const identity = end.evidence.kind === 'author'
+				? JSON.stringify([path.predicate, direction, 'author', end.evidence.id])
+				: JSON.stringify([path.predicate, direction, end.evidence.entryId, end.evidence.start, end.evidence.end]);
 			if (seen.has(identity)) { excluded.duplicate++; continue; }
 			const cost = path.text.length + Number(result.paths.length > 0);
 			const count = perDirection.get(direction) ?? 0;

@@ -5,6 +5,7 @@
 
 import { deleteSetting, getSetting, setSetting } from '$lib/services/database';
 import { refreshStoryCatalog } from '$lib/services/serverStories';
+import { isLoreEditor } from '$lib/contracts/loreEditors';
 
 export type WorkspacePanel = 'content' | 'library' | 'database' | 'engine';
 /** Retired panel ids that old bookmarks and the PWA still use; each resolves to a current panel. */
@@ -75,7 +76,7 @@ class AppStore {
 		url.searchParams.set('workspace', this.workspacePanel);
 		// A link into the Lore editor is a one-time destination. Don't carry
 		// it through to another story or reopen it after changing categories.
-		if (url.searchParams.get('lore') === 'heritage') url.searchParams.delete('lore');
+		if (isLoreEditor(url.searchParams.get('lore'))) url.searchParams.delete('lore');
 		if (this.currentStoryId) {
 			url.searchParams.set('story', this.currentStoryId);
 			url.searchParams.set('tab', this.storyTab);
@@ -182,7 +183,8 @@ class AppStore {
 			this.storyTab = location?.tab ?? 'play';
 			const opensLore = this.currentStoryId ? this.storyTab === 'lore'
 				: this.workspacePanel === 'database' && !params?.has('story');
-			this.loreTarget = opensLore && params?.get('lore') === 'heritage' ? {section:'heritage'} : null;
+			const editor = params?.get('lore');
+			this.loreTarget = opensLore && isLoreEditor(editor) ? { section: editor } : null;
 			this.activeShelfId = catalog?.find((story) => story.id === this.currentStoryId)?.shelfId ?? lastShelf ?? null;
 
 			if (this.currentStoryId) {

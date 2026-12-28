@@ -30,7 +30,7 @@ export interface AuthorizedHistory {
 }
 
 function eligibleActor(focus: SceneFocus, actorId: string) {
-	return !focus.cutaway && !focus.povId && !focus.tentative.includes(actorId)
+	return !focus.cutaway && !focus.povId && !focus.ambiguous && !focus.unresolvedAudience && !focus.tentative.length
 		&& actorId === (focus.addressed[0] ?? focus.playerId);
 }
 
@@ -83,7 +83,7 @@ export function authorizedHistory(ctx: Context, graph: ReturnType<typeof buildSc
 		if (link.storyId !== scope.storyId || link.recordedRevision > scope.revision || link.status === 'revoked'
 			|| link.fromPosition > scope.position || (link.untilPosition != null && link.untilPosition <= scope.position)
 			|| !link.audienceIds.includes(actorId) || !focus.addressed.every(id => link.audienceIds.includes(id))
-			|| retired.has(link.id) || retired.has(evidence.id) || evidence.kind === 'belief'
+			|| retired.has(link.id) || retired.has(evidence.id) || evidence.kind === 'belief' || evidence.kind === 'author'
 			|| !text.trim() || text.length > 360 || /[\r\n]/.test(text)) continue;
 		const entry = entries.get(evidence.entryId);
 		if (!entry || entry.type !== 'narration' || entry.position > link.fromPosition

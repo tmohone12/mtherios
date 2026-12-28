@@ -1,5 +1,6 @@
 import { json, type RequestEvent, type RequestHandler } from '@sveltejs/kit';
 import { engineCommandRequestSchema } from '$lib/contracts/engine';
+import { isLoreEditorCommand } from '$lib/contracts/loreEditors';
 import { executeEngineCommand } from '$lib/server/engine/command';
 import { apiError, readJson } from '$lib/server/memory/http';
 import { browserOwnerContext,ownerHash } from '$lib/server/chatgpt/session';
@@ -36,18 +37,18 @@ function isLoreBrowser(event: RequestEvent) {
 export const POST: RequestHandler = async (event) => {
 	try {
 		const command = await readJson(event, engineCommandRequestSchema);
-		const heritage = command.command.startsWith('lore.heritage.');
-		if (heritage || command.command === 'world.delivery' || command.command === 'world.rival' || command.command.startsWith('scene.')) {
+		const lore = isLoreEditorCommand(command.command);
+		if (lore || command.command === 'world.delivery' || command.command === 'world.rival' || command.command.startsWith('scene.')) {
 			// The original, full author commands remain direct-local CLI only.
 			const headers = event.request.headers;
-			const loreHeritageAuthor = heritage && isLoreBrowser(event);
+			const loreEditorAuthor = lore && isLoreBrowser(event);
 			const localDeliveryAuthor = event.url.hostname === '127.0.0.1'
 				&& loopback.includes(event.getClientAddress())
 				&& !['origin', 'sec-fetch-site', 'forwarded', 'x-forwarded-for', 'x-forwarded-host'].some(key => headers.has(key));
-			if (heritage && !loreHeritageAuthor && !localDeliveryAuthor) {
-				return json({ error: 'Open Lore in this app to edit races and cultures.' }, { status: 403 });
+			if (lore && !loreEditorAuthor && !localDeliveryAuthor) {
+				return json({ error: 'Open Lore in this app to edit this story.' }, { status: 403 });
 			}
-			return json(await executeEngineCommand(command, { localDeliveryAuthor, loreHeritageAuthor }), {
+			return json(await executeEngineCommand(command, { localDeliveryAuthor, loreEditorAuthor }), {
 				headers: { 'cache-control': 'private, no-store' },
 			});
 		}

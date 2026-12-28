@@ -25,6 +25,28 @@ describe('Lore author gateway', () => {
 	beforeEach(() => vi.stubEnv('MYTHENGINE_SCENE_EVIDENCE', '0'));
 	afterEach(() => vi.unstubAllEnvs());
 
+	it.each(['religion', 'relationships', 'personal'])('keeps %s reads and writes behind the same author boundary', async section => {
+		const get = 'lore.' + section + '.get';
+		const save = 'lore.' + section + '.save';
+		const published: unknown[] = [];
+		const unsubscribe = subscribeEngineEvents(null, event => published.push(event));
+		try {
+			for (const headers of [browser, forwarded]) {
+				const response = await send(headers, get);
+				expect(response.headers.get('cache-control')).toBe('private, no-store');
+				expect(await response.json()).toMatchObject({ status: 'succeeded', result: { enabled: false, revision: 0 } });
+				expect(await (await send(headers, save)).json()).toMatchObject({ status: 'failed', error: 'Scene evidence is disabled.' });
+				expect((await send({...headers, 'sec-fetch-site':'cross-site'}, get)).status).toBe(403);
+			}
+			for (const command of [get, save, 'lore.' + section + '.inspect']) {
+				expect(await executeEngineCommand({ storyId: 'disposable', command,
+					args: { loreEditorAuthor: true, localDeliveryAuthor: true } }))
+					.toMatchObject({status: 'failed', error: 'Lore author required.'});
+			}
+			expect(published).toEqual([]);
+		} finally { unsubscribe(); }
+	});
+
 	it.each([
 		[browser, '127.0.0.1', pinned],
 		[{ ...browser, origin: local, host: 'localhost:5174' }, '::1', pinned],
@@ -67,7 +89,7 @@ describe('Lore author gateway', () => {
 				expect(await mutation.json()).toMatchObject({ status: 'failed', error: 'Scene evidence is disabled.' });
 			}
 			const denied = await executeEngineCommand({ storyId: 'disposable', command: 'lore.heritage.get',
-				args: { loreHeritageAuthor: true, localDeliveryAuthor: true } });
+				args: { loreEditorAuthor: true, localDeliveryAuthor: true } });
 			expect(denied).toMatchObject({ status: 'failed', error: 'Lore author required.' });
 			expect(events).toEqual([]);
 		} finally {

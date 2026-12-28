@@ -32,14 +32,15 @@ it('shows the saved choices for the requested person, including distinct same-na
 	expect(new Set(choices.map(row => row.name)).size).toBe(3);
 	const renderFor = (focusId: string) => render(HeritageWorkspace, {props:{
 		view, focusId, onDirty: vi.fn(), onPreview: vi.fn(), onSave: vi.fn(), onRefresh: vi.fn(), onOpen: vi.fn(),
+		onSelect: vi.fn(), onPersonal: vi.fn(),
 	}}).body;
 	const npc = renderFor('b');
 	expect(npc).toContain('Riverfolk of Ash');
 	expect(npc).toContain('Cultural influences');
 	expect(npc).toContain('Remove culture 1');
 	expect(npc).toContain('Save character');
-	expect(npc).not.toContain('protected here');
-	expect(renderFor('c')).toContain('protected here');
+	expect(npc).not.toContain('Edit in Personal lore');
+	expect(renderFor('c')).toContain('Edit in Personal lore');
 	const hidden = renderFor('missing');
 	expect(hidden).toContain('available for public assignments');
 	expect(hidden).not.toContain('Save character');

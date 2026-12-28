@@ -5,6 +5,11 @@
 	import { onMount, onDestroy, tick, untrack } from 'svelte';
 	import LoreEntryPreview from './LoreEntryPreview.svelte';
 	import HeritageWorkspace from './HeritageWorkspace.svelte';
+	import ReligionWorkspace from './ReligionWorkspace.svelte';
+	import RelationshipsWorkspace from './RelationshipsWorkspace.svelte';
+	import PersonalLoreWorkspace from './PersonalLoreWorkspace.svelte';
+	import { runEngineCommand } from './loreCommand';
+	import { isLoreEditor } from '$lib/contracts/loreEditors';
 	import { assignmentSummary } from './heritageEditor';
 	import { HERITAGE_STALE, type HeritageChange, type HeritagePreview, type HeritageView } from '$lib/contracts/heritage';
 	import CharacterContinuityReview from '$lib/components/canon/CharacterContinuityReview.svelte';
@@ -28,6 +33,9 @@
 		Coins,
 		Cpu,
 		Dna,
+		Flame,
+		ContactRound,
+		Waypoints,
 		FileClock,
 		Flag,
 		GitBranch,
@@ -110,6 +118,9 @@
 		{ id: 'transcript', label: 'Transcript' },
 		{ id: 'characters', label: 'Characters' },
 		{ id: 'heritage', label: 'Races & cultures' },
+		{ id: 'religion', label: 'Religion' },
+		{ id: 'relationships', label: 'Relationships' },
+		{ id: 'personal', label: 'Personal lore' },
 		{ id: 'locations', label: 'Locations' },
 		{ id: 'items', label: 'Items' },
 		{ id: 'concepts', label: 'Concepts' },
@@ -158,6 +169,7 @@
 	let heritageDirty = $state(false);
 	let heritageError = $state('');
 	let heritageFocus = $state('');
+	let editorPerson = $state('');
 	let heritageRequest = 0;
 	const hasUnsavedChanges = $derived(editorText !== editorBaseline || markdownPending || locationWorkspaceDirty || factionProfileDirty || factionProfileBusy || heritageDirty);
 	let recordHistory = $state<Array<{ section: string; id: string; title: string }>>([]);
@@ -220,14 +232,15 @@
 		return sections.filter((section) => !section.isAdvanced || showDiagnostics);
 	});
 	const sectionGroups = [
-		{ label: 'World', ids: ['characters', 'heritage', 'locations', 'items', 'concepts', 'entities'] },
+		{ label: 'World', ids: ['characters', 'heritage', 'religion', 'relationships', 'personal', 'locations', 'items', 'concepts', 'entities'] },
 		{ label: 'Powers & alliances', ids: ['factions', 'factionGoals', 'factionResources', 'factionMemberships', 'agreements'] },
 		{ label: 'Story records', ids: ['transcript', 'chapters', 'arcs', 'memoryNodes', 'threads', 'events'], collapsible: true },
 		{ label: 'Review', ids: ['npcCandidates', 'patchProposals'] },
 		{ label: 'Advanced', ids: sections.filter((item) => item.isAdvanced).map((item) => item.id) },
 	];
 	const sectionIcons: Record<string, typeof BookOpen> = {
-		transcript: MessageSquareText, characters: Users, heritage: Dna, locations: MapPin, items: Package, concepts: Lightbulb, entities: Shapes,
+		transcript: MessageSquareText, characters: Users, heritage: Dna, religion: Flame, relationships: Waypoints, personal: ContactRound,
+		locations: MapPin, items: Package, concepts: Lightbulb, entities: Shapes,
 		factions: Flag, factionGoals: Target, factionResources: Coins, factionMemberships: UserRound, agreements: Handshake,
 		threads: GitBranch, events: CalendarClock, chapters: ScrollText, arcs: BookOpen, memoryNodes: Brain,
 		npcCandidates: UserSearch, patchProposals: ClipboardCheck,
@@ -238,7 +251,8 @@
 
 	const selectedStory = $derived(fixedStoryId && shelfId ? { id: fixedStoryId, shelfId, title } : stories.find((story) => story.id === selectedStoryId) ?? null);
 	const isStoryLocked = $derived(Boolean(fixedStoryId));
-	const isRecordSection = $derived(activeSection !== 'llmSettings' && activeSection !== 'heritage');
+	const inEditor = $derived(isLoreEditor(activeSection));
+	const isRecordSection = $derived(activeSection !== 'llmSettings' && !inEditor);
 	const isReadOnlySection = $derived(activeSection === 'apiCallLogs');
 	const selectedApiCallRecord = $derived.by(() => {
 		if (activeSection !== 'apiCallLogs') return null;
@@ -637,7 +651,8 @@
 		}
 		recordHistory = [];
 		const selectedCharacterId = activeSection === 'characters' && selectedRecord?.id ? String(selectedRecord.id) : '';
-		heritageFocus = sectionId === 'heritage' ? characterId || selectedCharacterId : '';
+		heritageFocus = isLoreEditor(sectionId) ? characterId || selectedCharacterId || editorPerson : '';
+		editorPerson = heritageFocus;
 		activeSection = sectionId;
 		query = '';
 		searchResults = [];
@@ -650,20 +665,7 @@
 		}
 	}
 
-	async function runEngineCommand<T extends JsonRecord = JsonRecord>(storyId: string, command: string, args: JsonRecord = {}): Promise<T> {
-		const response = await fetch('/api/engine/command', {
-			method: 'POST',
-			headers: { 'Content-Type': 'application/json' },
-			body: JSON.stringify({ storyId, command, args }),
-		});
-		const body = await response.json().catch(() => ({}));
-		if (!response.ok) throw new Error(typeof body.error === 'string' ? body.error : `Request failed: ${response.status}`);
-		const envelope = body as JsonRecord;
-		if (envelope.status !== 'succeeded') {
-			throw new Error(typeof envelope.error === 'string' ? envelope.error : `Engine command failed: ${command}`);
-		}
-		return (asRecord(envelope.result) ?? {}) as T;
-	}
+
 
 	async function loadHeritage(storyId: string) {
 		const request = ++heritageRequest;
@@ -703,7 +705,7 @@
 	}
 
 	// One story-level read supplies both the character summary and the editor.
-	// Never ask the generic record browser for a fictitious "heritage" table.
+	// Only load the public summary here. Private details load in their own author editors.
 	$effect(() => {
 		const storyId = selectedStoryId;
 		if (!loreReady || !storyId || !['characters','heritage'].includes(activeSection)) return;
@@ -809,11 +811,12 @@
 			selectedStoryId = target.storyId;
 		}
 		const sectionId = sections.some((item) => item.id === target.section) ? String(target.section) : activeSection;
-		if (sectionId === 'heritage') {
+		if (isLoreEditor(sectionId)) {
 			activeSection = sectionId;
 			query = '';
 			const load = loadSection();
 			heritageFocus = target.recordId ?? '';
+			editorPerson = heritageFocus;
 			await load;
 			return;
 		}
@@ -843,6 +846,7 @@
 		if (storyId !== loadedStoryId) {
 			recordHistory = [];
 			heritageFocus = '';
+			editorPerson = '';
 		}
 		if (!cursor) focusedRecord = false;
 		if (storyId !== loadedStoryId) query = '';
@@ -861,7 +865,7 @@
 		searchRequest += 1;
 		const requestId = ++listRequest;
 		const isCurrent = () => requestId === listRequest && storyId === selectedStoryId && sectionId === activeSection && searchQuery === query;
-		if (sectionId === 'heritage') {
+		if (isLoreEditor(sectionId)) {
 			loading = false;
 			status = '';
 			return !!storyId;
@@ -1442,28 +1446,31 @@
 				{/each}
 			</select>
 		</label>
-		{#if activeSection === 'heritage'}
-			<h2 class="heritage-heading"><Dna size={21} aria-hidden="true" />Races &amp; cultures</h2>
+		{#if inEditor}
+			{@const EditorIcon = sectionIcons[activeSection]}
+			<h2 class="heritage-heading"><EditorIcon size={21} aria-hidden="true" />{activeSectionLabel}</h2>
 		{:else}
 		<fieldset class="lore-search" disabled={hasUnsavedChanges || saving}>
 			<SearchInput bind:value={() => query, setQuery} label={`Search ${activeSectionLabel.toLowerCase()}`} placeholder={`Search ${activeSectionLabel.toLowerCase()}…`} onsubmit={() => loadSection()} />
 		</fieldset>
 		{/if}
 		<div class="toolbar-actions">
-			{#if activeSection !== 'heritage'}
+			{#if !inEditor}
 			<Menu label="New">
 				{#snippet trigger({ props })}
 					<Button {...props} icon={Plus} iconEnd={ChevronDown} disabled={!selectedStoryId || hasUnsavedChanges || saving}>New</Button>
 				{/snippet}
 				<MenuItem label="Character…" icon={UserPlus} onselect={() => openGmToolkit('create')} />
 				<MenuItem label="Races & cultures…" icon={Dna} onselect={() => setActiveSection('heritage')} />
+				<MenuItem label="Religion…" icon={Flame} onselect={() => setActiveSection('religion')} />
+				<MenuItem label="Relationship…" icon={Waypoints} onselect={() => setActiveSection('relationships')} />
 			</Menu>
 			{/if}
 			{#if isStoryLocked}{@render toolkitButtons()}{/if}
 		</div>
 	</div>
 
-	{#if status || (hasUnsavedChanges && activeSection !== 'heritage')}
+	{#if status || (hasUnsavedChanges && !inEditor)}
 		<div class="lore-notices">
 			{#if status}<Notice onDismiss={() => { status = ''; }}>{status}</Notice>{/if}
 			{#if hasUnsavedChanges}<Notice tone="warning">Unsaved changes. Save or discard before opening another entry.</Notice>{/if}
@@ -1496,9 +1503,16 @@
 			{/each}
 		</nav>
 		<section class="lore-content" aria-label={activeSectionLabel}>
-			{#if activeSection === 'heritage'}
+			{#if inEditor}
 				{#if !selectedStoryId}
-					<EmptyState icon={BookOpen} title="Choose a story first" description="Each story keeps its own races, bloodlines and cultures." />
+					<EmptyState icon={BookOpen} title="Choose a story first" description="Each story keeps its own character details." />
+				{:else if activeSection !== 'heritage'}
+					{#key selectedStoryId + '/' + heritageFocus + '/' + activeSection}
+						{@const Editor = activeSection === 'religion' ? ReligionWorkspace : activeSection === 'relationships' ? RelationshipsWorkspace : PersonalLoreWorkspace}
+						<Editor storyId={selectedStoryId} focusId={heritageFocus} onDirty={(value: boolean) => { heritageDirty = value; }}
+							onSelect={(id: string) => { editorPerson = id; }}
+							onOpen={(id: string) => void openRecord('characters', id)} />
+					{/key}
 				{:else if heritageError}
 					<Notice tone="danger">
 						{heritageError}
@@ -1511,6 +1525,7 @@
 				{:else}
 					{#key selectedStoryId + '/' + heritageFocus}
 						<HeritageWorkspace view={heritageView} focusId={heritageFocus} onDirty={value => { heritageDirty = value; }}
+							onSelect={id => { editorPerson = id; }} onPersonal={id => setActiveSection('personal', id)}
 							onSave={saveHeritage} onPreview={source => runEngineCommand<HeritagePreview>(selectedStoryId, 'lore.heritage.preview', source)}
 							onRefresh={id => { heritageFocus = id; void loadHeritage(selectedStoryId); }} onOpen={id => void openRecord('characters', id)} />
 					{/key}
@@ -1644,6 +1659,14 @@
 									</span>
 									<ChevronRight size={16} aria-hidden="true" />
 								</button>
+								<nav class="person-lore" aria-label="More character details">
+									{#each ['religion', 'relationships', 'personal'] as section}
+										<Button size="sm" variant="ghost" icon={sectionIcons[section]} disabled={hasUnsavedChanges || saving}
+											onclick={() => setActiveSection(section, String(selectedRecord?.id))}>
+											{sections.find(row => row.id === section)?.label}
+										</Button>
+									{/each}
+								</nav>
 							{/if}
 							{#if isReviewablePatch}
 								<section class="lore-card" aria-label="Review Proposal">
@@ -2206,6 +2229,7 @@
 	.heritage-link strong { font-size: var(--fs-14); }
 	.heritage-link span span { color: var(--text-secondary); font-size: var(--fs-13); overflow-wrap: anywhere; }
 	.heritage-link:hover:not(:disabled) { background: var(--accent-soft); }
+	.person-lore { display: flex; align-items: center; flex-wrap: wrap; gap: var(--space-1) var(--space-2); }
 
 	/* Panes: three at 1100px of container width, two from 640px, stacked below */
 	.lore-body { display: grid; flex: 1 1 auto; grid-template-columns: minmax(0, 1fr); min-height: 0; }

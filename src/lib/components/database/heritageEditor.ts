@@ -1,4 +1,4 @@
-import type { HeritageChange, HeritageCharacter, HeritageCue, HeritageDefinition, HeritageKind, HeritageView } from '$lib/contracts/heritage';
+import type { DefinitionKind, HeritageChange, HeritageCharacter, HeritageCue, HeritageView, SharedDefinition, SharedDefinitionChange } from '$lib/contracts/heritage';
 
 export const kinds = [
 	{ kind: 'ancestry', singular: 'Race', plural: 'Races' },
@@ -12,7 +12,7 @@ export const cultureRoles = [
 	{ value: 'adopted', label: 'Adopted' },
 ] as const;
 export type CharacterEdit = Extract<HeritageChange, { action: 'character' }>;
-export type DefinitionEdit = Extract<HeritageChange, { action: 'definition' }>;
+export type DefinitionEdit<K extends DefinitionKind = DefinitionKind> = Extract<SharedDefinitionChange<K>, { action: 'definition' }>;
 export type DraftCue = { id: string; topics: string; text: string };
 export type DefinitionDraft = { label: string; parent: string; cues: DraftCue[] };
 
@@ -42,7 +42,7 @@ export function assignmentSummary(view: HeritageView, id: string): string {
 	].filter(Boolean).join(' · ') || (person.locked.length ? 'Protected assignment' : 'Unassigned');
 }
 
-export function characterOptions(view: HeritageView) {
+export function characterOptions(view: { characters: Pick<HeritageCharacter, 'id' | 'name' | 'isPlayer' | 'role'>[] }) {
 	const names = new Map<string, number>();
 	const people = view.characters.map(person => {
 		const name = [person.name, person.isPlayer ? 'Player' : person.role].filter(Boolean).join(' · ');
@@ -56,7 +56,7 @@ export function newCue(cue?: HeritageCue): DraftCue {
 	return {id: cue?.id ?? 'cue_' + crypto.randomUUID(), topics: cue?.topics.join(', ') ?? '', text: cue?.text ?? ''};
 }
 
-export function definitionDraft(row?: HeritageDefinition): DefinitionDraft {
+export function definitionDraft(row?: SharedDefinition): DefinitionDraft {
 	return {
 		label: row?.label ?? '',
 		parent: row?.extends ?? '',
@@ -65,7 +65,7 @@ export function definitionDraft(row?: HeritageDefinition): DefinitionDraft {
 }
 
 // Moving a definition below one of its descendants would create a cycle.
-export function parentOptions(definitions: HeritageDefinition[], kind: HeritageKind, current?: string) {
+export function parentOptions(definitions: SharedDefinition[], kind: DefinitionKind, current?: string) {
 	const excluded = new Set<string>();
 	if (current) {
 		excluded.add(current);
@@ -77,7 +77,7 @@ export function parentOptions(definitions: HeritageDefinition[], kind: HeritageK
 	return definitions.filter(row => row.kind === kind && !excluded.has(row.id));
 }
 
-export function definitionEdit(draft: DefinitionDraft, kind: HeritageKind, id?: string): DefinitionEdit {
+export function definitionEdit<K extends DefinitionKind>(draft: DefinitionDraft, kind: K, id?: string): DefinitionEdit<K> {
 	const cues = draft.cues.map(cue => ({
 		id: cue.id, text: cue.text.trim(),
 		topics: Array.from(new Set(cue.topics.split(/[\s,]+/u).filter(Boolean))),
@@ -88,7 +88,7 @@ export function definitionEdit(draft: DefinitionDraft, kind: HeritageKind, id?: 
 	};
 }
 
-export function definitionError(change: DefinitionEdit, definitions: HeritageDefinition[]): string {
+export function definitionError(change: DefinitionEdit, definitions: SharedDefinition[]): string {
 	const clean = (s: string) => s.trim().normalize('NFKC').toLowerCase();
 	if (!change.label) return 'Enter a name.';
 	if (definitions.some(row => row.kind === change.kind && row.id !== change.id && clean(row.label) === clean(change.label))) {

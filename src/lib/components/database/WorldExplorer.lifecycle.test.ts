@@ -5,6 +5,7 @@ import { createContext, runInContext } from 'node:vm';
 import ts from 'typescript';
 import { proposalRecordView } from '../../services/canonProposalDisplay';
 import { HERITAGE_STALE } from '../../contracts/heritage';
+import { isLoreEditor } from '../../contracts/loreEditors';
 
 // Execute the real component script; DOM rendering is verified in the browser.
 // Rune getters stay live so these tests cover async behavior after state changes.
@@ -38,7 +39,7 @@ function explorer() {
 	}
 	let executable = script;
 	for (const edit of edits.reverse()) executable = executable.slice(0, edit.start) + edit.text + executable.slice(edit.end);
-	const context = createContext({ ...globals, proposalRecordView, HERITAGE_STALE });
+	const context = createContext({ ...globals, proposalRecordView, HERITAGE_STALE, isLoreEditor });
 	runInContext(ts.transpileModule(executable, { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None } }).outputText, context);
 	context.selectedStoryId = 'story_a';
 	context.activeSection = 'characters';
@@ -56,6 +57,31 @@ const a = { id: 'a', type: 'character', name: 'A' };
 const b = { id: 'b', type: 'character', name: 'B' };
 
 describe('WorldExplorer request and editor lifecycle', () => {
+	it.each(['religion', 'relationships', 'personal'])('keeps the chosen person and unsaved work when navigating %s', async section => {
+		const page = explorer();
+		page.loadedStoryId = 'story_a';
+		page.runEngineCommand = vi.fn();
+		page.selectedRecord = a;
+		page.setActiveSection(section);
+		expect(page.heritageFocus).toBe('a');
+		expect(page.activeSection).toBe(section);
+		expect(page.isRecordSection).toBe(false);
+		page.editorPerson = 'b';
+		page.heritageDirty = true;
+		page.setActiveSection('heritage');
+		page.chooseStory('story_b');
+		await page.applyLoreTarget({ section: 'characters', recordId: 'a' });
+		expect(page.selectedStoryId).toBe('story_a');
+		expect(page.activeSection).toBe(section);
+		page.heritageDirty = false;
+		page.setActiveSection('heritage');
+		expect(page.heritageFocus).toBe('b');
+		page.chooseStory('story_b');
+		expect(page.heritageFocus).toBe('');
+		expect(page.editorPerson).toBe('');
+		expect(page.runEngineCommand).not.toHaveBeenCalled();
+	});
+
 	it('opens the chosen character in the story library without a generic table lookup and protects unsaved edits', async () => {
 		const page = explorer();
 		page.loadedStoryId = 'story_a';

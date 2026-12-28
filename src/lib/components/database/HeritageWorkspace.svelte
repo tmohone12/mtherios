@@ -7,7 +7,7 @@
 	import HeritageDefinitionEditor from './HeritageDefinitionEditor.svelte';
 	import HeritageImport from './HeritageImport.svelte';
 
-	let { view, focusId = '', onDirty, onSave, onPreview, onRefresh, onOpen }: {
+	let { view, focusId = '', onDirty, onSave, onPreview, onRefresh, onOpen, onSelect, onPersonal }: {
 		view: HeritageView;
 		focusId?: string;
 		onDirty: (value: boolean) => void;
@@ -15,6 +15,8 @@
 		onPreview: (source: HeritageImportSource) => Promise<HeritagePreview>;
 		onRefresh: (id: string) => void;
 		onOpen: (id: string) => void;
+		onSelect: (id: string) => void;
+		onPersonal: (id: string) => void;
 	} = $props();
 
 	const options = $derived(characterOptions(view));
@@ -41,6 +43,7 @@
 	const preset = $derived(view.presets.find(row => row.ancestry === draft?.ancestry && row.bloodline === draft?.bloodline));
 	const changed = $derived(dirty || busy || !!editor || !!importing);
 	$effect(() => onDirty(changed));
+	$effect(() => onSelect(person?.id ?? ''));
 	onDestroy(() => onDirty(false));
 
 	function select(id: string) {
@@ -188,7 +191,9 @@
 							</div>
 						{/if}
 						{#if protectedFields.length}
-							<Notice variant="inline">Some assignments have dates, private details or personal exceptions. Those fields are protected here.</Notice>
+							<Notice variant="inline">Some assignments have dates, private details or personal exceptions.
+								{#snippet actions()}<Button size="sm" disabled={changed} onclick={() => onPersonal(personId)}>Edit in Personal lore</Button>{/snippet}
+							</Notice>
 						{/if}
 						<fieldset disabled={busy} oninput={() => { message = ''; }}>
 							{#if view.presets.length && !protectedFields.includes('ancestry') && !protectedFields.includes('bloodline')}

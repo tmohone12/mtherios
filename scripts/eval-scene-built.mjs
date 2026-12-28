@@ -9,6 +9,7 @@ import { createServer } from 'node:http';
 import { Socket } from 'node:net';
 import { basename, dirname, resolve } from 'node:path';
 import { resolveRuntimeOptions } from './runtime-config.mjs';
+import { checkLoreEditors } from './eval-lore-editors.mjs';
 
 const host = '127.0.0.1';
 const storyId = 'fixture_feast';
@@ -109,12 +110,13 @@ async function verifyHeritage(origin, sql, command) {
 		/conflict|already|differ|duplicate/i);
 	assert.deepEqual(await get(),original,'Import crossed story boundaries.');
 
-	// Seed non-editable data on both the target and a second actor. Read the
-	// committed rows again after UI edits to catch loss hidden by the public view.
+	// Use different text for a personal note and an observance. Leakage or
+	// loss of either must be detectable independently of the other.
 	const secret = 'Private vow at the old watchtower';
+	const exception = 'Remembers the missing bell on the longest day.';
 	await command('scene.library.save',{expectedRevision:original.revision,bindings:[
 		{entityId:'aruaria',reviewed:true,refs:[{kind:'religion',ref:'faith.valyrian_gods',role:'private',observance:secret}],
-			personal:[{id:'watchtower',topics:['solstice'],text:secret,visibility:'holder_only'}]},
+			personal:[{id:'watchtower',topics:['solstice'],text:exception,visibility:'holder_only'}]},
 		{entityId:'mhea',reviewed:true,refs:[{kind:'culture',ref:'culture.valyrian',from:700,visibility:'holder_only'}]},
 	]});
 	const before = await latest();
@@ -123,7 +125,7 @@ async function verifyHeritage(origin, sql, command) {
 	const start = await get();
 	const mhea = start.characters.find(row=>row.id==='mhea');
 	assert(mhea.locked.includes('culture') && mhea.cultures.length===0);
-	assert(!JSON.stringify(start).includes(secret));
+	for (const marker of [secret,exception]) assert(!JSON.stringify(start).includes(marker));
 	const created = await save(start,custom);
 	const race = created.definitions.find(row=>row.label===custom.label);
 	assert(race && !race.inUse);
@@ -159,7 +161,7 @@ async function verifyHeritage(origin, sql, command) {
 	assert.equal(aruaria.ancestry,race.id);
 	assert.equal(aruaria.bloodline,assignment.bloodline);
 	assert.deepEqual(aruaria.cultures,assignment.cultures);
-	assert(!JSON.stringify(final).includes(secret));
+	for (const marker of [secret,exception]) assert(!JSON.stringify(final).includes(marker));
 	const after = await latest();
 	assert.equal(after.revision,final.revision);
 	assert.deepEqual(after.links,before.links);
@@ -173,7 +175,7 @@ async function verifyHeritage(origin, sql, command) {
 			? content.map(part=>part.text) : [content]).join('\n');
 		for(const value of ['Ancestry "'+names[0]+'"','Bloodline "'+names[1]+'"','Culture (upbringing) "'+names[2]+'"',
 			'Culture (household) "'+names[3]+'"',cue]) assert(messages.includes(value),'Missing authored GM context: '+value);
-		for(const value of [unrelated,secret,'<characterLibrary',custom.label]) assert(!request.includes(value),'Unexpected GM context: '+value);
+		for(const value of [unrelated,secret,exception,'<characterLibrary',custom.label]) assert(!request.includes(value),'Unexpected GM context: '+value);
 		console.log('The compiled GM received the renamed race, bloodline, both cultures and one relevant custom.');
 	};
 }
@@ -186,7 +188,7 @@ async function verifyTurn(origin, stub, sql, calls) {
 		});
 		const result = await reply.json().catch(()=>({}));
 		assert(reply.ok && result.status === 'succeeded', command+' failed (HTTP '+reply.status+'): '+result.error);
-		if (command.startsWith('lore.heritage.')) assert.match(reply.headers.get('cache-control') ?? '',/no-store/i);
+		if (command.startsWith('lore.')) assert.match(reply.headers.get('cache-control') ?? '',/no-store/i);
 		return result.result;
 	}
 	const roles = ['gameMaster','classifier'];
@@ -196,6 +198,7 @@ async function verifyTurn(origin, stub, sql, calls) {
 		roles:roles.map(role => ({role,profileId:role})),
 	}, '__app__');
 	const checkHeritage = await verifyHeritage(origin,sql,command);
+	const checkEditors = await checkLoreEditors({origin,sql,command,storyId});
 	assert.equal(calls.length,0,'Editing Lore unexpectedly invoked a model.');
 	const clientTurnId = randomUUID();
 	const args = {playerText:'I reach out to steady Aruaria as she stumbles.',actionType:'do',clientTurnId,
@@ -217,6 +220,7 @@ async function verifyTurn(origin, stub, sql, calls) {
 	assert.equal(calls.length,1);
 	assert(calls[0].includes('Play the person in front') && calls[0].includes(args.playerText));
 	checkHeritage(calls[0]);
+	checkEditors(calls[0]);
 	const saved = await packet();
 	assert(saved?.primary_applied && saved.state_applied, 'The built turn did not finalize the scene packet.');
 	assert.equal(saved.action,args.playerText);

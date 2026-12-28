@@ -17,7 +17,29 @@ Choose **Review examples** in an empty library, or **Import definitions → Prev
 
 In **Story library**, open a race, culture or bloodline to rename it or add a note for a scene. For example, tag a note with `oath, wedding` and describe whose presence counts as a witness. A child culture can inherit notes, override a specific custom and restore the parent version later. The GM can use up to two relevant notes. The character still has a choice. Changing these options leaves appearance, items, relationships, powers, religion and language skills alone.
 
-The editor changes public, undated assignments. A field with a private or dated reference or a personal exception is protected. Full faith records, special circumstances and proof links still use the advanced review path below. If the story advances while you edit, review the retained draft before saving again. If the library itself changed, discard the outdated draft and reload it before reapplying your changes.
+For dated or private assignments, use **Personal lore → Background**. This also lets you edit a protected field without losing a character’s exceptions. The Lore pages share the selected character. On a phone, change pages with **Category** at the top.
+
+## Set religion and observance
+
+1. Open **Lore → Religion**. Select a character. Choose **Create religion**, or choose **New religion** under **Religions** to build the shared library first.
+2. Name the faith. Use **Add note** for a rite or taboo, tag it with scene topics such as `dawn, shrine`, then choose **Save religion**. Changes to the shared definition apply to everyone who uses it.
+3. In **Characters**, choose **Add record** if needed. Select the faith and status, check visibility and enter what this person does or believes. New records default to **Character only**. Choose **Save character**.
+4. A person can attend a public rite and privately doubt it. Save **Participation only** with **Public** visibility and a separate **Doubt** record with **Character only** visibility. For a conversion, expand **Story positions**, end the earlier record and start the next at the change. **Record as unknown** leaves the faith and practice unspecified.
+
+## Manage relationships
+
+1. Choose **Lore → Relationships**, pick a person and choose **New relationship**. Select the relationship and both sides. Read the sentence below the fields to check direction. You can swap the two people.
+2. Choose **Author fact** to set a fact yourself, even before the first turn. Use **Other** with a note for a custom connection. To cite something that happened, choose **Story evidence → Choose passage**, find the narration, select a supporting record if applicable and highlight the relevant text. Check **Exact quote** and choose **Use quote**.
+3. Set **Who knows?**. Select everyone who may use the information. **Add both people** includes the two participants. Even a public link has an explicit audience. Check the story positions, then choose **Save relationship**.
+4. **Current** shows ongoing links. Expand a family connection to see how it follows from the supporting relationships. Edit the underlying links to change it. **End** moves a link into **Past** and preserves its earlier history. **Revoke** corrects a mistake across the timeline while leaving the original narration intact. **Review** shows source issues and records that need a decision.
+
+## Give someone an exception or preview their background
+
+Open **Lore → Personal lore**. In **Notes**, add a personal note and its topics, or switch off one shared custom for this person. Another character can still follow it. In **Background**, set races, bloodlines, culture roles, languages and house traditions with visibility and dates. Use **Save personal lore** to keep changes.
+
+In **Preview**, pick the character or **Public**, a story position and scene topics. **Preview details** shows eligible details and up to two relevant notes, including draft edits. It costs no model call and does not save or advance the story. The GM receives a selection for the actual exchange. Private details are for the character’s own context. An author with access to Lore can read them.
+
+Position 0 is the beginning. An end position is the first transcript position where the record no longer applies. If another tab changes your story, review your draft before saving again. Reload the changed records before reapplying any conflicting edits. You can do all of the above in Lore. The remaining sections cover server setup, bulk operations and diagnostics.
 
 ## Enable and roll back
 

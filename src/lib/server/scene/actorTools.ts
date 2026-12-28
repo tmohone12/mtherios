@@ -6,6 +6,14 @@ import { historyAvailable } from './history';
 import { sliceWellFormedText } from '../turn/wellFormedText';
 
 type ScopedScene = Pick<TurnContext, 'sceneEvidence' | 'entities'>;
+type SceneCard = NonNullable<ScopedScene['sceneEvidence']>['cards'][number];
+// A joint address can call for several independent Decisions. Keep the
+// holder's view out of the serialized scene, keyed to the exact request card.
+// A copied or expired card can only fall back to the shared view.
+const decisionCards = new WeakMap<SceneCard, SceneCard>();
+export function registerDecisionCard(shared: SceneCard, individual: SceneCard) {
+	if (shared.id === individual.id) decisionCards.set(shared, individual);
+}
 type Option = { id: string; description: string };
 const unavailable = { status: 'unavailable', reason: 'No verified record in this scene scope.' } as const;
 
@@ -31,12 +39,14 @@ export function sceneFloorActors(ctx: ScopedScene) {
  * not add an unverified transcript, a second actor's card or diagnostic counts. */
 export function sceneActorDecisionView(ctx: ScopedScene, actorId: string) {
 	const scope = ctx.sceneEvidence;
-	const card = scope?.cards.find(c => c.id === actorId);
-	if (!scope || !card || !sceneFloorActors(ctx).some(actor => actor.id === actorId)) {
+	const shared = scope?.cards.find(c => c.id === actorId);
+	if (!scope || !shared || !sceneFloorActors(ctx).some(actor => actor.id === actorId)) {
 		return { data: {}, sourceIds: [] as string[], unresolved: [unavailable.reason] };
 	}
+	const card = decisionCards.get(shared) ?? shared;
 	const { storyId, revision, position } = scope.focus;
-	const sources = card.paths.flatMap(path => path.edges.flatMap(edge => [edge.evidence.id, edge.evidence.entryId]));
+	const sources = card.paths.flatMap(path => path.edges.flatMap(edge =>
+		edge.evidence.kind === 'author' ? [edge.evidence.id] : [edge.evidence.id, edge.evidence.entryId]));
 	const questions = scope.focus.open.filter(q => q.speakerId === actorId).map(q => q.entryId);
 	return { data: { actorId, storyId, revision, position, card: card.text },
 		sourceIds: [...new Set([actorId, ...sources, ...questions])], unresolved: [] as string[] };

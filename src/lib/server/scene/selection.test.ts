@@ -1,12 +1,12 @@
 import { describe, expect, it } from 'vitest';
-import { capture, compact } from '../evals/gmContinuity';
+import { capture, classic, compact } from '../evals/gmContinuity';
 import { feast, prose, question } from '../evals/jadeCup';
 import { buildStateExtractionResponseSchema } from '../turn/classifierExtraction';
 import { buildStateExtractionPrompt } from '../turn/promptPacket';
-import { sceneFloorActors, sceneGmLookup } from './actorTools';
+import { sceneActorDecisionView, sceneFloorActors, sceneGmLookup } from './actorTools';
 import { selectClassifierPrior } from './classifier';
 import { compileDocument, projectScene } from './projection';
-import { focusScene, sceneScope, visibleMetadata, visibleSource } from './selection';
+import { focusScene, sceneAccessKey, sceneScope, visibleMetadata, visibleSource } from './selection';
 
 async function inspectActor(change: (game: ReturnType<typeof feast>) => void, action = question) {
 	const game = feast();
@@ -125,6 +125,71 @@ describe('routing the subject of a question separately from its addressee', () =
 	it('keeps the discussed sister off the floor and her private state out of the GM request', async () => {
 		const result = await inspectActor(() => {}, 'I ask Mhea to tell me about Aruaria and her candles.');
 		expect(result).toMatchObject({ gm: false, addressed: ['mhea'], floor: ['mhea'] });
+	});
+
+	it.each([
+		['I ask Aruaria about Mhea and her faith.', false],
+		['I ask Aruaria, “What do Mhea and her sister think of faith?”', false],
+		['I tell Aruaria quietly, “It was a question of faith.” I wait.', false],
+		['I tell Aruaria quietly, “It was a question of faith.” I ask the priestess too.', true],
+		['I ask Aruaria and Mha about faith.', true],
+		['I ask Aruaria and everyone at the table about faith.', true],
+		['I ask Aruaria and her sister about faith.', true],
+		['I ask Aruaria and Aruaria’s sister about faith.', true],
+		['I approach Aruaria and her sister to discuss faith.', true],
+		['Aruaria and her sister, what is your faith?', true],
+		['“Aruaria, Mha, do you share the same faith?”', true],
+		['I ask the priestess and Aruaria about faith.', true],
+		['I ask Aruaria, then her sister, about faith.', true],
+		['I ask Aruaria about faith. I ask the priestess about faith.', true],
+		['I ask Aruaria about faith in front of Mhea.', true],
+		['I ask Aruaria about faith, then Mhea.', true],
+	] as const)('limits private material to a resolved audience for "%s"', async (action, unresolved) => {
+		const { ctx, library, memory } = feast();
+		const religion = { kind:'religion', ref:'faith.valyrian_gods' };
+		const document = compileDocument({
+			xml: library.xml,
+			bindings: [{ entityId:'aruaria', reviewed:true, refs:[
+				{ ...religion, role:'public', status:'participant', visibility:'public', observance:'Lights a lamp' },
+				{ ...religion, role:'private', status:'doubt', visibility:'holder_only', observance:'Doubts the oracle' },
+			], personal:[{ id:'vow', topics:['faith'], text:'Secret vow', visibility:'holder_only' }] }],
+			links: [{ id:'teacher', storyId:ctx.story.id, sourceId:'aureon', targetId:'aruaria', predicate:'mentor',
+				recordedRevision:32, fromPosition:0, status:'active', visibility:'audience', audienceIds:['aruaria'],
+				evidence:{kind:'author', id:'teacher', entryId:'', quote:'Taught under a willow'}, topics:['faith'] }],
+		}, ctx.story.id, ctx.story.serverVersion);
+		const frame = projectScene({ctx, action, document, position:709});
+		const {focus} = frame.view;
+		expect(focus.addressed).toEqual(['aruaria']);
+		expect(focus.tentative).toEqual([]);
+		expect(sceneFloorActors(frame.ctx).map(row => row.id)).toEqual(['aruaria']);
+		const decision = sceneActorDecisionView(frame.ctx, 'aruaria');
+		const views = [JSON.stringify(decision)];
+		for (const mode of [classic, compact]) {
+			const wire = await capture(frame.ctx, { ...mode, presentNpcIds:[] }, action, memory(action));
+			views.push(wire.text);
+		}
+		for (const text of views) {
+			expect(text).toContain('Lights a lamp');
+			for (const privateText of ['Doubts the oracle','Secret vow','Taught under a willow']) {
+				expect(text.includes(privateText), privateText).toBe(!unresolved);
+			}
+		}
+		expect(decision.sourceIds.includes('teacher')).toBe(!unresolved);
+		expect(!!focus.unresolvedAudience).toBe(unresolved);
+		const solo = focusScene(ctx, 'I ask Aruaria about faith.', ctx, 709);
+		expect(sceneAccessKey(focus) === sceneAccessKey(solo)).toBe(!unresolved);
+	});
+
+	it('does not treat a partial or capped list as the complete audience', () => {
+		const {ctx} = feast();
+		const ask = (names:string) => focusScene(ctx, 'I ask ' + names + ' about faith.', ctx, 709);
+		const both = ask('Aruaria and Mhea');
+		expect(both.addressed).toEqual(['aruaria','mhea']);
+		expect(both.unresolvedAudience).toBeFalsy();
+		expect(ask('Aruaria, Mhea and the priestess')).toMatchObject({addressed:both.addressed, unresolvedAudience:true});
+		const crowd = ask('Aruaria, Mhea, Khiara IV and Vaeraerion');
+		expect(crowd.addressed).toHaveLength(3);
+		expect(crowd.unresolvedAudience).toBe(true);
 	});
 
 	it('puts the direct participant in a physical action into the serialized GM request', async () => {

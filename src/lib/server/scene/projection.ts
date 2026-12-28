@@ -11,9 +11,10 @@ import { countTokens } from '$lib/utils/tokens';
 import { normalizeCharacterCard } from '../turn/characterContext';
 import { headerPlace } from '../turn/sceneCast';
 import type { TurnContext } from '../turn/context';
-import { buildSceneGraph, reviewedLinkSchema, type SceneGraphInput, type ScenePath } from './graph';
+import { relationshipAudienceAllows, buildSceneGraph, reviewedLinkSchema, type SceneGraphInput, type ScenePath } from './graph';
+import { registerDecisionCard } from './actorTools';
 import { compileCharacterLibrary, resolveProfile, validateReviewedBinding } from './profiles';
-import { exactMentions, focusScene, overlaps, relevantTerms, sceneAccessKey, sceneScope, visibleEntity, visibleSource, type Entity, type SceneRegistry } from './selection';
+import { exactMentions, focusScene, overlaps, relevantTerms, sceneAccessKey, sceneScope, topicsFor, visibleEntity, visibleSource, type Entity, type SceneRegistry } from './selection';
 import type { FrozenRegistry } from './classifier';
 import { sliceWellFormedText } from '../turn/wellFormedText';
 
@@ -36,6 +37,11 @@ export function compileDocument(document: LibraryDocument, storyId: string, revi
 }
 export type DocumentBuild = ReturnType<typeof compileDocument>;
 
+function heritageField(row: ReturnType<typeof resolveProfile>['refs'][number]) {
+	return row.kind === 'ancestry' ? 'Ancestry' : row.kind === 'bloodline' ? 'Bloodline'
+		: row.role ? 'Culture (' + row.role + ')' : 'Culture';
+}
+
 // A reviewed identity can have no matching custom (or no cues at all). Keep
 // the labels separate from the optional hints. Only the resolved public subset
 // belongs here. A tentative name must never reveal a person's profile.
@@ -52,11 +58,53 @@ function heritageLine(library: DocumentBuild['library'], profile: ReturnType<typ
 	]) {
 		const label = library.definitions.get(row.ref!)?.label;
 		if (!label) continue;
-		const key = row.kind === 'ancestry' ? 'Ancestry' : row.kind === 'bloodline' ? 'Bloodline'
-			: row.role ? 'Culture (' + row.role + ')' : 'Culture';
-		fields.push(key + ' ' + JSON.stringify(label.length > 72 ? sliceWellFormedText(label, 72) + '…' : label));
+		fields.push(heritageField(row) + ' ' + JSON.stringify(label.length > 72 ? sliceWellFormedText(label, 72) + '…' : label));
 	}
 	return fields.join(' · ');
+}
+
+const profileTopics = {
+	ancestry: 'ancestry ancestors heritage origin descent race',
+	bloodline: 'bloodline lineage descent parentage heritage',
+	culture: 'culture upbringing heritage customs etiquette',
+	religion: 'faith religion god gods priest shrine temple worship prayer pray sacred conversion devotion ritual belief',
+	language: 'language tongue speak speaks speaking translation translate interpreter understand fluency dialect',
+	houseTradition: 'house tradition lineage custom family heritage',
+};
+
+/** Public affiliation is independent of personal conviction. A rite establishes
+ * participation only. Other optional records need a relevant subject or note. */
+function personalLines(library: DocumentBuild['library'], profile: ReturnType<typeof resolveProfile>, topics: string[]) {
+	const quoted = (value: string, max = 72) => JSON.stringify(value.length > max ? sliceWellFormedText(value,max) + '…' : value);
+	const selected = new Set(profile.cues.map(row => row.definitionId));
+	const candidates: Array<{ score: number; line: string }> = [];
+	for (const row of profile.refs) {
+		if (row.kind === 'profile') continue;
+		const hidden = row.visibility === 'holder_only';
+		// Public heritage already has a dedicated line. Private labels must
+		// pass both the holder check in resolveProfile and topic selection.
+		const heritage = row.kind === 'ancestry' || row.kind === 'bloodline' || row.kind === 'culture';
+		if (heritage && !hidden) continue;
+		const label = row.ref && library.definitions.get(row.ref)?.label;
+		const words = label ? topicsFor(label) : [];
+		const named = words.length > 0 && words.every(word => topics.includes(word));
+		const score = row.ref && selected.has(row.ref) ? 3 : named ? 2 : overlaps(profileTopics[row.kind],topics) ? 1 : 0;
+		if (!score && (row.kind !== 'religion' || hidden || !label)) continue;
+		const name = label ? quoted(label) : '';
+		const privacy = hidden ? 'Private to this character · ' : '';
+		if (heritage && name) {
+			candidates.push({score, line: privacy + heritageField(row) + ' ' + name});
+		} else if (row.kind === 'religion') {
+			const status = row.status === 'participant' ? 'participation only' : row.status === 'former' ? 'former affiliation'
+				: row.status ?? 'belief unspecified';
+			const practice = row.observance ? ' · Practice ' + quoted(row.observance, 150) : '';
+			candidates.push({score, line: privacy + (hidden ? 'Religion' : 'Public religion') + ' (' + status + ')' + (name ? ' ' + name : '') + practice});
+		} else if (name) {
+			const field = row.kind === 'language' ? 'Language ' : 'House tradition ';
+			candidates.push({score, line: privacy + field + name + (row.level ? ' · Level ' + quoted(row.level) : '')});
+		}
+	}
+	return candidates.sort((a,b) => b.score - a.score).slice(0,4).map(row => row.line);
 }
 
 export interface SceneView {
@@ -124,11 +172,19 @@ function actorLines(actor:Entity, focus:SceneView['focus'], married:Set<string>,
 	].filter(Boolean);
 }
 
+function relationshipAudience(focus:SceneView['focus'], hasOthers:boolean) {
+	if (focus.unresolvedAudience || focus.ambiguous || focus.tentative.length) return [];
+	if (focus.cutaway) return focus.povId ? [focus.povId] : [];
+	if (focus.addressed.length) return focus.addressed;
+	return !hasOthers && !focus.explicitAddress && !focus.mentioned?.length && focus.playerId ? [focus.playerId] : [];
+}
+
 export function projectScene(input:SceneInput) {
 	const {ctx, action, registry = ctx, document} = input;
 	const scope = sceneScope({...ctx,events:input.events ?? ctx.events},input.position);
 	const approved = document?.links ?? [];
-	const restrictedEntries = new Set(approved.filter(link=>link.visibility==='audience' || link.status==='revoked').map(link=>link.evidence.entryId));
+	const restrictedEntries = new Set(approved.filter(link=>link.evidence.kind !== 'author'
+		&& (link.visibility==='audience' || link.status==='revoked')).map(link=>link.evidence.entryId));
 	const privateIds = new Set([...input.privateSourceIds ?? [],
 		...[...ctx.events,...input.events ?? [],...ctx.beliefs].filter(e=>e.storyId===scope.storyId && !visibleSource(e,scope))
 			.flatMap(e=>e.sourceEntryIds)]);
@@ -158,17 +214,8 @@ export function projectScene(input:SceneInput) {
 	const permits = (id:string, excluded:Set<string>) => !excluded.has(id) && !excluded.has(pairs.get(id) ?? '');
 	const publicHistory = ctx.recentEntries.filter(row=>permits(row.id,unavailable) && permits(row.id,privateIds)
 		&& (ctx.scenePov ? row.type==='narration' && isParallelPovEntry(row) : !isParallelPovEntry(row)));
-	const focus = focusScene({...ctx,retractedSourceIds:scope.retractedSourceIds,
-		recentEntries:publicHistory.filter(e=>permits(e.id,restrictedEntries))},action,registry,input.position);
-	const audience = focus.cutaway ? [focus.povId] : focus.addressed.length ? focus.addressed : [focus.playerId];
-	const graph = buildSceneGraph(graphInput({...input,entries:(input.entries ?? ctx.recentEntries).filter(e=>permits(e.id,unavailable))}));
-	const activeLinks = new Set(graph.links.filter(l=>l.fromPosition<=focus.position
-		&& (l.untilPosition==null || l.untilPosition>focus.position)).map(l=>l.id));
-	const reviewedAccess = (entryId:string) => !restrictedEntries.has(entryId)
-		|| approved.filter(l=>l.evidence.entryId===entryId)
-			.every(link=>activeLinks.has(link.id) && audience.every(id=>id && link.audienceIds.includes(id)));
-	const allowed = (id:string) => permits(id,unavailable) && permits(id,privateIds)
-		&& reviewedAccess(id) && reviewedAccess(pairs.get(id) ?? '');
+	const sharedHistory = publicHistory.filter(e=>permits(e.id,restrictedEntries));
+	const focus = focusScene({...ctx,retractedSourceIds:scope.retractedSourceIds,recentEntries:sharedHistory},action,registry,input.position);
 	const byId = new Map(exposed.map(row => [row.id, row]));
 	const locations = exposed.filter(row=>row.type==='location');
 	const compatiblePlace = (row:TurnContext['recentEntries'][number]) => {
@@ -179,14 +226,27 @@ export function projectScene(input:SceneInput) {
 		const place = exactMentions(locations,header);
 		return !place.ambiguous && (!place.matches.length || place.matches.some(match=>match.id===focus.locationId));
 	};
-	const permittedHistory = publicHistory.filter(row=>allowed(row.id));
-	const previous = permittedHistory.findLast(row=>row.type==='narration' && row.metadata?.actionType!=='ooc');
-	const last = !ctx.timeSkip && previous && compatiblePlace(previous) ? previous : undefined;
-	const history = focus.cutaway ? (last ? [last] : []) : permittedHistory;
-	const candidates = exactMentions(exposed.filter(e => e.type === 'character' && e.id !== focus.playerId), last?.content ?? '').matches;
+	const latest = (rows:TurnContext['recentEntries']) => {
+		const previous = rows.findLast(row=>row.type==='narration' && row.metadata?.actionType!=='ooc');
+		return !ctx.timeSkip && previous && compatiblePlace(previous) ? previous : undefined;
+	};
+	// A restricted exchange cannot nominate a bystander who then unlocks it.
+	const candidates = exactMentions(people.filter(e => e.id !== focus.playerId), latest(sharedHistory)?.content ?? '').matches;
 	const focal = focus.addressed.length ? focus.addressed : focus.tentative.length ? focus.tentative
 		: focus.disengaged || focus.explicitAddress || focus.ambiguous || focus.mentioned?.length ? []
 		: candidates.filter(row => row.state.present === true || row.state.isPresent === true).slice(0,2).map(row => row.id);
+	const audience = relationshipAudience(focus, !!focal.length);
+	const graph = buildSceneGraph(graphInput({...input,entries:(input.entries ?? ctx.recentEntries).filter(e=>permits(e.id,unavailable))}));
+	const activeLinks = new Set(graph.links.filter(l=>l.fromPosition<=focus.position
+		&& (l.untilPosition==null || l.untilPosition>focus.position)).map(l=>l.id));
+	const reviewedAccess = (entryId:string) => !restrictedEntries.has(entryId)
+		|| audience.length > 0 && approved.filter(l=>l.evidence.entryId===entryId)
+			.every(link=>activeLinks.has(link.id) && audience.every(id=>link.audienceIds.includes(id)));
+	const allowed = (id:string) => permits(id,unavailable) && permits(id,privateIds)
+		&& reviewedAccess(id) && reviewedAccess(pairs.get(id) ?? '');
+	const permittedHistory = publicHistory.filter(row=>allowed(row.id));
+	const last = latest(permittedHistory);
+	const history = focus.cutaway ? (last ? [last] : []) : permittedHistory;
 	const targets = exactMentions(exposed,action).matches.map(row => row.id);
 	const cards:SceneView['cards'] = [];
 	for (const id of new Set([...focal, ...(!ctx.scenePov && focus.playerId ? [focus.playerId] : [])])) {
@@ -195,24 +255,45 @@ export function projectScene(input:SceneInput) {
 		const pc = actor.id === focus.playerId;
 		const tentative = focus.tentative.includes(id);
 		const binding = document?.bindings.find(b => b.entityId === id);
+		// Select the public profile before ranking any hints in a shared
+		// exchange. An incidental bystander and a second card in the same
+		// request must not expose their own private beliefs or exceptions.
+		const individual = audience.length === 1 && audience[0] === id;
 		const profile = !tentative && binding && document ? resolveProfile(document.library,binding,{
-			actorId:id,position:focus.position,topics:focus.topics,
+			actorId:individual ? id : '',position:focus.position,topics:focus.topics,
 		}) : undefined;
 		const heritage = profile && document ? heritageLine(document.library, profile) : '';
-		const {paths:found,excluded} = graph.query({ actorId:id,seedId:id,position:focus.position,topics:focus.topics,
-			targetIds:targets.filter(t => t !== id), limit:tentative ? 0 : 5, maxChars:pc ? 700 : 1000 });
-		const paths = pc ? found.filter(path=>path.edges.every(edge=>allowed(edge.evidence.entryId))) : found;
-		const married = new Set(graph.links.filter(link => link.predicate==='spouse' && link.audienceIds.includes(id)
-			&& link.fromPosition<=focus.position && (link.untilPosition==null || focus.position<link.untilPosition))
-			.flatMap(link=>[link.sourceId,link.targetId]));
-		const lines = pc ? [] : actorLines(actor,focus,married,people,tentative,last);
-		const evidence = paths.map(p => p.text);
-		const hints = (profile?.cues ?? []).map(cue => 'Optional [' + cue.definitionId + '/' + cue.id + ' ← ' + cue.originId + '] ' + cue.text);
-		if (heritage) lines.push(heritage);
-		if (pc && !heritage && !evidence.length && !hints.length) continue;
+		const hints = (profile?.cues ?? []).map(cue => {
+			const hidden = cue.definitionId === '@personal'
+				? binding?.personal.some(item => item.id === cue.id && item.visibility === 'holder_only')
+				: !profile?.refs.some(item => item.ref === cue.definitionId && item.visibility !== 'holder_only');
+			return (hidden ? 'Private to this character · ' : '') + 'Optional [' + cue.definitionId + '/' + cue.id + ' ← ' + cue.originId + '] ' + cue.text;
+		});
 		const reason = pc ? 'player' : tentative ? 'candidate' : focus.addressed.includes(id) ? 'addressed' : 'current exchange';
-		const text = ['Only ' + actor.name + ' · ' + reason, ...lines, ...evidence, ...hints].join('\n');
-		cards.push({id,text,reason,paths,excluded});
+		// Apply the audience before ranking and before suppressing stale goals.
+		// A private fact must not crowd out a shared proof or silence a goal.
+		const makeCard = (relationshipAudienceIds:readonly string[]) => {
+			const {paths:found,excluded} = graph.query({ actorId:id,seedId:id,position:focus.position,topics:focus.topics,relationshipAudienceIds,
+				targetIds:targets.filter(t => t !== id), limit:tentative ? 0 : 5, maxChars:pc ? 700 : 1000 });
+			const paths = pc ? found.filter(path=>path.edges.every(edge=>edge.evidence.kind === 'author'
+				|| allowed(edge.evidence.entryId))) : found;
+			const married = new Set(graph.links.filter(link => link.predicate==='spouse' && link.audienceIds.includes(id)
+				&& relationshipAudienceAllows(link,relationshipAudienceIds) && activeLinks.has(link.id))
+				.flatMap(link=>[link.sourceId,link.targetId]));
+			const lines = pc ? [] : actorLines(actor,focus,married,people,tentative,last);
+			if (heritage) lines.push(heritage);
+			if (profile && document) lines.push(...personalLines(document.library,profile,focus.topics));
+			if (pc && !lines.length && !paths.length && !hints.length) return;
+			const text = ['Only ' + actor.name + ' · ' + reason, ...lines, ...paths.map(p=>p.text), ...hints].join('\n');
+			return {id,text,reason,paths,excluded};
+		};
+		const card = makeCard(audience);
+		if (!card) continue;
+		cards.push(card);
+		if (!pc && audience.length > 1 && audience.includes(id)) {
+			const decision = makeCard([id]);
+			if (decision) registerDecisionCard(card,decision);
+		}
 	}
 	const ids = new Set(cards.map(c => c.id));
 	const actors = exposed.filter(row => ids.has(row.id));
@@ -233,7 +314,7 @@ export function projectScene(input:SceneInput) {
 		if (!reviewed.has(row.id) || !visibleSource(row,focus)) return [];
 		const matching = graph.links.filter(link=>link.evidence.kind==='agreement' && link.evidence.id===row.id
 			&& link.fromPosition<=focus.position && (link.untilPosition==null || link.untilPosition>focus.position)
-			&& audience.every(id=>id && link.audienceIds.includes(id)));
+			&& relationshipAudienceAllows(link,audience));
 		return matching.length ? [{...row,terms:[...new Set(matching.map(l=>l.text))].join(' ')}] : [];
 	});
 	const factions = registry.factions.filter(row=>visibleSource(row,focus) && (!row.entityId || byId.has(row.entityId)));
@@ -282,7 +363,9 @@ export function sceneRecallClaims(frame:ReturnType<typeof projectScene>) {
 	const {focus} = frame.view;
 	const actor = focus.cutaway ? focus.povId : focus.addressed[0] ?? focus.playerId;
 	if (!actor) return undefined;
+	const audience = relationshipAudience(focus,frame.view.cards.some(card=>card.id!==focus.playerId));
 	const claims = frame.graph.links.filter(link => link.sourceId === actor
+		&& relationshipAudienceAllows(link,audience)
 		&& (link.predicate === 'claim' || link.predicate === 'belief') && link.fromPosition <= focus.position
 		&& (link.untilPosition == null || link.untilPosition > focus.position) && link.audienceIds.includes(actor))
 		.map(link => ({id:link.id, entryId:link.evidence.entryId, text:link.text}));

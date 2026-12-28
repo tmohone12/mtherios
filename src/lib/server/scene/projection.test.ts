@@ -51,6 +51,35 @@ it.each([classic, compact])('sends reviewed labels even without matching cues, w
 	expect(typo.view.cards.find(row => row.id === 'aruaria')?.text).not.toContain('Lengii');
 });
 
+it.each([classic, compact])('keeps private background on the addressed character’s card and only on topic (%j)', async mode => {
+	const x = feast();
+	const {ctx, library} = x;
+	const document = compileDocument({xml: library.xml,links:[],bindings:[{entityId:'aruaria',reviewed:true,refs:[
+		{kind:'ancestry',ref:'anc.lengii'}, {kind:'bloodline',ref:'blood.dragonlord'},
+		{kind:'culture',ref:'culture.leng_court',role:'upbringing'},
+	].map(row=>({...row,visibility:'holder_only',from:709,until:710}))}]},ctx.story.id,ctx.story.serverVersion);
+	const details = 'her ancestry, bloodline and culture.';
+	const ask = async (action:string, position = 709) => {
+		const frame = projectScene({ctx,document,action,position});
+		const wire = await capture(frame.ctx,{...mode,presentNpcIds:[]},action,x.memory(action));
+		return { wire: wire.text, frame };
+	};
+	const action = 'I ask Aruaria about ' + details;
+	const { wire, frame } = await ask(action);
+	const card = frame.view.cards.find(row=>row.id==='aruaria')!.text;
+	for (const part of ['Ancestry "Lengii"', 'Bloodline "Dragonlord"', 'Culture (upbringing) "Court of Leng"']) {
+		expect(card).toContain('Private to this character · ' + part);
+		expect(wire).toContain('Private to this character · ' + JSON.stringify(part).slice(1,-1));
+	}
+	const markers = /Lengii|Dragonlord|Court of Leng/;
+	expect(classifier(frame,action)).not.toMatch(markers);
+	for (const prompt of ['I ask Aruaria and Mhea about ' + details, 'I ask Mhea about ' + details,
+		'I ask Aruaria about the price of bread.', 'Aruria']) {
+		expect((await ask(prompt)).wire).not.toMatch(markers);
+	}
+	expect((await ask(action,710)).wire).not.toMatch(markers);
+});
+
 it('never reintroduces private or expired ancestry as a public label, and ranks the relevant culture inside the cap', () => {
 	const {ctx, library} = feast();
 	const xml = library.xml.replace('</definitions>', Array.from({length:5}, (_, i) =>

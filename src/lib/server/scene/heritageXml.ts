@@ -1,28 +1,38 @@
 import { randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
-import type { HeritageChange, HeritageCue, HeritageDefinition, HeritageKind, HeritagePreview, HeritageView } from '$lib/contracts/heritage';
+import { z } from 'zod';
+import type { DefinitionKind, HeritageCue, HeritageKind, HeritagePreview, HeritageView, SharedDefinition, SharedDefinitionChange } from '$lib/contracts/heritage';
 import { readLibraryXml, type LibraryElement } from './profileXml';
 import { compileCharacterLibrary, type CharacterLibrary, type ProfileDefinition, type ReviewedBinding } from './profiles';
 
 /** Only deliberate user-facing messages cross the narrow author gateway. */
 export class HeritageError extends Error {}
 
+export const definitionIdSchema = z.string().min(1).max(160).regex(/^[\p{L}\p{N}][\p{L}\p{N}_.:-]*$/u);
+export const definitionTextSchema = z.string().trim().min(1).max(480).regex(/^[^<>\x00-\x1f\x7f-\x9f\u2028-\u202e\u2066-\u2069]+$/u);
+export const definitionCueSchema = z.strictObject({
+	id: definitionIdSchema,
+	topics: z.array(definitionIdSchema).min(1).max(24),
+	text: z.string().transform(value => value.replace(/[ \t\r\n]+/g, ' ')).pipe(definitionTextSchema),
+});
+
+const heritageKinds = ['ancestry', 'bloodline', 'culture'] as const;
 export function isHeritageKind(kind: string): kind is HeritageKind {
-	return kind === 'ancestry' || kind === 'bloodline' || kind === 'culture';
+	return heritageKinds.some(item => item === kind);
 }
 
-type Edit = Extract<HeritageChange, { action: 'definition' }>;
+type Edit = Extract<SharedDefinitionChange, { action: 'definition' }>;
 type Source = { library: CharacterLibrary; source: string; bindings: ReviewedBinding[] };
 
 function publicCue({ id, text, topics, originId }: ProfileDefinition['cues'][number]): HeritageCue {
 	return { id, text, topics, originId };
 }
 
-/** This is a vocabulary projection, never a serialization of the compiled library. */
-export function vocabulary(library?: CharacterLibrary, assigned: ReadonlySet<string> = new Set()) {
-	const definitions: HeritageDefinition[] = [];
-	const presets: HeritageView['presets'] = [];
-	const otherLabels: NonNullable<HeritagePreview['otherLabels']> = [];
+/** Select only the requested vocabulary. A caller supplies the references that
+ * can be marked as in use in that specific author view. */
+export function definitionList<K extends DefinitionKind>(library: CharacterLibrary | undefined, kinds: readonly K[],
+	assigned: ReadonlySet<string> = new Set()): SharedDefinition<K>[] {
+	const definitions: SharedDefinition<K>[] = [];
 	const used = new Set(assigned);
 	for (const row of library?.definitions.values() ?? []) {
 		if (row.extends) used.add(row.extends);
@@ -30,12 +40,22 @@ export function vocabulary(library?: CharacterLibrary, assigned: ReadonlySet<str
 		if (row.bloodline) used.add(row.bloodline);
 	}
 	for (const row of library?.definitions.values() ?? []) {
-		const { id, kind, label } = row;
-		if (isHeritageKind(kind)) {
-			definitions.push({ id, kind, label, ...(row.extends ? { extends: row.extends } : {}),
-				cues: row.cues.map(publicCue), inUse: used.has(id) });
-		} else if (kind === 'profile') {
-			presets.push({ id, label, ancestry: row.ancestry!, bloodline: row.bloodline! });
+		const kind = kinds.find(item => item === row.kind);
+		if (kind) definitions.push({ id: row.id, kind, label: row.label, ...(row.extends ? { extends: row.extends } : {}),
+			cues: row.cues.map(publicCue), inUse: used.has(row.id) });
+	}
+	return definitions;
+}
+
+/** This is a vocabulary projection, never a serialization of the compiled library. */
+export function vocabulary(library?: CharacterLibrary, assigned: ReadonlySet<string> = new Set()) {
+	const definitions = definitionList(library, heritageKinds, assigned);
+	const presets: HeritageView['presets'] = [];
+	const otherLabels: NonNullable<HeritagePreview['otherLabels']> = [];
+	for (const { id, kind, label, ancestry, bloodline } of library?.definitions.values() ?? []) {
+		if (isHeritageKind(kind)) continue;
+		if (kind === 'profile') {
+			presets.push({ id, label, ancestry: ancestry!, bloodline: bloodline! });
 		} else otherLabels.push({ kind, label });
 	}
 	return { definitions, presets, otherLabels };
@@ -149,14 +169,20 @@ function writeDefinition(change: Edit, id: string, previous?: Source, node?: Lib
 	return body ? `${opening}>${body}</${change.kind}>` : opening + '/>';
 }
 
-export function editHeritage(previous: Source | undefined, change: Edit | Extract<HeritageChange, { action: 'remove' }>) {
+export function editHeritage(previous: Source | undefined, change: SharedDefinitionChange<HeritageKind>) {
+	return editSharedDefinition(previous, change, heritageKinds);
+}
+
+/** Per-command categories are fixed server side, including for removals. */
+export function editSharedDefinition<K extends DefinitionKind>(previous: Source | undefined, change: SharedDefinitionChange<K>, kinds: readonly K[]) {
 	const target = change.id ? previous?.library.definitions.get(change.id) : undefined;
-	if (change.id && (!target || !isHeritageKind(target.kind))) throw new HeritageError('Choose an existing race, bloodline or culture.');
+	if (change.action === 'definition' && !kinds.includes(change.kind)) throw new HeritageError('Choose a supported category.');
+	if (change.id && (!target || !kinds.some(kind => kind === target.kind))) throw new HeritageError('Choose an existing definition in this category.');
 	const container = previous && definitionsNode(previous.source);
 	const node = container?.children.find(child => child.attrs.id === change.id);
 	if (change.action === 'remove') {
 		if (!node || !previous) throw new HeritageError('The definition no longer exists. Reload and try again.');
-		const current = vocabulary(previous.library).definitions.find(row => row.id === change.id);
+		const current = definitionList(previous.library, kinds).find(row => row.id === change.id);
 		if (current?.inUse || previous.bindings.some(binding => binding.refs.some(row => row.ref === change.id))) {
 			throw new HeritageError('This definition is in use. Remove references to it before deleting it.');
 		}

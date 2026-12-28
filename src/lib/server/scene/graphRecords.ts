@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { loreKinship, lorePredicates, loreSocial, symmetricRelationships } from '$lib/contracts/loreRelationships';
 import type { agreements, entities, npcBeliefs, relationships, storyEntries, storyEvents } from '$lib/server/db/schema';
 import { isCurrentAgreement } from '$lib/contracts/agreements';
 import { isParallelPovEntry } from '$lib/services/ai/context/parallelPov';
@@ -11,23 +12,30 @@ import { positionBounded, retiredTerms, visibleEntity, visibleMetadata, visibleS
 const id = z.string().min(1).max(256).regex(/^[^\s\[\]\x00-\x1f]+$/u);
 const position = z.number().int().nonnegative();
 const revision = z.number().int().positive();
-const evidence = z.object({
+export const narrationEvidence = z.object({
 	kind: z.enum(['event', 'relationship', 'agreement', 'entry']),
 	id, entryId: id, quote: z.string().min(1).max(1200).refine(value => value.trim().length > 0),
 	/** UTF-16 offset in the unmodified narration, required for repeated quotes. */
 	start: position.optional(),
 }).strict();
+// Author facts are decisions recorded at a library revision. They have no
+// passage, are never fetched as transcript and cannot attest to an event.
+const authorEvidence = z.strictObject({
+	kind: z.literal('author'), id, entryId: z.literal(''),
+	quote: z.string().max(480).regex(/^[^<>\x00-\x1f\x7f-\x9f\u2028-\u202e\u2066-\u2069]*$/u),
+	start: z.never().optional(),
+});
+const authorPredicates = new Set<string>([...loreKinship, ...loreSocial, 'heads']);
 const link = z.object({
 	id, storyId: id, sourceId: id, targetId: id,
-	predicate: z.enum(['spouse', 'sibling', 'parent', 'child', 'heads', 'party', 'beneficiary', 'covers',
-		'asked', 'promised', 'boundary', 'cost', 'action', 'claim']),
+	predicate: z.enum(lorePredicates),
 	recordedRevision: revision,
 	fromPosition: position, untilPosition: position.optional(),
 	status: z.enum(['active', 'closed', 'revoked']),
 	visibility: z.enum(['public', 'audience']),
 	/** Availability and actual receipt are separate, even for a public record. */
 	audienceIds: z.array(id).min(1).max(128),
-	evidence,
+	evidence: z.union([narrationEvidence, authorEvidence]),
 	topics: z.array(z.string().trim().min(1).max(80)).max(24).optional(),
 	/** An approved, verbatim part of the agreement, not the entire agreement by default. */
 	clause: z.string().min(1).max(1200).optional(),
@@ -35,8 +43,11 @@ const link = z.object({
 
 function validLink(row: Omit<z.infer<typeof link>, 'storyId' | 'recordedRevision'>) {
 	return row.sourceId !== row.targetId && (row.status !== 'closed' || row.untilPosition !== undefined)
-		&& (row.untilPosition === undefined || row.fromPosition < row.untilPosition)
+		&& (row.untilPosition === undefined || row.fromPosition < row.untilPosition
+			|| (row.status !== 'active' && row.fromPosition === row.untilPosition))
 		&& (row.clause === undefined || row.evidence.kind === 'agreement')
+		&& (row.evidence.kind !== 'author' || (row.evidence.id === row.id && authorPredicates.has(row.predicate)
+			&& (row.predicate !== 'other' || row.evidence.quote.trim().length > 0)))
 		&& !row.id.startsWith('db:');
 }
 export const reviewedLinkSchema = link.refine(validLink, 'Invalid endpoints, interval, ID or agreement clause');
@@ -50,7 +61,7 @@ type Entity = Pick<typeof entities.$inferSelect, 'id' | 'storyId' | 'serverVersi
 type Entry = Pick<typeof storyEntries.$inferSelect, 'id' | 'storyId' | 'serverVersion' | 'content' | 'position' | 'type'>
 	& Partial<Pick<typeof storyEntries.$inferSelect, 'metadata' | 'parentId' | 'branchId'>>;
 type Relationship = Pick<typeof relationships.$inferSelect, 'id' | 'storyId' | 'serverVersion' | 'type' | 'sourceEntityId'
-	| 'targetEntityId' | 'metadata' | 'sourceEntryIds'> & Partial<Pick<typeof relationships.$inferSelect, 'sourcePatchIds' | 'sourceEventIds'>>;
+	| 'targetEntityId' | 'metadata' | 'sourceEntryIds'> & Partial<Pick<typeof relationships.$inferSelect, 'sourcePatchIds' | 'sourceEventIds' | 'label'>>;
 type Event = Pick<typeof storyEvents.$inferSelect, 'id' | 'storyId' | 'serverVersion' | 'type' | 'status' | 'visibility' | 'metadata'
 	| 'sourceEntryIds' | 'actorEntityIds' | 'targetEntityIds'> & Partial<Pick<typeof storyEvents.$inferSelect, 'createdTurn' | 'occurredTurn' | 'sourcePatchIds'>>;
 type Agreement = Pick<typeof agreements.$inferSelect, 'id' | 'storyId' | 'serverVersion' | 'parties' | 'terms' | 'status'
@@ -106,6 +117,17 @@ const canonicalPredicate = new Map<string, ReviewedLink['predicate']>([
 	['spouse', 'spouse'], ['sibling', 'sibling'], ['parent', 'parent'], ['child', 'child'], ['leader-of', 'heads'],
 ]);
 
+/** Explicit review can attach a social label to a sourced record. The old
+ * "related-to" text by itself still establishes no family or social bond. */
+export function recordPredicates(type: string): ReviewedLink['predicate'][] {
+	const typed = canonicalPredicate.get(type);
+	if (typed) return [typed];
+	if (type === 'related-to') return [...loreKinship, ...loreSocial];
+	if (type === 'allied-with') return ['ally'];
+	if (type === 'enemy-of') return ['enemy'];
+	return loreSocial.filter(kind => kind === type);
+}
+
 /** Existing extractor claims carry an audience per claim, never for the event body. */
 function claims(row: Event) {
 	const values = row.metadata?.actorClaims;
@@ -130,7 +152,8 @@ export function sceneGraphSourceEntryIds(input: Omit<SceneGraphInput, 'entries'>
 	const ids = new Set<string>();
 	const local = (row: { storyId: string; serverVersion: number }) => row.storyId === input.storyId && row.serverVersion <= input.revision;
 	for (const row of input.links ?? []) {
-		if (row.storyId === input.storyId && row.recordedRevision <= input.revision && row.status !== 'revoked') ids.add(row.evidence.entryId);
+		if (row.storyId === input.storyId && row.recordedRevision <= input.revision && row.status !== 'revoked'
+			&& row.evidence.kind !== 'author') ids.add(row.evidence.entryId);
 	}
 	for (const row of input.relationships ?? []) {
 		if (local(row) && canonicalPredicate.has(row.type) && row.metadata.knowledgeEvidence) row.sourceEntryIds.forEach(id => ids.add(id));
@@ -146,7 +169,8 @@ export function sceneGraphSourceEntryIds(input: Omit<SceneGraphInput, 'entries'>
 }
 
 const visible = (value: unknown) => value === 'public' || value === 'player_known';
-const kin = new Set(['spouse', 'sibling', 'parent', 'child']);
+const kin = new Set<string>(loreKinship);
+const social = new Set<string>(loreSocial);
 
 /** A typed legacy row still needs an assertion about these two people.
  * Replace unambiguous names with fixed tokens before checking word order.
@@ -190,11 +214,37 @@ function exactStart(value: string, quote: string, offset?: number): number | und
 	return match !== -1 && value.indexOf(quote, match + 1) === -1 ? match : undefined;
 }
 
+/** Count before hiding any participants. A witness or an unnamed third actor
+ * makes the endpoints ambiguous even if only two people are visible. */
+export function marriagePair(record: Event) {
+	const pair = [...new Set([...record.actorEntityIds, ...record.targetEntityIds])];
+	return record.type === 'marriage' && pair.length === 2 ? pair : undefined;
+}
+
+const references = (row: Entity) => [row.name, ...characterAliases(row)].map(identityKey).filter(Boolean);
+
+/** Resolve a stored party ID first. A display name or alias is sufficient
+ * only when it denotes a single entity in this scene's registry. */
+export function relationshipIdentities(actors: Iterable<Entity>) {
+	const ids = new Set<string>();
+	const names = new Map<string, string | null>();
+	for (const actor of actors) {
+		ids.add(actor.id);
+		for (const name of references(actor)) {
+			if (!names.has(name)) names.set(name, actor.id);
+			else if (names.get(name) !== actor.id) names.set(name, null);
+		}
+	}
+	const identify = (name: string) => names.get(identityKey(name)) ?? undefined;
+	const resolveParty = (party: string) => ids.has(party) ? party : identify(party);
+	return { ids, names, identify, resolveParty };
+}
+
 function canProject(row: ReviewedLink, from: Entity | undefined, to: Entity | undefined,
 	events: Map<string, Event>, relations: Map<string, Relationship>, agreements: Map<string, Agreement>,
-	uniqueName: (text: string, entity: Entity) => boolean): boolean {
+	resolveParty: (text: string) => string | undefined): boolean {
 	const { evidence: proof, predicate } = row;
-	if (kin.has(predicate) && (from?.type !== 'character' || to?.type !== 'character')) return false;
+	if ((kin.has(predicate) || social.has(predicate)) && (from?.type !== 'character' || to?.type !== 'character')) return false;
 	if (proof.kind === 'agreement') {
 		const record = agreements.get(proof.id);
 		if (!record || !record.sourceEntryIds.includes(proof.entryId) || record.serverVersion > row.recordedRevision
@@ -204,23 +254,25 @@ function canProject(row: ReviewedLink, from: Entity | undefined, to: Entity | un
 		if (predicate === 'covers') return record.id === row.sourceId && to?.type === 'location';
 		if (record.id !== row.targetId || !from) return false;
 		if (predicate === 'beneficiary') return true;
-		return predicate === 'party' && record.parties.some(party => party === from.id || uniqueName(party, from));
+		return predicate === 'party' && record.parties.some(party => resolveParty(party) === from.id);
 	}
 	if (!from || !to || ['covers', 'party', 'beneficiary'].includes(predicate)) return false;
 	if (proof.kind === 'relationship') {
 		const record = relations.get(proof.id);
 		if (!record || record.serverVersion > row.recordedRevision || !record.sourceEntryIds.includes(proof.entryId)) return false;
 		const direct = record.sourceEntityId === row.sourceId && record.targetEntityId === row.targetId;
-		const reverse = ['spouse', 'sibling'].includes(predicate) && record.sourceEntityId === row.targetId && record.targetEntityId === row.sourceId;
-		return (direct || reverse) && (canonicalPredicate.get(record.type) === predicate || (record.type === 'related-to' && kin.has(predicate)));
+		const reverse = symmetricRelationships.has(predicate)
+			&& record.sourceEntityId === row.targetId && record.targetEntityId === row.sourceId;
+		return (direct || reverse) && recordPredicates(record.type).includes(predicate);
 	}
 	if (proof.kind === 'event') {
 		const record = events.get(proof.id);
 		if (!record || record.serverVersion > row.recordedRevision || !record.sourceEntryIds.includes(proof.entryId)
 			|| !visible(record.visibility)) return false;
-		const participants = [...record.actorEntityIds, ...record.targetEntityIds];
-		if (!participants.includes(from.id) || !participants.includes(to.id)) return false;
-		if (kin.has(predicate)) return predicate === 'spouse' && record.type === 'marriage';
+		if (kin.has(predicate)) {
+			const pair = marriagePair(record);
+			return predicate === 'spouse' && !!pair && pair.includes(from.id) && pair.includes(to.id);
+		}
 		return record.actorEntityIds.includes(from.id) && record.targetEntityIds.includes(to.id);
 	}
 	// A reviewed speech act can quote a narration directly. A marriage needs
@@ -253,15 +305,7 @@ export function compileSceneLinks(input: SceneGraphInput) {
 	const entries = index(input.entries.filter(row => row.type === 'narration' && current(row)
 		&& !isParallelPovEntry(row) && !isOocControlText(row.content)));
 
-	const names = new Map<string, string | null>();
-	const references = (row: Entity) => [row.name, ...characterAliases(row)].map(identityKey).filter(Boolean);
-	for (const actor of actors.values()) {
-		for (const name of references(actor)) {
-			if (!names.has(name)) names.set(name, actor.id);
-			else if (names.get(name) !== actor.id) names.set(name, null);
-		}
-	}
-	const identify = (name: string) => names.get(identityKey(name)) ?? undefined;
+	const { names, identify, resolveParty } = relationshipIdentities(actors.values());
 	const named = (quote: string, actorId: string) => {
 		const actor = actors.get(actorId);
 		const words = ' ' + identityKey(quote) + ' ';
@@ -285,12 +329,21 @@ export function compileSceneLinks(input: SceneGraphInput) {
 		if (proof.kind === 'relationship') reviewed.add(proof.id);
 		if (duplicates.has(row.id)) { issue(row.id, 'ambiguous'); continue; }
 		if (row.status === 'revoked' || retired.has(row.id)) continue;
+		if (proof.kind === 'author') {
+			const from = actors.get(row.sourceId), to = actors.get(row.targetId);
+			if (from?.type !== 'character' || !to || (row.predicate !== 'heads' && to.type !== 'character')) {
+				issue(row.id, 'invalid'); continue;
+			}
+			if (row.audienceIds.some(id => actors.get(id)?.type !== 'character')) { issue(row.id, 'unverified_audience'); continue; }
+			links.push({ ...row, audienceIds: [...new Set(row.audienceIds)].sort(), topics: [...new Set(row.topics)].sort(),
+				text: proof.quote, evidence: { kind: 'author', id: row.id, entryId: '', start: 0, end: 0 } });
+			continue;
+		}
 		const entry = entries.get(proof.entryId);
 		if (!entry || retired.has(proof.id)) { issue(row.id, 'missing_source'); continue; }
 		const start = exactStart(entry.content, proof.quote, proof.start);
 		if (start === undefined || entry.position > row.fromPosition || entry.serverVersion > row.recordedRevision
-			|| !canProject(row, actors.get(row.sourceId), actors.get(row.targetId), events, relations, agreements,
-				(name, entity) => identify(name) === entity.id)) {
+			|| !canProject(row, actors.get(row.sourceId), actors.get(row.targetId), events, relations, agreements, resolveParty)) {
 			issue(row.id, 'stale'); continue;
 		}
 		if (row.audienceIds.some(id => !actors.has(id))) { issue(row.id, 'unverified_audience'); continue; }

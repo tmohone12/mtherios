@@ -1,23 +1,27 @@
-<script lang="ts">
+<script lang="ts" generics="K extends DefinitionKind">
 	import { untrack } from 'svelte';
 	import { Plus, Save, Trash2, X } from 'lucide-svelte';
 	import { Button, ConfirmDialog, Field, IconButton, Notice, Sheet } from '$lib/components/ui';
-	import type { HeritageChange, HeritageDefinition, HeritageKind } from '$lib/contracts/heritage';
-	import { definitionDraft, definitionEdit, definitionError, kinds, newCue, parentOptions } from './heritageEditor';
+	import type { DefinitionKind, SharedDefinition, SharedDefinitionChange } from '$lib/contracts/heritage';
+	import { definitionDraft, definitionEdit, definitionError, newCue, parentOptions } from './heritageEditor';
 
 	let { kind, row, definitions, busy, error, onSave, onClose }: {
-		kind: HeritageKind;
-		row?: HeritageDefinition;
-		definitions: HeritageDefinition[];
+		kind: K;
+		row?: SharedDefinition<K>;
+		definitions: SharedDefinition<K>[];
 		busy: boolean;
 		error: string;
-		onSave: (change: HeritageChange) => Promise<void>;
+		onSave: (change: SharedDefinitionChange<K>) => Promise<void>;
 		onClose: () => void;
 	} = $props();
 
 	const original = untrack(() => definitionDraft(row));
 	let draft = $state(untrack(() => definitionDraft(row)));
-	const noun = $derived(kinds.find(item => item.kind === kind)!.singular.toLowerCase());
+	const noun = $derived(kind === 'ancestry' ? 'race' : kind === 'houseTradition' ? 'house tradition' : kind);
+	const examples: Record<DefinitionKind, string> = {
+		ancestry: 'Riverfolk', bloodline: 'House of Reed', culture: 'River court',
+		religion: 'Keepers of the Flame', language: 'High Valyrian', houseTradition: 'House of Reed',
+	};
 	const parents = $derived(parentOptions(definitions, kind, row?.id));
 	const parent = $derived(parents.find(item => item.id === draft.parent));
 	const inherited = $derived(parent?.cues.filter(cue => !draft.cues.some(own => own.id === cue.id)) ?? []);
@@ -46,7 +50,7 @@
 			<Field label="Name" required>
 				{#snippet children(f)}
 					<input class="ui-input" id={f.id} required maxlength="480" bind:value={draft.label}
-						placeholder={kind === 'culture' ? 'River court' : kind === 'ancestry' ? 'Riverfolk' : 'House of Reed'} />
+						placeholder={examples[kind]} />
 				{/snippet}
 			</Field>
 			{#if parents.length}
@@ -62,7 +66,7 @@
 
 			<div class="notes-heading">
 				<h3>Notes for the GM</h3>
-				<p class="ui-hint">Optional. When a topic comes up, the GM can use the note to guide the scene. Characters still make their own choices.</p>
+				<p class="ui-hint">{kind === 'religion' ? 'Describe shared rites, vows or taboos. A character’s personal beliefs belong on their own record.' : 'Optional. When a topic comes up, the GM can use the note to guide the scene. Characters still make their own choices.'}</p>
 			</div>
 			{#each inherited as cue (cue.id)}
 				<div class="note">
@@ -93,7 +97,7 @@
 					<Field label="What might matter in this scene?" required>
 						{#snippet children(f)}
 							<textarea class="ui-textarea" rows="3" id={f.id} maxlength="480" bind:value={cue.text}
-								placeholder="A second ceremony may be for witnesses who missed the first."></textarea>
+								placeholder={kind === 'religion' ? 'Some worshippers light a candle before making a promise.' : 'A second ceremony may be for witnesses who missed the first.'}></textarea>
 						{/snippet}
 					</Field>
 				</div>

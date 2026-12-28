@@ -3,14 +3,14 @@ import { isDeepStrictEqual } from 'node:util';
 import { z } from 'zod';
 import { isPlayerCharacterRecord } from '$lib/contracts/gameplayEffects';
 import type { HeritageChange, HeritageCharacter, HeritageImportSource, HeritageKind, HeritageView } from '$lib/contracts/heritage';
-import { editHeritage, HeritageError, importHeritage, isHeritageKind, vocabulary } from './heritageXml';
+import {
+	definitionIdSchema as id, definitionTextSchema as text, definitionCueSchema,
+	editHeritage, HeritageError, importHeritage, isHeritageKind, vocabulary,
+} from './heritageXml';
 import type { ReviewedBinding } from './profiles';
 import type { DocumentBuild } from './projection';
 import { visibleEntity, type Entity, type SceneScope } from './selection';
 
-const id = z.string().min(1).max(160).regex(/^[\p{L}\p{N}][\p{L}\p{N}_.:-]*$/u);
-const text = z.string().trim().min(1).max(480).regex(/^[^<>\x00-\x1f\x7f-\x9f\u2028-\u202e\u2066-\u2069]+$/u);
-const cueText = z.string().transform(value => value.replace(/[ \t\r\n]+/g, ' ')).pipe(text);
 const kinds = ['ancestry', 'bloodline', 'culture'] as const;
 const upload = z.strictObject({ xml: z.string().min(1).max(1_048_576) });
 const sample = z.strictObject({ sample: z.literal(true) });
@@ -26,7 +26,7 @@ const saveRequest = z.strictObject({
 		}),
 		z.strictObject({
 			action: z.literal('definition'), id: id.optional(), kind: z.enum(kinds), label: text, extends: id.optional(),
-			cues: z.array(z.strictObject({ id, topics: z.array(id).min(1).max(24), text: cueText })).max(4096),
+			cues: z.array(definitionCueSchema).max(4096),
 		}),
 		z.strictObject({ action: z.literal('remove'), id }),
 		upload.extend(importAction), sample.extend(importAction),

@@ -3,15 +3,20 @@ export const HERITAGE_STALE = 'The story changed. Reload Races & cultures before
 /** Lore exposes editable public, undated references only. The server retains
  * private or time-scoped mappings, original sources and all other profile data. */
 export type HeritageKind = 'ancestry' | 'bloodline' | 'culture';
+export type DefinitionKind = HeritageKind | 'religion' | 'language' | 'houseTradition';
 export type HeritageCue = { id: string; topics: string[]; text: string; originId?: string };
-export type HeritageDefinition = {
+export type SharedDefinition<K extends DefinitionKind = DefinitionKind> = {
 	id: string;
-	kind: HeritageKind;
+	kind: K;
 	label: string;
 	extends?: string;
 	cues: HeritageCue[];
 	inUse: boolean;
 };
+export type SharedDefinitionChange<K extends DefinitionKind = DefinitionKind> =
+	| { action: 'definition'; id?: string; kind: K; label: string; extends?: string; cues: HeritageCue[] }
+	| { action: 'remove'; id: string };
+export type HeritageDefinition = SharedDefinition<HeritageKind>;
 export type HeritageCharacter = {
 	id: string;
 	name: string;
@@ -39,6 +44,5 @@ export type HeritagePreview = {
 export type HeritageImportSource = { xml: string } | { sample: true };
 export type HeritageChange =
 	| { action: 'character'; entityId: string; ancestry: string | null; bloodline: string | null; cultures: HeritageCharacter['cultures'] }
-	| { action: 'definition'; id?: string; kind: HeritageKind; label: string; extends?: string; cues: HeritageCue[] }
-	| { action: 'remove'; id: string }
+	| SharedDefinitionChange<HeritageKind>
 	| ({ action: 'import' } & HeritageImportSource);
