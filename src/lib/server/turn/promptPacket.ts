@@ -44,9 +44,12 @@ import { applyNarrativePromptOverride, GM_OUTCOME_AUTHORITY_BLOCK, GM_TURN_WORKF
 import type { PreparedTurnContext } from './turnContext';
 import { BUILT_IN_NARRATIVE_PRESET, DICE_ROLL_INSTRUCTION, compactNarrativeSystem, compileNarrativePreset, narrativePresetContentHash } from './narrativePreset';
 import { localRuleIds, renderSituationalRulesBlock, selectSituationalRules, type SituationalRule } from './situationalRules';
-import { chooseCampaignFacts, directedQuestion, excerpt, excludedHistory, heldPages, MAX_DIALOGUE_TOKENS, ORDINARY_INPUT_TOKENS, sceneBonds, renderExchanges, sceneEvidence, sceneHistory, sceneRank, viewpointEntries, type WindowReceipt } from './continuityWindow';
+import { chooseCampaignFacts, DEFAULT_RECALL_TOKENS, directedQuestion, excerpt, excludedHistory, heldPages, MAX_DIALOGUE_TOKENS, ORDINARY_INPUT_TOKENS, sceneBonds, renderExchanges, sceneEvidence, sceneHistory, sceneRank, viewpointEntries, type WindowReceipt } from './continuityWindow';
 import { renderNarratorChangesForExtraction } from './narratorChanges';
 import { EXTRACTION_SHAPE_INSTRUCTION } from './extractionShape';
+import { sceneFieldGuide } from '../scene/contract';
+import { SCENE_GM_RULES } from '../scene/projection';
+import { renderPriorCharacters, type ClassifierPrior } from '../scene/classifier';
 import { gmLedInstruction, NARRATION_ONLY_INSTRUCTION } from './gmLed';
 import { carryPageDelta, carryPageOptions, renderContextCarry, replayWithContextCarry, sentCarryLines, CONTEXT_CARRY_VERSION, type ContextCarryRecord } from './contextCarry';
 import type { PromptPresetDocument, PromptPresetUse } from '$lib/contracts/promptPresets';
@@ -2218,12 +2221,14 @@ export function buildTurnPrompt(
 	const povActor = cutaway ? characterBlockEntities.find(entity => entity.id === ctx.sceneActorId) : undefined;
 	const orderedCharacters = povActor ? uniqueEntities([povActor, ...characterBlockEntities]) : target && !focus && addressedActors.length
 		? uniqueEntities([...addressedActors, ...characterBlockEntities]) : characterBlockEntities;
-	const cardEntities = orderedCharacters
+	const evidence = ctx.sceneEvidence;
+	const scopedCards = new Map(evidence?.cards.map(card => [card.id,card.text]));
+	const cardEntities = (evidence ? evidence.cards.flatMap(card => characters.find(e => e.id === card.id) ?? []) : orderedCharacters)
 		.filter(entity => isUsableEntity(entity) && entity.type === 'character' && entity.id !== protagonist?.id)
 		.slice(0, CHARACTER_BLOCK_LIMIT);
 	const actionText = ` ${normalizeLookup(options.playerAction ?? '')} `;
 	const actorNameTokens = cardEntities.map(entity => normalizeLookup(entity.name).split(' ').filter(token => token.length >= 4));
-	const addressedIds = focus ? new Set(focus.addressed.map(actor => actor.id))
+	const addressedIds = evidence ? new Set(evidence.focus.addressed) : focus ? new Set(focus.addressed.map(actor => actor.id))
 		: new Set(cardEntities.filter((entity, index) => lookupMentionsEntity(options.playerAction ?? '', entity)
 			|| actorNameTokens[index].some(token => actionText.includes(` ${token} `)
 				&& actorNameTokens.filter(tokens => tokens.includes(token)).length === 1)).map(entity => entity.id));
@@ -2237,17 +2242,17 @@ export function buildTurnPrompt(
 	// Speaker cards are the character's own knowledge; GM-only timeline links stay in the narrator view.
 	const dialogueActorCards = cardEntities.map(entity => ({ id: entity.id, name: entity.name,
 		...(focus && requiresLiveChannel(entity) ? { requiresLiveChannel: true } : {}),
-		text: renderCharacterBlocks(narratorCtx, [entity], protagonist?.id, retrieved.query, { tier: cardTier(entity.id), view: 'actor', presence: cardPresence(entity) }) }));
+		text: scopedCards.get(entity.id) ?? renderCharacterBlocks(narratorCtx, [entity], protagonist?.id, retrieved.query, { tier: cardTier(entity.id), view: 'actor', presence: cardPresence(entity) }) }));
 	const narratorCardText = new Map(cardEntities.map(entity => [entity.id,
-		renderCharacterBlocks(narratorCtx, [entity], protagonist?.id, retrieved.query, { tier: cardTier(entity.id), view: 'narrator', presence: cardPresence(entity) })]));
+		scopedCards.get(entity.id) ?? renderCharacterBlocks(narratorCtx, [entity], protagonist?.id, retrieved.query, { tier: cardTier(entity.id), view: 'narrator', presence: cardPresence(entity) })]));
 	const actionActors = dialogueActorCards.filter(actor => addressedIds.has(actor.id) || actor.id === focus?.continuing);
 	const narratorActorIds = new Set((actionActors.length ? actionActors : dialogueActorCards).map(actor => actor.id));
 	if (povActor) narratorActorIds.add(povActor.id);
 	const cardedEntityIds = new Set(orderedCharacters.slice(0, CHARACTER_BLOCK_LIMIT).map(entity => entity.id));
 	const factionEntityIds = new Set(relevantFactions.map(faction => faction.entityId));
-	const entityLines = presentEntities.filter((entity) => entity.id !== protagonist?.id
+	const entityLines = presentEntities.filter(entity => !evidence || entity.type !== 'character' || narratorActorIds.has(entity.id)).filter((entity) => entity.id !== protagonist?.id
 		&& entity.type !== 'faction' && (entity.type === 'character' || !factionEntityIds.has(entity.id))).map((entity) =>
-		`- ${entity.type}: ${entity.name}${target && narratorActorIds.has(entity.id) ? '' : renderEntityPortrayal(entity.state, cardedEntityIds.has(entity.id) ? 'compact' : portrayalMode)}${entity.description && !cardedEntityIds.has(entity.id) ? ` - ${compact(entity.description, portrayalMode === 'compact' ? 120 : entity.type === 'character' ? CHARACTER_DESCRIPTION_CHAR_LIMIT : 260)}` : ''}`
+		`- ${entity.type}: ${entity.name}${(target || evidence) && narratorActorIds.has(entity.id) ? '' : renderEntityPortrayal(entity.state, cardedEntityIds.has(entity.id) ? 'compact' : portrayalMode)}${entity.description && !cardedEntityIds.has(entity.id) && !narratorActorIds.has(entity.id) ? ` - ${compact(entity.description, portrayalMode === 'compact' ? 120 : entity.type === 'character' ? CHARACTER_DESCRIPTION_CHAR_LIMIT : 260)}` : ''}`
 	);
 	const beliefLines = selectedBeliefs.filter(belief => narratorActorIds.has(belief.believerEntityId)).map(belief => {
 		const owner = entityNameById.get(belief.believerEntityId) ?? belief.believerEntityId;
@@ -2260,9 +2265,13 @@ export function buildTurnPrompt(
 	});
 	const characterBlocks = dialogueActorCards.filter(actor => narratorActorIds.has(actor.id))
 		.map(actor => capture('requiredActors', actor.id, narratorCardText.get(actor.id) ?? actor.text));
+	if (protagonist && !cutaway && scopedCards.has(protagonist.id)) {
+		characterBlocks.push(capture('requiredPlayer', protagonist.id, scopedCards.get(protagonist.id)!));
+	}
 	// Player inventory alone cannot explain a handoff. Keep current physical state
 	// on the GM side only, including for a silent witness who holds the object.
 	if (target || cutaway) for (const actor of cardEntities) {
+		if (evidence?.focus.tentative.includes(actor.id)) continue;
 		const mechanics = mechanicalStateLines(asRecord(actor.state), metadataWithOriginal(actor));
 		const inventory = heldItemLines(activeEntities, actor.id, protagonist?.id ?? null);
 		const lines = [
@@ -2275,7 +2284,7 @@ export function buildTurnPrompt(
 		...presentEntities.filter(entity => selectedBeliefs.some(belief => belief.believerEntityId === entity.id)),
 		...characterBlockEntities,
 	])
-		.filter(entity => entity.type === 'character' && narratorActorIds.has(entity.id))
+		.filter(entity => !evidence && entity.type === 'character' && narratorActorIds.has(entity.id))
 		.map(entity => ({ entity, agency: readNpcAgency(asRecord(entity.state), metadataWithOriginal(entity)) }))
 		.filter(({ agency }) => Object.values(agency).some(value => typeof value === 'string'))
 		.slice(0, BELIEF_LIMIT)
@@ -2319,8 +2328,11 @@ export function buildTurnPrompt(
 	const latestSceneEntry = latestNarrationForPov(narratorHistoryEntries(ctx), ctx.scenePov, ctx.recentEntries);
 	const compactScene = [(options.playerAction ?? retrieved.query), ctx.timeSkip ? '' : latestSceneEntry?.content.slice(-1200)].filter(Boolean).join('\n');
 	const parallel = Boolean(parseParallelPovCommand(options.playerAction ?? retrieved.query));
-	const { system, decidedCheckSystem, situationalRules } = turnRuleSystems(ctx.story,
+	const rules = turnRuleSystems(ctx.story,
 		options.narrativePreset?.document ?? BUILT_IN_NARRATIVE_PRESET, target ? compactScene : undefined, parallel);
+	const { situationalRules } = rules;
+	const system = evidence ? rules.system + '\n' + SCENE_GM_RULES : rules.system;
+	const decidedCheckSystem = evidence && rules.decidedCheckSystem ? rules.decidedCheckSystem + '\n' + SCENE_GM_RULES : rules.decidedCheckSystem;
 
 	const parallelWriteCommand = [renderParallelWriteCommand(options.playerAction ?? retrieved.query),
 		cutaway && !ctx.sceneActorId && !isOpenParallelPov(ctx.scenePov)
@@ -2395,8 +2407,13 @@ export function buildTurnPrompt(
 	// Leave room for scene labels and handoff. Only complete exchanges can borrow
 	// beyond the ordinary target, up to six ~400-token pairs, never past model room.
 	const fixedTokens = reserved + mandatory + 560;
+	// A directed question needs room for the speaker's evidence. With no
+	// explicit transcript preference, hold back the ordinary recall budget.
+	// Six complete ~400-token exchanges can still fit without clipping.
+	const dialogueRoom = question && options.recentDialogueTokens === undefined
+		? MAX_DIALOGUE_TOKENS - DEFAULT_RECALL_TOKENS : MAX_DIALOGUE_TOKENS;
 	const ordinary = target
-		? Math.min(MAX_DIALOGUE_TOKENS, configuredDialogueTokens, Math.max(384, target - fixedTokens))
+		? Math.min(dialogueRoom, configuredDialogueTokens, Math.max(384, target - fixedTokens))
 		: useTurnLimit ? RECENT_DIALOGUE_SAFETY_TOKENS : Math.min(configuredDialogueTokens, 8_000);
 	const available = inputRoom === undefined ? MAX_DIALOGUE_TOKENS : inputRoom - fixedTokens;
 	const whole = target === ORDINARY_INPUT_TOKENS
@@ -2508,7 +2525,7 @@ export function buildTurnPrompt(
 		{ drop: 'locationLore', carry: 'locationLore', text: locationLore.text },
 		{ carry: 'beliefPackets', text: agencyLines.length ? capture('requiredBeliefs', ctx.story.id, `NPC belief packets — private intent and initiative:\nThese belong only to the named NPC. Missing fields are unknown; plans are not completed actions. Initiate when an established opportunity opens within the NPC's knowledge, means and constraints. Elapsed time alone proves no action; stop where the player can intervene.\n${agencyLines.join('\n')}`) : '' },
 		{ drop: target ? undefined : 'beliefLimits', carry: 'beliefLimits', text: agencyLines.length && beliefLines.length ? `Actor belief limits:\nBeliefs may be false; each belongs to the named actor.\n${beliefLines.join('\n')}` : '' },
-		{ carry: 'characters', text: characterBlocks.length ? characterBlocks.join('\n\n') : '' },
+		{ carry: evidence ? undefined : 'characters', text: characterBlocks.length ? characterBlocks.join('\n\n') : '' },
 		{ drop: 'presentEntities', text: entityLines.length ? `Present or active entities:\n${entityLines.join('\n')}` : '' },
 		{ carry: 'beliefLimits', text: !agencyLines.length && beliefLines.length ? `Actor belief limits:\nBeliefs may be false; each belongs to the named actor.\n${beliefLines.join('\n')}` : '' },
 		ties,
@@ -2848,7 +2865,24 @@ export function buildStateExtractionPrompt(
 	dueEventCandidates: DueEventCandidate[] = [],
 	items: GameplayItemRecord[] = [],
 	narratorChanges: readonly string[] = [],
+	scenePrior?: ClassifierPrior,
 ): string {
+	if (scenePrior) {
+		const due = dueEventCandidates.slice(0,16).map(({id,title,body})=>({id,title,body:compact(body,220)}));
+		return [
+			sceneFieldGuide(), ACTOR_KNOWLEDGE_EXTRACTION_INSTRUCTION, NPC_AGENCY_EXTRACTION_INSTRUCTION,
+			GAMEPLAY_EFFECT_EXTRACTION_INSTRUCTION,
+			buildCharacterCreationInstructions(scenePrior.factions,narration),
+			campaignStateExtractionContext(scenePrior.campaignMetadata),
+			due.length ? 'Due candidates. Only an actual occurrence is realized. A warning or rumor is signal. A faction_cue_ ID allows signal, deferred or uncertain only. ' + JSON.stringify(due) : '',
+			renderPriorCharacters(scenePrior),
+			buildGameplayStatePacket(scenePrior.characters,scenePrior.items,scenePrior.campaignMetadata,playerText,narration),
+			scenePrior.agreements.length ? 'Current matching terms ' + JSON.stringify(scenePrior.agreements) : '',
+			'Reuse exact place IDs. A destination is not a move. Keep rooms distinct. Leave ambiguous places for review. A parallel POV does not move the player. ' + JSON.stringify(scenePrior.locations),
+			renderNarratorChangesForExtraction(narratorChanges),
+			'Player action:', playerText, 'Narration:', stateExtractionNarration(narration),
+		].filter(Boolean).join('\n\n');
+	}
 	return [
 		'Return a JSON object with keys "update" and "dueEventFeedback".',
 		'The value of "update" must contain only facts that clearly changed or became known in this turn.',

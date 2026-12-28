@@ -309,14 +309,15 @@ const STANCE_CRITERIA: Record<ReactionStance, string> = {
  * record. The floor's role question says who speaks; before GM-led turns it chose "answers" three times in some
  * 2,400 character decisions, so the reaction step behind it almost never ran. This asks the stance directly.
  */
-export function reactionQuestions(candidates: FloorCandidate[], part: 'all' | 'stance' | 'manner' = 'all'): Record<string, unknown> {
+export function reactionQuestions(candidates: FloorCandidate[], part: 'all' | 'stance' | 'manner' = 'all', scoped = false): Record<string, unknown> {
 	const asked = candidates.slice(0, REACTION_LIMIT);
+	const context = scoped ? 'Treat rank and custom as context only. Never infer loyalty, belief, obedience or refusal from a group identity.' : PERIOD_RULE;
 	return Object.fromEntries([
 		...(part === 'manner' ? [] : asked).map(candidate => [`stance_${candidate.key}`, { type: 'choice',
-			instructions: `How does ${candidate.name} (${candidate.key}) first respond to the player action this turn? Judge from their own personality, standing toward the player, feelings and stakes. ${PERIOD_RULE} ${QUESTION_RULES}`,
+			instructions: `How does ${candidate.name} (${candidate.key}) first respond to the player action this turn? Judge from their own personality, standing toward the player, feelings and stakes. ${context} ${QUESTION_RULES}`,
 			criteria: STANCE_CRITERIA }]),
 		...(part === 'stance' ? [] : asked).map(candidate => [`manner_${candidate.key}`, { type: 'choice',
-			instructions: `In what manner does ${candidate.name} (${candidate.key}) respond to the player action this turn? Judge from their own personality, standing toward the player and feelings in this moment. ${PERIOD_RULE} ${QUESTION_RULES}`,
+			instructions: `In what manner does ${candidate.name} (${candidate.key}) respond to the player action this turn? Judge from their own personality, standing toward the player and feelings in this moment. ${context} ${QUESTION_RULES}`,
 			criteria: MANNER_CRITERIA }]),
 	]);
 }

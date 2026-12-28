@@ -37,6 +37,18 @@ test('fresh install has independent targets and no automatic background work', t
 	assert.deepEqual(fs.readdirSync(context.cwd), []);
 });
 
+test('the scene switch reaches the server from .env.local and an explicit zero rolls back without touching the file', t => {
+	const context = fixture(t);
+	const serverFlag = () => buildRuntimeEnv(resolveRuntimeOptions([],context),context.env).MYTHENGINE_SCENE_EVIDENCE;
+	assert.equal(serverFlag(),'0');
+	const source=path.join(context.cwd,'.env.local');
+	fs.writeFileSync(source,'MYTHENGINE_SCENE_EVIDENCE=1\n');
+	assert.equal(serverFlag(),'1');
+	context.env.MYTHENGINE_SCENE_EVIDENCE='0';
+	assert.equal(serverFlag(),'0');
+	assert.equal(fs.readFileSync(source,'utf8'),'MYTHENGINE_SCENE_EVIDENCE=1\n');
+});
+
 test('local AI opt-in keeps off-mode away from Ollama and round-trips through runtime env', t => {
 	const context = fixture(t);
 	fs.writeFileSync(path.join(context.cwd, 'mythengine.config.json'), JSON.stringify({

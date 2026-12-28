@@ -12,6 +12,7 @@ export const dueEventFeedbackSchema = z.object({
 }).strict();
 
 export type DueEventFeedback = z.infer<typeof dueEventFeedbackSchema>;
+type FeedbackTransaction = Pick<ReturnType<typeof getDb>, 'select' | 'update'>;
 
 export const dueEventCandidateSchema = z.object({
 	id: z.string().min(1), title: z.string(), body: z.string(),
@@ -31,6 +32,7 @@ export function factionCueCandidate(cue: { sourceKey: string; title: string; log
 
 /** Keep selected, visibly surfaced, and canonically realized as separate facts. */
 export async function applyFactionCueFeedback(input: {
+	transaction?: FeedbackTransaction;
 	storyId: string; assistantEntryId: string; playerText: string; narration: string;
 	sourceFingerprint: string; cue: { cardId: string; sourceKey: string; sceneKey: string; title: string; logline: string };
 	feedback: DueEventFeedback[];
@@ -41,7 +43,7 @@ export async function applyFactionCueFeedback(input: {
 	const outcome = supported?.outcome === 'signal' ? 'surfaced'
 		: supported?.outcome === 'deferred' ? 'not_surfaced' : 'uncertain';
 	if (turnStateSourceFingerprint(input.playerText, input.narration) !== input.sourceFingerprint) return 'uncertain';
-	return getDb().transaction(async tx => {
+	const apply = async (tx: FeedbackTransaction): Promise<'surfaced' | 'not_surfaced' | 'uncertain'> => {
 		const [story] = await tx.select({ metadata: stories.metadata }).from(stories)
 			.where(eq(stories.id, input.storyId)).for('update').limit(1);
 		const [entry] = await tx.select({ content: storyEntries.content, metadata: storyEntries.metadata })
@@ -73,10 +75,24 @@ export async function applyFactionCueFeedback(input: {
 				serverVersion: sql`${stories.serverVersion} + 1`, updatedAt: now }).where(eq(stories.id, input.storyId));
 		}
 		return outcome;
-	});
+	};
+	return input.transaction ? apply(input.transaction) : getDb().transaction(apply);
+}
+
+/** Promotion can run before or after a held extraction. Only allow the
+ * scheduler's exact same-turn transition, never a retimed or rewritten row. */
+export function matchesDueCandidate(row:DueEventCandidate, candidate:DueEventCandidate, turn:number, priorRevision?:unknown) {
+	if (row.id !== candidate.id || row.title !== candidate.title || row.body !== candidate.body
+		|| (row.scheduledTurn ?? null) !== (candidate.scheduledTurn ?? null)) return false;
+	if (candidate.status === 'scheduled' && (candidate.scheduledTurn == null || candidate.scheduledTurn > turn)) return false;
+	if (row.status === candidate.status && row.serverVersion === candidate.serverVersion) return ['due','scheduled'].includes(row.status);
+	return typeof priorRevision === 'number' && Number.isSafeInteger(priorRevision)
+		&& candidate.serverVersion <= priorRevision && row.serverVersion === priorRevision+1
+		&& candidate.status === 'scheduled' && row.status === 'due';
 }
 
 export async function applyDueEventFeedback(input: {
+	transaction?: FeedbackTransaction;
 	storyId: string;
 	assistantEntryId: string;
 	playerText: string;
@@ -88,7 +104,7 @@ export async function applyDueEventFeedback(input: {
 }): Promise<string[]> {
 	const supported = supportedDueEventFeedback(input.candidates, input.feedback, input.narration);
 	if (!input.candidates.length || turnStateSourceFingerprint(input.playerText, input.narration) !== input.sourceFingerprint) return [];
-	return getDb().transaction(async tx => {
+	const apply = async (tx: FeedbackTransaction) => {
 		const [story] = await tx.select({ serverVersion: stories.serverVersion }).from(stories)
 			.where(eq(stories.id, input.storyId)).for('update');
 		if (!story) return [];
@@ -109,11 +125,8 @@ export async function applyDueEventFeedback(input: {
 			const [current] = await tx.select().from(storyEvents).where(and(
 				eq(storyEvents.storyId, input.storyId), eq(storyEvents.id, item.id),
 			)).for('update').limit(1);
-			if (!current || !['scheduled', 'due'].includes(current.status) || current.serverVersion !== item.candidate.serverVersion
-				|| current.status !== item.candidate.status
-				|| current.title !== item.candidate.title || current.body !== item.candidate.body
-				|| (current.scheduledTurn ?? null) !== (item.candidate.scheduledTurn ?? null)
-				|| (current.status === 'scheduled' && (current.scheduledTurn == null || current.scheduledTurn > input.currentTurn))) continue;
+			if (!current || !matchesDueCandidate(current,item.candidate,input.currentTurn,
+				input.transaction ? source.metadata?.scenePriorRevision : undefined)) continue;
 			await tx.update(storyEvents).set({
 				status: 'committed', occurredTurn: input.currentTurn,
 				sourceEntryIds: [...new Set([...current.sourceEntryIds, input.assistantEntryId])],
@@ -136,7 +149,8 @@ export async function applyDueEventFeedback(input: {
 			} })}::jsonb`, updatedAt: now,
 		}).where(and(eq(storyEntries.storyId, input.storyId), eq(storyEntries.id, input.assistantEntryId)));
 		return accepted;
-	});
+	};
+	return input.transaction ? apply(input.transaction) : getDb().transaction(apply);
 }
 
 function hasDirectNarrationEvidence(narration: string, span: string): boolean {

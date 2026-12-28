@@ -415,6 +415,7 @@ export function turnStateSourceFingerprint(playerText: string, narration: string
 }
 
 export async function enqueueTurnStateExtractionJob(input: {
+	scenePriorRevision?: number;
 	storyId: string;
 	playerEntryId: string;
 	assistantEntryId: string;
@@ -448,6 +449,7 @@ export async function enqueueTurnStateExtractionJob(input: {
 			playerText: input.playerText,
 			narration: input.narration,
 			sourceFingerprint: turnStateSourceFingerprint(input.playerText, input.narration),
+			...(input.scenePriorRevision !== undefined ? {scenePriorRevision:input.scenePriorRevision} : {}),
 			clientTurnId: input.clientTurnId,
 			timelineTurn: input.timelineTurn,
 			serverVersion: input.serverVersion,

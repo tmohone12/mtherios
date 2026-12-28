@@ -1,9 +1,20 @@
 import { describe, expect, it } from 'vitest';
-import { factionCueCandidate, isFactionCueCandidate, supportedDueEventFeedback } from './dueEventFeedback';
+import { factionCueCandidate, isFactionCueCandidate, matchesDueCandidate, supportedDueEventFeedback } from './dueEventFeedback';
 
 const candidate = { id: 'event_1', title: 'Bread prices rise', body: 'Bread prices rise at the harbor.', status: 'due', serverVersion: 7 };
 
 describe('due event feedback', () => {
+	it('accepts same-turn promotion without accepting later edits, early realization or rescheduling', () => {
+		const frozen = {...candidate,status:'scheduled',scheduledTurn:356};
+		const promoted = {...frozen,status:'due',serverVersion:34};
+		expect(matchesDueCandidate(promoted,frozen,356,33)).toBe(true);
+		expect(matchesDueCandidate(frozen,frozen,356,33)).toBe(true);
+		expect(matchesDueCandidate(promoted,frozen,356)).toBe(false);
+		expect(matchesDueCandidate(promoted,frozen,355,33)).toBe(false);
+		for (const changed of [{body:'Revised'},{id:'other'},{title:'Another'},{serverVersion:35},{status:'cancelled'},{scheduledTurn:354}]) {
+			expect(matchesDueCandidate({...promoted,...changed},frozen,356,33)).toBe(false);
+		}
+	});
 	it('requires an exact final-prose span for a surfaced faction cue without realizing a world event', () => {
 		const cue = factionCueCandidate({ sourceKey: 'event:harbor_levy', title: 'Harbor levy', logline: 'The dock fee rose.' });
 		expect(isFactionCueCandidate(cue.id)).toBe(true);

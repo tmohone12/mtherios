@@ -28,7 +28,10 @@ it('isolates immediate classification between save and validation without coupli
  const call = source.indexOf('await runImmediateClassifierExtraction(');
  expect(source.indexOf('await persistTurnEntries(')).toBeGreaterThan(0);
  expect(call).toBeGreaterThan(source.indexOf('await persistTurnEntries('));
- expect(source.indexOf('() => applyValidatedTurnUpdate(')).toBeGreaterThan(call);
+ const validation = source.indexOf("recorder.time('turn.validation.apply_update'");
+ expect(validation).toBeGreaterThan(call);
+ // Check the earliest invocation, including the transaction and fallback paths.
+ expect(source.search(/\bapplyValidatedTurnUpdate\s*\(/)).toBeGreaterThan(validation);
  const owner = readFileSync('src/lib/server/turn/turnClassifier.ts', 'utf8');
  expect(owner).not.toMatch(/(?:orchestrator|agentRunGuard|applyValidatedTurnUpdate)/);
  for (const path of ['jobs/processor', 'turn/classifierDecisions', 'turn/classifierExtraction']) {

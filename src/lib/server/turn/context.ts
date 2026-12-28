@@ -14,6 +14,7 @@ import { plannedChapterWindowEnd } from '$lib/services/chapterCadence';
 import { containsSceneActorMention } from '$lib/services/ai/context/sceneActorMention';
 import { characterAliases, selectRelevantCharacters } from '$lib/utils/characterState';
 import { sceneEvidenceExcerpt } from '$lib/utils/sceneEvidence';
+import { sceneEvidenceEnabled } from '../scene/selection';
 import { memoryQueryTokens, normalizeLookup } from '$lib/server/memory/ranking';
 import { recallNamePhrases } from '$lib/server/memory/retrieval';
 import { isEligibleNarrativeSource, resolvePovScene } from './sceneProjection';
@@ -49,8 +50,12 @@ export const TURN_CONTEXT_ENTITY_LIMIT = 1000;
 export const TURN_CONTEXT_AGREEMENT_LIMIT = 80;
 
 export interface TurnContext {
+	sceneEvidence?: import('../scene/projection').SceneView;
 	story: typeof stories.$inferSelect;
 	recentEntries: Array<typeof storyEntries.$inferSelect>;
+	/** The dialogue window can drop half of a retracted or private pair. Used
+	 * only to enforce the remaining half's scope before projecting a scene. */
+	sceneSourceRows?: Array<typeof storyEntries.$inferSelect>;
 	recentControlEntries?: Array<typeof storyEntries.$inferSelect>;
 	sceneCheckpoint?: SceneCheckpoint | null;
 	/** End of the last complete 20-turn chapter window, committed or still being summarized. The GM
@@ -406,6 +411,7 @@ export async function loadTurnContext(storyId: string, presentNpcIds: string[] =
 	return {
 		story,
 		recentEntries,
+		...(sceneEvidenceEnabled() ? {sceneSourceRows:recentEntriesDesc} : {}),
 		recentControlEntries,
 		plannedChapterEnd,
 		scenePov,

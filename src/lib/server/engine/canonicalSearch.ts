@@ -57,9 +57,17 @@ function q(identifier: string): string {
 	return `"${identifier.replace(/"/g, '""')}"`;
 }
 
-export function canonicalSearchCollection(storyId: string): string {
+type QdrantTarget = { url: string; collection: string };
+
+// Read settings once per operation. Each point must go to the same endpoint
+// and collection as the lock, even if settings change during a long rebuild.
+function canonicalTarget(storyId: string): QdrantTarget {
 	const config = getMtheriosAppConfig();
-	return storyScopedCollection(config.qdrantCollection, storyId);
+	return { url: config.qdrantUrl, collection: storyScopedCollection(config.qdrantCollection, storyId) };
+}
+
+export function canonicalSearchCollection(storyId: string): string {
+	return canonicalTarget(storyId).collection;
 }
 
 function hashText(value: string): string {
@@ -308,11 +316,11 @@ function isTransientQdrantFailure(error: unknown): boolean {
 	return error.status === 408 || error.status === 429 || error.status >= 500;
 }
 
-async function qdrantRequest(path: string, init: RequestInit & { allow404?: boolean } = {}) {
-	const config = getMtheriosAppConfig();
+async function qdrantRequest(target: QdrantTarget, path: string, init: RequestInit & { allow404?: boolean } = {}) {
+	const endpoint = `${target.url.replace(/\/$/, '')}/collections/${encodeURIComponent(target.collection)}${path}`;
 	for (let attempt = 0; ; attempt += 1) {
 		try {
-			const response = await fetch(`${config.qdrantUrl.replace(/\/$/, '')}${path}`, {
+			const response = await fetch(endpoint, {
 				...init,
 				headers: {
 					...(init.body ? { 'Content-Type': 'application/json' } : {}),
@@ -331,12 +339,12 @@ async function qdrantRequest(path: string, init: RequestInit & { allow404?: bool
 }
 
 async function ensureCanonicalSearchCollectionUnlocked(
-	collection: string,
+	target: QdrantTarget,
 	dimensions: number,
 ): Promise<boolean> {
-	const current = await qdrantRequest(`/collections/${encodeURIComponent(collection)}`, { allow404: true });
+	const current = await qdrantRequest(target, '', { allow404: true });
 	if (current) return false;
-	await qdrantRequest(`/collections/${encodeURIComponent(collection)}`, {
+	await qdrantRequest(target, '', {
 		method: 'PUT',
 		body: JSON.stringify({
 			vectors: {
@@ -349,22 +357,19 @@ async function ensureCanonicalSearchCollectionUnlocked(
 }
 
 export async function ensureCanonicalSearchCollection(collection: string, dimensions: number): Promise<boolean> {
-	const config = getMtheriosAppConfig();
-	return withQdrantCollectionLock(
-		{ url: config.qdrantUrl, collection },
-		() => ensureCanonicalSearchCollectionUnlocked(collection, dimensions),
-	);
+	const target = { url: getMtheriosAppConfig().qdrantUrl, collection };
+	return withQdrantCollectionLock(target, () => ensureCanonicalSearchCollectionUnlocked(target, dimensions));
 }
 
-async function upsertPoint(collection: string, point: JsonRecord): Promise<void> {
-	await qdrantRequest(`/collections/${encodeURIComponent(collection)}/points?wait=true`, {
+async function upsertPoint(target: QdrantTarget, point: JsonRecord): Promise<void> {
+	await qdrantRequest(target, '/points?wait=true', {
 		method: 'PUT',
 		body: JSON.stringify({ points: [point] }),
 	});
 }
 
 async function searchPoints(
-	collection: string,
+	target: QdrantTarget,
 	vector: number[],
 	limit: number,
 	storyId: string,
@@ -378,7 +383,7 @@ async function searchPoints(
 		must.push({ key: 'recordType', match: { value: indexTypeFor(type) } });
 		if (ENTITY_SECTION_TYPES[type]) must.push({ key: 'entityType', match: { value: ENTITY_SECTION_TYPES[type] } });
 	}
-	const data = await qdrantRequest(`/collections/${encodeURIComponent(collection)}/points/search`, {
+	const data = await qdrantRequest(target, '/points/search', {
 		method: 'POST',
 		body: JSON.stringify({
 			vector,
@@ -389,12 +394,12 @@ async function searchPoints(
 		}),
 		allow404: true,
 	});
-	if (!data) throw new Error(`Canonical semantic index is missing: ${collection}`);
+	if (!data) throw new Error(`Canonical semantic index is missing: ${target.collection}`);
 	return Array.isArray(data?.result) ? data.result as JsonRecord[] : [];
 }
 
 async function deleteCanonicalPoints(
-	collection: string,
+	target: QdrantTarget,
 	storyId: string,
 	recordTypes: string[],
 	recordId?: string | null,
@@ -406,7 +411,7 @@ async function deleteCanonicalPoints(
 			{ key: 'recordType', match: { value: recordType } },
 		];
 		if (recordId) must.push({ key: 'recordId', match: { value: recordId } });
-		await qdrantRequest(`/collections/${encodeURIComponent(collection)}/points/delete?wait=true`, {
+		await qdrantRequest(target, '/points/delete?wait=true', {
 			method: 'POST',
 			body: JSON.stringify({ filter: { must } }),
 			allow404: true,
@@ -418,17 +423,17 @@ async function retireCanonicalRecord(input: {
 	storyId: string;
 	type: string;
 	recordId: string;
-	collection: string;
+	target: QdrantTarget;
 	deletePoint: boolean;
 }): Promise<void> {
 	await getDb().delete(searchIndexRecords).where(and(
 		eq(searchIndexRecords.storyId, input.storyId),
 		eq(searchIndexRecords.recordType, input.type),
 		eq(searchIndexRecords.recordId, input.recordId),
-		eq(searchIndexRecords.collection, input.collection),
+		eq(searchIndexRecords.collection, input.target.collection),
 	));
 	if (input.deletePoint) {
-		await deleteCanonicalPoints(input.collection, input.storyId, [indexTypeFor(input.type)], input.recordId);
+		await deleteCanonicalPoints(input.target, input.storyId, [indexTypeFor(input.type)], input.recordId);
 	}
 }
 
@@ -601,7 +606,7 @@ type IndexCanonicalRecordsInput = {
 
 export async function indexCanonicalRecords(input: IndexCanonicalRecordsInput) {
 	const config = memoryEmbeddingConfig();
-	const collection = canonicalSearchCollection(input.storyId);
+	const target = canonicalTarget(input.storyId);
 	const selectedTypes = [...new Set((input.recordTypes?.length ? input.recordTypes : INDEXABLE_TYPES)
 		.filter((type) => INDEXABLE_TYPES.includes(type)))];
 	const recreateWholeCollection = input.recreate === true
@@ -611,25 +616,25 @@ export async function indexCanonicalRecords(input: IndexCanonicalRecordsInput) {
 	const run = () => indexCanonicalRecordsUnlocked(
 		input,
 		config,
-		collection,
+		target,
 		selectedTypes,
 		recreateWholeCollection,
 		collectionLockRequired,
 	);
 	if (!collectionLockRequired) return run();
 
-	const appConfig = getMtheriosAppConfig();
-	return withQdrantCollectionLock({ url: appConfig.qdrantUrl, collection }, run);
+	return withQdrantCollectionLock(target, run);
 }
 
 async function indexCanonicalRecordsUnlocked(
 	input: IndexCanonicalRecordsInput,
 	config: ReturnType<typeof memoryEmbeddingConfig>,
-	collection: string,
+	target: QdrantTarget,
 	selectedTypes: string[],
 	recreateWholeCollection: boolean,
 	collectionLockHeld: boolean,
 ) {
+	const { collection } = target;
 	if (!config) {
 		let skipped = 0;
 		let unchanged = 0;
@@ -652,7 +657,7 @@ async function indexCanonicalRecordsUnlocked(
 						storyId: input.storyId,
 						type,
 						recordId,
-						collection,
+						target,
 						deletePoint: Boolean(input.recordId),
 					});
 					retired += 1;
@@ -685,7 +690,7 @@ async function indexCanonicalRecordsUnlocked(
 					storyId: input.storyId,
 					type,
 					recordId: input.recordId,
-					collection,
+					target,
 					deletePoint: true,
 				});
 				retired += 1;
@@ -697,11 +702,11 @@ async function indexCanonicalRecordsUnlocked(
 	// The story collection also owns wiki chunks, so a full canonical rebuild must
 	// ensure the collection and filter-delete canonical points instead of dropping it.
 	const collectionReset = collectionLockHeld
-		? await ensureCanonicalSearchCollectionUnlocked(collection, config.dimensions)
+		? await ensureCanonicalSearchCollectionUnlocked(target, config.dimensions)
 		: await ensureCanonicalSearchCollection(collection, config.dimensions);
 	if (collectionReset || input.recreate) {
 		if (input.recreate && !collectionReset) {
-			await deleteCanonicalPoints(collection, input.storyId, selectedTypes, input.recordId);
+			await deleteCanonicalPoints(target, input.storyId, selectedTypes, input.recordId);
 		}
 		const markerFilters = [
 			eq(searchIndexRecords.storyId, input.storyId),
@@ -729,7 +734,7 @@ async function indexCanonicalRecordsUnlocked(
 					storyId: input.storyId,
 					type,
 					recordId,
-					collection,
+					target,
 					deletePoint: true,
 				});
 				retired += 1;
@@ -753,7 +758,7 @@ async function indexCanonicalRecordsUnlocked(
 					await embedMemoryText(canonicalSearchEmbeddingText(text), config, undefined, 'background'),
 					config.dimensions,
 				);
-				await upsertPoint(collection, {
+				await upsertPoint(target, {
 					id: pointId,
 					vector,
 					payload: {
@@ -806,7 +811,7 @@ async function indexCanonicalRecordsUnlocked(
 				storyId: input.storyId,
 				type,
 				recordId: input.recordId,
-				collection,
+				target,
 				deletePoint: true,
 			});
 			retired += 1;
@@ -860,7 +865,7 @@ export async function searchCanonicalWorld(input: {
 			try {
 				const vector = validateMemoryEmbeddingVector(await embedMemoryText(query, config), config.dimensions);
 				const semanticCandidateLimit = Math.min(50, Math.max(limit, limit * 3));
-				const candidates = (await searchPoints(canonicalSearchCollection(input.storyId), vector, semanticCandidateLimit, input.storyId, input.type))
+				const candidates = (await searchPoints(canonicalTarget(input.storyId), vector, semanticCandidateLimit, input.storyId, input.type))
 					.map((row) => {
 						const payload = row.payload && typeof row.payload === 'object' ? row.payload as JsonRecord : {};
 						return {
@@ -921,7 +926,7 @@ export async function searchRelevantCharacters(input: { storyId: string; query: 
 	const limit = Math.max(1, Math.min(12, Math.trunc(input.limit ?? 6)));
 	const minScore = input.minScore ?? 0.34;
 	const vector = validateMemoryEmbeddingVector(await embedMemoryText(query, config), config.dimensions);
-	const rows = await searchPoints(canonicalSearchCollection(input.storyId), vector, limit * 2, input.storyId, 'characters');
+	const rows = await searchPoints(canonicalTarget(input.storyId), vector, limit * 2, input.storyId, 'characters');
 	const seen = new Set<string>();
 	return rows.flatMap((row) => {
 		const payload = row.payload && typeof row.payload === 'object' ? row.payload as JsonRecord : {};

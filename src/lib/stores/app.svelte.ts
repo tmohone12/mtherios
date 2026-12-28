@@ -73,6 +73,9 @@ class AppStore {
 		if (!this.navigationReady) return;
 		const url = new URL(window.location.href);
 		url.searchParams.set('workspace', this.workspacePanel);
+		// A link into the Lore editor is a one-time destination. Don't carry
+		// it through to another story or reopen it after changing categories.
+		if (url.searchParams.get('lore') === 'heritage') url.searchParams.delete('lore');
 		if (this.currentStoryId) {
 			url.searchParams.set('story', this.currentStoryId);
 			url.searchParams.set('tab', this.storyTab);
@@ -177,6 +180,9 @@ class AppStore {
 			if (this.currentStoryId) this.knownStoryIds.set(this.currentStoryId, this.currentStoryId);
 			this.workspacePanel = location?.panel ?? 'library';
 			this.storyTab = location?.tab ?? 'play';
+			const opensLore = this.currentStoryId ? this.storyTab === 'lore'
+				: this.workspacePanel === 'database' && !params?.has('story');
+			this.loreTarget = opensLore && params?.get('lore') === 'heritage' ? {section:'heritage'} : null;
 			this.activeShelfId = catalog?.find((story) => story.id === this.currentStoryId)?.shelfId ?? lastShelf ?? null;
 
 			if (this.currentStoryId) {

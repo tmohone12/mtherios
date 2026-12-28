@@ -9,12 +9,15 @@ import type { parseParallelPovCommand } from '$lib/services/ai/context/parallelP
 import { applySecretLeakOutcome } from './secretLeaks';
 import { openTurnUndoScope } from './turnUndo';
 import { monotonicNow } from './turnValues';
+import { saveScenePacket } from '../scene/operation';
+import type { ClassifierPrior } from '../scene/classifier';
 
 type Db = ReturnType<typeof getDb>;
 type Extraction = Parameters<typeof enqueueTurnStateExtractionJob>[0];
 type SecretUpdate = Parameters<typeof applySecretLeakOutcome>[0];
 
 interface TurnSave {
+	scenePacket?: {prior: ClassifierPrior; selection: unknown};
 	db: Db;
 	assertCanCommit: (tx: Pick<Db, 'execute'>) => Promise<void>;
 	recorder: TimingRecorder;
@@ -71,8 +74,18 @@ export async function persistTurnEntries(input: TurnSave) {
 			metadata: assistantEntryMetadata, serverVersion: turnVersion, createdAt, updatedAt: createdAt,
 		};
 		const writesStarted = monotonicNow();
-		await tx.insert(storyEntries).values(playerEntryValue).onConflictDoNothing();
-		await tx.insert(storyEntries).values(assistantEntryValue).onConflictDoNothing();
+		if (input.scenePacket) {
+			// One new packet requires both new sources. A retry that lost the
+			// allocation race must roll back its version and undo scope too.
+			await tx.insert(storyEntries).values([playerEntryValue, assistantEntryValue]);
+		} else {
+			await tx.insert(storyEntries).values(playerEntryValue).onConflictDoNothing();
+			await tx.insert(storyEntries).values(assistantEntryValue).onConflictDoNothing();
+		}
+		if (input.scenePacket) await saveScenePacket(tx, {
+			...input.scenePacket, storyId:request.storyId, playerEntryId, assistantEntryId, turnVersion, position,
+			playerText:request.playerText, narration,
+		});
 		let secretUpdateFailed = false;
 		if (secrets && (secrets.verifiedFactIds.length || secrets.evaluation.askIncrements.length)) {
 			const outcome = await recorder.time('turn.secret_leaks.apply', secrets.receipt, () => applySecretLeakOutcome({
@@ -89,6 +102,7 @@ export async function persistTurnEntries(input: TurnSave) {
 		if (deferredExtraction) await enqueueTurnStateExtractionJob({
 			storyId: request.storyId, playerEntryId, assistantEntryId, playerText: request.playerText, narration,
 			clientTurnId: request.clientTurnId, ...deferredExtraction, serverVersion: turnVersion, hold: true,
+			...(input.scenePacket ? {scenePriorRevision:input.scenePacket.prior.revision} : {}),
 		}, tx);
 		await tx.update(syncOps).set({
 			payload: { playerText: request.playerText, actionType: request.actionType ?? null,

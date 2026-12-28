@@ -106,6 +106,6 @@ describe('retired external source folders and mounts', () => {
     walk('scripts');
     expect(files.length).toBeGreaterThan(100);
     expect(files.filter(path => forbiddenRuntime.test(readFileSync(path, 'utf8')))).toEqual([]);
-    expect(files.filter(path => path !== 'src/lib/server/db/schema.ts' && /source_mounts/.test(readFileSync(path, 'utf8')))).toEqual([]);
+    expect(files.filter(path => path !== join('src','lib','server','db','schema.ts') && /source_mounts/.test(readFileSync(path, 'utf8')))).toEqual([]);
   });
 });

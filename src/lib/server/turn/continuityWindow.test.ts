@@ -294,6 +294,13 @@ describe('long campaign continuity', () => {
 		expect(result.text).not.toContain('private dispatch');
 		expect(result.text).toContain('Why did you leave');
 		ctx.scenePov = { character: 'Mara', direction: null };
+		const elsewhere = await capture(ctx, compact, '/pov Mara');
+		expect(elsewhere.text).not.toContain('private dispatch');
+		// The cutaway took place at the warehouse. Only resume that exchange
+		// while its named actor is actually there.
+		const quay = ctx.entities.find(row=>row.id==='quay')!;
+		ctx.entities.push({...quay,id:'warehouse',name:'Warehouse',state:{}});
+		ctx.entities.find(row=>row.id==='mara')!.state.currentLocationId='warehouse';
 		const cut = await capture(ctx, compact, '/pov Mara');
 		expect(cut.text).toContain('private dispatch belongs to Mara');
 		expect(cut.text).not.toContain('private dispatch belongs to Toma');

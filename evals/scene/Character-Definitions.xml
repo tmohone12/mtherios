@@ -1,0 +1,82 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Proposed campaign vocabulary and test data. Load in a sandbox first.
+     This file never patches a live save. Only approved bindings refer to real people in production.
+     The notes are prompts for interpretation. They cannot execute code or grant abilities. -->
+<characterLibrary version="1" namespace="last_of_the_forty" mode="example">
+  <definitions>
+    <ancestry id="anc.high_valyrian" label="High Valyrian">
+      <!-- Optional choices for an author creating a character. No retroactive assignment. -->
+      <palette field="hair"><option>silver-gold</option><option>pale silver</option></palette>
+      <palette field="eyes"><option>violet</option><option>deep amethyst</option></palette>
+      <cue id="old_descent" topics="genealogy introduction">Old Freehold descent can matter to a genealogist. Appearance alone cannot establish it.</cue>
+    </ancestry>
+
+    <ancestry id="anc.lengii" label="Lengii">
+      <palette field="eyes"><option>gold</option><option>amber</option></palette>
+    </ancestry>
+
+    <bloodline id="blood.dragonlord" label="Dragonlord">
+      <cue id="claimed_blood" topics="succession dragons genealogy">A pedigree may support a dynastic claim. Documented descent and a living bond carry different weight.</cue>
+    </bloodline>
+
+    <profile id="profile.high_valyrian_dragonlord" label="High Valyrian · Dragonlord">
+      <ancestry ref="anc.high_valyrian"/>
+      <bloodline ref="blood.dragonlord"/>
+    </profile>
+
+    <language id="lang.high_valyrian" label="High Valyrian"/>
+    <culture id="culture.valyrian" label="Valyrian">
+      <cue id="oath" topics="oath treaty">The name of the house that stands behind a promise can matter as much as the name on the seal.</cue>
+      <cue id="wedding" topics="marriage ritual">A second ceremony may answer questions of custom, witness or recognition. Check what the first ceremony settled.</cue>
+      <cue id="address" topics="introduction diplomacy">A formal introduction can distinguish a person's own office from honors won by ancestors.</cue>
+    </culture>
+    <culture id="culture.valyrian.straits" extends="culture.valyrian" label="Valyrian of the Saffron Straits">
+      <cue id="oath" topics="oath treaty trade">A shipmaster may ask whose factor will honor the seal at the next port.</cue>
+    </culture>
+    <culture id="culture.leng_court" label="Court of Leng">
+      <cue id="wedding" topics="marriage ritual">At court, who witnessed the jade cup may matter to a dispute over recognition.</cue>
+      <cue id="office" topics="authority diplomacy">Separate the sovereign's seal from a royal relative's private word.</cue>
+    </culture>
+
+    <religion id="faith.valyrian_gods" label="Gods of Old Valyria">
+      <cue id="witness" topics="oath ritual">A worshipper may care which god is invoked as witness and who tends the flame.</cue>
+      <cue id="ritual" topics="marriage ritual">Distinguish a family rite from proof of personal devotion.</cue>
+    </religion>
+
+    <houseTradition id="tradition.zaldaerys" label="House Zaldaerys">
+      <cue id="service" topics="slavery labor politics">The house is remembered for militant opposition to slavery. A descendant may disagree or fall short of that ideal.</cue>
+      <cue id="standing" topics="rank diplomacy">First Circle describes the house's historic standing. Verify the present holder of any office.</cue>
+    </houseTradition>
+  </definitions>
+
+  <!-- Bindings are input fixtures for a compiler test. They propose a mapping, not a migration.
+       An omitted axis stays unknown. A house tradition never writes faction membership. -->
+  <examples>
+    <character entityId="az_char_aureon_zaldaerys" label="Aureon Zaldaerys" mode="preview">
+      <profile ref="profile.high_valyrian_dragonlord"/>
+      <culture ref="culture.valyrian.straits" role="upbringing"/>
+      <houseTradition ref="tradition.zaldaerys"/>
+      <language ref="lang.high_valyrian" level="expert"/>
+      <religion status="unknown"/>
+      <personal id="priesthood" topics="oath religion ritual">Skeptical of organized priesthoods. Leave his words and choices to the player.</personal>
+    </character>
+    <character entityId="fixture.aruaria" label="Aruaria" mode="preview">
+      <ancestry ref="anc.lengii"/>
+      <culture ref="culture.leng_court" role="upbringing"/>
+      <religion status="unknown"/>
+    </character>
+    <character entityId="fixture.court_envoy" label="Test envoy" mode="synthetic">
+      <profile ref="profile.high_valyrian_dragonlord"/>
+      <culture ref="culture.leng_court" role="upbringing"/>
+      <culture ref="culture.valyrian" role="household"/>
+      <religion ref="faith.valyrian_gods" role="private" observance="devout" visibility="holder_only"/>
+      <suppress ref="culture.valyrian" cue="address"/>
+      <personal id="greeting" topics="introduction diplomacy">Prefers an introduction by office alone.</personal>
+    </character>
+    <character entityId="fixture.translator" label="Test translator" mode="synthetic">
+      <language ref="lang.high_valyrian" level="expert"/>
+      <culture ref="culture.leng_court" role="upbringing"/>
+      <religion status="unknown"/>
+    </character>
+  </examples>
+</characterLibrary>

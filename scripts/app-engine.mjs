@@ -4,6 +4,7 @@
 import { resolveAppUrl } from './runtime-config.mjs';
 
 import { randomUUID } from 'node:crypto';
+import { readFileSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
 
 const DEFAULT_URL = resolveAppUrl();
@@ -66,11 +67,16 @@ export function formatEngineHelp() {
   npm run app:engine -- prepare --story <storyId> "player action"
   npm run app:engine -- turn --story <storyId> "player action"
   npm run app:engine -- command --story <storyId> --command timeline.brief --args '{"includeSecret":true}'
+  npm run app:engine -- command --story <storyId> --command scene.profiles.validate --args-file <local.json>
 
 All commands post to /api/engine/command so browser, CLI, MCP tools, and shell usage share the same terminal-owned backend.`;
 }
 
 function buildCommandArgs(command, flags, positional, clientCommandId) {
+	if (optionalString(flags.argsFile)) {
+		if (optionalString(flags.args)) throw new Error('Choose one source for command arguments.');
+		return parseJsonFlag(readFileSync(flags.argsFile, 'utf8').replace(/^\uFEFF/, ''));
+	}
 	if (optionalString(flags.args)) return parseJsonFlag(flags.args);
 	switch (command) {
 		case 'campaign.status':

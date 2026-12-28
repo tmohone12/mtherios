@@ -274,6 +274,8 @@ const patchProposalReviewArgsSchema = z.object({
 export interface EngineCommandHandlers {
 	/** Server-only capability; never forwarded to model tools. */
 	localDeliveryAuthor?: boolean;
+	/** Same-origin Lore author. No access to private scene commands. */
+	loreHeritageAuthor?: boolean;
 	loadAppStatus?: (input: AppStatusInput) => Promise<JsonRecord>;
 	loadDatabaseHealth?: () => Promise<JsonRecord>;
 	listApiCallLogs?: (input: Parameters<typeof listApiCallLogs>[0]) => Promise<JsonRecord[]>;
@@ -432,6 +434,33 @@ export async function executeEngineCommand(
 	handlers: EngineCommandHandlers = {},
 ): Promise<EngineCommandResponse> {
 	// Private author operations never enter the shared command/event stream or resolve aliases.
+	if (request.command.startsWith('lore.heritage.')) {
+		const base = responseBase(request);
+		if (!handlers.loreHeritageAuthor && !handlers.localDeliveryAuthor) {
+			return { ...base, status: 'failed', error: 'Lore author required.' };
+		}
+		const { runHeritageCommand, HeritageError } = await import('../scene/commands');
+		try {
+			const result = await runHeritageCommand(request.storyId, request.command, request.args);
+			return { ...base, status: 'succeeded', result, updatedAt: nowIso() };
+		} catch (error) {
+			return { ...base, status: 'failed', error: error instanceof HeritageError ? error.message
+				: 'Could not access this story’s races and cultures. Reload and try again.' };
+		}
+	}
+	if (request.command.startsWith('scene.')) {
+		const base = responseBase(request);
+		if (!handlers.localDeliveryAuthor) return { ...base, status:'failed', error:'Local author required.' };
+		try {
+			const { runSceneCommand } = await import('../scene/commands');
+			const result = await runSceneCommand(request.storyId,request.command,request.args);
+			return { ...base, status:'succeeded', result, updatedAt:nowIso() };
+		} catch (error) {
+			// Database exceptions can include submitted parameters.
+			const message = error instanceof Error && !('cause' in error) ? error.message : 'Review failed. Check the migration and campaign revision.';
+			return { ...base, status:'failed', error:message };
+		}
+	}
 	if (request.command === 'world.rival') {
 		const base = responseBase(request);
 		if (!handlers.localDeliveryAuthor) return { ...base, status: 'failed', error: 'Local author required.' };
