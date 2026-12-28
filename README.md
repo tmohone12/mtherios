@@ -28,6 +28,8 @@ For development with rebuild on change: `npm run app:dev`.
 
 [Keeping the Game Master in context](docs/guides/gm-continuity.md) explains recall, token receipts and server settings.
 
+[Build a world with an MCP agent](docs/guides/mcp-authoring.md) covers connection settings, seed previews and editing a story’s Lore.
+
 - [AGENTS.md](AGENTS.md): how to work in this repository.
 - [ARCHITECTURE.md](ARCHITECTURE.md): how the system is built and which file owns what.
 - [docs/README.md](docs/README.md): product overview, guides, reference material and dated history.

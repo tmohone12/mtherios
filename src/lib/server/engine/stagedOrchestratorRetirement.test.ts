@@ -28,7 +28,8 @@ function sourceFiles(dir: string): string[] {
 
 async function importScriptModule(filePath: string): Promise<unknown> {
 	const source = await readFile(resolve(process.cwd(), filePath), 'utf8');
-	const importableSource = source.replace(/^#![^\n]*(\r?\n)/, '').replaceAll("'./runtime-config.mjs'", JSON.stringify(pathToFileURL(resolve('scripts/runtime-config.mjs')).href));
+	const importableSource = source.replace(/^#![^\n]*(\r?\n)/, '')
+		.replace(/'(\.\/[^']+\.mjs)'/g, (_, name) => JSON.stringify(pathToFileURL(resolve('scripts', name)).href));
 	return import(`data:text/javascript;base64,${Buffer.from(importableSource).toString('base64')}`);
 }
 

@@ -177,7 +177,8 @@ export async function saveLocationWorkspace(storyId: string, rawArgs: z.input<ty
 		await enqueueStoryVaultSyncJob({ storyId, serverVersion: version, reason: 'location-lore-edit' }, tx);
 		await enqueueBackendJob({ storyId, type: 'index_canonical_records', dedupeKey: `location-lore-index-${storyId}-${version}`,
 			payload: { recordTypes: ['entities', 'relationships', 'facts'], reason: 'location_lore_edit' }, maxAttempts: 3 }, tx);
-		return { storyId, locationId: location.id, serverVersion: version, patchId };
+		const factId = changed.find(target => target.table === 'facts' && target.field === 'statement')?.id;
+		return { storyId, locationId: location.id, serverVersion: version, patchId, ...(factId && { factId }) };
 	}); } catch (error) {
 		await cleanupImportedImageAssets(createdAssetKeys);
 		throw error;

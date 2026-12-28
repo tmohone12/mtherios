@@ -60,6 +60,11 @@ async function profileRequest(command: string, args: unknown) {
 /** Each author view has its own request parser and result projection. Only the
  * server can assemble a whole document. Browser edits share one revision lock. */
 export async function runLoreCommand(storyId: string, command: string, args: unknown) {
+	// Canonical entries also work on games without the optional scene library.
+	if (command === 'lore.entries.get' || command === 'lore.entries.create') {
+		const { runLoreEntries } = await import('../engine/loreEntries');
+		return runLoreEntries(storyId, command, args);
+	}
 	if (!sceneEvidenceEnabled()) {
 		switch (command) {
 			case 'lore.heritage.get': return { enabled: false, revision: 0, definitions: [], presets: [], characters: [] };

@@ -7,5 +7,6 @@ export function isLoreEditor(value: string | null | undefined): value is LoreEdi
 }
 
 export function isLoreEditorCommand(command: string) {
-	return loreEditors.some(section => command.startsWith('lore.' + section + '.'));
+	return command === 'lore.entries.get' || command === 'lore.entries.create'
+		|| loreEditors.some(section => command.startsWith('lore.' + section + '.'));
 }

@@ -57,16 +57,16 @@ npm run app:database -- import --file .\exports\glassmarket.world-db.json --repl
 npm run app:database -- sync-wiki --story <storyId> --index --lint
 ```
 
-Agents can use the same services through the MCP server:
+Agents can use the same services through the full MCP server. See [MCP world authoring](mcp-authoring.md) for a smaller set of tools focused on creating games and editing Lore.
 
 ```json
 {
   "mcpServers": {
-    "mtherios-terminal-database": {
+    "mythengine": {
       "command": "node",
-      "args": ["E:\\DEV\\Projects\\mtherios-master\\scripts\\mtherios-mcp.mjs"],
+      "args": ["C:/DEV/PROJECTS/mtherios-master/scripts/mythengine-mcp.mjs"],
       "env": {
-        "MTHERIOS_APP_URL": "http://127.0.0.1:5173"
+        "MYTHENGINE_APP_URL": "http://127.0.0.1:5174"
       }
     }
   }
@@ -83,7 +83,7 @@ For example, ending all buffs while keeping abilities uses:
 {"name":"mtherios_update_player_capabilities","arguments":{"storyId":"<storyId>","characterId":"<playerEntityId>","buffs":[],"reason":"The temporary effects ended."}}
 ```
 
-After updating the MCP script, reconnect the MCP client to discover new tools. `MTHERIOS_APP_URL` must target an app build containing the corresponding backend changes; when using a preview, set it to that preview's URL.
+Adjust the path and port to the installation. After updating the MCP script, reconnect the MCP client to discover new tools. `MYTHENGINE_APP_URL` must target a running app build containing the corresponding backend changes.
 
 Operate story wiki vaults through the running daemon:
 

@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { isPlayerCharacterRecord } from './gameplayEffects';
 
 export const worldSeedVisibilitySchema = z.enum(['public', 'player_known', 'secret']);
 export const worldSeedEntityTypeSchema = z.enum(['character', 'location', 'item', 'faction', 'concept', 'event']);
@@ -341,7 +342,13 @@ export function previewWorldSeedSource(input: WorldSeedPreviewRequest) {
 	if (summary.entities === 0 && request.sourceType !== 'pasted_notes') {
 		warnings.push({ code: 'no_entities_detected', message: 'No canon entities were detected automatically. Review the source before importing.', severity: 'warning' });
 	}
-	return { ok: true as const, seedDraft, summary, warnings };
+	if (!seedDraft.story) warnings.push({ code: 'missing_story', message: 'Add story.title before creating a world.', severity: 'error' });
+	try {
+		seedEntityIndex(seedDraft);
+	} catch (error) {
+		warnings.push({ code: 'invalid_seed', message: error instanceof Error ? error.message : 'Review the seed.', severity: 'error' });
+	}
+	return { ok: true as const, ready: !warnings.some(issue => issue.severity === 'error'), seedDraft, summary, warnings };
 }
 
 function summarizeSeed(seed: WorldSeed) {
@@ -356,21 +363,61 @@ function summarizeSeed(seed: WorldSeed) {
 	};
 }
 
+/** Preview and import must agree on identities. A repeated name must never
+ * silently redirect a relationship to the last record in the array. */
+function seedEntityIndex(seed: WorldSeed) {
+	const allEntities = seed.protagonist ? [seed.protagonist, ...seed.entities] : seed.entities;
+	const players = allEntities.filter(entity => entity === seed.protagonist || isPlayerCharacterRecord(entity));
+	if (players.length > 1 || players.some(entity => entity.type !== 'character' || entity.visibility === 'secret')) {
+		throw new Error('Choose at most one visible character as the protagonist.');
+	}
+	const entityIds = new Map<string, string>();
+	const ids = new Set([stableId('shelf', seed.shelf.name)]);
+	if (seed.story) ids.add(stableId('story', `${seed.shelf.name}:${seed.story.title}`));
+	const ambiguous = new Set<string>();
+	for (const entity of allEntities) {
+		const id = seedEntityId(entity);
+		if (ids.has(id)) throw new Error('Duplicate entity id. Give each seed entity a distinct id.');
+		ids.add(id);
+		for (const key of [id, entity.name]) {
+			if (entityIds.has(key) && entityIds.get(key) !== id) ambiguous.add(key);
+			entityIds.set(key, id);
+		}
+	}
+	for (const link of seed.relationships) {
+		if (ambiguous.has(link.source) || ambiguous.has(link.target)) throw new Error('Ambiguous relationship endpoint. Use distinct entity ids.');
+		resolveRelationshipEndpoint(link.source, 'source', entityIds);
+		resolveRelationshipEndpoint(link.target, 'target', entityIds);
+	}
+	if (new Set(seed.rawSources.map(source => source.id)).size !== seed.rawSources.length) {
+		throw new Error('Give every source a distinct id.');
+	}
+	return { allEntities, entityIds, ids, playerId: players[0] && seedEntityId(players[0]) };
+}
+
 export function compileWorldSeedToBundle(rawSeed: WorldSeed): WorldSeedBundle {
 	const seed = worldSeedSchema.parse(rawSeed);
 	const exportedAt = nowIso();
 	const shelfId = stableId('shelf', seed.shelf.name);
 	const storyId = seed.story ? stableId('story', `${seed.shelf.name}:${seed.story.title}`) : null;
-	const allEntities = seed.protagonist ? [seed.protagonist, ...seed.entities] : seed.entities;
-	const entityIds = new Map<string, string>();
-	for (const entity of allEntities) {
-		const entityId = seedEntityId(entity);
-		entityIds.set(entityId, entityId);
-		entityIds.set(entity.name, entityId);
-	}
+	const { allEntities, entityIds, ids, playerId } = seedEntityIndex(seed);
+	// The copy importer remaps an id once across the whole bundle. Keep the
+	// historical spelling when available and disambiguate generated records
+	// whose punctuation, script or long common prefix collapses to one slug.
+	const nextSuffix = new Map<string, number>();
+	const recordId = (prefix: string, value: string) => {
+		const base = stableId(prefix, value);
+		let suffix = nextSuffix.get(base) ?? 1;
+		let id = base;
+		while (ids.has(id)) id = base + '_' + ++suffix;
+		nextSuffix.set(base, suffix);
+		ids.add(id);
+		return id;
+	};
+	const settings = playerId ? { playerEntityId: playerId } : {};
 	const sourceEntryIds = seed.rawSources.length > 0
-		? seed.rawSources.map((source) => stableId('entry_source', source.id))
-		: [stableId('entry_source', seed.shelf.name)];
+		? seed.rawSources.map((source) => recordId('entry_source', source.id))
+		: [recordId('entry_source', seed.shelf.name)];
 	const storyEntries = seed.rawSources.length > 0
 		? seed.rawSources.map((source, index) => ({
 			id: sourceEntryIds[index],
@@ -407,7 +454,7 @@ export function compileWorldSeedToBundle(rawSeed: WorldSeed): WorldSeedBundle {
 			description: entity.description || null,
 			status: 'active',
 			visibility: entity.visibility,
-			state: entity.state,
+			state: entity === seed.protagonist ? { ...entity.state, isProtagonist: true } : entity.state,
 			metadata: {
 				source: 'mtherios-world-seed',
 				scope: 'shared',
@@ -425,7 +472,7 @@ export function compileWorldSeedToBundle(rawSeed: WorldSeed): WorldSeedBundle {
 	const entityAliases = allEntities.flatMap((entity) => {
 		const entityId = seedEntityId(entity);
 		return entity.aliases.map((alias) => ({
-			id: stableId('alias', `${entityId}:${alias}`),
+			id: recordId('alias', `${entityId}:${alias}`),
 			storyId,
 			shelfId,
 			entityId,
@@ -440,7 +487,7 @@ export function compileWorldSeedToBundle(rawSeed: WorldSeed): WorldSeedBundle {
 	const factions = entities
 		.filter((entity) => entity.type === 'faction')
 		.map((entity) => ({
-			id: stableId('faction_record', String(entity.id)),
+			id: recordId('faction_record', String(entity.id)),
 			storyId,
 			shelfId,
 			entityId: entity.id,
@@ -461,7 +508,7 @@ export function compileWorldSeedToBundle(rawSeed: WorldSeed): WorldSeedBundle {
 			updatedAt: exportedAt,
 		}));
 	const storyThreads = seed.threads.map((thread, index) => ({
-		id: stableId('thread', `${shelfId}:${thread.description}:${index}`),
+		id: recordId('thread', `${shelfId}:${thread.description}:${index}`),
 		storyId,
 		shelfId,
 		description: thread.description,
@@ -478,7 +525,7 @@ export function compileWorldSeedToBundle(rawSeed: WorldSeed): WorldSeedBundle {
 		updatedAt: exportedAt,
 	}));
 	const sourceRefs = entities.flatMap((entity) => sourceEntryIds.map((sourceEntryId) => ({
-		id: stableId('sourceref', `${sourceEntryId}:${entity.id}`),
+		id: recordId('sourceref', `${sourceEntryId}:${entity.id}`),
 		storyId,
 		shelfId,
 		sourceType: 'story_entry',
@@ -522,7 +569,7 @@ export function compileWorldSeedToBundle(rawSeed: WorldSeed): WorldSeedBundle {
 			mode: seed.story.mode,
 			role: 'playable',
 			timelineMode: seed.story.timelineMode,
-			settings: {},
+			settings,
 			headerPrompt: null,
 			currentLocationId: null,
 			currentTurn: 0,
@@ -550,6 +597,7 @@ export function compileWorldSeedToBundle(rawSeed: WorldSeed): WorldSeedBundle {
 				mode: seed.story.mode,
 				role: 'playable',
 				timelineMode: seed.story.timelineMode,
+				settings,
 				metadata: { openingScene: seed.story.openingScene ?? null },
 				serverVersion: 1,
 				createdAt: exportedAt,
@@ -558,7 +606,7 @@ export function compileWorldSeedToBundle(rawSeed: WorldSeed): WorldSeedBundle {
 			storyEntries,
 			entities,
 			entityAliases,
-			relationships: buildRelationships(seed, shelfId, storyId, sourceEntryIds, exportedAt, entityIds),
+			relationships: buildRelationships(seed, shelfId, storyId, sourceEntryIds, exportedAt, entityIds, recordId),
 			factions,
 			storyThreads,
 			facts: [],
@@ -585,12 +633,13 @@ function buildRelationships(
 	sourceEntryIds: string[],
 	createdAt: string,
 	entityIds: Map<string, string>,
+	recordId: (prefix: string, value: string) => string,
 ): Record<string, unknown>[] {
 	return seed.relationships.map((relationship, index) => {
 		const sourceEntityId = resolveRelationshipEndpoint(relationship.source, 'source', entityIds);
 		const targetEntityId = resolveRelationshipEndpoint(relationship.target, 'target', entityIds);
 		return {
-			id: stableId('rel', `${relationship.source}:${relationship.target}:${relationship.type}:${index}`),
+			id: recordId('rel', `${relationship.source}:${relationship.target}:${relationship.type}:${index}`),
 			storyId,
 			shelfId,
 			sourceEntityId,
@@ -599,7 +648,7 @@ function buildRelationships(
 			label: relationship.label ?? null,
 			strength: relationship.strength,
 			bidirectional: false,
-			metadata: { scope: 'shared', source: 'mtherios-world-seed' },
+			metadata: { scope: 'shared', source: 'mtherios-world-seed', visibility: relationship.visibility },
 			sourceEntryIds,
 			sourceEventIds: [],
 			sourcePatchIds: [],
