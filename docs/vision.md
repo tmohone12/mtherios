@@ -1,6 +1,6 @@
 # Mtherios vision
 
-Product direction reviewed 2026-09-12. This document describes desired outcomes and tradeoffs. [ARCHITECTURE.md](../ARCHITECTURE.md) describes current source; dated plans and release reports record specific work and evidence.
+This document describes desired outcomes and tradeoffs. [ARCHITECTURE.md](../ARCHITECTURE.md) describes current source.
 
 ## The experience to build
 

@@ -1592,7 +1592,7 @@ describe('turn prompt harness', () => {
 		expect(report.prompt).toContain('The long-description sentinel');
 		expect(report.prompt).toContain('Player character:');
 		expect(report.prompt).toContain('[Appearance]: silver-gold hair and a controlled court mask');
-		expect(report.prompt).toContain('[Personality]: .');
+		expect(report.prompt).not.toContain('[Personality]: .');
 		expect(report.prompt).toContain('[Key History]: present in the current scene; action: weighing the envoy from the balcony');
 		expect(report.prompt).toContain('did: accepted exile to Yi Ti rather than fracture House Balaerys');
 		expect(report.prompt).toContain('[Affiliations]: House Balaerys (role=hidden heir; rank=family; status=active); Hidden Dragon Claim');
@@ -3301,9 +3301,10 @@ describe('turn prompt harness', () => {
 		const findings = evaluatePromptHarness(report, {
 			promptIncludes: [
 				'Old Blood Guest 1',
-				'Appearance: NPC 1 wears layered ceremonial silk',
-				'Personality: calculating court survivor 1',
-				'Voice:',
+				'[Appearance]: NPC 1 wears layered ceremonial silk',
+				'[Personality]: calculating court survivor 1',
+				'[Voice]:',
+				'Character npc_crowded_12 / Old Blood Guest 12',
 			],
 			maxTotalBeforeGenerationTokens: 4050,
 		});

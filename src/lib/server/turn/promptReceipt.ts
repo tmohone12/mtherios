@@ -39,19 +39,32 @@ export function buildContextSelection(input: {
 	dynamicRecords?: TurnPromptPacket['contextRecords'];
 }): ContextSelection {
 	const records = new Map<string, { kind: string; id: string; retained: number; chars: number }>();
-	for (const item of input.dynamicRecords ?? input.packet.dynamicContextRecords ?? input.packet.contextRecords) {
+	const isCharacter = (kind: string) => kind === 'requiredPlayer' || kind === 'requiredActors';
+	function record(item: TurnPromptPacket['contextRecords'][number], retained: number) {
 		const key = `${item.kind}:${item.id}`;
-		const retained = input.ranges.reduce((sum, range) => sum + Math.max(0, Math.min(item.end, range.end) - Math.max(item.start, range.start)), 0);
-		const candidate = { kind: item.kind, id: item.id, retained, chars: item.end - item.start };
+		const chars = item.end - item.start;
 		const prior = records.get(key);
-		// A repeated citation counts once; prefer its most complete occurrence.
-		if (!prior || retained / candidate.chars > prior.retained / prior.chars) records.set(key, candidate);
+		// Identity, current state and scoped cards are complementary, not alternate citations.
+		if (prior && isCharacter(item.kind)) {
+			prior.chars += chars;
+			prior.retained += retained;
+		} else if (!prior || retained / chars > prior.retained / prior.chars) {
+			records.set(key, { kind: item.kind, id: item.id, retained, chars });
+		}
+	}
+	for (const item of input.dynamicRecords ?? input.packet.dynamicContextRecords ?? input.packet.contextRecords) {
+		record(item, input.ranges.reduce((sum, range) => sum + Math.max(0, Math.min(item.end, range.end) - Math.max(item.start, range.start)), 0));
 	}
 	if (input.includeStable !== false) for (const item of input.packet.stableContextRecords ?? []) {
-		records.set(`${item.kind}:${item.id}`, { kind: item.kind, id: item.id, retained: item.end - item.start, chars: item.end - item.start });
+		record(item, item.end - item.start);
 	}
 	const groups = Object.entries(input.loaded).map(([kind, loaded]) => {
 		const items = [...records.values()].filter(item => item.kind === kind);
+		// Preparation supplies block counts; rebudgeting supplies the previous receipt's ID counts.
+		if (isCharacter(kind)) {
+			const blocks = input.packet.contextRecords.filter(item => item.kind === kind);
+			if (loaded === blocks.length) loaded = new Set(blocks.map(item => item.id)).size;
+		}
 		const dialogueIds = kind === 'recentEntries' ? input.packet.dialogueSourceIds : [];
 		const dialoguePartialIds = kind === 'recentEntries' && input.includeDialogue ? input.packet.dialoguePartialSourceIds ?? [] : [];
 		const sentIds = [...new Set(kind === 'recentEntries' ? (input.includeDialogue ? dialogueIds.filter(id => !dialoguePartialIds.includes(id)) : [])

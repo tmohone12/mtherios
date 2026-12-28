@@ -1,8 +1,12 @@
 # MythEngine
 
-A local AI role-play engine for long campaigns, formerly called Mtherios (Therios). A Node server owns the stories, the model calls and the background work; a SvelteKit browser client plays and edits them. Work in progress.
+A local AI role-play engine for long campaigns, formerly called Mtherios (Therios). A Node server owns the stories, the model calls and the background work; a SvelteKit browser client plays and edits them.
 
-## Start
+## Check an existing installation
+
+Run `npm run app:config` to identify the configured target and `npm run app:status` to verify the running build. Use the existing service manager for restarts. Do not run the installer over a live library.
+
+## Start on Windows
 
 Requirements: Node 22.19 or newer and Docker Desktop.
 
@@ -10,6 +14,8 @@ Requirements: Node 22.19 or newer and Docker Desktop.
 2. Run `Start.bat`, or `powershell.exe -ExecutionPolicy Bypass -File start.ps1`. It installs dependencies, starts PostgreSQL and Qdrant in Docker, applies database migrations, builds the app if no build exists, and serves it on the configured port.
 
 For development with rebuild on change: `npm run app:dev`.
+
+For a hosted library, see the [Linux VPS guide](docs/vps.md).
 
 ## Commands
 
@@ -32,4 +38,4 @@ For development with rebuild on change: `npm run app:dev`.
 
 - [AGENTS.md](AGENTS.md): how to work in this repository.
 - [ARCHITECTURE.md](ARCHITECTURE.md): how the system is built and which file owns what.
-- [docs/README.md](docs/README.md): product overview, guides, reference material and dated history.
+- [docs/README.md](docs/README.md): authoring, operations and troubleshooting.

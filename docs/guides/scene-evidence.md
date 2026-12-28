@@ -41,6 +41,12 @@ In **Preview**, pick the character or **Public**, a story position and scene top
 
 Position 0 is the beginning. An end position is the first transcript position where the record no longer applies. If another tab changes your story, review your draft before saving again. Reload the changed records before reapplying any conflicting edits. You can do all of the above in Lore. The remaining sections cover server setup, bulk operations and diagnostics.
 
+## When an action refers to someone indirectly
+
+For an action such as “I follow her” or “I dismount my dragon,” the server checks visible participants in recent same-scene narration. A unique first name can identify a character without a stored presence flag. A mention does not grant knowledge or establish a private conversation.
+
+When several candidates remain, the enabled Decisions service can make one additional `turn.context_route` request before the narrator prompt is assembled. It receives the action, a short public scene excerpt and candidate names. Low confidence, an unavailable service or an invalid answer keeps the local candidates. Inspection does not call the router. Distinguish selection from delivery: inspect the turn receipt, not just the cached system message.
+
 ## Enable and roll back
 
 1. Back up the local PostgreSQL database and verify the dump with `pg_restore --list`. A copy of `data/` alone cannot recover a campaign.

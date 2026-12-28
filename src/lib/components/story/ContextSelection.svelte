@@ -12,11 +12,20 @@
 	const checkpointGroup = $derived(selection.groups.find(group => group.kind === 'sceneCheckpointNotes'));
 	const visibleGroups = $derived(selection.groups.filter(group => group.loaded || group.selected));
 	const groupsWithIds = $derived(visibleGroups.filter(group => group.sentIds.length || group.partialIds.length || group.omittedIds.length));
+	const primarySpans = $derived(selection.requests?.find(request => request.id === 'primary')?.sourceSpans);
+	function retainedChars(kind: string, id: string) {
+		const totals = { system: 0, context: 0 };
+		for (const span of primarySpans ?? []) {
+			if (span.kind === kind && span.id === id) totals[span.section] += span.end - span.start;
+		}
+		return [totals.system && `System ${totals.system} chars`, totals.context && `Context ${totals.context} chars`]
+			.filter(Boolean).join(' · ') || 'No span data';
+	}
 </script>
 
 <Disclosure summary="What reached the narrator" class="context-selection">
 	<div class="selection">
-		<p class="ui-hint">Primary request selection. Sent counts fully retained excerpts. Partial excerpts lost text to the final budget. Omitted includes records excluded during selection.</p>
+		<p class="ui-hint">Selected records were chosen before budgeting. Sent means fully retained in the primary request. Partial means only some text remained. Omitted includes records never selected.</p>
 		{#if selection.requests?.length}
 			<div class="selection-requests">
 				{#each selection.requests as request (request.id)}
@@ -51,15 +60,21 @@
 			</table>
 		</div>
 		{#if groupsWithIds.length}
-			<Disclosure quiet summary="Source IDs">
+			<Disclosure quiet summary="Source IDs and retained text lengths">
 				<dl class="selection-stack">
 					{#each groupsWithIds as group (group.kind)}
 						<div>
 							<dt class="selection-group">{labels[group.kind] ?? group.kind}</dt>
 							<dd class="selection-ids">
-								{#if group.sentIds.length}<span>Sent: {#each group.sentIds as id, index (index)}{#if index}, {/if}{#if sourceHref(id)}<a href={sourceHref(id)} class="ui-link">{id}</a>{:else}{id}{/if}{/each}</span>{/if}
-								{#if group.partialIds.length}<span>Partial: {group.partialIds.join(', ')}</span>{/if}
-								{#if group.omittedIds.length}<span>Omitted: {group.omittedIds.join(', ')}</span>{/if}
+								{#if group.kind === 'requiredPlayer' || group.kind === 'requiredActors'}
+									{#each group.sentIds as id (id)}<span>{id} · Sent · {retainedChars(group.kind, id)}</span>{/each}
+									{#each group.partialIds as id (id)}<span>{id} · Partial · {retainedChars(group.kind, id)}</span>{/each}
+									{#each group.omittedIds as id (id)}<span>{id} · Selected, not sent</span>{/each}
+								{:else}
+									{#if group.sentIds.length}<span>Sent: {#each group.sentIds as id, index (index)}{#if index}, {/if}{#if sourceHref(id)}<a href={sourceHref(id)} class="ui-link">{id}</a>{:else}{id}{/if}{/each}</span>{/if}
+									{#if group.partialIds.length}<span>Partial: {group.partialIds.join(', ')}</span>{/if}
+									{#if group.omittedIds.length}<span>Omitted: {group.omittedIds.join(', ')}</span>{/if}
+								{/if}
 							</dd>
 						</div>
 					{/each}

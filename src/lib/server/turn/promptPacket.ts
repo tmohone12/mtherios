@@ -205,7 +205,6 @@ const PORTRAYAL_PERSONALITY_CHAR_LIMIT = 360;
 const PORTRAYAL_VOICE_CHAR_LIMIT = 220;
 const PORTRAYAL_MANNERISMS_CHAR_LIMIT = 220;
 const PORTRAYAL_SUFFIX_CHAR_LIMIT = 1400;
-const CHARACTER_BLOCK_LIMIT = 4;
 /** Narrations read for names of the scene's cast: the latest and the one before it, when it is the same scene. */
 const SCENE_CAST_NARRATIONS = 2;
 const SCENE_CAST_TEXT_CHARS = 6000;
@@ -360,20 +359,24 @@ function characterFactionLines(ctx: TurnContext, entity: TurnContext['entities']
 	return Array.from(new Set([...memberships, ...factionTags]));
 }
 
+// A placeholder in an imported sheet must not mask an authored fallback.
+function playerFields(source: Record<string, unknown>) {
+	return Object.fromEntries(Object.entries(source).filter(([, value]) =>
+		typeof value !== 'string' || !/^[.\s]*$/.test(value)));
+}
+
 function renderPlayerCharacter(ctx: TurnContext, entity: TurnContext['entities'][number] | null, reputation: string, nameHolder = false): { identity: string; current: string } {
 	if (!entity) return { identity: '', current: '' };
 	const state = entity ? asRecord(entity.state) : {};
 	const metadata = entity ? metadataWithOriginal(entity) : {};
-	const playerPrompt = typeof state.playerPrompt === 'string'
-		? state.playerPrompt.trim()
-		: typeof metadata.playerPrompt === 'string'
-			? metadata.playerPrompt.trim()
-			: '';
+	const fields = playerFields(state);
+	const authored = {...playerFields(asRecord(metadata.originalMetadata)), ...playerFields(metadata)};
+	const playerPrompt = characterStringValue(fields, authored, ['playerPrompt'], PLAYER_CHARACTER_PROMPT_CHAR_LIMIT);
 	const assetsValue = Array.isArray(state.assets) ? state.assets : metadata.assets;
 	const assets = asStringArray(assetsValue).map((item) => item.trim()).filter(Boolean).slice(0, 20);
 	// The identity block is part of the cached prefix, so it holds only stable physical features; the
 	// outfit changes most turns and rides in the per-turn block instead of invalidating the cache.
-	const appearance = characterStringValue(state, metadata, ['appearance'], PORTRAYAL_APPEARANCE_CHAR_LIMIT);
+	const appearance = characterStringValue(fields, authored, ['appearance'], PORTRAYAL_APPEARANCE_CHAR_LIMIT);
 	const presentation = characterStringValue(state, metadata, ['presentation'], 200);
 	// [Hit Points] below carries the player's HP with its rule.
 	const currentState = entity ? characterCurrentState(entity, state, metadata, ctx.entities).filter((line) => !line.startsWith('HP: ')) : [];
@@ -390,10 +393,13 @@ function renderPlayerCharacter(ctx: TurnContext, entity: TurnContext['entities']
 	const capabilities = readPlayerCapabilities(state.playerCapabilities ?? metadata.playerCapabilities);
 	if (entity) {
 		identity.push(`- Name: ${entity.name}`);
-		identity.push(`[Appearance]: ${appearance || '.'}`);
-		identity.push(`[Personality]: ${characterPersonalityValue(state, metadata)}`);
-		identity.push(`[bio]: ${characterBioValue(entity, state, metadata, PLAYER_DESCRIPTION_CHAR_LIMIT)}`);
-		if (playerPrompt) identity.push(`[bio]: ${compact(playerPrompt, PLAYER_CHARACTER_PROMPT_CHAR_LIMIT)}`);
+		const personality = characterPersonalityValue(fields, authored);
+		const description = entity.description?.replace(/^[.\s]+$/, '') ?? '';
+		const bio = characterBioValue({...entity, description}, fields, authored, PLAYER_DESCRIPTION_CHAR_LIMIT);
+		if (appearance) identity.push(`[Appearance]: ${appearance}`);
+		if (personality !== '.') identity.push(`[Personality]: ${personality}`);
+		if (bio !== '.') identity.push(`[bio]: ${bio}`);
+		if (playerPrompt) identity.push(`[bio]: ${playerPrompt}`);
 		if (presentation) current.push(`[Current presentation]: ${presentation}`);
 		const developments = readCharacterDevelopments(state);
 		if (developments.length) current.push(`[Developments]: ${newestWithin(developments, 12, PLAYER_DESCRIPTION_CHAR_LIMIT)}`);
@@ -749,7 +755,6 @@ function renderCharacterBlocks(ctx: TurnContext, characters: TurnContext['entiti
 	const lines = characters
 		.filter((entity) => isUsableEntity(entity) && entity.type === 'character')
 		.filter((entity) => entity.id !== excludeEntityId)
-		.slice(0, CHARACTER_BLOCK_LIMIT)
 		.map((entity) => {
 			const recordedState = asRecord(entity.state);
 			// Project this turn's physical presence on a copy; remote voice does not imply arrival.
@@ -1087,7 +1092,7 @@ function compactSpeakerFocus(characters: TurnContext['entities'], scene: TurnCon
 	const topics = segments.filter(segment => /^(?:about|regarding|concerning)\b/iu.test(segment));
 	const tails = new Set(topics.filter(segment => segment.includes(',')).map(segment => normalizeLookup(segment.slice(segment.lastIndexOf(',') + 1))));
 	const address = segments.filter(segment => !/^(?:about|regarding|concerning)\b/iu.test(segment)).join(' ');
-	// Resolve names before either cast limit. A shared alias is not a choice of addressee.
+	// Resolve names before ordering the cast. A shared alias is not a choice of addressee.
 	const owners = new Map<string, Set<string>>();
 	const words = ` ${normalizeLookup(address)} `;
 	const shortNames = new Set((action.match(/\b[A-Z][a-z]{2}\b/g) ?? []).map(normalizeLookup));
@@ -1116,9 +1121,9 @@ function compactSpeakerFocus(characters: TurnContext['entities'], scene: TurnCon
 		.filter(actor => actor.type === 'character' && actor.id !== playerId);
 	const addressed = eligible.filter(actor => named.has(actor.id));
 	// An attributed line protects its speaker in a crowd. It does not resolve a pronoun or grant knowledge.
-	const ordered = uniqueEntities([...addressed, ...eligible.filter(actor => actor.id === last), ...eligible]).slice(0, CHARACTER_BLOCK_LIMIT);
+	const ordered = uniqueEntities([...addressed, ...eligible.filter(actor => actor.id === last), ...eligible]);
 	const continuing = topics.length && !addressed.length && ordered[0]?.id === last ? last : undefined;
-	return { addressed: addressed.slice(0, CHARACTER_BLOCK_LIMIT), ordered, continuing };
+	return { addressed, ordered, continuing };
 }
 
 function selectCharacterBlockEntities(input: {
@@ -2052,7 +2057,8 @@ export function buildTurnPrompt(
 		.filter((item) => item.isIncluded)
 		.sort((a, b) => (a.rank - b.rank) || (a.index - b.index))
 		.map((item) => item.entity);
-	const presentEntities = sceneCandidates.slice(0, PRESENT_ENTITY_LIMIT);
+	// The scenery budget must not evict eligible characters from the Decisions roster.
+	const presentEntities = sceneCandidates.filter((entity, index) => entity.type === 'character' || index < PRESENT_ENTITY_LIMIT);
 	const presentEntityIds = new Set(presentEntities.map((entity) => entity.id));
 	const entityNameById = new Map(activeEntities.map((entity) => [entity.id, entity.name]));
 	const relevantFactions = selectRelevantFactions(ctx, retrieved, presentEntityIds, {
@@ -2223,9 +2229,16 @@ export function buildTurnPrompt(
 		? uniqueEntities([...addressedActors, ...characterBlockEntities]) : characterBlockEntities;
 	const evidence = ctx.sceneEvidence;
 	const scopedCards = new Map(evidence?.cards.map(card => [card.id,card.text]));
+	if (!cutaway && protagonist && evidence?.focus.playerId === protagonist.id) {
+		const player = evidence.cards.find(card => card.id === protagonist.id)?.player;
+		if (player) {
+			playerCharacter.identity += '\n' + player.heritage;
+			if (player.dynamic) scopedCards.set(protagonist.id, player.dynamic);
+			else scopedCards.delete(protagonist.id);
+		}
+	}
 	const cardEntities = (evidence ? evidence.cards.flatMap(card => characters.find(e => e.id === card.id) ?? []) : orderedCharacters)
-		.filter(entity => isUsableEntity(entity) && entity.type === 'character' && entity.id !== protagonist?.id)
-		.slice(0, CHARACTER_BLOCK_LIMIT);
+		.filter(entity => isUsableEntity(entity) && entity.type === 'character' && entity.id !== protagonist?.id);
 	const actionText = ` ${normalizeLookup(options.playerAction ?? '')} `;
 	const actorNameTokens = cardEntities.map(entity => normalizeLookup(entity.name).split(' ').filter(token => token.length >= 4));
 	const addressedIds = evidence ? new Set(evidence.focus.addressed) : focus ? new Set(focus.addressed.map(actor => actor.id))
@@ -2234,9 +2247,10 @@ export function buildTurnPrompt(
 				&& actorNameTokens.filter(tokens => tokens.includes(token)).length === 1)).map(entity => entity.id));
 	// The addressed character gets the largest card so its personality and voice survive budgeting.
 	// For an ensemble the scene tier retains each voice and current aims without
-	// spending the entire request on four full biographies.
+	// spending the entire request on full biographies.
 	const ensemble = target && (addressedIds.size > 2 || (addressedIds.size > 1 && (options.extraReserveTokens ?? 0) > 1000));
-	const cardTier = (entityId: string): CharacterCardTier => addressedIds.has(entityId) && !ensemble ? 'addressed' : 'scene';
+	const cardTier = (entityId: string): CharacterCardTier => addressedIds.has(entityId) && !ensemble
+		? 'addressed' : cardEntities.length > 6 ? 'ensemble' : 'scene';
 	const cardPresence = (actor: TurnContext['entities'][number]) =>
 		focus && requiresLiveChannel(actor) ? false : sceneEntityIds.has(actor.id) ? true : undefined;
 	// Speaker cards are the character's own knowledge; GM-only timeline links stay in the narrator view.
@@ -2248,11 +2262,11 @@ export function buildTurnPrompt(
 	const actionActors = dialogueActorCards.filter(actor => addressedIds.has(actor.id) || actor.id === focus?.continuing);
 	const narratorActorIds = new Set((actionActors.length ? actionActors : dialogueActorCards).map(actor => actor.id));
 	if (povActor) narratorActorIds.add(povActor.id);
-	const cardedEntityIds = new Set(orderedCharacters.slice(0, CHARACTER_BLOCK_LIMIT).map(entity => entity.id));
+	const cardedEntityIds = new Set(cardEntities.map(entity => entity.id));
 	const factionEntityIds = new Set(relevantFactions.map(faction => faction.entityId));
 	const entityLines = presentEntities.filter(entity => !evidence || entity.type !== 'character' || narratorActorIds.has(entity.id)).filter((entity) => entity.id !== protagonist?.id
 		&& entity.type !== 'faction' && (entity.type === 'character' || !factionEntityIds.has(entity.id))).map((entity) =>
-		`- ${entity.type}: ${entity.name}${(target || evidence) && narratorActorIds.has(entity.id) ? '' : renderEntityPortrayal(entity.state, cardedEntityIds.has(entity.id) ? 'compact' : portrayalMode)}${entity.description && !cardedEntityIds.has(entity.id) && !narratorActorIds.has(entity.id) ? ` - ${compact(entity.description, portrayalMode === 'compact' ? 120 : entity.type === 'character' ? CHARACTER_DESCRIPTION_CHAR_LIMIT : 260)}` : ''}`
+		`- ${entity.type}: ${entity.name}${(target || evidence || portrayalMode === 'compact') && narratorActorIds.has(entity.id) ? '' : renderEntityPortrayal(entity.state, cardedEntityIds.has(entity.id) ? 'compact' : portrayalMode)}${entity.description && !cardedEntityIds.has(entity.id) && !narratorActorIds.has(entity.id) ? ` - ${compact(entity.description, portrayalMode === 'compact' ? 120 : entity.type === 'character' ? CHARACTER_DESCRIPTION_CHAR_LIMIT : 260)}` : ''}`
 	);
 	const beliefLines = selectedBeliefs.filter(belief => narratorActorIds.has(belief.believerEntityId)).map(belief => {
 		const owner = entityNameById.get(belief.believerEntityId) ?? belief.believerEntityId;
@@ -2680,7 +2694,7 @@ export function buildTurnPrompt(
 		...(actionActors.length === 1 ? { standingOwnerId: actionActors[0].id } : {}),
 		dialogueActorCards,
 		sceneCast: uniqueEntities([...cardEntities, ...presentEntities.filter(entity => entity.type === 'character' && isUsableEntity(entity) && entity.id !== protagonist?.id)])
-			.slice(0, 8).map(entity => ({ id: entity.id, name: entity.name })),
+			.map(entity => ({ id: entity.id, name: entity.name })),
 		dialogueSourceIds,
 		dialoguePartialSourceIds: renderedMessages.filter(message => message.partial).map(message => message.sourceId),
 		...(sceneCheckpoint && !contextBlocksDropped.includes('sceneContinuity') ? { sceneCheckpoint } : {}),

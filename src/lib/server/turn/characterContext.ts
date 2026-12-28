@@ -12,7 +12,7 @@ import { asRecord } from '$lib/server/values';
 
 export const CHARACTER_CONTRACT_VERSION = 1;
 
-export type CharacterCardTier = 'addressed' | 'scene';
+export type CharacterCardTier = 'addressed' | 'scene' | 'ensemble';
 /** narrator: GM view, may include GM-only links. actor: what the character itself knows. */
 export type CharacterCardView = 'narrator' | 'actor';
 
@@ -188,6 +188,8 @@ interface TierLimits { budget: number; budgetWithContinuity: number; appearance:
 	keyHistoryItem: number; affiliations: number; voice: number; continuityLines: number; continuityLine: number; examples: number }
 /** Scene limits match the card budget used before the contract; the addressed character gets room to be portrayed. */
 const TIERS: Record<CharacterCardTier, TierLimits> = {
+	// Share space across a crowd without dropping participants from the cast.
+	ensemble: { budget: 900, budgetWithContinuity: 1200, appearance: 90, personality: 125, biography: 160, goals: 100, keyHistoryItem: 70, affiliations: 80, voice: 120, continuityLines: 3, continuityLine: 160, examples: 0 },
 	scene: { budget: 1400, budgetWithContinuity: 1800, appearance: 140, personality: 260, biography: 280, goals: 180, keyHistoryItem: 95, affiliations: 100, voice: 200, continuityLines: 5, continuityLine: 220, examples: 0 },
 	addressed: { budget: 4200, budgetWithContinuity: 4200, appearance: 500, personality: 1200, biography: 900, goals: 500, keyHistoryItem: 160, affiliations: 300, voice: 900, continuityLines: 8, continuityLine: 320, examples: 180 },
 };
