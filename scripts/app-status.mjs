@@ -62,11 +62,15 @@ function printStatus(status, url) {
 	console.log(`  jobs:     ${config.turnJobsEnabled ? 'run after each turn' : 'off (run by hand with jobs.runDue)'}`);
 	console.log(`  qdrant:   ${serviceLine(qdrant)} ${config.qdrantUrl || ''}`);
 	printQdrantCollections(qdrant);
-	console.log(`  ollama:   ${serviceLine(ollama)} ${config.ollamaUrl || ''}`);
+	console.log(`  ollama:   ${config.localKevEnabled === false && config.localEmbeddingsEnabled === false ? 'disabled' : serviceLine(ollama)} ${config.ollamaUrl || ''}`);
 	console.log(`  wiki:     ${config.wikiEmbedProvider || 'unknown'} / ${config.wikiEmbedModel || 'unknown'}, auto-index ${config.wikiAutoIndexStoryVaults ? 'on' : 'off'}`);
 	printWikiStatus(wiki, qdrant);
 	console.log(`  memory:   chapters every ${config.chapterThreshold ?? 'unknown'} completed turns, arcs every ${config.chaptersPerArc ?? 'unknown'} chapters`);
 	console.log(`  vectors:  ${config.memoryEmbeddingsConfigured ? `${config.memoryEmbeddingProvider} / ${config.memoryEmbeddingModel} (${config.memoryEmbeddingDimensions}d)` : 'disabled'}`);
+	if (jobs.error || jobs.total == null) {
+		console.log('  backlog:  unavailable');
+		return;
+	}
 	console.log(`  backlog:  total=${jobs.total ?? 0} ready=${jobs.ready ?? 0} retry=${jobs.retry ?? 0} running=${jobs.running ?? 0} delayed=${jobs.delayed ?? 0} failed=${jobs.failed ?? 0}`);
 	printRecentFailures(jobs.recentFailures);
 	console.log('');
