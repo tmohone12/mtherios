@@ -35,7 +35,11 @@ import { getJevCooldownRemainingMs } from '$lib/server/turn/jev';
 import { createTimingRecorder, type TimingEntry, type TimingRecorder } from '$lib/server/performance/timing';
 import { mapWithConcurrency, readGenerationConcurrency } from '$lib/server/performance/concurrency';
 import { buildTurnDebugSnapshot } from '$lib/server/turn/debugSnapshot';
-import { filterNarrativeContextEntries, loadCanonicalCharacters, loadClassifierAgreements, loadClassifierLocations, loadClassifierFactions, loadGameplayItems } from '$lib/server/turn/context';
+import { filterNarrativeContextEntries } from '$lib/server/turn/context';
+import { extractionInputs } from '$lib/server/turn/extractionInputs';
+import { closeEmptySceneOperation, loadScenePrior, validScenePair } from '../scene/operation';
+import type { ClassifierPrior } from '../scene/classifier';
+import { guardDueFeedback } from '../scene/due';
 import type { CharacterContextRecord } from '$lib/utils/characterState';
 import { classifyBackendJobFailure, describeBackendJobError, type BackendJobFailureCause, type BackendJobFailureClass } from './failureClassification';
 export { classifyBackendJobFailure } from './failureClassification';
@@ -465,6 +469,8 @@ export function deferredExtractionSourcePairError(input: {
 	if (player.type !== 'user_action' || assistant.type !== 'narration') return 'source_entry_types_changed';
 	if (assistant.parentId !== player.id) return 'source_entry_pair_changed';
 	if (player.content !== input.playerText || assistant.content !== input.narration) return 'source_entry_content_changed';
+	const revision = asRecord(assistant.metadata).scenePriorRevision;
+	if (revision !== undefined && !validScenePair(player,assistant,revision)) return 'source_scene_scope_changed';
 	for (const entry of [player, assistant]) {
 		const metadata = asRecord(entry.metadata);
 		if (metadata.nonCanon === true || metadata.actionType === 'ooc' || metadata.narrativeMode === 'ooc') {
@@ -674,6 +680,7 @@ export function projectionFingerprint(value: unknown): string {
 }
 
 export function buildDeferredStateExtractionPrompt(input: {
+	scenePrior?: ClassifierPrior;
 	campaignMetadata?: unknown;
 	playerText: string;
 	narration: string;
@@ -690,12 +697,13 @@ export function buildDeferredStateExtractionPrompt(input: {
 }): { prompt: string; compactRecovery: boolean } {
 	if (input.attemptCount <= 1) {
 		return {
-			prompt: buildStateExtractionPrompt(input.playerText, input.narration, input.responseSchema, input.characters, input.agreements, input.locations, input.factions, input.campaignMetadata, input.dueEventCandidates, input.items, input.narratorChanges),
+			prompt: buildStateExtractionPrompt(input.playerText, input.narration, input.responseSchema, input.characters, input.agreements, input.locations, input.factions, input.campaignMetadata, input.dueEventCandidates, input.items, input.narratorChanges, input.scenePrior),
 			compactRecovery: false,
 		};
 	}
 	return {
 		prompt: buildStateExtractionRepairPrompt({
+			scenePrior: input.scenePrior,
 			campaignMetadata: input.campaignMetadata,
 			dueEventCandidates: input.dueEventCandidates,
 			characters: input.characters,
@@ -3116,7 +3124,16 @@ export async function extractTurnState(job: BackendJobRow, recorder?: TimingReco
 	const initialSources = await timePhase(recorder, 'job.extract_turn_state.validate_sources', {}, validateSources);
 	if (initialSources.error) return skip(initialSources.error, 'initial');
 	// The narrator's own list of what this passage changed, saved with the narration.
-	const narratorChanges = narratorChangesFromMetadata(initialSources.entries.find(entry => entry.id === assistantEntryId)?.metadata);
+	const sourceMetadata = initialSources.entries.find(entry => entry.id === assistantEntryId)?.metadata;
+	const narratorChanges = narratorChangesFromMetadata(sourceMetadata);
+	// A restart, flag change, rewrite or edit must never downgrade a frozen job to a live-state read.
+	const frozenRevision = asRecord(sourceMetadata).scenePriorRevision;
+	if (frozenRevision !== payload.scenePriorRevision) return skip('scene_marker_changed','initial');
+	const scenePrior = frozenRevision === undefined ? undefined
+		: await loadScenePrior(getDb(), job.storyId, assistantEntryId, playerText, narration);
+	if (frozenRevision !== undefined && (!scenePrior || scenePrior.revision !== frozenRevision
+		|| sourceFingerprint !== turnStateSourceFingerprint(playerText, narration))) return skip('stale_scene_revision', 'initial');
+	const scene = scenePrior ? {dueEventCandidates, narration} : undefined;
 	const memorySettingsPayload = asRecord(payload.memorySettings);
 	const memorySettings = {
 		chapterThreshold: asOptionalInt(memorySettingsPayload.chapterThreshold, 5, 200),
@@ -3160,23 +3177,16 @@ export async function extractTurnState(job: BackendJobRow, recorder?: TimingReco
 	const classifierGeneration = classifierService.generation;
 	const classifierMaxTokens = classifierGenerationMaxTokens(classifierGeneration);
 	const classifierSystem = classifierService.systemPromptOverride?.trim() || DEFAULT_STATE_EXTRACTION_SYSTEM;
-	const stateExtractionResponseSchema = buildStateExtractionResponseSchema();
-	const classifierCharacters = await loadCanonicalCharacters(job.storyId);
-	const classifierAgreements = await loadClassifierAgreements(job.storyId, `${playerText}\n${narration}`);
-	const classifierLocations = await loadClassifierLocations(job.storyId);
-	const classifierFactions = await loadClassifierFactions(job.storyId);
-	const classifierItems = await loadGameplayItems(job.storyId);
+	const stateExtractionResponseSchema = buildStateExtractionResponseSchema(Boolean(scenePrior));
+	const inputs = await extractionInputs(job.storyId, playerText, narration, scenePrior);
+	const {characters:classifierCharacters, locations:classifierLocations} = inputs;
 	let decisionService: Promise<DecisionService | null> | null = null;
 	// Resolved once, only when needed; an unavailable Decisions role leaves the Classifier path unchanged.
 	const classifierDecisionService = () => decisionService ??= resolveDecisionService().catch(() => null);
-	const [campaignStory] = await getDb().select({ metadata: stories.metadata }).from(stories).where(eq(stories.id, job.storyId)).limit(1);
+	const [campaignStory] = scenePrior ? [] : await getDb().select({ metadata: stories.metadata }).from(stories).where(eq(stories.id, job.storyId)).limit(1);
 	const context = {
-		campaignMetadata: campaignStory?.metadata,
-		characters: classifierCharacters,
-		agreements: classifierAgreements,
-		locations: classifierLocations,
-		factions: classifierFactions,
-		items: classifierItems,
+		campaignMetadata: scenePrior?.campaignMetadata ?? campaignStory?.metadata,
+		...inputs, scenePrior,
 		dueEventCandidates,
 		narratorChanges,
 		playerText,
@@ -3299,7 +3309,8 @@ export async function extractTurnState(job: BackendJobRow, recorder?: TimingReco
 		// nothing for this turn, let the Decisions model settle where the player is and who is present.
 		const lastChance = backendJobFailure(job, error).status === 'failed';
 		const basics = lastChance ? await timePhase(recorder, 'job.extract_turn_state.scene_basics_fallback', {}, async () => {
-			const [scene] = await getDb().select({ currentLocationId: stories.currentLocationId, settings: stories.settings }).from(stories).where(eq(stories.id, job.storyId)).limit(1);
+			const [scene] = scenePrior ? [{currentLocationId:scenePrior.currentLocationId, settings:{playerEntityId:scenePrior.playerEntityId}}]
+				: await getDb().select({ currentLocationId: stories.currentLocationId, settings: stories.settings }).from(stories).where(eq(stories.id, job.storyId)).limit(1);
 			const playerEntityId = typeof asRecord(scene?.settings).playerEntityId === 'string' ? String(asRecord(scene?.settings).playerEntityId)
 				: classifierCharacters.find(row => asRecord(row.state).isProtagonist === true)?.id ?? null;
 			return sceneBasicsFallback({
@@ -3320,7 +3331,7 @@ export async function extractTurnState(job: BackendJobRow, recorder?: TimingReco
 	let applyStarted = false;
 	try {
 		try {
-			parsedUpdate = timePhaseSync(recorder, 'job.extract_turn_state.parse_update', {}, () => parseStateExtractionResult(extractionResult.text));
+			parsedUpdate = timePhaseSync(recorder, 'job.extract_turn_state.parse_update', {}, () => parseStateExtractionResult(extractionResult.text,scene));
 		} catch (validationError) {
 			// A retried (compact recovery) answer gets the same repair and salvage as a first answer.
 			await log('error', extractionResult, {
@@ -3329,7 +3340,7 @@ export async function extractTurnState(job: BackendJobRow, recorder?: TimingReco
 			// The Decisions model fills invalid judgment fields before a second Classifier call is spent.
 			const decisions = await classifierDecisionService();
 			const judged = decisions ? await timePhase(recorder, 'job.extract_turn_state.decision_judgments', {}, () => decideExtractionJudgments({
-				service: decisions, text: extractionResult.text, narration, characters: classifierCharacters, storyId: job.storyId,
+				service: decisions, text: extractionResult.text, narration, characters: classifierCharacters, storyId: job.storyId, scene,
 			})) : null;
 			if (judged) {
 				parsedUpdate = judged.parsed;
@@ -3344,7 +3355,8 @@ export async function extractTurnState(job: BackendJobRow, recorder?: TimingReco
 				extractionResult = repaired.result;
 				const repairedSources = await timePhase(recorder, 'job.extract_turn_state.revalidate_sources_after_repair', {}, validateSources);
 				if (repairedSources.error) return await skip(repairedSources.error, 'not_started');
-				parsedUpdate = timePhaseSync(recorder, 'job.extract_turn_state.parse_repaired_update', {}, () => parseRepairedStateExtraction(extractionResult.text, initialExtractionText));
+				parsedUpdate = timePhaseSync(recorder, 'job.extract_turn_state.parse_repaired_update', {}, () => scene
+					? parseStateExtractionResult(extractionResult.text,scene) : parseRepairedStateExtraction(extractionResult.text, initialExtractionText));
 				if (parsedUpdate.warnings.length) Object.assign(logMetadata, { salvageWarnings: parsedUpdate.warnings });
 			}
 		}
@@ -3360,16 +3372,21 @@ export async function extractTurnState(job: BackendJobRow, recorder?: TimingReco
 			}
 		}
 		const realDueEventCandidates = dueEventCandidates.filter(candidate => !isFactionCueCandidate(candidate.id));
-		const feedbackAppliedEventIds = realDueEventCandidates.length ? await applyDueEventFeedback({
-			storyId: job.storyId, assistantEntryId, playerText, narration, sourceFingerprint,
-			currentTurn: timelineTurn ?? 0, candidates: realDueEventCandidates,
-			feedback: parsedUpdate.dueEventFeedback,
-		}) : [];
-		if (factionCue.success && dueEventCandidates.some(candidate => isFactionCueCandidate(candidate.id))) {
-			await applyFactionCueFeedback({ storyId: job.storyId, assistantEntryId, playerText, narration,
-				sourceFingerprint, cue: factionCue.data, feedback: parsedUpdate.dueEventFeedback });
-		}
-		if (parsedUpdate.operationCount === 0) {
+		const feedback = scenePrior ? guardDueFeedback(dueEventCandidates,parsedUpdate.dueEventFeedback,narration)
+			: parsedUpdate.dueEventFeedback;
+		const applyFeedback = async (transaction?: ProcessorTransaction) => {
+			const source = {storyId: job.storyId, assistantEntryId, playerText, narration, sourceFingerprint, feedback,
+				...(transaction ? {transaction} : {})};
+			const ids = realDueEventCandidates.length ? await applyDueEventFeedback({
+				...source, currentTurn: timelineTurn ?? 0, candidates: realDueEventCandidates,
+			}) : [];
+			if (factionCue.success && dueEventCandidates.some(candidate => isFactionCueCandidate(candidate.id))) {
+				await applyFactionCueFeedback({...source, cue: factionCue.data});
+			}
+			return ids;
+		};
+		const feedbackAppliedEventIds = scenePrior ? [] : await applyFeedback();
+		if (!scenePrior && parsedUpdate.operationCount === 0) {
 			await timePhase(recorder, 'job.extract_turn_state.log_success', {}, () => log('success', extractionResult, {
 				parseOutcome: 'valid', applyOutcome: 'no_changes', operationCount: 0,
 				finishReason: extractionResult.finishReason ?? null,
@@ -3421,6 +3438,9 @@ export async function extractTurnState(job: BackendJobRow, recorder?: TimingReco
 				.limit(1);
 			if (!story) throw new Error(`Story not found: ${job.storyId}`);
 
+			if (scenePrior && story.serverVersion !== scenePrior.revision + 1) {
+				return {sourceError:'stale_scene_revision'} as const;
+			}
 			const applySources = await loadDeferredExtractionSourcePair({
 				storyId: job.storyId,
 				playerEntryId,
@@ -3430,6 +3450,9 @@ export async function extractTurnState(job: BackendJobRow, recorder?: TimingReco
 			}, tx, true);
 			if (applySources.error) {
 				return { sourceError: applySources.error } as const;
+			}
+			if (scenePrior && asRecord(applySources.entries.find(e=>e.id===assistantEntryId)?.metadata).scenePriorRevision!==scenePrior.revision) {
+				return {sourceError:'scene_marker_changed'} as const;
 			}
 			const sourcePosition = applySources.entries.find((entry) => entry.id === assistantEntryId)?.position;
 			if (typeof sourcePosition !== 'number') {
@@ -3448,6 +3471,7 @@ export async function extractTurnState(job: BackendJobRow, recorder?: TimingReco
 				.orderBy(asc(storyEntries.position))
 				.limit(1);
 			const suppressedTransientState = Boolean(laterNarration);
+			if (scenePrior && laterNarration) return {sourceError:'later_scene'} as const;
 			const update = suppressedTransientState
 				? preserveDurableDeferredState(parsedUpdate!.update)
 				: parsedUpdate!.update;
@@ -3462,6 +3486,7 @@ export async function extractTurnState(job: BackendJobRow, recorder?: TimingReco
 				if (!versionRow) throw new Error(`Story not found while applying deferred state: ${job.storyId}`);
 				serverVersion = versionRow.serverVersion;
 				applied = await applyValidatedTurnUpdate({
+					...(scenePrior ? {sceneEvidence:true} : {}),
 					storyId: job.storyId,
 					playerEntryId,
 					assistantEntryId,
@@ -3486,6 +3511,14 @@ export async function extractTurnState(job: BackendJobRow, recorder?: TimingReco
 					warnings: [] as string[],
 					effects: [] as ApplyTurnUpdateResult['effects'],
 				};
+			}
+			if (scenePrior) {
+				if (!hasOps) await closeEmptySceneOperation(tx,job.storyId,assistantEntryId,scenePrior.revision,sourceFingerprint,sourcePosition);
+				applied.eventIds.push(...await applyFeedback(tx));
+				if (dueEventCandidates.length) {
+					const [current] = await tx.select({version:stories.serverVersion}).from(stories).where(eq(stories.id,job.storyId));
+					serverVersion = current.version;
+				}
 			}
 			if (suppressedTransientState) applied.warnings.push(DEFERRED_STALE_TRANSIENT_WARNING);
 			if (hasOps && (applied.eventIds.length > 0 || applied.memoryNodeIds.length > 0 || applied.patchIds.length > 0)) {
@@ -3544,10 +3577,10 @@ export async function extractTurnState(job: BackendJobRow, recorder?: TimingReco
 			reasoningTokens: extractionResult.usage.reasoningTokens ?? null,
 		}, { snapshot: 'output' }));
 		return {
-			status: noChanges ? 'no_changes' : 'applied',
+			status: noChanges ? scenePrior && applied.eventIds.length ? 'event_feedback_applied' : 'no_changes' : 'applied',
 			serverVersion,
 			operationCount: noChanges ? 0 : parsedUpdate.operationCount,
-			...(noChanges ? { skipped: 'later_turn_transient_state' } : {}),
+			...(noChanges && suppressedTransientState ? { skipped: 'later_turn_transient_state' } : {}),
 			suppressedTransientState,
 			parseWarnings: parsedUpdate.warnings.length,
 			warnings: applied.warnings,

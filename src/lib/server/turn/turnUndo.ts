@@ -17,6 +17,7 @@ type Row = Record<string, unknown>;
 /** Logged tables, parents before children: rows are re-created in this order and removed in reverse. */
 const UNDO_TABLES: ReadonlyArray<{ name: string; key: readonly string[] }> = [
 	{ name: 'stories', key: ['id'] },
+	{ name: 'scene_libraries', key: ['story_id', 'revision'] },
 	{ name: 'story_entries', key: ['id'] },
 	{ name: 'entities', key: ['id'] },
 	{ name: 'factions', key: ['id'] },

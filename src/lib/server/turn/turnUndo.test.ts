@@ -44,7 +44,7 @@ describe('taking a turn back', () => {
 	});
 
 	it('logs every table the undo knows how to restore, and nothing else', () => {
-		const migration = ['0059_turn_undo', '0068_delivery_agreements']
+		const migration = ['0059_turn_undo', '0068_delivery_agreements', '0071_scene_evidence']
 			.map(name => readFileSync(`drizzle/${name}.sql`, 'utf8')).join('\n');
 		const triggered = [...migration.matchAll(/create trigger turn_undo_capture after [a-z ]+ on ([a-z_]+)/g)].map(match => match[1]).sort();
 		const restored = [...readFileSync('src/lib/server/turn/turnUndo.ts', 'utf8').matchAll(/\{ name: '([a-z_]+)', key: \[([^\]]+)\] \}/g)]

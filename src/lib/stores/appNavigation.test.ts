@@ -62,6 +62,26 @@ describe('app view navigation', () => {
 		expect(app.currentStoryId).toBe('story-b');
 	});
 
+	it.each(['heritage', 'religion', 'relationships', 'personal'])('opens %s only in the intended story or global Lore and consumes the target', async section => {
+		const {window,history} = browser('http://localhost/?story=server-b&tab=lore&lore=' + section);
+		await app.init();
+		expect(app.currentStoryId).toBe('story-b');
+		expect(app.storyTab).toBe('lore');
+		expect(app.loreTarget).toEqual({section});
+		expect(new URL(window.location.href).searchParams.has('lore')).toBe(false);
+		expect(history.length).toBe(1);
+		await app.init();
+		expect(app.loreTarget).toBeNull();
+		app.disposeNavigation();
+		browser('http://localhost/?story=missing&tab=lore&lore=' + section + '&workspace=database');
+		await app.init();
+		expect(app.loreTarget).toBeNull();
+		app.disposeNavigation();
+		browser('http://localhost/?workspace=database&lore=' + section);
+		await app.init();
+		expect(app.loreTarget).toEqual({section});
+	});
+
 	it('opens a memory deep link and keeps the search term out of browser history', async () => {
 		const { window } = browser('http://localhost/?story=server-b&tab=memory');
 		await app.init();

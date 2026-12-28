@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { serviceTierOption } from '$lib/contracts/modelTasks';
 import { generateServerTextWithMetrics, isFlexCapacityFailure, withServerProviderHooks, type ServerGenerationAttempt } from './provider';
+import { narrationGenerationOptions, narratorGenerationOptions } from './turnPromptCache';
 
 /** OpenRouter service tiers in the transport. Every request is a stubbed fetch; nothing reaches a provider. */
 
@@ -275,7 +276,6 @@ describe('narrator requests', () => {
 	}) as any;
 
 	it('carry the GameMaster tier into investigation and narration, and nothing at standard', async () => {
-		const { narratorGenerationOptions, narrationGenerationOptions } = await import('./orchestrator');
 		expect(narratorGenerationOptions(prepared('flex')).serviceTier).toBe('flex');
 		expect(narratorGenerationOptions(prepared())).not.toHaveProperty('serviceTier');
 		stubReplies([{ body: completion('The gate opens.', { service_tier: 'flex' }) }]);

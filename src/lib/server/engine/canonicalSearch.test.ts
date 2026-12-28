@@ -3,7 +3,7 @@ import os from 'node:os';
 import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { getMtheriosAppConfig } from '$lib/server/app/config';
+import * as runtime from '$lib/server/app/config';
 
 const mocks = vi.hoisted(() => ({
 	getDb: vi.fn(),
@@ -127,7 +127,9 @@ describe('canonical search indexing', () => {
 			.toBe('search_story_1_events_event_1_collection_1');
 	});
 
-	it('checks freshness once per page, including the final partial page', async () => {
+	it('checks freshness once per page, including the final partial page', async ({ onTestFinished }) => {
+		const config = vi.spyOn(runtime, 'getMtheriosAppConfig');
+		onTestFinished(() => { config.mockRestore(); });
 		const rows = Array.from({ length: 501 }, (_, i) => ({ id: `e_${i}`, title: 'Event' }));
 		const select = vi.fn(() => ({ from: () => ({ where: () => ({ limit: async () => [] }) }) }));
 		mocks.getDb.mockReturnValue({ select, execute: vi.fn().mockResolvedValueOnce(rows.slice(0, 500)).mockResolvedValueOnce(rows.slice(500)),
@@ -138,6 +140,7 @@ describe('canonical search indexing', () => {
 		const result = await indexCanonicalRecords({ storyId: 'story_1', recordTypes: ['events'], maxRecords: 501 });
 		expect(result.indexed).toBe(501);
 		expect(select).toHaveBeenCalledTimes(2);
+		expect(config).toHaveBeenCalledOnce();
 	});
 	it('retires a legacy truncated index row while reindexing a long record id', async () => {
 		const inserted: Array<Record<string, unknown>> = [];
@@ -506,7 +509,7 @@ describe('canonical search indexing', () => {
 		vi.stubEnv('MTHERIOS_QDRANT_LOCK_DIR', lockDir);
 		const storyId = 'story_full_recreate_lock';
 		const collection = canonicalSearchCollection(storyId);
-		const appConfig = getMtheriosAppConfig();
+		const appConfig = runtime.getMtheriosAppConfig();
 		const operations: string[] = [];
 		let releaseMarkerDelete!: () => void;
 		let markerDeleteStarted!: () => void;
@@ -583,7 +586,7 @@ describe('canonical search indexing', () => {
 		vi.stubEnv('MTHERIOS_QDRANT_LOCK_DIR', lockDir);
 		const storyId = 'story_incremental_lock';
 		const collection = canonicalSearchCollection(storyId);
-		const appConfig = getMtheriosAppConfig();
+		const appConfig = runtime.getMtheriosAppConfig();
 		const operations: string[] = [];
 		let releaseEmbedding!: () => void;
 		let embeddingStarted!: () => void;

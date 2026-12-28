@@ -1,16 +1,35 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
+import { runEngineCommand } from './loreCommand';
 
 describe('WorldExplorer control-surface boundary', () => {
 	it('does not call legacy JSON APIs directly from the Svelte control surface', () => {
-		const source = readFileSync(resolve('src/lib/components/database/WorldExplorer.svelte'), 'utf8');
+		const source = ['WorldExplorer.svelte', 'ReligionWorkspace.svelte', 'RelationshipsWorkspace.svelte',
+			'PersonalLoreWorkspace.svelte', 'HeritageWorkspace.svelte', 'loreCommand.ts']
+			.map(file => readFileSync(resolve('src/lib/components/database', file), 'utf8')).join('\n');
 
 		expect(source).not.toMatch(/\/api\/stories(?!.*story\.export)/);
 		expect(source).not.toContain('/api/settings/llm');
 		expect(source).not.toContain('/api/jobs');
 		expect(source).not.toContain('/api/records');
 		expect(source).toContain('/api/engine/command');
+	});
+
+	it('submits one scoped edit and surfaces a stale reply without retrying or discarding the draft', async () => {
+		const request = vi.spyOn(globalThis, 'fetch')
+			.mockResolvedValueOnce(Response.json({status:'failed', error:'The story changed.'}))
+			.mockResolvedValueOnce(Response.json({status:'succeeded',result:{revision:12}}));
+		const args = {expectedRevision:8,change:{action:'revoke',id:'link_a'}};
+		try {
+			await expect(runEngineCommand('story_a','lore.relationships.save',args)).rejects.toThrow('The story changed.');
+			expect(request).toHaveBeenCalledExactlyOnceWith('/api/engine/command', {
+				method:'POST',headers:{'Content-Type':'application/json'},
+				body: JSON.stringify({ storyId:'story_a',command:'lore.relationships.save',args }),
+			});
+			expect(args.change.id).toBe('link_a');
+			await expect(runEngineCommand('story_a','lore.relationships.get')).resolves.toEqual({revision:12});
+		} finally { request.mockRestore(); }
 	});
 
 	it('exposes only lorebook character-state fields and draft-first context updates', () => {

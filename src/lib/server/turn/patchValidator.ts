@@ -47,6 +47,9 @@ import { loadPlacementIndex, movePlayerToStoryLocation, settlePlacementForWrite 
 
 import { creditRival, mayParticipate, rivalAtBoundary } from '../events/rivalPreparation';
 import { nowIso } from '$lib/server/values';
+import { claimSceneOperation } from '../scene/operation';
+import { guardStoredScene } from '../scene/integrityStore';
+import type { GuardedSceneUpdate } from '../scene/integrity';
 
 type TurnPersistenceDb = Pick<ReturnType<typeof getDb>, 'delete' | 'insert' | 'select' | 'update' | 'execute'>;
 
@@ -295,7 +298,8 @@ function queueTurnContinuityProposal(
 	},
 ) {
 	// Keep review for unresolved places and explicit automatic character creation attempts.
-	if (input.metadata.sourceType !== 'unresolved_location_reference' && input.metadata.automaticCharacterCreation !== true && input.metadata.sourceType !== 'character_identity_conflict') return;
+	if (input.metadata.sourceType !== 'unresolved_location_reference' && input.metadata.automaticCharacterCreation !== true
+		&& input.metadata.sourceType !== 'character_identity_conflict' && input.metadata.sceneEvidenceReview !== true) return;
 	ledger.patchProposals.push({
 		id: id('proposal'), storyId: input.storyId, proposalType: input.proposalType,
 		targetTable: input.targetTable, targetRecordId: input.targetRecordId,
@@ -608,6 +612,7 @@ async function upsertEntity(
 		entityId?: string;
 		primaryScene?: boolean;
 		creationEvidence?: string;
+		sceneEvidence?: boolean;
 		narration?: string;
 		originalNarration?: string;
 		/** The story's places for this turn, read once; and the characters whose written place named none of them yet. */
@@ -636,6 +641,7 @@ async function upsertEntity(
 		storyId,
 		db,
 		includeSemantic: false,
+		verifiedIdOnly: options.sceneEvidence,
 		candidate: {
 			id: options.entityId,
 			type,
@@ -650,7 +656,8 @@ async function upsertEntity(
 	const best = resolution.candidates.find(candidate => candidate.entityId === resolution.entityId);
 	const ambiguousCharacter = type === 'character' && !options.entityId && best && resolution.candidates.some(candidate => candidate.entityId !== best.entityId && best.score - candidate.score < 0.08);
 	const invalidExplicitId = options.entityId && (resolution.entityId !== options.entityId || !best?.signals.some(signal => signal === 'exact:name' || signal === 'exact:alias'));
-	const resolvedEntityId = !options.locallyNamed && !ambiguousCharacter && !invalidExplicitId && shouldReuseResolvedEntity(resolution) ? resolution.entityId : null;
+	const verifiedMatch = !options.sceneEvidence || best?.signals.some(signal => signal === 'exact:name' || signal === 'exact:alias');
+	const resolvedEntityId = verifiedMatch && !options.locallyNamed && !ambiguousCharacter && !invalidExplicitId && shouldReuseResolvedEntity(resolution) ? resolution.entityId : null;
 	const unresolvedLocation = type === 'location' && (resolution.decision !== 'create' || Boolean(options.entityId));
 	// Similar family names are expected for locally named introductions. An exact identity collision
 	// still blocks creation and leaves the canonical record alone.
@@ -802,6 +809,8 @@ async function upsertEntity(
 		serverVersion,
 		now: createdAt,
 	});
+	// Scene proposals cannot rewrite an existing identity's alias list or its source history.
+	if (options.sceneEvidence && existing) return entityId;
 	await db.delete(entityAliases).where(and(eq(entityAliases.storyId, storyId), eq(entityAliases.entityId, entityId)));
 	const matchedAliases = resolution.candidates.find((candidate) => candidate.entityId === entityId)?.aliases ?? [];
 	for (const alias of [...new Set([canonicalName, name, ...matchedAliases, ...aliases])]) {
@@ -1032,6 +1041,8 @@ function scheduledTurnForTimelineEvent(event: WorldStateTimelineEvent, timelineT
 }
 
 export interface ApplyTurnUpdateInput {
+	/** Only a held classifier job may fill the second slot after primary resolution. */
+	sceneDeferred?: boolean;
 	storyId: string;
 	playerEntryId: string;
 	assistantEntryId: string;
@@ -1040,6 +1051,8 @@ export interface ApplyTurnUpdateInput {
 	parseWarnings: string[];
 	retrievedMemoryIds: string[];
 	serverVersion: number;
+	/** Set from the frozen turn, never from a model proposal. */
+	sceneEvidence?: boolean;
 	mode?: 'turn' | 'supplemental';
 	timelineTurn?: number | null;
 	suppressCurrentNpcAgency?: boolean;
@@ -1070,6 +1083,7 @@ export interface ApplyTurnUpdateResult {
 export interface ApplyTurnUpdateOptions {
 	transaction?: TurnPersistenceDb;
 	enqueueProjectionJobs?: boolean;
+	finalize?: (tx: TurnPersistenceDb) => Promise<void>;
 }
 
 export async function applyValidatedTurnUpdate(
@@ -1084,12 +1098,9 @@ export async function applyValidatedTurnUpdate(
 	const gameplayParticipants = new Set<string>();
 	const effectReceipts: GameplayEffectReceipt[] = [];
 	const warnings = [...input.parseWarnings];
-	const operations = makeOperations(input.update);
 	const continuityLedger: TurnContinuityLedgerBundle = { patchProposals: [] };
 	const isSupplemental = input.mode === 'supplemental';
-	const shouldPersistPatch = operations.length > 0 || input.parseWarnings.length > 0;
-	const patchId = shouldPersistPatch ? id('patch') : null;
-	const patchIds = patchId ? [patchId] : [];
+	const patchIds: string[] = [];
 
 	const apply = async (tx: TurnPersistenceDb) => {
 		const [story] = await tx
@@ -1108,6 +1119,28 @@ export async function applyValidatedTurnUpdate(
 		const narrationSource = sourceEntries.find(entry => entry.id === input.assistantEntryId && entry.type === 'narration');
 		const canonicalNarration = narrationSource && !sourceEntries.some(entry => recordValue(entry.metadata).nonCanon === true || recordValue(entry.metadata).actionType === 'ooc')
 			? narrationSource.content : '';
+		let reviews: GuardedSceneUpdate['reviews'] = [];
+		let effectScope: Awaited<ReturnType<typeof guardStoredScene>>['scope'] | undefined;
+		if (input.sceneEvidence) {
+			await claimSceneOperation(tx, input, story.serverVersion, sourceEntries);
+			if (!canonicalNarration || sourceEntries.some(entry => entry.metadata?.superseded || entry.metadata?.non_canon
+				|| entry.metadata?.narrativeMode === 'ooc')) throw new Error('Scene evidence requires current canonical narration.');
+			if (turnUpdateOperationCount(input.update)) {
+				const guarded = await guardStoredScene(tx, { storyId: input.storyId, narration: canonicalNarration,
+					scope: { storyId: input.storyId, revision: story.serverVersion, turn: story.currentTurn,
+						position: narrationSource?.position, branchId: narrationSource?.branchId },
+					playerId: stringValue(recordValue(story.settings).playerEntityId),
+					assistantEntryId: input.assistantEntryId, update: input.update, authoredByGm: input.authoredByGm });
+				input = { ...input, update: guarded.update };
+				reviews = guarded.reviews;
+				effectScope = guarded.scope;
+				warnings.push(...guarded.warnings);
+			}
+		}
+		const operations = makeOperations(input.update);
+		const shouldPersistPatch = operations.length > 0 || input.parseWarnings.length > 0;
+		const patchId = shouldPersistPatch ? id('patch') : null;
+		if (patchId) patchIds.push(patchId);
 		const knownAudience = async (names: string[] | undefined, evidence: string | undefined) => {
 			if (!names?.length) return [] as string[];
 			if (!evidence || !canonicalNarration.includes(evidence)) { warnings.push('Skipped knowledge delta: missing exact canonical narration quote.'); return [] as string[]; }
@@ -1115,7 +1148,8 @@ export async function applyValidatedTurnUpdate(
 			const quoted = ` ${normalizeName(evidence)} `;
 			for (const name of names) {
 				const entity = await findEntityByName(tx, input.storyId, name);
-				if (!entity || !['character', 'faction'].includes(entity.type) || ![name, entity.name].some(reference => quoted.includes(` ${normalizeName(reference)} `))) {
+				const guardedId = input.sceneEvidence && entity?.id === name;
+				if (!entity || !['character', 'faction'].includes(entity.type) || (!guardedId && ![name, entity.name].some(reference => quoted.includes(` ${normalizeName(reference)} `)))) {
 					warnings.push(`Skipped knowledge audience ${name}: identity is unresolved/ambiguous or absent from its quote.`); continue;
 				}
 				audience.push(entity.id);
@@ -1215,7 +1249,7 @@ export async function applyValidatedTurnUpdate(
 			}
 		};
 
-		if (!shouldPersistPatch && isSupplemental && !narrationAnchor) return;
+		if (!shouldPersistPatch && !reviews.length && isSupplemental && !narrationAnchor) return options.finalize?.(tx);
 
 		if (patchId) {
 			await tx.insert(statePatches).values({
@@ -1396,6 +1430,7 @@ export async function applyValidatedTurnUpdate(
 				originalNarration: narrationSource?.content ?? input.narration,
 				sourceField: 'characters',
 				entityId: character.entityId,
+				sceneEvidence: input.sceneEvidence,
 				primaryScene,
 				placementIndex: turnPlacementIndex,
 				unplacedCharacterIds,
@@ -1584,6 +1619,7 @@ export async function applyValidatedTurnUpdate(
 				...(kind ? { locationKind: kind } : {}),
 			}, [input.assistantEntryId], [], patchIds, input.serverVersion, createdAt, continuityLedger, warnings.length > 0, {
 				entityId: known?.id ?? location.entityId,
+				sceneEvidence: input.sceneEvidence,
 				sourceField: 'locations',
 				primaryScene,
 			});
@@ -1995,7 +2031,7 @@ export async function applyValidatedTurnUpdate(
 				storyId: input.storyId,
 				runId: patchId ?? id('effects_run'),
 				source: { id: input.assistantEntryId, position: narrationSource?.position ?? -1, content: canonicalNarration,
-					canonical: Boolean(canonicalNarration), primaryScene },
+					canonical: Boolean(canonicalNarration), primaryScene, sceneEvidence: input.sceneEvidence, scope: effectScope },
 				effects: input.update.effects ?? [],
 				meterChanges: input.update.meter_changes,
 				serverVersion: input.serverVersion,
@@ -2578,9 +2614,13 @@ export async function applyValidatedTurnUpdate(
 		// populate affectedEntityIds.
 		let rivalConflict = rival !== null && (affectedEntityIds.includes(rival.entity_id) || gameplayParticipants.has(rival.entity_id));
 		for (const { event: timelineEvent, npcActionEntityId } of timelineEvents) {
+			// Distinct visibility and overflow audiences can share a single quote.
+			// Keep their projections separate without changing legacy event IDs.
+			const eventKey: unknown[] = [input.storyId, input.assistantEntryId, timelineEvent.type, timelineEvent.title, timelineEvent.description, timelineEvent.status];
+			if (input.sceneEvidence && timelineEvent.actor_claims?.length) eventKey.push(timelineEvent.visibility, timelineEvent.actor_claims);
 			const eventId = npcActionEntityId
 				? `event_npc_action_${createHash('sha256').update(JSON.stringify([input.storyId, input.assistantEntryId, npcActionEntityId])).digest('hex').slice(0, 32)}`
-				: `event_timeline_${createHash('sha256').update(JSON.stringify([input.storyId, input.assistantEntryId, timelineEvent.type, timelineEvent.title, timelineEvent.description, timelineEvent.status])).digest('hex').slice(0, 32)}`;
+				: `event_timeline_${createHash('sha256').update(JSON.stringify(eventKey)).digest('hex').slice(0, 32)}`;
 			const status = timelineEvent.status;
 			const actorClaims = status === 'committed' ? await learnedClaims(timelineEvent.actor_claims) : [];
 			const scheduledTurn = scheduledTurnForTimelineEvent(timelineEvent, timelineTurn);
@@ -2858,6 +2898,31 @@ export async function applyValidatedTurnUpdate(
 		// Factions introduced in this same turn now exist, so memberships can be saved atomically.
 		await applyCharacterAffiliations(tx, { storyId: input.storyId, updates: affiliationUpdates, narration: canonicalNarration,
 			entryId: input.assistantEntryId, patchIds, serverVersion: input.serverVersion, now: createdAt, warnings });
+		for (const review of reviews) {
+			if (review.entityId && review.conflicts?.length) {
+				// Check the revision after legitimate scene changes to this same person.
+				const [current] = await tx.select({ serverVersion: entities.serverVersion }).from(entities)
+					.where(and(eq(entities.storyId, input.storyId), eq(entities.id, review.entityId))).limit(1);
+				if (!current) throw new Error('Character disappeared during identity review.');
+				queueTurnContinuityProposal(continuityLedger, {
+					storyId: input.storyId, proposalType: 'character_context_update', targetTable: 'entities', targetRecordId: review.entityId,
+					operations: [{ op: 'replace', path: `/characters/${review.entityId}/state`,
+						value: Object.fromEntries(review.conflicts.map(conflict => [conflict.field, conflict.proposed])) }],
+					reason: review.reason, suggestion: 'Review the original source before changing this identity.', confidence: 0,
+					affectedEntityIds: [review.entityId], sourceEntryIds: [input.assistantEntryId], sourcePatchIds: patchIds,
+					sourceField: 'characters', serverVersion: input.serverVersion, now: createdAt,
+					metadata: { sourceType: 'character_identity_conflict', identityConflicts: review.conflicts,
+						characterUpdateBaseVersion: current.serverVersion, identitySourceHashes: [{ id: input.assistantEntryId, type: 'narration',
+							sha256: createHash('sha256').update(canonicalNarration).digest('hex') }] },
+				});
+			} else {
+				queueUnresolvedEntityReference(continuityLedger, {
+					storyId: input.storyId, type: review.type, name: review.name, description: null, sourceEntryIds: [input.assistantEntryId],
+					sourcePatchIds: patchIds, sourceField: 'scene_evidence', serverVersion: input.serverVersion, now: createdAt,
+					metadata: { sceneEvidenceReview: true, reviewReason: review.reason },
+				});
+			}
+		}
 		const continuityBundleCombined = {
 			patchProposals: continuityLedger.patchProposals,
 		};
@@ -2911,6 +2976,7 @@ export async function applyValidatedTurnUpdate(
 				currentTurn: currentTurn + (isSupplemental ? 0 : 1), worldTimeJump,
 				worldTime: primaryScene ? nextWorldTime : currentWorldTime }, tx);
 		}
+		await options.finalize?.(tx);
 	};
 	if (options.transaction) {
 		await apply(options.transaction);

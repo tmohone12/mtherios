@@ -88,18 +88,25 @@ const dice = [gmToolDefinitions.gmRollDice, gmToolDefinitions.askPlayerToRoll];
 export async function capture(ctx: TurnContext, options: TurnPromptOptions, query = action, memory = recall(query), tools = dice,
 	route: { providerType: ServerGenerationOptions['profile']['providerType']; model: string } = { providerType: 'openai', model: 'gpt-4.1' }) {
 	const packet = buildTurnPrompt(ctx, memory, 'new', { playerAction: query, playerActionType: 'do', presentNpcIds: ['mara'], ...options });
-	const instruction = gmLedInstruction({ compactScene: packet.compactScene, tools: tools.map(tool => tool.name) });
+	const instruction = gmLedInstruction({ compactScene: packet.compactScene, tools: tools.map(tool => tool.name),sceneEvidence:Boolean(ctx.sceneEvidence) });
 	const system = packet.system + '\n\n<context_data>\n' + packet.stableContext + '\n</context_data>\n' + instruction;
 	const input = ['Player action:\n' + query, packet.continuity ? compactGmTurnReminder(packet.handoffHint, packet.questionHint) : GM_LED_TURN_REMINDER].join('\n\n');
-	let wire: ServerGenerationRequest | undefined;
-	await generateServerTextWithMetrics({
+	const generation:ServerGenerationOptions = {
 		profile: { providerType: route.providerType, contextWindowTokens: 128000, apiKey: 'fixture', baseUrl: 'https://fixture.invalid/v1' } as ServerGenerationOptions['profile'],
 		system, model: route.model, maxRetries: 0, prompt: '', contextAfterDialogue: true, appendPrompt: false, tools,
 		systemDynamic: gmLedTurnContext(packet.dynamicPrompt), messages: [...packet.messages, { role: 'user', content: input }],
+	};
+	let wire: ServerGenerationRequest | undefined;
+	await generateServerTextWithMetrics({
+		...generation,
 		onBeforeRequest: request => { wire = request; throw new Error('Captured before dispatch'); },
 	}).catch(error => { if (!wire) throw error; });
 	if (!wire) throw new Error('No provider request');
-	return { packet, text: wire.serializedBody, tokens: wire.inputTokens, breakdown: {
+	return { packet, generation, text: wire.serializedBody, tokens: wire.inputTokens, characters: {
+		rules: packet.system.length, update: instruction.length, history:packet.stableContext.length,
+		dialogue:packet.messages.reduce((n,m)=>n+m.content.length,0), scene:packet.dynamicPrompt.length,
+		actionAndReminder:input.length, serialized:wire.serializedBody.length,
+	}, breakdown: {
 		rules: countTokens(packet.system), update: countTokens(instruction), history: countTokens(packet.stableContext),
 		dialogue: packet.messages.reduce((n, m) => n + countTokens(m.content), 0), scene: countTokens(packet.dynamicPrompt), total: wire.inputTokens,
 	} };

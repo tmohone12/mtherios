@@ -4,15 +4,17 @@ import type { DueEventCandidate } from '$lib/server/events/dueEventFeedback';
 import type { TimingRecorder } from '$lib/server/performance/timing';
 import { buildStateExtractionResponseSchema, DEFAULT_STATE_EXTRACTION_SYSTEM, classifierRepairRequest,
 	parseStateExtractionResult, parseRepairedStateExtraction, type ParsedStateExtraction } from './classifierExtraction';
-import { loadCanonicalCharacters, loadClassifierAgreements, loadClassifierLocations, loadClassifierFactions, loadGameplayItems } from './context';
+import { extractionInputs } from './extractionInputs';
 import { buildTurnDebugSnapshot } from './debugSnapshot';
 import { buildStateExtractionPrompt } from './promptPacket';
+import type { ClassifierPrior } from '../scene/classifier';
 import { generateServerTextWithMetrics, type ServerGenerationResult } from './provider';
 import type { PreparedTurnContext } from './turnContext';
 import { generationErrorResult, timingFromResult, logGenerationCall } from './turnDiagnostics';
 import type { GenerationTiming, ProviderProfile, ResolvedGenerationService } from './turnValues';
 
 interface ImmediateClassifierInput {
+	scenePrior?: ClassifierPrior;
 	request: Pick<PreparedTurnContext['request'], 'storyId' | 'clientTurnId' | 'playerText'>;
 	narration: string;
 	campaignMetadata: PreparedTurnContext['ctxWithTimeline']['story']['metadata'];
@@ -43,19 +45,16 @@ type Outcome = { status: 'succeeded'; parsed: ParsedStateExtraction; ledger: Cla
 
 /** Only immediate extraction. The deferred worker owns its own retries and source checks. */
 export async function runImmediateClassifierExtraction(input: ImmediateClassifierInput): Promise<Outcome> {
-	const { request, narration, campaignMetadata, dueEventCandidates, narratorChanges, profile, generation,
+	const { request, narration, scenePrior, dueEventCandidates, narratorChanges, profile, generation,
 		logMetadata, recorder, generationTimings, warnings } = input;
 	const { storyId, clientTurnId, playerText } = request;
 	// Preparation errors must reach the caller's post-commit recovery, not the provider failure path.
-	const responseSchema = buildStateExtractionResponseSchema();
-	const characters = await loadCanonicalCharacters(storyId);
-	const agreements = await loadClassifierAgreements(storyId, `${playerText}\n${narration}`);
-	const locations = await loadClassifierLocations(storyId);
-	const factions = await loadClassifierFactions(storyId);
-	const items = await loadGameplayItems(storyId);
+	const responseSchema = buildStateExtractionResponseSchema(Boolean(scenePrior));
+	const campaignMetadata = scenePrior?.campaignMetadata ?? input.campaignMetadata;
+	const { characters, agreements, locations, factions, items } = await extractionInputs(storyId, playerText, narration, scenePrior);
 	let system = input.systemPromptOverride?.trim() || DEFAULT_STATE_EXTRACTION_SYSTEM;
 	let prompt = buildStateExtractionPrompt(playerText, narration, responseSchema.schema, characters, agreements,
-		locations, factions, campaignMetadata, dueEventCandidates, items, narratorChanges);
+		locations, factions, campaignMetadata, dueEventCandidates, items, narratorChanges, scenePrior);
 	let operation: ClassifierExtractionLedger['operation'] = 'turn.state_extraction';
 	let result: ServerGenerationResult | null = null;
 	const identity = { storyId, clientTurnId, serviceId: 'classifier' as const, profile };
@@ -78,7 +77,7 @@ export async function runImmediateClassifierExtraction(input: ImmediateClassifie
 		});
 		let parsed: ParsedStateExtraction;
 		try {
-			parsed = recorder.timeSync('turn.validation.parse_update', {}, () => parseStateExtractionResult(answer.text));
+			parsed = recorder.timeSync('turn.validation.parse_update', {}, () => parseStateExtractionResult(answer.text,scenePrior ? {dueEventCandidates,narration}:undefined));
 		} catch (validationError) {
 			await logGenerationCall({ ...identity, operation, result: answer, status: 'error', error: validationError,
 				metadata: { ...logMetadata, parseOutcome: 'error', applyOutcome: 'not_started', repairPlanned: true,
@@ -87,7 +86,7 @@ export async function runImmediateClassifierExtraction(input: ImmediateClassifie
 			operation = 'turn.state_extraction.repair';
 			const repair = classifierRepairRequest(system, generation, answer, validationError, {
 				dueEventCandidates, campaignMetadata, characters, agreements, locations, factions, items,
-				narratorChanges, playerText, narration,
+				narratorChanges, playerText, narration, scenePrior,
 			});
 			const initialExtractionText = answer.text;
 			answer = await generateServerTextWithMetrics({
@@ -103,7 +102,9 @@ export async function runImmediateClassifierExtraction(input: ImmediateClassifie
 				responseChars: answer.responseChars, requestTokens: answer.usage.requestTokens,
 				responseTokens: answer.usage.responseTokens, totalTokens: answer.usage.totalTokens, retryCount: answer.retryCount ?? 0,
 			});
-			parsed = recorder.timeSync('turn.validation.parse_repaired_update', {}, () => parseRepairedStateExtraction(answer.text, initialExtractionText));
+			parsed = recorder.timeSync('turn.validation.parse_repaired_update', {}, () => scenePrior
+				? parseStateExtractionResult(answer.text,{dueEventCandidates,narration})
+				: parseRepairedStateExtraction(answer.text, initialExtractionText));
 			warnings.push('State extraction recovered with one compact repair pass.');
 		}
 		return { status: 'succeeded', parsed, ledger: { result: answer, operation, system, prompt } };

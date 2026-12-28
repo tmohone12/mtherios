@@ -14,6 +14,8 @@ import type { ServerGenerationResult, ServerGenerationOptions } from './provider
 import { resolveServiceGeneration } from '$lib/server/engine/llmSettings';
 import { createTimingRecorder, type TimingRecorder } from '$lib/server/performance/timing';
 import type { TurnContext } from './context';
+import { sceneActionTopics, sceneActorDecisionView, sceneFloorActors } from '../scene/actorTools';
+import { sceneEvidenceEnabled, visibleMetadata } from '../scene/selection';
 import { getActorDecisionView } from '$lib/server/engine/gmTools';
 import { encodeDiceMarker, parseCheckMarker, parseRollMarker, rollCheck, type RollCheckResult } from '$lib/utils/dice';
 import { checkActorRecord, resolveNarrationCheck, type CheckActor } from './decisionCheck';
@@ -168,10 +170,11 @@ const RELEVANT_CHARACTER_BUDGET_MS = 800;
 export async function gmLedFloorCast(input: {
 	request: Pick<TurnRequest, 'storyId' | 'playerText'>;
 	sceneCast: Array<{ id: string; name: string }>;
-	ctx: Pick<TurnContext, 'entities' | 'story'> & { sceneLocationId?: string | null };
+	ctx: Pick<TurnContext, 'entities' | 'story' | 'sceneEvidence'> & { sceneLocationId?: string | null };
 	warnings: string[];
 }): Promise<ReturnType<typeof selectFloorCast>> {
 	if (!gmLedReactionsActive(await resolveServiceGeneration('actorDecision'))) return { cast: [], semantic: [] };
+	if (input.ctx.sceneEvidence) return { cast: sceneFloorActors(input.ctx), semantic: [] };
 	let matches: Array<{ id: string; score: number }> = [];
 	try {
 		const { searchRelevantCharacters } = await import('$lib/server/engine/canonicalSearch');
@@ -190,7 +193,7 @@ export async function decideTurnSceneFloor(input: {
 	cast: Array<{ id: string; name: string; unconfirmed?: boolean }>;
 	/** GM-led: also ask how the leading cast first responds (sceneFloor.ts `reactionQuestions`). */
 	reactions?: boolean;
-	ctx: Pick<TurnContext, 'entities' | 'beliefs' | 'recentEntries'>;
+	ctx: Pick<TurnContext, 'entities' | 'beliefs' | 'recentEntries' | 'sceneEvidence'>;
 	location: string | null;
 	signal?: AbortSignal;
 	warnings: string[];
@@ -212,7 +215,16 @@ export async function decideTurnSceneFloor(input: {
 	const model = service.generation.model;
 	if (input.checkOnly && !jevActionCheckActive(service)) return { floor: null, check: null, requestsUsed: 0 };
 	if (mode === 'off' || service.provenance?.enabled !== true || !service.profile || !model || !isJevModel(model)) return { floor: null, check: null, requestsUsed: 0 };
-	const candidates = buildFloorCandidates({ cast: input.cast, entities: input.ctx.entities, beliefs: input.ctx.beliefs, recentEntries: input.ctx.recentEntries });
+	// The shared floor ranks speakers. A character's own card belongs only in
+	// that person's separate decision. Filter before building the questions,
+	// which otherwise repeat every goal, belief and personal memory as options.
+	const scoped = Boolean(input.ctx.sceneEvidence);
+	const candidates = scoped ? buildFloorCandidates({
+		cast: input.checkOnly ? [] : sceneFloorActors(input.ctx),
+		entities: input.ctx.entities.map(row => ({ ...row, metadata: {},
+			state: { rank: row.state.rank, currentAction: row.state.currentAction } })),
+		beliefs: [], recentEntries: [],
+	}) : buildFloorCandidates({ cast: input.cast, entities: input.ctx.entities, beliefs: input.ctx.beliefs, recentEntries: input.ctx.recentEntries });
 	// In shadow mode the floor is recorded but guides nothing, so no outcome is drawn either.
 	const player = mode === 'on' && asRecord(service.setting?.metadata).actionCheck !== 'off' ? input.player ?? null : null;
 	// Like the action check, the choice is made only when the floor guides; in shadow mode every rule is sent.
@@ -221,10 +233,13 @@ export async function decideTurnSceneFloor(input: {
 	// With nobody else present there is no floor to report, only the check.
 	const unanswered = (status: SceneFloor['status'], reason: string): SceneFloor | null => candidates.length ? ({ mode, status, reason, model, addresseeId: null, addressesRoom: false,
 		actors: candidates.map(candidate => ({ id: candidate.id, name: candidate.name, role: 'undecided', confidence: null, reason: null, heldBack: false })), adherence: null }) : null;
-	const latest = latestNarrationForPov(input.ctx.recentEntries)?.content ?? '';
+	const latest = scoped ? '' : latestNarrationForPov(input.ctx.recentEntries)?.content ?? '';
 	// Who else the attempt involves (a mount, an ally, an opponent); the characters asked about above are already described.
-	const protagonistId = selectProtagonistEntity(input.ctx.entities)?.id;
-	const inPlay = player ? actionCheckSceneRecords({ entities: input.ctx.entities, playerText: input.request.playerText, latestNarration: latest.slice(-2_500),
+	const pc = selectProtagonistEntity(input.ctx.entities);
+	const protagonistId = pc?.id;
+	const playerRecord = scoped ? readPlayerCapabilities(pc?.state.playerCapabilities ?? pc?.metadata.playerCapabilities).skills
+		.map(skill => skill.name + ' (' + skill.level + ')').join(', ') : player?.actor.record;
+	const inPlay = player && !scoped ? actionCheckSceneRecords({ entities: input.ctx.entities, playerText: input.request.playerText, latestNarration: latest.slice(-2_500),
 		excludeIds: [...candidates.map(candidate => candidate.id), ...(protagonistId ? [protagonistId] : [])] }) : [];
 	const askReactions = Boolean(input.reactions && mode === 'on' && candidates.length);
 	// The call took 3 to 4.5 s on a full cast with every question in one request and timed out on a real turn at
@@ -237,7 +252,7 @@ export async function decideTurnSceneFloor(input: {
 			storyId: input.request.storyId, operation: 'turn.scene_floor',
 			state: { playerAction: input.request.playerText, location: input.location, latestNarration: latestForFloor,
 				characters: candidates.map(candidate => candidate.evidence) },
-			questions: reactionQuestions(candidates, 'manner') }), budgetMs, null)
+			questions: reactionQuestions(candidates, 'manner', scoped) }), budgetMs, null)
 			.then(result => { const parsed = result ? floorResponseSchema.safeParse(result.json) : null; return parsed?.success ? parsed.data.answers as Record<string, unknown> : {}; })
 			.catch(() => ({}))
 		: Promise.resolve({});
@@ -247,9 +262,9 @@ export async function decideTurnSceneFloor(input: {
 			state: { playerAction: input.request.playerText, location: input.location,
 				latestNarration: latestForFloor,
 				characters: candidates.map(candidate => candidate.evidence),
-				...(player ? { playerCharacter: { name: player.actor.name, record: player.actor.record } } : {}),
+				...(player ? { playerCharacter: { name: player.actor.name, record: playerRecord } } : {}),
 				...(inPlay.length ? { inPlay } : {}) },
-			questions: { ...(candidates.length ? floorQuestions(candidates) : {}), ...(askReactions ? reactionQuestions(candidates, 'stance') : {}),
+			questions: { ...(candidates.length ? floorQuestions(candidates) : {}), ...(askReactions ? reactionQuestions(candidates, 'stance', scoped) : {}),
 				...(player ? actionCheckQuestions(player.skills, player.actor.name) : {}),
 				...situationalRuleQuestions(rules) } }), budgetMs, null);
 		if (!response) return { floor: unanswered('timed_out', 'The scene floor exceeded its time budget.'), check: null, requestsUsed: 1, ...(player ? { checkUnavailable: true } : {}) };
@@ -312,6 +327,8 @@ export interface ProcessTurnOptions {
 	agentRunObservations?: string;
 	agentJevDecisions?: unknown[];
 	agentJevActionHash?: string;
+	/** A Pi continuation and the eventual mutation must refer to the same frozen story revision. */
+	expectedSceneRevision?: number;
 	suppressAutomaticActorDecisions?: boolean;
 	researchAlreadyPerformed?: boolean;
 	/** Specialist inputs a Pi run decided before its investigation (see decideNarrationSpecialists). */
@@ -358,6 +375,7 @@ const SCENE_FLOOR_BUDGET_MS = 8_000;
  */
 export async function decideTurnActorResponses(input: {
 	request: TurnRequest;
+	ctx?: TurnContext;
 	actorCandidates: Array<{ id: string; name: string; recentOffer?: { sourceEntryId: string; speech: string } }>;
 	options: Pick<ProcessTurnOptions, 'agentJevDecisions' | 'agentJevActionHash' | 'suppressAutomaticActorDecisions' | 'signal'>;
 	recorder: Pick<TimingRecorder, 'time' | 'record'>;
@@ -396,15 +414,18 @@ export async function decideTurnActorResponses(input: {
 		let requestsUsed = 0;
 		for (const actor of actorCandidates) {
 			try {
-				const actorView = await getActorDecisionView(request.storyId, { actorId: actor.id, eventLimit: 6 });
-				if (actorView.unresolved.length > 0 && !actor.recentOffer) {
+				const scoped = input.ctx?.sceneEvidence ? input.ctx : null;
+				const actorView = scoped ? sceneActorDecisionView(scoped, actor.id)
+					: await getActorDecisionView(request.storyId, { actorId: actor.id, eventLimit: 6 });
+				const offer = scoped ? undefined : actor.recentOffer;
+				if (actorView.unresolved.length > 0 && !offer) {
 					actorDecisions.push({ actorId: actor.id, actorName: actor.name, status: 'insufficient_evidence', immediateAction: null, objective: null, condition: null, rationale: null, knowledgeSourceIds: actorView.sourceIds, reason: actorView.unresolved.join(' '), model, decision: notSent('abstained') });
 					continue;
 				}
-				const decisionEvidence = actor.recentOffer ? { ...actorView.data, recentOffer: actor.recentOffer } : actorView.data;
-				const decisionSourceIds = actor.recentOffer ? [...new Set([...actorView.sourceIds, actor.recentOffer.sourceEntryId])] : actorView.sourceIds;
+				const decisionEvidence = offer ? { ...actorView.data, recentOffer: offer } : actorView.data;
+				const decisionSourceIds = offer ? [...new Set([...actorView.sourceIds, offer.sourceEntryId])] : actorView.sourceIds;
 				// A planner decision is equivalent only for the same evidence; a cited offer changes the task.
-				const reused = actor.recentOffer ? null : reusableAgentJevDecision({ rows: options.agentJevDecisions ?? [], actorId: actor.id,
+				const reused = offer ? null : reusableAgentJevDecision({ rows: options.agentJevDecisions ?? [], actorId: actor.id,
 					playerText: request.playerText, actorEvidence: actorView.data, sourceIds: actorView.sourceIds,
 					model, playerActionHash: options.agentJevActionHash });
 				if (reused) {
@@ -426,7 +447,7 @@ export async function decideTurnActorResponses(input: {
 					rows: options.agentJevDecisions ?? [], actorId: actor.id, playerText: request.playerText,
 					actorEvidence: actorView.data, sourceIds: actorView.sourceIds,
 					model, playerActionHash: options.agentJevActionHash,
-				}) && !actor.recentOffer) {
+				}) && !offer) {
 					actorDecisions.push({ actorId: actor.id, actorName: actor.name, status: 'unavailable',
 						immediateAction: null, objective: null, condition: null, rationale: null,
 						knowledgeSourceIds: actorView.sourceIds, reason: 'GM planner already attempted Decisions for this action and evidence.', model,
@@ -449,7 +470,9 @@ export async function decideTurnActorResponses(input: {
 				}
 				requestsUsed += perActorRequests;
 				const decision = await withBudget(
-					() => generateJevReaction({ profile: actorDecisionService.profile!, model, playerText: request.playerText, actorView: decisionEvidence, sourceIds: decisionSourceIds, signal: options.signal,
+					() => generateJevReaction({ profile: actorDecisionService.profile!, model,
+						playerText: scoped ? sceneActionTopics(String(asRecord(decisionEvidence).card ?? ''), request.playerText) : request.playerText,
+						actorView: decisionEvidence, sourceIds: decisionSourceIds, signal: options.signal,
 						storyId: request.storyId, operation: 'turn.actor_decision.jev_reaction', mode: decisionMode }),
 					model === 'kev-latest' ? 30_000 : 5_000,
 					null,
@@ -537,6 +560,7 @@ export async function decideNarrationSpecialists(input: {
 	const gmLed = options.gmLed === true;
 	const recorder = input.recorder ?? createTimingRecorder({ pipeline: 'backend.turn.specialists', metadata: { storyId: request.storyId, clientTurnId: request.clientTurnId } });
 	const { oocMode, prompt, ctxWithTimeline, retrieved, gmBrief, wikiContext, contextReceipt } = prepared;
+	const scene = ctxWithTimeline.sceneEvidence;
 	const parallelPov = parseParallelPovCommand(request.playerText);
 	const warnings: string[] = [...(prior?.warnings ?? [])];
 	const generationTimings: GenerationTiming[] = [...(prior?.generationTimings ?? [])];
@@ -571,13 +595,17 @@ export async function decideNarrationSpecialists(input: {
 	let secretLeaks: SecretLeakEvaluation | null = prior?.secretLeaks ?? null;
 	if (!prior && !oocMode && !parallelPov && request.actionType !== 'think') {
 		try {
-			const secrets = await loadLeakableSecrets(request.storyId);
+			const rows = await loadLeakableSecrets(request.storyId);
+			const secrets = scene ? rows.filter(fact => fact.storyId === scene.focus.storyId && fact.serverVersion <= scene.focus.revision
+				&& visibleMetadata(fact.metadata) && !fact.metadata.branchId && !fact.metadata.revoked
+				&& !fact.sourceEntryIds.some(id => ctxWithTimeline.retractedSourceIds?.includes(id))) : rows;
 			if (secrets.length) {
 				secretLeaks = evaluateSecretLeaks({
 					secrets, currentTurn: ctxWithTimeline.story.currentTurn,
 					sceneLocationId: ctxWithTimeline.sceneLocationId ?? ctxWithTimeline.story.currentLocationId ?? null,
 					// With no scene floor to say whom the player addresses, a GM-led turn reads it from the text.
-					addresseeId: sceneFloor?.addresseeId ?? (gmLed ? guessAddressee(request.playerText, prompt.sceneCast) : null),
+					addresseeId: sceneFloor?.addresseeId ?? (scene ? scene.focus.addressed.length === 1 ? scene.focus.addressed[0] : null
+						: gmLed ? guessAddressee(request.playerText, prompt.sceneCast) : null),
 					playerAsks: isDirectQuestion(request.playerText),
 				});
 			}
@@ -588,8 +616,10 @@ export async function decideNarrationSpecialists(input: {
 	const secretSurfacingNote = prior ? prior.secretSurfacingNote : secretLeaks?.surfacing.length
 		? renderSecretSurfacingNote(secretLeaks.surfacing, { entity: id => ctxWithTimeline.entities.find(entity => entity.id === id)?.name ?? null })
 		: null;
+	const eligibleActors = scene ? new Set(sceneFloorActors(ctxWithTimeline).map(actor => actor.id)) : null;
 	const legacyActorCandidates = parallelPov || options.suppressAutomaticActorDecisions || gmLed ? []
-		: actorDecisionCandidates({ request, entities: ctxWithTimeline.entities, recentEntries: ctxWithTimeline.recentEntries });
+		: actorDecisionCandidates({ request, entities: ctxWithTimeline.entities.filter(row => !eligibleActors || eligibleActors.has(row.id)),
+			recentEntries: scene ? [] : ctxWithTimeline.recentEntries });
 	// With a decided floor, the characters who answer get an actor reaction, whatever the wording of the action.
 	// A GM-led turn has the stance question instead (floor.reactions), so it spends no request on this step.
 	const floorAnswerers = floorGuides && !gmLed ? sceneFloor!.actors.filter(actor => actor.role === 'answer') : [];
@@ -607,7 +637,7 @@ export async function decideNarrationSpecialists(input: {
 			? [attempt.actorId] : [];
 	}));
 	const actorCandidates: ReturnType<typeof actorDecisionCandidates> = [...autoActorCandidates, ...ctxWithTimeline.entities.filter(entity =>
-		entity.type === 'character' && plannedActorIds.has(entity.id)
+		entity.type === 'character' && plannedActorIds.has(entity.id) && (!eligibleActors || eligibleActors.has(entity.id))
 		&& !autoActorCandidates.some(actor => actor.id === entity.id)
 		&& entity.id !== (ctxWithTimeline.story.settings as { playerEntityId?: string } | null)?.playerEntityId
 	).map(entity => ({ id: entity.id, name: entity.name }))].slice(0, 2);
@@ -616,12 +646,15 @@ export async function decideNarrationSpecialists(input: {
 	let actorDecisions = kept;
 	let actorDecisionProvenance = prior?.actorDecisionProvenance;
 	if (pending.length > 0) {
-		const decided = await decideTurnActorResponses({ request, actorCandidates: pending, options, recorder, warnings, generationTimings,
+		const decided = await decideTurnActorResponses({ request, actorCandidates: pending, ctx: ctxWithTimeline,
+			options: scene && gmLed ? { ...options, suppressAutomaticActorDecisions: true } : options, recorder, warnings, generationTimings,
 			reservedRequests: floorDecision.requestsUsed + kept.reduce((sum, decision) => sum + (decision.decision?.requestCount ?? 0), 0) });
 		actorDecisions = actorCandidates.flatMap(actor => [...kept, ...decided.actorDecisions].filter(decision => decision.actorId === actor.id));
 		actorDecisionProvenance = decided.provenance;
 	}
-	if (!prior && !parallelPov) {
+	// Pi's scoped search/read pair handles gaps. The old automatic probes read
+	// unprojected transcripts, wiki pages and world rows, even at maxRounds=0.
+	if (!prior && !parallelPov && !scene && !sceneEvidenceEnabled()) {
 		const retrievedTranscriptPosition = retrieved.nodes
 			.map((node) => asRecord(node.metadata).sourcePosition)
 			.find((position): position is number => typeof position === 'number' && Number.isInteger(position) && position >= 0);
@@ -686,7 +719,7 @@ export async function decideNarrationSpecialists(input: {
 		}
 	}
 	const carded = floorGuides ? cardedFloorActorIds(prompt) : new Set<string>();
-	const floorPortrayals = projectFloorPortrayals(sceneFloor, ctxWithTimeline.entities, carded);
+	const floorPortrayals = scene ? [] : projectFloorPortrayals(sceneFloor, ctxWithTimeline.entities, carded);
 	return { contextFingerprint: prepared.authoredContext.fingerprint, playerText: request.playerText,
 		floor: sceneFloor, ...(floorPortrayals.length ? { floorPortrayals } : {}), floorRequestsUsed: floorDecision.requestsUsed, actionCheck: floorDecision.check,
 		...(floorDecision.checkRoutine ? { actionCheckRoutine: true } : {}), ...(gmLed && (options.gmJudgesPlayerCheck || floorDecision.checkUnavailable) ? { actionCheckUnavailable: true } : {}),

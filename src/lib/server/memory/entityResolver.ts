@@ -255,6 +255,8 @@ export async function resolveEntityIdentity(input: {
 	db?: ResolverDb;
 	includeSemantic?: boolean;
 	maxCandidates?: number;
+	/** After a complete registry check, verify this exact ID before any bounded candidate search. */
+	verifiedIdOnly?: boolean;
 }): Promise<EntityResolution> {
 	const db = input.db ?? getDb();
 	const maxCandidates = Math.max(20, Math.min(5000, Math.trunc(input.maxCandidates ?? 2000)));
@@ -266,9 +268,12 @@ export async function resolveEntityIdentity(input: {
 	const sourcePatchIds = input.candidate.sourcePatchIds ?? [];
 	const relatedEntityIds = input.candidate.relatedEntityIds ?? [];
 
+	const verifiedId = input.verifiedIdOnly && input.candidate.id;
 	const [entityRows, aliasRows, relationshipRows] = await Promise.all([
-		db.select().from(entities).where(and(eq(entities.storyId, input.storyId))).limit(maxCandidates),
-		db.select().from(entityAliases).where(eq(entityAliases.storyId, input.storyId)).limit(maxCandidates * 3),
+		db.select().from(entities).where(and(eq(entities.storyId, input.storyId),
+			verifiedId ? eq(entities.id, verifiedId) : undefined)).limit(maxCandidates),
+		db.select().from(entityAliases).where(and(eq(entityAliases.storyId, input.storyId),
+			verifiedId ? eq(entityAliases.entityId, verifiedId) : undefined)).limit(maxCandidates * 3),
 		relatedEntityIds.length
 			? db.select().from(relationships).where(eq(relationships.storyId, input.storyId)).limit(maxCandidates)
 			: Promise.resolve([]),

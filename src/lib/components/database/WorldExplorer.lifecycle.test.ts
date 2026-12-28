@@ -4,6 +4,8 @@ import { resolve } from 'node:path';
 import { createContext, runInContext } from 'node:vm';
 import ts from 'typescript';
 import { proposalRecordView } from '../../services/canonProposalDisplay';
+import { HERITAGE_STALE } from '../../contracts/heritage';
+import { isLoreEditor } from '../../contracts/loreEditors';
 
 // Execute the real component script; DOM rendering is verified in the browser.
 // Rune getters stay live so these tests cover async behavior after state changes.
@@ -37,7 +39,7 @@ function explorer() {
 	}
 	let executable = script;
 	for (const edit of edits.reverse()) executable = executable.slice(0, edit.start) + edit.text + executable.slice(edit.end);
-	const context = createContext({ ...globals, proposalRecordView });
+	const context = createContext({ ...globals, proposalRecordView, HERITAGE_STALE, isLoreEditor });
 	runInContext(ts.transpileModule(executable, { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None } }).outputText, context);
 	context.selectedStoryId = 'story_a';
 	context.activeSection = 'characters';
@@ -55,6 +57,95 @@ const a = { id: 'a', type: 'character', name: 'A' };
 const b = { id: 'b', type: 'character', name: 'B' };
 
 describe('WorldExplorer request and editor lifecycle', () => {
+	it.each(['religion', 'relationships', 'personal'])('keeps the chosen person and unsaved work when navigating %s', async section => {
+		const page = explorer();
+		page.loadedStoryId = 'story_a';
+		page.runEngineCommand = vi.fn();
+		page.selectedRecord = a;
+		page.setActiveSection(section);
+		expect(page.heritageFocus).toBe('a');
+		expect(page.activeSection).toBe(section);
+		expect(page.isRecordSection).toBe(false);
+		page.editorPerson = 'b';
+		page.heritageDirty = true;
+		page.setActiveSection('heritage');
+		page.chooseStory('story_b');
+		await page.applyLoreTarget({ section: 'characters', recordId: 'a' });
+		expect(page.selectedStoryId).toBe('story_a');
+		expect(page.activeSection).toBe(section);
+		page.heritageDirty = false;
+		page.setActiveSection('heritage');
+		expect(page.heritageFocus).toBe('b');
+		page.chooseStory('story_b');
+		expect(page.heritageFocus).toBe('');
+		expect(page.editorPerson).toBe('');
+		expect(page.runEngineCommand).not.toHaveBeenCalled();
+	});
+
+	it('opens the chosen character in the story library without a generic table lookup and protects unsaved edits', async () => {
+		const page = explorer();
+		page.loadedStoryId = 'story_a';
+		page.runEngineCommand = vi.fn();
+		page.setActiveSection('heritage', 'person_a');
+		expect(page.activeSection).toBe('heritage');
+		expect(page.heritageFocus).toBe('person_a');
+		expect(page.runEngineCommand).not.toHaveBeenCalled();
+		page.heritageDirty = true;
+		page.setActiveSection('locations');
+		page.chooseStory('story_b');
+		await page.openRecord('characters','b');
+		const event = {preventDefault:vi.fn(),returnValue:undefined};
+		page.protectDraft(event);
+		expect(event.preventDefault).toHaveBeenCalledOnce();
+		expect(page.selectedStoryId).toBe('story_a');
+		expect(page.activeSection).toBe('heritage');
+		expect(page.runEngineCommand).not.toHaveBeenCalled();
+	});
+
+	it('never replaces the new story with a late library read or save from the previous one', async () => {
+		const page = explorer();
+		const pending = deferred<{revision:number}>();
+		const saving = deferred<{revision:number}>();
+		page.runEngineCommand = vi.fn()
+			.mockReturnValueOnce(pending.promise)
+			.mockResolvedValueOnce({revision:4})
+			.mockReturnValueOnce(saving.promise)
+			.mockResolvedValueOnce({revision:9});
+		const first = page.loadHeritage('story_a');
+		page.selectedStoryId = 'story_b';
+		await page.loadHeritage('story_b');
+		pending.resolve({revision:1});
+		await first;
+		expect(page.heritageView).toEqual({revision:4});
+		const change = {action:'character',entityId:'b',ancestry:'river',bloodline:null,cultures:[]};
+		const edit = page.saveHeritage(4, change);
+		expect(page.runEngineCommand).toHaveBeenCalledWith('story_b','lore.heritage.save',{expectedRevision:4,change});
+		page.selectedStoryId = 'story_c';
+		await page.loadHeritage('story_c');
+		saving.resolve({revision:5});
+		await edit;
+		expect(page.heritageView).toEqual({revision:9});
+	});
+
+	it('refuses to retry a stale library save against newer records', async () => {
+		const page = explorer();
+		page.heritageView = {revision: 10};
+		page.runEngineCommand = vi.fn().mockRejectedValue(new Error('Story changed'));
+		await expect(page.saveHeritage(10,{action:'remove',id:'river'})).rejects.toThrow('Story changed');
+		expect(page.runEngineCommand).toHaveBeenCalledOnce();
+		expect(page.heritageView).toEqual({revision:10});
+	});
+
+	it.each([true,false])('rechecks a concurrent turn and preserves user review when the library changed = %s', async changed => {
+		const page = explorer();
+		page.heritageView = {revision:10, definitions:[{id:'river',label:'River'}]};
+		page.runEngineCommand = vi.fn().mockRejectedValueOnce(new Error(HERITAGE_STALE))
+			.mockResolvedValueOnce({revision:11, definitions:[{id:'river',label:changed?'Stone':'River'}]});
+		await expect(page.saveHeritage(10,{action:'remove',id:'river'})).rejects.toThrow(changed ? 'Discard' : 'save again');
+		expect(page.heritageView.revision).toBe(changed ? 10 : 11);
+		expect(page.runEngineCommand.mock.calls.map((row:unknown[]) => row[1])).toEqual(['lore.heritage.save','lore.heritage.get']);
+	});
+
 	it('returns from linked evidence to the original entry and can browse the whole category', async () => {
 		const page = explorer();
 		page.runEngineCommand = vi.fn(async (_story, command, args) => command === 'world.record.get' ? { record: args.recordId === 'a' ? a : { id: 'source', content: 'Evidence' } } : { records: [a, b] });

@@ -22,6 +22,9 @@ import type { getDb } from '$lib/server/db/client';
 import { entities, entityAliases, gameplayEffects, stories } from '$lib/server/db/schema';
 import type { WorldStateUpdate } from '$lib/services/ai/tools/schemas';
 import { asRecord } from '$lib/server/values';
+import { identityKey, sceneEffectRefusal, sourceSentence } from '../scene/integrityEvidence';
+import { statedResource, supportsActorEffect, supportsCondition, supportsRecipient } from '../scene/integrityMechanics';
+import { visibleEntity, type SceneScope } from '../scene/selection';
 
 /**
  * The one place gameplay consequences change canonical state. Extraction proposes typed effects
@@ -42,6 +45,9 @@ export interface GameplayEffectSource {
 	canonical: boolean;
 	/** False for a parallel-POV scene: it cannot change the player character. */
 	primaryScene: boolean;
+	/** Captured at turn start. A delayed worker must honor the same evidence contract. */
+	sceneEvidence?: boolean;
+	scope?: SceneScope;
 }
 
 export interface ApplyGameplayEffectsInput {
@@ -55,6 +61,7 @@ export interface ApplyGameplayEffectsInput {
 }
 
 const PLAYER_REFERENCES = new Set(['player', 'the player', 'you', 'protagonist', 'player character', 'pc', 'self']);
+export const refersToPlayer = (name: string) => PLAYER_REFERENCES.has(normalizeName(name));
 const RESOLVED_CONDITION_HISTORY = 12;
 const OCCURRENCE_DEDUP_OPS = new Set(['resource_delta', 'item_transfer', 'item_consume']);
 
@@ -113,7 +120,7 @@ export async function applyGameplayEffects(db: Db, input: ApplyGameplayEffectsIn
 			receipts.push(receipt);
 		};
 
-		const trackOccurrence = OCCURRENCE_DEDUP_OPS.has(op);
+		const trackOccurrence = OCCURRENCE_DEDUP_OPS.has(op) || (input.source.sceneEvidence && op === 'item_acquire');
 		if (!trackOccurrence) {
 			if (seen.has(effectKey)) { await record({ status: 'already_applied', reason: 'Listed twice in this extraction.' }); continue; }
 			seen.add(effectKey);
@@ -160,7 +167,8 @@ export async function applyGameplayEffects(db: Db, input: ApplyGameplayEffectsIn
 }
 
 function occurrenceKey(input: ApplyGameplayEffectsInput, effect: Record<string, unknown>, narration: string): string | null {
-	const quote = normalizeEffectQuote(String(asRecord(effect.source).quote ?? ''));
+	const raw = String(asRecord(effect.source).quote ?? '');
+	const quote = normalizeEffectQuote(input.source.sceneEvidence ? sourceSentence(input.source.content, raw) ?? raw : raw);
 	const start = narration.indexOf(quote);
 	if (start < 0 || narration.indexOf(quote, start + 1) !== -1) return null;
 
@@ -203,22 +211,38 @@ function withParticipants(outcome: Outcome, ...ids: Array<string | null | undefi
 function sourceRefusal(source: GameplayEffectSource, effect: Record<string, unknown>, legacyMeter: boolean, earlierRun: string | null): string | null {
 	if (!source.canonical) return 'The source is not canonical narration (OOC, non-canon or missing); nothing in it is a consequence.';
 	if (earlierRun) return `This passage's effects were already settled by an earlier extraction (run ${earlierRun}).`;
-	if (legacyMeter) return null;
+	if (legacyMeter) {
+		if (source.sceneEvidence && (typeof effect.reason !== 'string' || !sourceSentence(source.content, effect.reason)
+			|| !statedResource(identityKey(effect.reason), effect))) return 'The passage does not state this meter change.';
+		return null;
+	}
 	const modality = String(effect.modality ?? 'occurred');
 	if (modality !== 'occurred') return `Reported as ${modality}, not something that happened; not a consequence.`;
 	const evidence = asRecord(effect.source);
 	if (typeof evidence.entryId === 'string' && evidence.entryId !== source.id) return `Evidence cites ${evidence.entryId}, not this turn's narration.`;
+	if (source.sceneEvidence) {
+		if (effect.scope === 'campaign' && !statedResource(identityKey(String(evidence.quote ?? '')), effect)) return 'The passage does not state this resource change.';
+		return sceneEffectRefusal(source.content, effect, String(evidence.quote ?? ''));
+	}
 	if (!quoteInSource(String(evidence.quote ?? ''), source.content)) return 'The evidence quote is not in this turn\'s narration.';
 	return null;
+}
+
+function currentTarget(input: ApplyGameplayEffectsInput, row: EntityRow) {
+	return visibleEntity({ ...row, status: row.status ?? 'active', visibility: row.visibility ?? 'player_known',
+		serverVersion: row.serverVersion ?? 0 }, input.storyId, input.serverVersion, input.source.scope ?? { position: input.source.position });
 }
 
 async function adjudicate(db: Db, input: ApplyGameplayEffectsInput, effect: Record<string, unknown>, legacyMeter: boolean): Promise<Outcome> {
 	const op = String(effect.op);
 	if (legacyMeter || ((op === 'resource_delta' || op === 'resource_set') && effect.scope === 'campaign'))
 		return applyCampaignMeter(db, input, effect, legacyMeter);
-	const character = await resolveCharacter(db, input.storyId, effect.entityId, effect.target);
+	const character = await resolveCharacter(db, input.storyId, effect.entityId, effect.target, input.source.sceneEvidence);
 	if ('reason' in character) return { status: 'unresolved', reason: character.reason, targetKind: 'character' };
 	const target = character.row;
+	if (input.source.sceneEvidence && (!currentTarget(input, target) || !supportsActorEffect(input.source.content, target, effect))) {
+		return { status: 'rejected', targetKind: 'character', reason: 'The evidence does not establish this change for a current character.' };
+	}
 	if (!input.source.primaryScene && isPlayerCharacter(target)) return { status: 'rejected', targetKind: 'character', targetId: target.id, targetName: target.name,
 		reason: 'A parallel-POV scene cannot change the player character.' };
 	if (op === 'resource_delta' || op === 'resource_set') return withParticipants(await applyCharacterResource(db, input, target, effect), target.id);
@@ -282,7 +306,14 @@ async function applyCondition(db: Db, input: ApplyGameplayEffectsInput, target: 
 	const conditions = readCharacterConditions(state);
 	const base = { targetKind: 'character' as const, targetId: target.id, targetName: target.name };
 	const requestedName = stringValue(effect.condition);
-	const match = findCondition(conditions, stringValue(effect.conditionId), requestedName, effect.op !== 'condition_add');
+	const match = findCondition(conditions, stringValue(effect.conditionId), requestedName, !input.source.sceneEvidence && effect.op !== 'condition_add');
+	if (input.source.sceneEvidence && effect.conditionId && (!match || match.id !== effect.conditionId
+		|| (requestedName && normalizeEffectText(match.name) !== normalizeEffectText(requestedName)))) {
+		return { ...base, status: 'unresolved', reason: 'The stated condition ID and name do not identify a current condition.' };
+	}
+	if (input.source.sceneEvidence && !supportsCondition(String(asRecord(effect.source).quote ?? ''), match?.name ?? requestedName ?? '')) {
+		return { ...base, status: 'rejected', reason: 'The evidence does not identify this condition.' };
+	}
 	const subject = `condition:${normalizeEffectText(match?.name ?? requestedName ?? String(effect.conditionId))}`;
 	const out = await laterChange(db, input, target.id, subject);
 	if (out) return { ...base, subject, status: 'unresolved', reason: out };
@@ -343,10 +374,30 @@ async function applyItem(db: Db, input: ApplyGameplayEffectsInput, owner: Entity
 	const playerId = ownerIsPlayer ? owner.id : null;
 	const owned = stacks.filter(row => itemOwner(row, playerId) === owner.id);
 	const base = { targetKind: 'item' as const, subject: 'item' };
+	if (input.source.sceneEvidence && stacks.some(row => !currentTarget(input, row))) {
+		return { ...base, status: 'unresolved', reason: 'The item reference is unavailable in this scene.' };
+	}
+	if (input.source.sceneEvidence && effect.itemId && (stacks.length !== 1 || stacks[0].id !== effect.itemId)) {
+		return { ...base, status: 'unresolved', reason: 'The stated item ID is not current.' };
+	}
+	if (input.source.sceneEvidence && effect.itemId && identityKey(stacks[0].name) !== identityKey(itemName)) {
+		const aliases = asRecord(stacks[0].state).aliases;
+		if (!Array.isArray(aliases) || !aliases.some(value => typeof value === 'string' && identityKey(value) === identityKey(itemName))) {
+			const [alias] = await db.select({ alias: entityAliases.alias }).from(entityAliases).where(and(
+				eq(entityAliases.storyId, input.storyId), eq(entityAliases.entityId, stacks[0].id),
+				eq(entityAliases.normalizedAlias, normalizeName(itemName)))).limit(1);
+			if (!alias || identityKey(alias.alias) !== identityKey(itemName)) {
+				return { ...base, status: 'unresolved', reason: 'The item name and ID refer to different records.' };
+			}
+		}
+	}
 	if (effect.op === 'item_acquire') {
 		// An unplaced record of this item (lying somewhere, nobody's) is the one picked up.
 		const unplaced = stacks.filter(isUnplaced);
 		const stack = owned.length === 1 ? owned[0] : !owned.length && unplaced.length === 1 ? unplaced[0] : null;
+		if (input.source.sceneEvidence && !stack && (effect.itemId || unplaced.length > 1)) {
+			return { ...base, status: 'unresolved', reason: 'Cannot identify a single available item to acquire.' };
+		}
 		if (owned.length > 1) return { ...base, status: 'unresolved', targetName: itemName, reason: `${owner.name} has several "${itemName}" stacks; name the itemId.` };
 		const quantity = typeof effect.quantity === 'number' ? effect.quantity : null;
 		if (stack) {
@@ -396,7 +447,10 @@ async function applyItem(db: Db, input: ApplyGameplayEffectsInput, owner: Entity
 			reason: requested > stored ? `narration used ${requested}; only ${stored} recorded` : null };
 	}
 	// item_transfer: one transaction moves the whole stack or splits it onto the recipient's stack.
-	const recipient = await resolveCharacter(db, input.storyId, effect.toEntityId, effect.to);
+	const recipient = await resolveCharacter(db, input.storyId, effect.toEntityId, effect.to, input.source.sceneEvidence);
+	if (input.source.sceneEvidence && ('reason' in recipient || !currentTarget(input, recipient.row) || !supportsRecipient(recipient.row, effect))) {
+		return { ...ref, status: 'unresolved', before, reason: 'The transfer does not identify this recipient.' };
+	}
 	if ('reason' in recipient) return { ...ref, status: 'unresolved', before, reason: `Recipient: ${recipient.reason}` };
 	if (recipient.row.id === owner.id) return { ...ref, status: 'no_change', before, after: before, reason: 'Giver and recipient are the same character.' };
 	if (!input.source.primaryScene && isPlayerCharacter(recipient.row)) return { ...ref, status: 'rejected', before, reason: 'A parallel-POV scene cannot change the player character.' };
@@ -464,16 +518,19 @@ async function applyCampaignMeter(db: Db, input: ApplyGameplayEffectsInput, effe
 	return { ...base, status: 'applied', before, after: { ...after }, revision, reason: legacyMeter ? stringValue(effect.reason) ?? null : null };
 }
 
-async function resolveCharacter(db: Db, storyId: string, entityId: unknown, target: unknown): Promise<{ row: EntityRow } | { reason: string }> {
+async function resolveCharacter(db: Db, storyId: string, entityId: unknown, target: unknown, strictId = false): Promise<{ row: EntityRow } | { reason: string }> {
 	const usable = and(eq(entities.storyId, storyId), eq(entities.type, 'character'), ne(entities.status, 'deleted'), sql`${entities.metadata}->>'mergedInto' is null`);
 	if (typeof entityId === 'string' && entityId.trim()) {
 		const [row] = await db.select().from(entities).where(and(usable, eq(entities.id, entityId.trim()))).for('update').limit(1);
+		if (strictId && (!row || row.id !== entityId || (typeof target === 'string' && target !== row.name))) {
+			return { reason: 'The stated character ID and name do not identify a current character.' };
+		}
 		if (row) return { row };
 		if (typeof target !== 'string') return { reason: `No character with id ${entityId}.` };
 	}
 	const name = typeof target === 'string' ? target.trim() : '';
 	if (!name) return { reason: 'No target character named.' };
-	if (PLAYER_REFERENCES.has(normalizeName(name))) {
+	if (refersToPlayer(name)) {
 		const [row] = await db.select().from(entities).where(and(usable, or(
 			sql`${entities.state}->>'relationship' = 'self'`, sql`${entities.state}->'relationship'->>'status' in ('self','player_character')`,
 			sql`${entities.state}->>'isProtagonist' = 'true'`, sql`${entities.state}->>'currentDisposition' = 'self'`,

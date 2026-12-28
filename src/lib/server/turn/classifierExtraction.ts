@@ -1,4 +1,7 @@
 import { EXTRACTION_SHAPE_INSTRUCTION, repairExtractionAliases } from './extractionShape';
+import { checkSceneEnvelope, sceneResponseSchema } from '../scene/contract';
+import type { ClassifierPrior } from '../scene/classifier';
+import { buildStateExtractionPrompt } from './promptPacket';
 import { renderNarratorChangesForExtraction } from './narratorChanges';
 import { campaignStateExtractionContext } from '$lib/contracts/campaignState';
 import { z } from 'zod';
@@ -43,7 +46,8 @@ function classifierUpdateSchema(): Record<string, unknown> {
 	return schema;
 }
 
-export function buildStateExtractionResponseSchema(): ResponseSchemaOptions {
+export function buildStateExtractionResponseSchema(scene = false): ResponseSchemaOptions {
+	if (scene) return { name: 'mtherios_state_patch', strict: true, schema: sceneResponseSchema() };
 	return {
 		name: 'mtherios_state_patch',
 		strict: true,
@@ -232,7 +236,12 @@ export interface ParsedStateExtraction {
 	shapeFixes?: string[];
 }
 
-export function parseStateExtractionResult(text: string): ParsedStateExtraction {
+export function parseStateExtractionResult(text: string, scene?: { dueEventCandidates: DueEventCandidate[]; narration: string }): ParsedStateExtraction {
+	if (scene) {
+		const raw = parseJsonFromGeneratedText(text);
+		checkSceneEnvelope(raw, scene.dueEventCandidates, scene.narration);
+		return validateStateExtraction(raw);
+	}
 	const shapeFixes: string[] = [];
 	const raw = normalizedStateExtraction(text, shapeFixes);
 	// Nested objects strip unknown keys silently; a misplaced HP or condition change is reported instead.
@@ -441,6 +450,7 @@ function valueAtPath(root: unknown, path: readonly PropertyKey[]): unknown {
 }
 
 export function buildStateExtractionRepairPrompt(input: {
+	scenePrior?: ClassifierPrior;
 	campaignMetadata?: unknown;
 	dueEventCandidates?: DueEventCandidate[];
 	playerText: string;
@@ -456,6 +466,11 @@ export function buildStateExtractionRepairPrompt(input: {
 	narratorChanges?: readonly string[];
 }): string {
 	const clip = (value: string, max: number) => toWellFormedText(value).trim().slice(0, max);
+	if (input.scenePrior) return [
+		buildStateExtractionPrompt(input.playerText, input.narration, sceneResponseSchema(), input.characters, input.agreements,
+			input.locations, input.factions, input.campaignMetadata, input.dueEventCandidates, input.items, input.narratorChanges, input.scenePrior),
+		'Repair the extraction. Validation error: ' + clip(input.validationError ?? '', 500),
+	].join('\n\n');
 	return [
 		'Return one strict JSON object with root keys "update" and "dueEventFeedback".',
 		'Keep only explicit durable changes from this turn. Omit unsupported fields and enum values. Return {"update":{}} when nothing durable changed.',

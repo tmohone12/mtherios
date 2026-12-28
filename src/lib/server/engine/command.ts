@@ -1,5 +1,6 @@
 import { getPlanningStatus } from '$lib/server/factions/planningStatus';
 import { getLocationMap, listLocationMapHistory, restoreLocationMap, saveLocationMap } from './locationMaps';
+import { isLoreEditorCommand } from '$lib/contracts/loreEditors';
 import { addFactionDetail, readFactionProfile, saveFactionHoldings, saveFactionLeader, saveFactionMembers, saveFactionStanding } from '$lib/server/factions/authoring';
 import { listStorySecrets, revealSecretNow, saveSecretLeak } from '$lib/server/turn/secretLeaks';
 import { rewriteLastTurn } from '$lib/server/turn/turnUndo';
@@ -274,6 +275,8 @@ const patchProposalReviewArgsSchema = z.object({
 export interface EngineCommandHandlers {
 	/** Server-only capability; never forwarded to model tools. */
 	localDeliveryAuthor?: boolean;
+	/** Same-origin Lore author. No access to private scene commands. */
+	loreEditorAuthor?: boolean;
 	loadAppStatus?: (input: AppStatusInput) => Promise<JsonRecord>;
 	loadDatabaseHealth?: () => Promise<JsonRecord>;
 	listApiCallLogs?: (input: Parameters<typeof listApiCallLogs>[0]) => Promise<JsonRecord[]>;
@@ -432,6 +435,33 @@ export async function executeEngineCommand(
 	handlers: EngineCommandHandlers = {},
 ): Promise<EngineCommandResponse> {
 	// Private author operations never enter the shared command/event stream or resolve aliases.
+	if (isLoreEditorCommand(request.command)) {
+		const base = responseBase(request);
+		if (!handlers.loreEditorAuthor && !handlers.localDeliveryAuthor) {
+			return { ...base, status: 'failed', error: 'Lore author required.' };
+		}
+		const { runLoreCommand, HeritageError } = await import('../scene/commands');
+		try {
+			const result = await runLoreCommand(request.storyId, request.command, request.args);
+			return { ...base, status: 'succeeded', result, updatedAt: nowIso() };
+		} catch (error) {
+			return { ...base, status: 'failed', error: error instanceof HeritageError ? error.message
+				: 'Could not access this story’s Lore. Reload and try again.' };
+		}
+	}
+	if (request.command.startsWith('scene.')) {
+		const base = responseBase(request);
+		if (!handlers.localDeliveryAuthor) return { ...base, status:'failed', error:'Local author required.' };
+		try {
+			const { runSceneCommand } = await import('../scene/commands');
+			const result = await runSceneCommand(request.storyId,request.command,request.args);
+			return { ...base, status:'succeeded', result, updatedAt:nowIso() };
+		} catch (error) {
+			// Database exceptions can include submitted parameters.
+			const message = error instanceof Error && !('cause' in error) ? error.message : 'Review failed. Check the migration and campaign revision.';
+			return { ...base, status:'failed', error:message };
+		}
+	}
 	if (request.command === 'world.rival') {
 		const base = responseBase(request);
 		if (!handlers.localDeliveryAuthor) return { ...base, status: 'failed', error: 'Local author required.' };

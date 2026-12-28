@@ -42,9 +42,10 @@ function sentenceCriteria(sentences: string[], none: string) {
 export async function decideExtractionJudgments(input: {
 	service: DecisionService; text: string; narration: string; characters: CharacterContextRecord[];
 	storyId: string; signal?: AbortSignal;
+	scene?: Parameters<typeof parseStateExtractionResult>[1];
 }): Promise<{ parsed: ParsedStateExtraction; decided: string[] } | null> {
 	let raw: unknown;
-	try { raw = normalizeStateExtractionText(input.text); } catch { return null; }
+	try { raw = input.scene ? JSON.parse(input.text) : normalizeStateExtractionText(input.text); } catch { return null; }
 	const root = record(raw);
 	const update = Object.hasOwn(root, 'update') ? record(root.update) : root;
 	const characters = Array.isArray(update.characters) ? update.characters.map(record) : [];
@@ -116,7 +117,7 @@ export async function decideExtractionJudgments(input: {
 	for (const { key, resolve } of resolvers) decided.push(resolve(key ? confidentJevChoice(answers[key], questions[key].criteria) : null));
 	if (droppedEffects.size) update.effects = effects.filter(effect => !droppedEffects.has(effect));
 	if (Array.isArray(update.characters)) update.characters = characters;
-	try { return { parsed: parseStateExtractionResult(JSON.stringify(raw)), decided }; } catch { return null; }
+	try { return { parsed: parseStateExtractionResult(JSON.stringify(raw),input.scene), decided }; } catch { return null; }
 }
 
 const COLLECTIONS = ['timeline_events', 'story_beats', 'effects', 'agreements', 'relationships', 'faction_standing'] as const;

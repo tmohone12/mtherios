@@ -12,6 +12,10 @@ import { FIXED_CHAPTER_SETTINGS } from '$lib/services/chapterCadence';
 import { parseParallelPovCommand } from '$lib/services/ai/context/parallelPov';
 import { loadGmTimelineBrief } from '$lib/server/events/timeline';
 import { loadTurnContext } from './context';
+import { focusScene, sceneEvidenceEnabled } from '../scene/selection';
+import { groundActorRecall, sceneRecallClaims } from '../scene/projection';
+import { assertSceneRevision, loadSceneFrame } from '../scene/snapshot';
+import type { FrozenRegistry } from '../scene/classifier';
 import { contextCarryEnabled } from './contextCarry';
 import { readContextCarry } from './contextCarryStore';
 import { buildTurnPrompt, buildPromptSectionTrace, chaptersForPromptContinuity, type PromptSectionTrace } from './promptPacket';
@@ -243,6 +247,8 @@ export interface PreparedTurnPreview {
 }
 
 export interface PreparedTurnContext {
+	sceneRegistry?: FrozenRegistry;
+	sceneRecallClaims?: ReturnType<typeof sceneRecallClaims>;
 	request: TurnRequest;
 	oocMode: boolean;
 	/** The narrative preset revision used for this preparation (null for OOC or before presets exist). */
@@ -448,13 +454,14 @@ export async function prepareTurnContext(
 		capacityTokens: modelCapacityTokens, maxTokens: (narrativeGeneration.maxTokens ?? 4096) + (options.extraOutputTokens ?? 0),
 		fixedTokens: 0,
 	});
+	const sceneMode = !oocMode && sceneEvidenceEnabled();
 	const target = oocMode ? undefined : continuityTarget(process.env, modelInputRoom);
 	const continuityInputRoom = target ? Math.min(modelInputRoom,
 		turnInputTokenCap(process.env, narrativeGeneration.model) || modelInputRoom) : undefined;
 	const memoryTokenBudget = Math.min(target ? DEFAULT_RECALL_TOKENS : 2400,
 		clampInt(request.clientContext?.memoryTokenBudget, 160, 2400, DEFAULT_BACKEND_MEMORY_TOKEN_BUDGET));
 	// Context search operates on the whole GM vault. Never supply its private notes to a parallel scene.
-	const prefetchLore = !parallelPov && shouldPrefetchWikiContext(request, target ? { retrievedNodeCount: 0 } : undefined);
+	const prefetchLore = !sceneMode && !parallelPov && shouldPrefetchWikiContext(request, target ? { retrievedNodeCount: 0 } : undefined);
 	const wikiLimit = prefetchLore ? target ? 2_000 : wikiContextMaxChars(request) : 0;
 	const wikiBudget = target ? 1_500 : WIKI_CONTEXT_BUDGET_MS;
 	const useSemanticRecall = !request.clientContext?.economyMode && (!target || prefetchLore
@@ -467,7 +474,7 @@ export async function prepareTurnContext(
 	const retrievalRequest = {
 		storyId: request.storyId,
 		query: request.playerText,
-		includeSecret: !parallelPov,
+		includeSecret: !parallelPov && !sceneMode,
 		sceneEntityIds: parallelPov ? [] : request.clientContext?.sceneEntityIds ?? [],
 		presentNpcIds: parallelPov ? [] : request.clientContext?.presentNpcIds ?? [],
 		locationId: parallelPov ? null : request.clientContext?.locationId ?? null,
@@ -510,7 +517,14 @@ export async function prepareTurnContext(
 				// A player-visible source may still contain private details the POV actor
 				// never learned. Project claims before ranking or serializing the packet.
 				const pov = actorRecall ? await turnContextPromise : null;
-				const scope = pov ? viewpointRecallScope(pov) : undefined;
+				let scope = pov ? viewpointRecallScope(pov) : undefined;
+				if (sceneMode && !pov) {
+					const base = await turnContextPromise;
+					const focus = focusScene(base,request.playerText,base,base.recentEntries.at(-1)?.position ?? 0);
+					scope = viewpointRecallScope({sceneActorId:focus.addressed[0] ?? focus.playerId,sceneLocationId:focus.locationId});
+					if (!scope) return {ok:true as const,budgetExceeded:false,value:emptyRetrievedMemoryPacket(request.storyId,request.playerText)};
+					scope.includeSemantic = useSemanticRecall;
+				}
 				if (pov && !scope) return { ok: true as const, budgetExceeded: false,
 					value: emptyRetrievedMemoryPacket(request.storyId, request.playerText) };
 				const query = !pov && /\b(?:that one|this one|remember|research (?:that|this|it)|how (?:they|we) met)\b/i.test(request.playerText)
@@ -552,13 +566,13 @@ export async function prepareTurnContext(
 							storyId: request.storyId,
 							sceneEntityIds: retrievalRequest.sceneEntityIds,
 							presentNpcIds: retrievalRequest.presentNpcIds,
-							includeSecret: true,
+							includeSecret: !sceneMode,
 						}),
 						() => loadGmTimelineBrief({
 							storyId: request.storyId,
 							sceneEntityIds: retrievalRequest.sceneEntityIds,
 							presentNpcIds: retrievalRequest.presentNpcIds,
-							includeSecret: true,
+							includeSecret: !sceneMode,
 						}),
 					),
 					GM_TIMELINE_BRIEF_BUDGET_MS,
@@ -603,7 +617,7 @@ export async function prepareTurnContext(
 			}
 		}),
 	]));
-	const retrieved = retrievalResult.value;
+	let retrieved = retrievalResult.value;
 	warnings.push(...retrieved.retrievalDebug.filter(line => line.endsWith('other memory sources retained.')));
 	if (retrievalResult.ok) {
 		if (retrievalResult.budgetExceeded) {
@@ -615,7 +629,7 @@ export async function prepareTurnContext(
 		contextSkipped.push({ source: 'memory_retrieval', reason: 'unavailable' });
 		warnings.push(`Memory retrieval unavailable: ${error instanceof Error ? error.message : String(error)}`);
 	}
-	const gmBrief = oocMode || parallelPov
+	let gmBrief = oocMode || parallelPov
 		? emptyGmTimelineBrief(request.storyId, ctx.story.currentTurn, ctx.story.currentWorldTime)
 		: gmBriefResult.ok && !gmBriefResult.budgetExceeded
 		? gmBriefResult.value
@@ -630,13 +644,18 @@ export async function prepareTurnContext(
 		contextSkipped.push({ source: 'timeline', reason: 'unavailable' });
 		warnings.push(`GM timeline brief unavailable: ${error instanceof Error ? error.message : String(error)}`);
 	}
-	const archive = target && ctx.chapterFocus && !parallelPov
+	const frame = sceneMode ? await recorder.time('turn.scene_evidence', {}, () => loadSceneFrame(ctx, request.playerText, gmBrief)) : null;
+	if (frame) {
+		gmBrief = frame.ctx.gmBrief ?? emptyGmTimelineBrief(ctx.story.id,ctx.story.currentTurn,ctx.story.currentWorldTime);
+		retrieved = groundActorRecall(retrieved,frame);
+	}
+	const archive = !frame && target && ctx.chapterFocus && !parallelPov
 		? await recorder.time('turn.chapter_evidence', {}, () => loadChapterEvidence(ctx, retrieved))
 		: {};
 	const ctxWithTimeline: TurnContext & { gmBrief: NonNullable<TurnContext['gmBrief']> } = {
-		...ctx,
+		...(frame?.ctx ?? ctx),
 		...archive,
-		events: parallelPov ? ctx.events.filter(event => event.visibility === 'public' || event.visibility === 'player_known') : ctx.events,
+		events: frame?.ctx.events ?? (parallelPov ? ctx.events.filter(event => event.visibility === 'public' || event.visibility === 'player_known') : ctx.events),
 		gmBrief,
 		gameplayNotice,
 	};
@@ -683,7 +702,7 @@ export async function prepareTurnContext(
 		suppressStrategicPressure: oocMode || playerRequestsPlotRetirement(request.playerText),
 		narrativePreset,
 		// Reference pages already in the dialogue window are not sent again (contextCarry.ts).
-		...(!oocMode && !target && contextCarryEnabled() ? { contextCarry: (entryId: string) => readContextCarry(request.storyId, entryId) } : {}),
+		...(!oocMode && !target && !frame && contextCarryEnabled() ? { contextCarry: (entryId: string) => readContextCarry(request.storyId, entryId) } : {}),
 		...(inputCapTokens > 0 ? { inputCap: { capTokens: inputCapTokens, charsPerToken: inputCapCharsPerToken, reservedChars: TURN_INPUT_CAP_RESERVED_CHARS } } : {}),
 	}));
 	if (prompt.continuity) {
@@ -1000,6 +1019,7 @@ export async function prepareTurnContext(
 		},
 	});
 	const prepared: PreparedTurnContext = {
+		...(frame ? {sceneRegistry:frame.registry, sceneRecallClaims:sceneRecallClaims(frame)} : {}),
 		request,
 		oocMode,
 		playerEntryId,
@@ -1046,6 +1066,10 @@ function loadTurnAuthoredContext(ctx: TurnContext) {
 }
 
 export async function assertAuthoredContextFresh(prepared: PreparedTurnContext) {
+	if (prepared.sceneRegistry) {
+		const {storyId, revision} = prepared.sceneRegistry.focus;
+		await assertSceneRevision(storyId, revision);
+	}
 	const current = await loadTurnAuthoredContext(prepared.ctxWithTimeline);
 	if (current.fingerprint !== prepared.authoredContext.fingerprint)
 		throw new Error('Authored content or a shared type policy changed after prompt preparation. Retry the turn to build a fresh GM context.');

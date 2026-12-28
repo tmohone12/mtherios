@@ -1,6 +1,9 @@
 import { narrateTurn } from './turnNarration';
 import { mergeTurnMemoryUpdates, TURN_MEMORY_INSTRUCTION } from './turnMemoryEnvelope';
 import { persistTurnEntries } from './turnPersistence';
+import { selectClassifierPrior } from '../scene/classifier';
+import { explainScene } from '../scene/projection';
+import { guardDueFeedback } from '../scene/due';
 import { and, desc, eq, inArray, sql } from 'drizzle-orm';
 import { z } from 'zod';
 import { applyDueEventFeedback, applyFactionCueFeedback, factionCueCandidate, dueEventFeedbackSchema, type DueEventCandidate } from '$lib/server/events/dueEventFeedback';
@@ -21,7 +24,7 @@ import { runImmediateClassifierExtraction, type ClassifierExtractionLedger } fro
 import { saveContextCarry } from './contextCarryStore';
 import { preparedNarratorRules, selectProtagonistEntity } from './promptPacket';
 import { generateServerTextWithMetrics, getProviderCapabilities } from './provider';
-import { applyValidatedTurnUpdate, turnUpdateOperationCount } from './patchValidator';
+import { applyValidatedTurnUpdate, turnUpdateOperationCount, type ApplyTurnUpdateInput } from './patchValidator';
 import { ensureSceneHeader, narrationHasSceneHeader } from './sceneHeader';
 import { loadWorldClock, WORLD_CLOCK_MAX_POV_HEADER_ADVANCE_MINUTES } from '$lib/server/events/worldClock';
 import { playerRequestsPlotRetirement } from '$lib/server/plotBrain/lifecycle';
@@ -93,6 +96,9 @@ export async function processTurn(input: unknown, options: ProcessTurnOptions = 
 	const createdAt = reservedAt;
 	const assistantEntryId = `narration_${request.clientTurnId}`;
 	let prepared = preparedNarratorRules(await prepareTurnContext(request, { recorder, consumePrepared: true }), parallelPov ? 'parallel' : null);
+	if (options.expectedSceneRevision !== undefined && options.expectedSceneRevision !== prepared.sceneRegistry?.focus.revision) {
+		throw new Error('The scene changed during investigation. Prepare a fresh turn.');
+	}
 	const narrativeService = prepared.narrativeService;
 	let actorDecisionProvenance: ModelTaskProvenance | undefined;
 	const {
@@ -285,7 +291,7 @@ export async function processTurn(input: unknown, options: ProcessTurnOptions = 
 	}
 	if (sceneHeader.warning) warnings.push(sceneHeader.warning);
 	const dueIds = !oocMode && !parallelPov ? gmBrief.dueEvents.slice(0, 16).map(event => event.id) : [];
-	const dueRows = dueIds.length ? await db.select({
+	const dueRows = prepared.sceneRegistry ? prepared.sceneRegistry.due ?? [] : dueIds.length ? await db.select({
 		id: storyEvents.id, title: storyEvents.title, body: storyEvents.body,
 		status: storyEvents.status, serverVersion: storyEvents.serverVersion,
 		scheduledTurn: storyEvents.scheduledTurn,
@@ -351,6 +357,7 @@ export async function processTurn(input: unknown, options: ProcessTurnOptions = 
 	} : null;
 	const retrievedMemoryIds = retrieved.nodes.map(node => node.id);
 	const deferredJob = {
+		...(prepared.sceneRegistry ? {scenePriorRevision:prepared.sceneRegistry.focus.revision} : {}),
 		timelineTurn: gmBrief.currentTurn, memorySettings, retrievedMemoryIds, dueEventCandidates,
 		...(cueCandidate && prompt.factionCueSelection ? { factionCue: prompt.factionCueSelection } : {}),
 	};
@@ -360,7 +367,10 @@ export async function processTurn(input: unknown, options: ProcessTurnOptions = 
 		...prompt.factionCueSelection, status: factionCueSent ? 'selected' : 'omitted_from_request',
 		sourceFingerprint,
 	} : null;
+	const prior = prepared.sceneRegistry && selectClassifierPrior(prepared.sceneRegistry,request.playerText,narration);
+	const view = prepared.ctxWithTimeline.sceneEvidence;
 	const assistantEntryMetadata = {
+		...(prior ? { scenePriorRevision:prior.revision } : {}),
 		clientTurnId: request.clientTurnId,
 		contextReceipt,
 		...(secretsReceipt ? { secrets: secretsReceipt } : {}),
@@ -395,6 +405,7 @@ export async function processTurn(input: unknown, options: ProcessTurnOptions = 
 		} : {}),
 	} : null;
 	const persistedTurn = await persistTurnEntries({
+		...(prior && view ? {scenePacket:{prior,selection:view.cards.map(c => explainScene(view,c.id))}} : {}),
 		db, recorder, request, effectiveActionType, oocMode, parallelPov, playerEntryId, assistantEntryId,
 		createdAt, narration, assistantEntryMetadata, factionPresentationUpdate,
 		assertCanCommit: tx => assertAgentRunCanCommit(tx, request.storyId, options.agentRunId, options.signal, options.agentRunLeaseOwner),
@@ -454,6 +465,7 @@ export async function processTurn(input: unknown, options: ProcessTurnOptions = 
 	}
 	if (classifierProfile && stateExtractionMode === 'sync' && !inlineMemoryAccepted && !gmWorldUpdate) {
 		const outcome = await runImmediateClassifierExtraction({
+			scenePrior: prior,
 			request, narration, campaignMetadata: prepared.ctxWithTimeline.story.metadata, dueEventCandidates,
 			narratorChanges: narratorChanges?.changes, profile: classifierProfile, generation: classifierGeneration,
 			systemPromptOverride: classifierService.systemPromptOverride, logMetadata: classifierLogMetadata,
@@ -477,6 +489,7 @@ export async function processTurn(input: unknown, options: ProcessTurnOptions = 
 		effects: [],
 	};
 	const applySource = {
+		...(prior ? {sceneEvidence:true} : {}),
 		storyId: request.storyId, playerEntryId, assistantEntryId, narration,
 		retrievedMemoryIds, serverVersion: turnVersion, memorySettings,
 	};
@@ -501,15 +514,33 @@ export async function processTurn(input: unknown, options: ProcessTurnOptions = 
 		});
 	};
 	let stateApplySucceeded = true;
+	if (prior) parsedUpdate.dueEventFeedback = guardDueFeedback(dueEventCandidates,parsedUpdate.dueEventFeedback,narration);
+	const syncFeedback = stateExtractionMode === 'sync' && (classifierLedger || gmWorldUpdate) && sourceFingerprint
+		? { storyId: request.storyId, assistantEntryId, playerText: request.playerText, narration, sourceFingerprint, feedback: parsedUpdate.dueEventFeedback }
+		: null;
 	try {
 		if (!oocMode) {
-			applied = await recorder.time('turn.validation.apply_update', {
-				parseWarnings: parsedUpdate.warnings.length,
-			}, () => applyValidatedTurnUpdate({
+			const source:ApplyTurnUpdateInput = {
 				...applySource, update: parsedUpdate.update, parseWarnings: parsedUpdate.warnings,
+				...(prior && stateExtractionMode === 'deferred' ? {sceneDeferred:true} : {}),
 				...(gmWorldUpdate ? { authoredByGm: true, locallyNamedCharacters: gmWorldUpdate.locallyNamedCharacters,
 					sceneHints: [...(request.clientContext?.presentNpcIds ?? []), ...floorSpeakerIds, sceneFloor?.addresseeId ?? ''] } : {}),
-			}));
+			};
+			applied = await recorder.time('turn.validation.apply_update', {
+				parseWarnings: parsedUpdate.warnings.length,
+			}, () => {
+				if (!prior || !syncFeedback) return applyValidatedTurnUpdate(source);
+				// The clock, feedback and operation receipt share the same
+				// transaction. A failed reducer must not complete a due event.
+				return applyValidatedTurnUpdate(source, {finalize:async transaction => {
+					if (realDueEventCandidates.length) await applyDueEventFeedback({
+						...syncFeedback, transaction, currentTurn: gmBrief.currentTurn, candidates: realDueEventCandidates,
+					});
+					if (cueCandidate && prompt.factionCueSelection) await applyFactionCueFeedback({
+						...syncFeedback, transaction, cue: prompt.factionCueSelection,
+					});
+				}});
+			});
 		}
 	} catch (error) {
 		if (classifierLedger) await logClassifierApply('error', error);
@@ -522,7 +553,8 @@ export async function processTurn(input: unknown, options: ProcessTurnOptions = 
 		// The GameMaster's update could not be applied (the apply is one transaction, so none of it was). The turn is
 		// still resolved, with no changes of its own, and the Classifier's extraction reads the saved narration instead.
 		try {
-			applied = await applyValidatedTurnUpdate({ ...applySource, update: worldStateUpdateSchema.parse({}), parseWarnings: [] });
+			applied = await applyValidatedTurnUpdate({ ...applySource, ...(prior ? {sceneDeferred:true} : {}),
+				update: worldStateUpdateSchema.parse({}), parseWarnings: [] });
 			stateApplySucceeded = true;
 			stateExtractionMode = 'deferred';
 			warnings.push('State extraction was queued in place of the GameMaster\'s update.');
@@ -540,9 +572,7 @@ export async function processTurn(input: unknown, options: ProcessTurnOptions = 
 	}
 	// The apply returns the update's own parse warnings again; each is listed once.
 	warnings.push(...applied.warnings.filter(warning => !warnings.includes(warning)));
-	const feedbackSource = stateExtractionMode === 'sync' && stateApplySucceeded && (classifierLedger || gmWorldUpdate) && sourceFingerprint
-		? { storyId: request.storyId, assistantEntryId, playerText: request.playerText, narration, sourceFingerprint, feedback: parsedUpdate.dueEventFeedback }
-		: null;
+	const feedbackSource = !prior && stateApplySucceeded ? syncFeedback : null;
 	if (feedbackSource && realDueEventCandidates.length) {
 		try {
 			await applyDueEventFeedback({ ...feedbackSource, currentTurn: gmBrief.currentTurn, candidates: realDueEventCandidates });

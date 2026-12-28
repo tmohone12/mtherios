@@ -152,6 +152,7 @@ function preparedTurnCacheKey(storyId: string, clientTurnId: string): string {
 
 function preparedTurnFingerprint(request: TurnRequest): string {
 	return hashText(stableJson({
+		sceneEvidence: process.env.MYTHENGINE_SCENE_EVIDENCE === '1',
 		storyId: request.storyId,
 		clientTurnId: request.clientTurnId,
 		playerText: request.playerText,

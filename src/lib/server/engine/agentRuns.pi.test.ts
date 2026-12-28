@@ -1,5 +1,6 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { PgDialect } from 'drizzle-orm/pg-core';
+import { sceneAccessKey } from '../scene/selection';
 import type { SQL } from 'drizzle-orm';
 import type { NativeToolCall, ServerGenerationOptions, ServerGenerationResult } from '$lib/server/turn/provider';
 import { shippedAgentSettings } from '$lib/contracts/agentTools';
@@ -8,7 +9,7 @@ const mocks = vi.hoisted(() => ({ db: { execute: vi.fn(), transaction: vi.fn() }
 vi.mock('$lib/server/db/client', () => ({ getDb: () => mocks.db }));
 vi.mock('$lib/server/turn/jev', async original => {
   const module = await original<typeof import('$lib/server/turn/jev')>();
-  return { ...module, requestSceneFloorDecision: vi.fn(module.requestSceneFloorDecision) };
+  return { ...module, requestSceneFloorDecision: vi.fn(module.requestSceneFloorDecision), chooseJevOption: vi.fn(module.chooseJevOption) };
 });
 vi.mock('$lib/server/turn/provider', async original => ({ ...await original<typeof import('$lib/server/turn/provider')>(), generateServerTextWithMetrics: mocks.provider }));
 vi.mock('$lib/server/turn/orchestrator', async original => {
@@ -31,7 +32,7 @@ import { createAgentRuntimeBudget, DEFAULT_AGENT_RUNTIME_LIMITS } from './agentR
 import { decideNarrationSpecialists, OOC_CONTROL_SYSTEM, narrationGenerationOptions, narratorChangesInstruction, renderNarrationSpecialistContext } from '$lib/server/turn/orchestrator';
 // The turn's final message as processTurn builds it: the action, specialist blocks, then the change-list request.
 const narrationPrompt = (...parts: string[]) => [...parts, narratorChangesInstruction({ oocMode: false })].filter(Boolean).join('\n\n');
-import { requestSceneFloorDecision } from '$lib/server/turn/jev';
+import { chooseJevOption, requestSceneFloorDecision } from '$lib/server/turn/jev';
 import { buildTurnPrompt } from '$lib/server/turn/promptPacket';
 import { coast, recall } from '$lib/server/evals/gmContinuity';
 import { agentRunHash } from './agentRunHash';
@@ -50,6 +51,7 @@ const profile = { providerType: 'openai' as const, apiKey: 'fixture', contextWin
 const narration = { profile, system: 'Write the public scene.', prompt: 'The bridge keeper checks the permitted city rule.', model: 'scripted-gm', maxTokens: 1024 };
 let run: Row | null, tools: Row[], interactions: Row[], events: Row[], canonicalCommits: number, piEnabled: boolean;
 let npcNameLookups: number, npcNamesInCanon: Row[];
+let storyRevision: number;
 const call = (id: string, name: string, args: Record<string, unknown>): NativeToolCall => ({ id, name, arguments: args });
 const response = (text: string, toolCalls?: NativeToolCall[]): ServerGenerationResult => ({ text, toolCalls, model: 'scripted-gm', endpoint: 'fixture', durationMs: 1, finishReason: toolCalls?.length ? 'tool_calls' : 'stop', promptChars: 100, responseChars: text.length,
   usage: { requestTokens: 100, responseTokens: 20, totalTokens: 120, inputTokens: 100, outputTokens: 20, cachedInputTokens: null, cacheWriteTokens: null, reasoningTokens: null, providerCostUsd: null, estimatedCostUsd: null } });
@@ -74,6 +76,7 @@ async function recovered() {
 beforeEach(() => {
   vi.clearAllMocks(); run = null; tools = []; interactions = []; events = []; canonicalCommits = 0; piEnabled = true;
   npcNameLookups = 0; npcNamesInCanon = [];
+  storyRevision = 33;
   mocks.logs.mockResolvedValue({ id: 'saved' });
   mocks.resolveService.mockResolvedValue({ profile: null, setting: {}, generation: {} });
   // The suites below cover the helper-model pipeline; 'GM-led turns' turns the default back on.
@@ -93,6 +96,7 @@ beforeEach(() => {
   mocks.db.execute.mockImplementation(async (statement: SQL) => {
     const { sql, params } = dialect.sqlToQuery(statement), query = sql.replace(/\s+/g, ' ');
     if (query.includes('as embedding_revision')) return [{ embedding_revision: 'fixture-revision' }];
+    if (query.startsWith('select server_version from stories')) return params[0] === 'game' ? [{server_version: storyRevision}] : [];
     if (query.startsWith('select id,shelf_id from stories')) return [{ id: 'game', shelf_id: 'project' }];
     if (query.startsWith('select id,request from agent_runs')) return run?.client_turn_id === params[1] ? [structuredClone(run)] : [];
     if (query.startsWith('select * from agent_runs')) return run ? [structuredClone(run)] : [];
@@ -127,6 +131,11 @@ beforeEach(() => {
     }
     if (query.startsWith('update agent_tool_calls')) {
       const tool = tools.find(value => value.call_id === params.at(-1));
+      if (query.includes('result is null returning call_id')) {
+        if (!tool || tool.status !== 'reserved' || tool.result) return [];
+        tool.result = JSON.parse(String(params[0]));
+        return [{call_id: tool.call_id}];
+      }
       if (tool) {
         tool.status = query.includes("status='failed'") ? 'failed' : 'completed';
         tool.result = JSON.parse(String(params[0]));
@@ -139,6 +148,10 @@ beforeEach(() => {
     if (query.startsWith('select * from agent_tool_calls') || query.startsWith('select status,result,error from agent_tool_calls')) return structuredClone(tools.filter(value => value.call_id === params[1]));
     if (query.startsWith('select status from agent_tool_calls')) return structuredClone(tools.filter(value => value.call_id === params[1]));
     if (query.startsWith('select tool,call_id')) return structuredClone(tools);
+    if (query.startsWith('select call_id, result from agent_tool_calls') && query.includes("tool='askJev'")) {
+      return structuredClone(tools.filter(t => t.tool === 'askJev' && t.status === 'completed' && t.call_id !== params[1]
+        && t.result?.decisionKey === params[2] && ['proposed','held','insufficient_evidence'].includes(t.result.status)));
+    }
     if (query.startsWith('select call_id,result')) return query.includes("tool='read'") ? structuredClone(tools.filter(value => value.tool === 'read' && value.status === 'completed' && value.result?.visibility === 'public')) : [];
     if (query.startsWith('insert into agent_interactions')) { const roll = query.includes("'roll'"); interactions.push({ id: params[0], run_id: params[1], call_id: params[2], kind: roll ? 'roll' : 'question', prompt: params[3], options: roll ? [] : JSON.parse(String(params[4])), options_meta: JSON.parse(String(params[roll ? 4 : 5])), status: 'pending', revision: 1, expires_at: new Date(Date.now() + 86400000).toISOString() }); return []; }
     if (query.startsWith('select * from agent_interactions')) return structuredClone(interactions.filter(value => value.id === params[0]));
@@ -959,6 +972,193 @@ describe('GM-led turns', () => {
       Object.assign(seen, { options, generated });
       canonicalCommits++;
       return { narration: generated.text, serverVersion: 1 };
+    });
+  });
+
+  describe('frozen scene evidence on a live Pi tool loop', () => {
+    const decisionModel = 'typesafe/jev-1.13';
+    const asked = { ...turn, playerText: 'Odo, will you open the bridge?' };
+    const advice = { actorId: 'keeper', question: 'How does Odo respond?', purpose: 'immediate_response',
+      options: [{ id: 'accept', description: 'Accept the offer.' }, { id: 'refuse', description: 'Refuse the offer.' }] };
+    const paused = async () => {
+      scripted(response('', [call('roll', 'askPlayerToRoll', {reason:'Test the crossing.', diceExpression:'1d1+2'})]));
+      const pending = await startAgentRun({turn:asked}, 'game');
+      expect(pending.status, String(pending.error)).toBe('awaiting_input');
+      expect(run?.continuation.sceneRevision).toBe(33);
+      return { runId:pending.id, storyId:'game', interactionId: interactions[0].id, expectedRevision:1, response:{roll:true} };
+    };
+    beforeEach(async () => {
+      vi.stubEnv('MYTHENGINE_SCENE_EVIDENCE', '1');
+      mocks.settings.mockResolvedValue({ effective: { ...shippedAgentSettings, gmInvestigation: true }, sources: {} });
+      mocks.resolveService.mockResolvedValue({ profile, generation: {model:decisionModel},
+        setting:{metadata:{floorMode:'off'}}, provenance:{enabled:true, limits:{maxRequests:4}} });
+      const prepared = await mocks.prepare();
+      const keeper = { id:'keeper', name:'Odo', storyId:'game', serverVersion:20, type:'character', visibility:'player_known',
+        status:'active', description:'BIO_CANARY', state:{rank:'Keeper', knownFacts:['FACT_CANARY'], goals:['GOAL_CANARY']}, metadata:{} };
+      const queen = { ...keeper, id:'queen', name:'Asha', state:{ rank:'Queen', currentPlan:'PLAN_CANARY' } };
+      const remote = { ...keeper, id:'remote', name:'Nerin', state:{ rank:'Mason', currentGoal:'REMOTE_CANARY' } };
+      const sealed = { ...remote, id:'secret', name:'SEALED_CANARY', metadata:{sealed:true} };
+      const sceneEvidence = { focus:{ storyId:'game', position:15, revision:33, playerId:'player', addressed:['keeper'],
+        locationId:'bridge', povId:null, tentative:[], topics:['bridge'], open:[], ambiguous:0 },
+        cards:[{id:'keeper',reason:'addressed',text:'Only Odo · addressed\nKeeper of the bridge. Wants a fair offer.',paths:[],excluded:{}},
+          {id:'queen',reason:'current exchange',text:'Only Asha · current exchange\nASHAS_PRIVATE_NOTE',paths:[],excluded:{}}] };
+      Object.assign(prepared.ctxWithTimeline, {sceneEvidence, entities:[keeper,queen], beliefs:[{believerEntityId:'keeper',belief:'BELIEF_CANARY'}]});
+      prepared.ctxWithTimeline.story.serverVersion = storyRevision;
+      prepared.sceneRegistry = {entities:[keeper,queen,remote,sealed]};
+      prepared.sceneRecallClaims = {access:sceneAccessKey(sceneEvidence.focus),storyId:'game',revision:33,position:15,actorId:'keeper',claims:[
+        {id:'message',entryId:'turn_8',text:'The guild promised a lantern at dusk.'},
+        {id:'other',entryId:'turn_9',text:'Unrelated evidence.'},
+      ]};
+      prepared.narrativePrompt = asked.playerText;
+      mocks.prepare.mockResolvedValue(prepared);
+      mocks.prepare.mockClear();
+    });
+    afterEach(() => vi.unstubAllEnvs());
+
+    it('finishes an ordinary turn in one request, with no mandatory decision and no unscoped schemas', async () => {
+      scripted(response(withUpdate({})));
+      const completed = await startAgentRun({turn:asked}, 'game');
+      expect(completed.status, String(completed.error)).toBe('completed');
+      expect(mocks.provider).toHaveBeenCalledTimes(1);
+      expect(chooseJevOption).not.toHaveBeenCalled();
+      const request = mocks.provider.mock.calls[0][0] as ServerGenerationOptions;
+      expect(request.tools?.map(t => t.name).sort()).toEqual(['askJev','askPlayerToRoll','gmRollDice','read','recall','search']);
+      expect(JSON.stringify(request.tools)).not.toMatch(/sourceRef|campaign\.entriesAround|bash|fileName|includeSecret/);
+      expect(request.system).toMatch(/materially uncertain named NPC choice/);
+      expect(seen.options.expectedSceneRevision).toBe(33);
+      const receipt = run!.continuation.receipts[0];
+      expect(receipt).toMatchObject({redacted:true, inputTokens:100, requestBytes:expect.any(Number), requestHash:expect.any(String)});
+      expect(receipt).not.toHaveProperty('serializedBody');
+    });
+
+    it('finds an omitted public record, verifies it, and never sends state, private records or hidden rankings to the provider', async () => {
+      scripted(response('', [call('find', 'search', {query:'Mason'})]),
+        response('', [call('verify','recall',{command:'world.record.get',args:{recordType:'entity',recordId:'remote'}}),
+          call('actor','read',{command:'world.actor.brief',args:{actorId:'keeper'}})]), response(withUpdate({})));
+      const result = await startAgentRun({turn:asked}, 'game');
+      expect(result.status, String(result.error)).toBe('completed');
+      expect(mocks.provider).toHaveBeenCalledTimes(3);
+      expect(mocks.prepare).toHaveBeenCalledTimes(1);
+      expect(mocks.command).not.toHaveBeenCalled();
+      expect(mocks.sources).not.toHaveBeenCalled();
+      expect(tools[0].result).toMatchObject({resultCount:1, results:[{recordId:'remote',title:'Nerin'}]});
+      expect(tools[1].result).toMatchObject({scope:'GM only',record:{id:'remote',revision:20,role:'Mason'}});
+      expect(tools[2].result).toMatchObject({record:{id:'keeper',role:'Keeper'}});
+      const sent = JSON.stringify(mocks.provider.mock.calls[2][0].messages);
+      expect(sent).toContain('Nerin');
+      expect(sent).not.toMatch(/CANARY|PRIVATE_NOTE|secret/);
+    });
+
+    it('uses verified source spans for historical gaps without reaching a raw recall packet', async () => {
+      scripted(response('',[call('history','recall',{command:'memory.retrieve',args:{query:'lantern'}})]),
+        response('',[call('verify','recall',{command:'world.record.get',args:{recordType:'claim',recordId:'message'}})]),
+        response(withUpdate({})));
+      const result = await startAgentRun({turn:asked},'game');
+      expect(result.status, String(result.error)).toBe('completed');
+      expect(mocks.command).not.toHaveBeenCalled();
+      expect(tools[0].result).toMatchObject({actorId:'keeper',results:[{recordId:'message',recordType:'claim'}]});
+      expect(tools[1].result).toMatchObject({actorId:'keeper',record:{entryId:'turn_8',text:'The guild promised a lantern at dusk.'}});
+      expect(JSON.stringify(mocks.provider.mock.calls[2][0].messages)).not.toMatch(/turn_9|Unrelated|CANARY|PRIVATE_NOTE/);
+    });
+
+    it('maintains personal POV scope through the final narration pass, with no unrestricted command or raw source IDs', async () => {
+      const request = {...turn,playerText:'/pov Odo: remember the lantern'};
+      const prepared = await mocks.prepare();
+      prepared.prompt.continuity = {};
+      prepared.narrativePrompt = request.playerText;
+      Object.assign(prepared.ctxWithTimeline, {scenePov:{character:'Odo',direction:'remember the lantern'},sceneActorId:'keeper',sceneLocationId:'bridge'});
+      prepared.ctxWithTimeline.sceneEvidence.focus.povId = 'keeper';
+      prepared.ctxWithTimeline.sceneEvidence.focus.cutaway = true;
+      prepared.sceneRecallClaims.access = sceneAccessKey(prepared.ctxWithTimeline.sceneEvidence.focus);
+      const passage = 'The memory comes back to him at dusk.';
+      scripted(response('',[call('mem','recall',{command:'memory.retrieve',args:{query:'lantern'}})]),
+        response(passage),response(passage));
+      const result = await startAgentRun({turn:request},'game');
+      expect(result.status, String(result.error)).toBe('completed');
+      expect(mocks.command).not.toHaveBeenCalled();
+      expect(tools[0].result).toEqual({packet:'The guild promised a lantern at dusk.'});
+      expect(seen.options.agentRunObservations).toBe('The guild promised a lantern at dusk.');
+      expect(JSON.stringify(mocks.provider.mock.calls)).not.toMatch(/turn_8|turn_9|Unrelated|CANARY|PRIVATE_NOTE|askJev/);
+    });
+
+    it('routes one actor-specific immediate response, reuses equivalent calls, and reuses the same result in the specialist stage', async () => {
+      vi.mocked(chooseJevOption).mockResolvedValueOnce({optionId:'action_1',model:decisionModel,memoryId:null,sourceIds:['keeper'],confidence:0.9,usage:{}});
+      scripted(response('',[call('first','askJev',advice)]),response('',[call('repeat','askJev',advice)]),response(withUpdate({})));
+      const result = await startAgentRun({turn:asked}, 'game');
+      expect(result.status, String(result.error)).toBe('completed');
+      expect(chooseJevOption).toHaveBeenCalledTimes(1);
+      const wire = vi.mocked(chooseJevOption).mock.calls[0][0];
+      expect(JSON.stringify(wire.evidence)).toContain('Keeper of the bridge');
+      expect(JSON.stringify(wire)).not.toMatch(/CANARY|PRIVATE_NOTE|Asha/);
+      expect(wire.options.map(o => o.id)).toEqual(['action_1','action_2','hold']);
+      expect(tools[0].result).toMatchObject({status:'proposed',optionId:'accept',networkAttempted:true,advisory:true});
+      expect(tools[1].result).toMatchObject({status:'proposed',reusedFromCallId:'first',networkAttempted:false});
+      const final = await decideNarrationSpecialists({request:run!.request,prepared:await mocks.prepare(),
+        options:seen.options as Parameters<typeof decideNarrationSpecialists>[0]['options'],prior:seen.options.narrationSpecialists});
+      expect(final.actorDecisions).toMatchObject([{actorId:'keeper', immediateAction:'Accept the offer.',
+        decision:{requestCount:0,transport:'reused',applied:false}}]);
+      expect(chooseJevOption).toHaveBeenCalledTimes(1);
+    });
+
+    it('declines a non-focal actor and a foreign fact in an option without sending either decision', async () => {
+      scripted(response('', [call('foreign','askJev',{...advice,actorId:'remote'}),
+        call('gossip','askJev',{...advice,options:[{id:'tell',description:'Reveal the queens hidden message.'},advice.options[1]]})]),
+        response(withUpdate({})));
+      const result = await startAgentRun({turn:asked}, 'game');
+      expect(result.status, String(result.error)).toBe('completed');
+      expect(chooseJevOption).not.toHaveBeenCalled();
+      expect(tools.map(row => row.result.status)).toEqual(['insufficient_evidence','insufficient_evidence']);
+      expect(seen.options.agentJevDecisions.every((d: Row) => !d.networkAttempted)).toBe(true);
+    });
+
+    it('uses only shared cues for both scene-floor requests, never private cards, belief options or cross-actor goals', async () => {
+      mocks.resolveService.mockResolvedValue({ profile, generation:{model:decisionModel}, setting:{metadata:{actionCheck:'off'}},
+        provenance:{enabled:true,limits:{maxRequests:4}} });
+      const undecided = {json:{model:decisionModel,answers:{}},durationMs:10};
+      vi.mocked(requestSceneFloorDecision).mockResolvedValueOnce(undecided).mockResolvedValueOnce(undecided);
+      scripted(response(withUpdate({})));
+      const result = await startAgentRun({turn:asked}, 'game');
+      expect(result.status, String(result.error)).toBe('completed');
+      expect(requestSceneFloorDecision).toHaveBeenCalledTimes(2);
+      for (const [request] of vi.mocked(requestSceneFloorDecision).mock.calls) {
+        expect(JSON.stringify(request.state)).toMatch(/Odo.*Keeper.*Asha.*Queen/);
+        expect(JSON.stringify(request)).not.toMatch(/CANARY|PRIVATE_NOTE|they comply|Nerin/);
+      }
+      expect(mocks.provider).toHaveBeenCalledTimes(1);
+    });
+
+    it('rejects a revision change before rolling, preparing, dispatching or committing', async () => {
+      const answer = await paused();
+      storyRevision++;
+      await expect(respondAgentRun(answer)).rejects.toThrow('Story revision changed');
+      expect(interactions[0].status).toBe('pending');
+      expect(mocks.prepare).toHaveBeenCalledTimes(1);
+      expect(mocks.provider).toHaveBeenCalledTimes(1);
+      expect(mocks.process).not.toHaveBeenCalled();
+    });
+
+    it('keeps a valid roll and the frozen revision across resume and a repeated completion', async () => {
+      const answer = await paused();
+      scripted(response(withUpdate({})));
+      const completed = await respondAgentRun(answer);
+      expect(completed.status, String(completed.error)).toBe('completed');
+      expect(seen.options).toMatchObject({expectedSceneRevision:33,settledPlayerCheck:{source:'player_roll'}});
+      expect((await respondAgentRun(answer)).status).toBe('completed');
+      expect(mocks.provider).toHaveBeenCalledTimes(2);
+      expect(canonicalCommits).toBe(1);
+    });
+
+    it('rejects a change during the final generation before processTurn can mutate anything', async () => {
+      mocks.provider.mockImplementationOnce(async (options:ServerGenerationOptions) => {
+        await options.onBeforeRequest?.({body:{},serializedBody:'{}',inputTokens:10,reservedOutputTokens:1024,contextWindowTokens:128000});
+        storyRevision++;
+        return response(withUpdate({}));
+      });
+      const result = await startAgentRun({turn:asked}, 'game');
+      expect(result.status).toBe('failed');
+      expect(result.error).toContain('Story revision changed');
+      expect(mocks.process).not.toHaveBeenCalled();
+      expect(canonicalCommits).toBe(0);
     });
   });
 

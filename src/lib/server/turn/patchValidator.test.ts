@@ -6,6 +6,7 @@ import {
 	factions,
 	factionMemberships,
 	facts,
+	gameplayEffects,
 	memoryNodes,
 	npcEventLinks,
 	patchProposals,
@@ -38,7 +39,8 @@ vi.mock('$lib/server/db/client', () => ({
 	getDb: dbMocks.getDb,
 }));
 
-vi.mock('$lib/server/jobs/outbox', () => ({
+vi.mock('$lib/server/jobs/outbox', async importOriginal => ({
+	turnStateSourceFingerprint: (await importOriginal<typeof import('$lib/server/jobs/outbox')>()).turnStateSourceFingerprint,
 	enqueueTurnProjectionJobs: dbMocks.enqueueTurnProjectionJobs,
 	enqueueFactionCadenceJob: dbMocks.enqueueFactionCadenceJob,
 }));
@@ -51,6 +53,7 @@ const storyRow = {
 	metadata: { campaignTone: 'wary' },
 };
 type TestStoryRow = Omit<typeof storyRow, 'currentWorldTime' | 'currentLocationId'> & {
+	serverVersion?: number;
 	currentWorldTime: string | null;
 	currentLocationId: string | null;
 };
@@ -76,7 +79,8 @@ function createDbMock(options: {
 	relationshipRows?: Array<typeof relationships.$inferSelect>;
 	agreementRows?: Array<typeof agreements.$inferSelect>;
 	sourcePositions?: number[];
-	sceneSourceEntries?: Array<{ id?: string; position?: number; type: string; content: string; metadata: Record<string, unknown> }>;
+	sceneSourceEntries?: Array<{ id?: string; position?: number; parentId?: string; type: string; content: string; metadata: Record<string, unknown> }>;
+	sceneGuard?: boolean;
 } = {}) {
 	type DbSource = 'root' | 'tx';
 	const insertCalls: Array<{ source: DbSource; table: unknown; value: unknown }> = [];
@@ -94,6 +98,9 @@ function createDbMock(options: {
 		let sourceRead = 0;
 
 		const selectChain = {
+			...(options.sceneGuard ? {
+				then: (read: (rows: unknown[]) => void) => read(selectedTable === entities ? selectedEntities : []),
+			} : {}),
 			from: vi.fn((table: unknown) => {
 				selectedTable = table;
 				return selectChain;
@@ -156,7 +163,7 @@ function createDbMock(options: {
 			}),
 		}));
 
-		return { delete: deleteFn, insert, select, update };
+		return { delete: deleteFn, insert, select, update, execute: vi.fn().mockResolvedValue([{ entry_id: 'resolution' }]) };
 	}
 
 	const tx = createConnection('tx');
@@ -183,6 +190,143 @@ beforeEach(() => {
 	dbMocks.enqueueTurnProjectionJobs.mockResolvedValue(undefined);
 	dbMocks.enqueueFactionCadenceJob.mockReset();
 	dbMocks.enqueueFactionCadenceJob.mockResolvedValue(null);
+});
+
+describe('scene evidence in the shared turn transaction', () => {
+	const narration = 'Valen tells Mira that the bell was found.';
+	const apply = (raw: unknown, passage = narration) => applyValidatedTurnUpdate({
+		storyId: 'story_1', playerEntryId: 'action', assistantEntryId: 'resolution', narration: passage,
+		update: worldStateUpdateSchema.parse(raw), parseWarnings: [], retrievedMemoryIds: [], serverVersion: 20,
+		sceneEvidence: true,
+	});
+	function setup(passage = narration, rows: Record<string, unknown>[] = entityRows) {
+		const mock = createDbMock({ sceneGuard: true, story: { ...storyRow, serverVersion: 20 }, entityRows: rows, sceneSourceEntries: [
+			{ id: 'action', position: 8, type: 'user_action', content: 'Ask about the bell.', metadata: {} },
+			{ id: 'resolution', parentId: 'action', position: 9, type: 'narration', content: passage, metadata: {scenePriorRevision:19} },
+		] });
+		dbMocks.getDb.mockReturnValue(mock.db);
+		return mock;
+	}
+	const proposal = { timeline_events: [{ title: 'Found', type: 'reveal', status: 'committed', actor_claims: [
+		{ evidence: narration, text: 'the bell was found', known_by: ['Mira', 'The Watch'], kind: 'learned' },
+	] }] };
+
+	it('rechecks source and replay claims before recording patches or updating the clock', async () => {
+		const mock = setup();
+		await expect(apply(proposal, 'Valen said something else.')).rejects.toThrow(/stale/i);
+		expect(mock.tx.execute).not.toHaveBeenCalled();
+		mock.tx.execute.mockResolvedValueOnce([]);
+		await expect(apply(proposal)).rejects.toThrow(/already applied/i);
+		expect(mock.insertCalls).toEqual([]);
+		expect(mock.updateCalls).toEqual([]);
+	});
+
+	it('records only the actual named listener in the patch, committed event and links', async () => {
+		const mock = setup();
+		await apply(proposal);
+		expect(mock.insertCalls.find(call => call.table === statePatches)?.value).toMatchObject({
+			operations: [{ value: { actor_claims: [{ known_by: ['entity_mira'] }] } }],
+		});
+		expect(mock.insertCalls.find(call => call.table === storyEvents && (call.value as {type:string}).type === 'reveal')?.value)
+			.toMatchObject({ metadata: { actorClaims: [{ knownBy: ['entity_mira'], evidence: narration }] } });
+		expect(mock.insertCalls.filter(call => call.table === npcEventLinks).flatMap(call => call.value))
+			.toEqual([expect.objectContaining({ npcEntityId: 'entity_mira', role: 'knower' })]);
+	});
+
+	it('removes a preexisting fact before patch construction while keeping ordinary turn progress', async () => {
+		const mock = setup(narration, entityRows.map(row => row.name === 'Mira' ? { ...row, state: { knownFacts: ['The bell was found.'] } } : row));
+		const result = await apply(proposal);
+		expect(result.patchIds).toHaveLength(0);
+		expect(mock.insertCalls.filter(call => call.table === storyEvents)).toHaveLength(1);
+		expect(mock.insertCalls.some(call => call.table === statePatches || call.table === npcEventLinks)).toBe(false);
+		expect(mock.storyUpdates.at(-1)?.currentTurn).toBe(8);
+	});
+
+	it('queues identity changes with the actual entity revision and source hash without granting an alias', async () => {
+		const mock = setup(narration, entityRows.map(row => ({ ...row, serverVersion: 8 })));
+		await apply({ characters: [{ name: 'Mira', aliases: ['Mirra'], rank: 'Queen' }] });
+		expect(mock.insertCalls.some(call => call.table === entities || call.table === statePatches)).toBe(false);
+		expect(mock.insertCalls.find(call => call.table === patchProposals)?.value).toMatchObject([{
+			proposalType: 'character_context_update', targetRecordId: 'entity_mira', status: 'needs_review',
+			metadata: { characterUpdateBaseVersion: 8, identitySourceHashes: [{ id: 'resolution', sha256: expect.stringMatching(/^[0-9a-f]{64}$/) }] },
+		}]);
+	});
+
+	it('retains rejected effect receipts and the wound rather than trusting a description of existing state', async () => {
+		const detail = 'Mira sees the scar over her left eye.';
+		const mock = setup(detail);
+		const result = await apply({ effects: [{ op: 'condition_remove', target: 'Mira', condition: 'eye wound', source: { quote: detail } }] }, detail);
+		expect(result.effects).toMatchObject([{ status: 'rejected', op: 'condition_remove' }]);
+		expect(mock.insertCalls.find(call => call.table === gameplayEffects)?.value).toMatchObject({ status: 'rejected' });
+		expect(mock.updateCalls.some(call => call.table === entities)).toBe(false);
+	});
+	it('applies the stated HP loss once even if repeated by name and ID', async () => {
+		const quote = 'Mira loses 2 HP.';
+		const actor = { ...entityRows[1], state: { playerSheet: { hitPoints: { current: 9, max: 12 } } } };
+		const mock = setup(quote, [actor]);
+		const damage = { op: 'resource_delta', resource: 'HP', delta: -2, target: 'Mira', source: { quote } };
+		const result = await apply({ effects: [damage, { ...damage, entityId: actor.id, target: undefined }] }, quote);
+		expect(result.effects).toMatchObject([{ status: 'applied', after: { current: 7 } }, { status: 'already_applied' }]);
+		expect(mock.updateCalls.filter(call => call.table === entities).map(call => call.value.state))
+			.toMatchObject([{ mechanicsRevision: 1, playerSheet: { hitPoints: { current: 7, max: 12 } } }]);
+	});
+	it('cannot fall back to a matching condition name when a supplied ID is stale', async () => {
+		const quote = 'Mira heals her eye wound.';
+		const actor = { ...entityRows[1], state: { conditions: [{ id: 'new-injury', name: 'eye wound' }] } };
+		const mock = setup(quote, [actor]);
+		const result = await apply({ effects: [{ op: 'condition_remove', target: 'Mira', conditionId: 'old-injury',
+			condition: 'eye wound', source: { quote } }] }, quote);
+		expect(result.effects).toMatchObject([{ status: 'unresolved', op: 'condition_remove' }]);
+		expect(mock.updateCalls.some(call => call.table === entities)).toBe(false);
+	});
+	const wounded = (metadata = {}) => ({ ...entityRows[1], metadata, status: 'active', visibility: 'player_known',
+		state: { isProtagonist: true, playerSheet: { hitPoints: { current: 10, max: 10 } },
+			conditions: [{ id: 'eye', name: 'Injured left eye' }] } });
+	const loss = { op: 'resource_delta', resource: 'hp', target: 'Mira', delta: -2 };
+	const heal = { op: 'condition_remove', target: 'Mira', conditionId: 'eye', condition: 'Injured left eye' };
+	it.each([
+		['Valen smiles at the guard.', loss, {}],
+		['Valen loses 2 HP.', loss, {}],
+		['Mira loses 1 HP.', loss, {}],
+		['Mira gains 2 HP.', loss, {}],
+		['Mira loses 2 HP.', loss, { sealed: true }],
+		['Mira loses 2 HP.', loss, { branchId: 'elsewhere' }],
+		['Valen heals a cut on his arm.', heal, {}],
+		['Mira removes her gloves.', heal, {}],
+		['Mira sits quietly at dinner.', { op: 'condition_add', condition: 'Cursed by a blood mage', target: 'Mira' }, {}],
+	] as const)('refuses a mismatched effect on "%s"', async (quote, proposed, metadata) => {
+		const mock = setup(quote, [wounded(metadata)]);
+		const result = await apply({ effects: [{ ...proposed, entityId: 'entity_mira', source: { quote } }] }, quote);
+		expect(result.effects[0]?.status).toMatch(/rejected|unresolved/);
+		expect(mock.updateCalls.some(call => call.table === entities)).toBe(false);
+	});
+	it('charges only one debit for two differently clipped spans in one source sentence', async () => {
+		const quote = 'Mira loses 2 HP to the blade.';
+		const mock = setup(quote, [wounded()]);
+		const result = await apply({ effects: [{ ...loss, source: { quote } }, { ...loss, source: { quote: 'Mira loses 2 HP' } }] }, quote);
+		expect(result.effects.map(effect => effect.status)).toEqual(['applied', 'already_applied']);
+		expect(mock.updateCalls.filter(call => call.table === entities)).toHaveLength(1);
+	});
+	it('does not conflate two distinct damage occurrences, and an explicit cure removes the listed injury', async () => {
+		const first = 'Mira loses 2 HP to the blade.';
+		const second = 'Mira loses 2 HP from the fire.';
+		const cure = 'Mira’s injured left eye heals.';
+		const passage = [first, second, cure].join(' ');
+		setup(passage, [wounded()]);
+		const result = await apply({ effects: [{ ...loss, source: { quote: first } }, { ...loss, source: { quote: second } },
+			{ ...heal, source: { quote: cure } }] }, passage);
+		expect(result.effects).toMatchObject([{ status: 'applied', after: { current: 8 } }, { status: 'applied', after: { current: 6 } },
+			{ status: 'applied', after: { conditions: [] } }]);
+	});
+	it('supports named patients of real hit and healing phrases from the existing gameplay scenarios', async () => {
+		const damage = 'The arrow strikes Mira in the shoulder for 7 damage';
+		const healing = 'Mira drinks the potion and heals 4 hit points.';
+		const passage = damage + ', and she staggers behind the cart. ' + healing;
+		setup(passage, [wounded()]);
+		const result = await apply({ effects: [{ ...loss, delta: -7, source: { quote: damage } },
+			{ ...loss, delta: 4, source: { quote: healing } }] }, passage);
+		expect(result.effects).toMatchObject([{ status: 'applied', after: { current: 3 } }, { status: 'applied', after: { current: 7 } }]);
+	});
 });
 
 describe('applyValidatedTurnUpdate', () => {
