@@ -219,11 +219,11 @@ function addressText(action: string, others: Entity[]) {
 			explicit = true;
 			// Only split coordinated objects and verbs after a direct player
 			// action. In "I tell A to help B and ask C" only A is addressed.
-			const parts = physical[1].split(joint, 9);
+			const parts = physical[1].split(joint);
 			const before = participants.length;
 			let objects = 0;
 			line = '';
-			for (const [i,part] of parts.slice(0, 8).entries()) {
+			for (const [i,part] of parts.entries()) {
 				if (i > 0 && cue.exec(part)?.index === 0) {
 					line = parts.slice(i).join(' and ');
 					break;
@@ -245,7 +245,7 @@ function addressText(action: string, others: Entity[]) {
 					participants.push(object);
 				}
 			}
-			unresolvedAudience ||= parts.length > 8 || objects > 1 && participants.length - before < objects;
+			unresolvedAudience ||= objects > 1 && participants.length - before < objects;
 			if (!line) continue;
 		}
 		const verb = cue.exec(line);
@@ -257,14 +257,14 @@ function addressText(action: string, others: Entity[]) {
 			// Only split the recipient list. In "ask A about B and her faith"
 			// the conjunction is part of the topic. A witness or an elliptical
 			// follow-up ("about faith, then B") can still share the exchange.
-			const parts = lead.split(joint, 5);
-			unresolvedAudience ||= parts.length > 4 || /\s+(?:and|&|or|then)\s*$/i.test(lead)
+			const parts = lead.split(joint);
+			unresolvedAudience ||= /\s+(?:and|&|or|then)\s*$/i.test(lead)
 				|| /\b(?:in front of|within earshot of|in the presence of)\s+\S/i.test(request)
 				|| /,\s*(?:and\s+)?then\s+\S/i.test(request.slice(lead.length));
 			// Accept "ask A, then B" and "ask A and B". A subsequent
 			// subject in "tell A B has arrived" is not an addressee.
 			const named = new Set<string>();
-			for (const part of parts.slice(0, 4)) {
+			for (const part of parts) {
 				if (!part.trim()) continue;
 				const target = exactMentions(others, part);
 				if (target.matches.length) {
@@ -303,7 +303,7 @@ export function focusScene(ctx: TurnContext, action: string, registry: SceneRegi
 	const route = addressText(action, others);
 	const recipients = ctx.scenePov ? (povId && others.some(row => row.id === povId) ? [povId] : [])
 		: exactMentions(others, route.text).matches.map(row => row.id);
-	const addressed = recipients.slice(0, 3);
+	const addressed = recipients;
 	const recent = ctx.recentEntries.filter(e => e.type === 'narration' && visibleSource(e, scope) && !isParallelPovEntry(e));
 	const checkpoint = ctx.sceneCheckpoint;
 	const compatible = !ctx.scenePov && !ctx.timeSkip && (!checkpoint || (checkpoint.storyId === storyId
@@ -344,7 +344,7 @@ export function focusScene(ctx: TurnContext, action: string, registry: SceneRegi
 		? open.filter(q => addressed.includes(q.speakerId)).at(-1)?.text : '';
 	return { ...scope, position, playerId, povId, locationId: ctx.scenePov ? ctx.sceneLocationId ?? null : ctx.story.currentLocationId,
 		explicitAddress: route.explicit, mentioned: matches.map(row => row.id), disengaged: route.disengaged, cutaway: !!ctx.scenePov,
-		...(route.unresolvedAudience || recipients.length > 3 ? {unresolvedAudience:true} : {}),
+		...(route.unresolvedAudience ? {unresolvedAudience:true} : {}),
 		addressed, topics: topicsFor([action, inherited].filter(Boolean).join(' ')), open, tentative, ambiguous };
 }
 

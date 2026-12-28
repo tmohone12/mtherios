@@ -9,6 +9,7 @@ import { currentPresentation, resolveCampaignFacts } from './current';
 import type { RetrievedMemoryPacket } from '$lib/contracts/memory';
 import { countTokens } from '$lib/utils/tokens';
 import { normalizeCharacterCard } from '../turn/characterContext';
+import { sceneCandidates, type RouteInput } from './contextRouter';
 import { headerPlace } from '../turn/sceneCast';
 import type { TurnContext } from '../turn/context';
 import { relationshipAudienceAllows, buildSceneGraph, reviewedLinkSchema, type SceneGraphInput, type ScenePath } from './graph';
@@ -109,11 +110,13 @@ function personalLines(library: DocumentBuild['library'], profile: ReturnType<ty
 
 export interface SceneView {
 	focus: FrozenRegistry['focus'];
-	cards: Array<{ id:string; text:string; reason:string; paths:ScenePath[]; excluded:Record<string,number> }>;
+	cards: Array<{ id:string; text:string; player?: { heritage:string; dynamic:string }; reason:string; paths:ScenePath[]; excluded:Record<string,number> }>;
 }
 export type SceneInput = {
 	ctx:TurnContext; action:string; position:number; document?: DocumentBuild;
 	privateSourceIds?: readonly string[];
+	routedIds?: readonly string[];
+	onCandidates?: (input: RouteInput) => void;
 	registry?:SceneRegistry; entries?:TurnContext['recentEntries']; events?:TurnContext['events'];
 	relationships?:SceneGraphInput['relationships'];
 };
@@ -142,6 +145,7 @@ function actorLines(actor:Entity, focus:SceneView['focus'], married:Set<string>,
 	const body = [
 		actor.name + ' [' + actor.id + '@' + actor.serverVersion + ']' + (tentative ? ' (possible addressee only, spelling unconfirmed)' : ''),
 		line('Role',actor.state.rank ?? actor.state.profession ?? actor.state.office),
+		!tentative && ['public','player_known'].includes(actor.visibility) ? line('Identity',card.identity.description,360) : '',
 		present.status === 'resolved' ? line(present.row.tier==='scene' ? 'Now ['+present.row.source+']' : 'Now',present.row.value)
 			: present.status === 'unresolved' ? 'Presentation unresolved' : '',
 		line('Posture',actor.state.posture),
@@ -218,23 +222,44 @@ export function projectScene(input:SceneInput) {
 	const focus = focusScene({...ctx,retractedSourceIds:scope.retractedSourceIds,recentEntries:sharedHistory},action,registry,input.position);
 	const byId = new Map(exposed.map(row => [row.id, row]));
 	const locations = exposed.filter(row=>row.type==='location');
+	// No header continues the scene; null marks a boundary. Resolve aliases before comparing names.
 	const compatiblePlace = (row:TurnContext['recentEntries'][number]) => {
 		const header = headerPlace(row.content) || /^\s*\[([^\]\r\n]+)\]/.exec(row.content)?.[1];
-		if (!header || !focus.locationId) return true;
+		if (!header) return undefined;
 		// Exact registry matches outrank the shared scene reader's fuzzy
 		// comparison. Two halls may differ only in the final city name.
 		const place = exactMentions(locations,header);
-		return !place.ambiguous && (!place.matches.length || place.matches.some(match=>match.id===focus.locationId));
+		if (place.ambiguous || place.matches.length > 1) return null;
+		const match = place.matches[0];
+		if (!match) return `name:${header.trim().toLowerCase()}`;
+		return focus.locationId && match.id !== focus.locationId ? null : `id:${match.id}`;
 	};
 	const latest = (rows:TurnContext['recentEntries']) => {
 		const previous = rows.findLast(row=>row.type==='narration' && row.metadata?.actionType!=='ooc');
-		return !ctx.timeSkip && previous && compatiblePlace(previous) ? previous : undefined;
+		return !ctx.timeSkip && previous && compatiblePlace(previous) !== null ? previous : undefined;
+	};
+	const recentScene = () => {
+		const rows: TurnContext['recentEntries'] = [];
+		let place: string | undefined;
+		for (let i = sharedHistory.length - 1; i >= 0 && rows.length < 3; i--) {
+			const row = sharedHistory[i];
+			if (row.type !== 'narration' || row.metadata?.actionType === 'ooc') continue;
+			const key = compatiblePlace(row);
+			if (key === null || (key && place && key !== place)) break;
+			place ??= key;
+			rows.unshift(row);
+		}
+		return rows;
 	};
 	// A restricted exchange cannot nominate a bystander who then unlocks it.
 	const candidates = exactMentions(people.filter(e => e.id !== focus.playerId), latest(sharedHistory)?.content ?? '').matches;
+	const route = !ctx.timeSkip && !ctx.scenePov ? sceneCandidates(focus, action, people, locations, recentScene()) : undefined;
+	if (route) input.onCandidates?.(route);
+	// A routing hint is not an address or permission to see a holder's private evidence.
+	const routed = route?.actors.filter(actor=>!input.routedIds || input.routedIds.includes(actor.id)).map(actor=>actor.id);
 	const focal = focus.addressed.length ? focus.addressed : focus.tentative.length ? focus.tentative
-		: focus.disengaged || focus.explicitAddress || focus.ambiguous || focus.mentioned?.length ? []
-		: candidates.filter(row => row.state.present === true || row.state.isPresent === true).slice(0,2).map(row => row.id);
+		: routed ?? (focus.disengaged || focus.explicitAddress || focus.ambiguous || focus.mentioned?.length ? []
+		: candidates.filter(row => row.state.present === true || row.state.isPresent === true).map(row => row.id));
 	const audience = relationshipAudience(focus, !!focal.length);
 	const graph = buildSceneGraph(graphInput({...input,entries:(input.entries ?? ctx.recentEntries).filter(e=>permits(e.id,unavailable))}));
 	const activeLinks = new Set(graph.links.filter(l=>l.fromPosition<=focus.position
@@ -262,7 +287,7 @@ export function projectScene(input:SceneInput) {
 		const profile = !tentative && binding && document ? resolveProfile(document.library,binding,{
 			actorId:individual ? id : '',position:focus.position,topics:focus.topics,
 		}) : undefined;
-		const heritage = profile && document ? heritageLine(document.library, profile) : '';
+		const heritage = profile && document ? heritageLine(document.library, pc ? {...profile, cues:[]} : profile) : '';
 		const hints = (profile?.cues ?? []).map(cue => {
 			const hidden = cue.definitionId === '@personal'
 				? binding?.personal.some(item => item.id === cue.id && item.visibility === 'holder_only')
@@ -281,10 +306,18 @@ export function projectScene(input:SceneInput) {
 				&& relationshipAudienceAllows(link,relationshipAudienceIds) && activeLinks.has(link.id))
 				.flatMap(link=>[link.sourceId,link.targetId]));
 			const lines = pc ? [] : actorLines(actor,focus,married,people,tentative,last);
-			if (heritage) lines.push(heritage);
+			if (heritage && !pc) lines.push(heritage);
 			if (profile && document) lines.push(...personalLines(document.library,profile,focus.topics));
-			if (pc && !lines.length && !paths.length && !hints.length) return;
-			const text = ['Only ' + actor.name + ' · ' + reason, ...lines, ...paths.map(p=>p.text), ...hints].join('\n');
+			const header = 'Only ' + actor.name + ' · ' + reason;
+			const evidence = [...lines, ...paths.map(p=>p.text), ...hints];
+			if (pc && heritage) {
+				// Keep the full actor card; only the narrator splits off cached identity.
+				const text = [header, heritage, ...evidence].join('\n');
+				const dynamic = evidence.length ? [header, ...evidence].join('\n') : '';
+				return {id,text,reason,paths,excluded,player:{heritage,dynamic}};
+			}
+			if (pc && !evidence.length) return;
+			const text = [header, ...evidence].join('\n');
 			return {id,text,reason,paths,excluded};
 		};
 		const card = makeCard(audience);

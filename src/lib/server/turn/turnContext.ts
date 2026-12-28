@@ -644,7 +644,8 @@ export async function prepareTurnContext(
 		contextSkipped.push({ source: 'timeline', reason: 'unavailable' });
 		warnings.push(`GM timeline brief unavailable: ${error instanceof Error ? error.message : String(error)}`);
 	}
-	const frame = sceneMode ? await recorder.time('turn.scene_evidence', {}, () => loadSceneFrame(ctx, request.playerText, gmBrief)) : null;
+	const frame = sceneMode ? await recorder.time('turn.scene_evidence', {}, () => loadSceneFrame(ctx, request.playerText, gmBrief,
+		!options.inspection && !parallelPov && request.actionType !== 'think' && !isStoryDirectionTurn(request))) : null;
 	if (frame) {
 		gmBrief = frame.ctx.gmBrief ?? emptyGmTimelineBrief(ctx.story.id,ctx.story.currentTurn,ctx.story.currentWorldTime);
 		retrieved = groundActorRecall(retrieved,frame);

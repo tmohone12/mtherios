@@ -1129,7 +1129,7 @@ describe('server turn prompt character context', () => {
 		expect(prompt.prompt).toContain('active party member (Scout)');
 	});
 
-	it('includes rich canon cards for at most four exact scene actors', () => {
+	it('includes rich canon cards for all exact scene actors', () => {
 		const ctx = context();
 		const actors = Array.from({ length: 5 }, (_, index) =>
 			entity(`npc_actor_${index}`, 'character', `Scene Actor ${index}`, `Distinct scene actor ${index}.`, { present: true }),
@@ -1143,8 +1143,8 @@ describe('server turn prompt character context', () => {
 
 		const prompt = buildTurnPrompt(ctx, packet('I study the room.'), 'entry_1');
 
-		expect(prompt.prompt.match(/^Character npc_actor_/gm)).toHaveLength(4);
-		expect(prompt.prompt).not.toContain('Character npc_actor_4 / Scene Actor 4');
+		expect(prompt.prompt.match(/^Character npc_actor_/gm)).toHaveLength(actors.length);
+		expect(prompt.prompt).toContain('Character npc_actor_4 / Scene Actor 4');
 	});
 
 	it('preserves durable player identity without repeating stale travel or relationship fields', () => {

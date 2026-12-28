@@ -6,8 +6,33 @@ import { guardSceneUpdate } from './integrity';
 import { parseStateExtractionResult } from '../turn/classifierExtraction';
 import { buildStateExtractionPrompt } from '../turn/promptPacket';
 import { buildStateExtractionResponseSchema } from '../turn/classifierExtraction';
+import { sceneFloorActors } from './actorTools';
 import { focusScene } from './selection';
 import { selectClassifierPrior } from './classifier';
+
+it('offers the entire confirmed current exchange to Decisions before speaker selection', () => {
+	const {ctx} = feast();
+	for (const actor of ctx.entities.filter(row => ['mhea','aruaria','queen'].includes(row.id))) {
+		actor.state = {...actor.state, present:true};
+	}
+	const result = projectScene({ctx, action:'I wait.',position:709});
+	expect(sceneFloorActors(result.ctx).map(row=>row.id).sort()).toEqual(['aruaria','mhea','queen']);
+});
+
+it('passes every addressed guest and resolved heritage to Decisions and the GM, not unrelated guests', async () => {
+	const {ctx,library,memory} = feast();
+	const action = 'I ask Mhea and Khiara and Jon Arryn and Khal Ogo and Aruaria about the wedding.';
+	const document = compileDocument(library,ctx.story.id,ctx.story.serverVersion);
+	const result = projectScene({ctx,action,position:709,document});
+	const cast = sceneFloorActors(result.ctx);
+	expect(cast.map(actor => actor.id)).toEqual(expect.arrayContaining(['aruaria','mhea','queen','remote_0','remote_1']));
+	for (const options of [{}, compact]) {
+		const wire = await capture(result.ctx,{...options,presentNpcIds:[]},action,memory(action));
+		for (const actor of cast) expect(wire.text).toContain('Only ' + actor.name + ' · addressed');
+		expect(wire.text).toContain('culture.leng_court/wedding');
+		expect(wire.text).not.toMatch(/Only Vaeraerion|characterLibrary/);
+	}
+});
 
 it('the classifier sees the existing holders, not every known agreement', () => {
 	const {ctx} = feast();

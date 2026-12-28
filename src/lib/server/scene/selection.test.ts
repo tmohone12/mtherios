@@ -180,7 +180,7 @@ describe('routing the subject of a question separately from its addressee', () =
 		expect(sceneAccessKey(focus) === sceneAccessKey(solo)).toBe(!unresolved);
 	});
 
-	it('does not treat a partial or capped list as the complete audience', () => {
+	it('keeps all resolved recipients but fails closed on a partial audience', () => {
 		const {ctx} = feast();
 		const ask = (names:string) => focusScene(ctx, 'I ask ' + names + ' about faith.', ctx, 709);
 		const both = ask('Aruaria and Mhea');
@@ -188,8 +188,8 @@ describe('routing the subject of a question separately from its addressee', () =
 		expect(both.unresolvedAudience).toBeFalsy();
 		expect(ask('Aruaria, Mhea and the priestess')).toMatchObject({addressed:both.addressed, unresolvedAudience:true});
 		const crowd = ask('Aruaria, Mhea, Khiara IV and Vaeraerion');
-		expect(crowd.addressed).toHaveLength(3);
-		expect(crowd.unresolvedAudience).toBe(true);
+		expect(crowd.addressed.sort()).toEqual(['aruaria','guard','mhea','queen']);
+		expect(crowd.unresolvedAudience).toBeFalsy();
 	});
 
 	it('puts the direct participant in a physical action into the serialized GM request', async () => {

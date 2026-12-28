@@ -21,7 +21,6 @@ export function floorModeFrom(metadata: unknown): FloorMode {
 	return value === 'off' || value === 'shadow' ? value : 'on';
 }
 
-export const FLOOR_CANDIDATE_LIMIT = 8;
 const STAKE_LIMIT = 6;
 const CONFIDENCE = 0.7;
 const VOICE_CHARS = 160;
@@ -120,7 +119,7 @@ export function buildFloorCandidates(input: {
 	recentEntries: EntryRow[];
 }): FloorCandidate[] {
 	const byId = new Map(input.entities.map(entity => [entity.id, entity]));
-	const cast = input.cast.filter(actor => byId.get(actor.id)?.type === 'character').slice(0, FLOOR_CANDIDATE_LIMIT);
+	const cast = input.cast.filter(actor => byId.get(actor.id)?.type === 'character');
 	const quiet = turnsSinceSpoke(input.recentEntries, cast);
 	return cast.map((actor, index) => {
 		const entity = byId.get(actor.id)!;
@@ -233,7 +232,7 @@ const lookup = (value: unknown) => typeof value === 'string' ? value.toLowerCase
  * Whom the Decisions model is asked about in a GM-led turn: the scene's cast, plus the characters the embedding
  * search matched to the player's action ("the red priestess" names nobody). A matched character joins only when
  * the player names them or their record places them where the scene is, so someone a thousand leagues away is
- * never asked whether they answer. The player's own named choices come first, since the cast is cut at eight.
+ * never asked whether they answer. The player's own named choices come first.
  */
 export function selectFloorCast(input: {
 	sceneCast: Array<{ id: string; name: string }>;
@@ -276,13 +275,11 @@ export function selectFloorCast(input: {
 		...joining.filter(row => !named(row.id)).map(row => ({ id: row.id, name: byId.get(row.id)!.name })),
 		...(closest ? [{ id: closest.id, name: byId.get(closest.id)!.name, unconfirmed: true }] : []),
 	];
-	const cast = ordered.filter((actor, index) => ordered.findIndex(other => other.id === actor.id) === index).slice(0, FLOOR_CANDIDATE_LIMIT);
+	const cast = ordered.filter((actor, index) => ordered.findIndex(other => other.id === actor.id) === index);
 	const onFloor = new Set(cast.map(actor => actor.id));
-	return { cast, semantic: matched.slice(0, FLOOR_CANDIDATE_LIMIT).map(row => ({ id: row.id, name: byId.get(row.id)!.name, score: Math.round(row.score * 1000) / 1000, onFloor: onFloor.has(row.id) })) };
+	return { cast, semantic: matched.map(row => ({ id: row.id, name: byId.get(row.id)!.name, score: Math.round(row.score * 1000) / 1000, onFloor: onFloor.has(row.id) })) };
 }
 
-/** Everyone on the floor gets the stance question. Until 2026-12 only the first three did, and the rest were left to the narrator. */
-export const REACTION_LIMIT = FLOOR_CANDIDATE_LIMIT;
 /** The share of the odds a manner needs before it is passed on. */
 const MANNER_SHARE = 0.4;
 const MANNER_CRITERIA: Record<ReactionManner, string> = {
@@ -310,13 +307,12 @@ const STANCE_CRITERIA: Record<ReactionStance, string> = {
  * 2,400 character decisions, so the reaction step behind it almost never ran. This asks the stance directly.
  */
 export function reactionQuestions(candidates: FloorCandidate[], part: 'all' | 'stance' | 'manner' = 'all', scoped = false): Record<string, unknown> {
-	const asked = candidates.slice(0, REACTION_LIMIT);
 	const context = scoped ? 'Treat rank and custom as context only. Never infer loyalty, belief, obedience or refusal from a group identity.' : PERIOD_RULE;
 	return Object.fromEntries([
-		...(part === 'manner' ? [] : asked).map(candidate => [`stance_${candidate.key}`, { type: 'choice',
+		...(part === 'manner' ? [] : candidates).map(candidate => [`stance_${candidate.key}`, { type: 'choice',
 			instructions: `How does ${candidate.name} (${candidate.key}) first respond to the player action this turn? Judge from their own personality, standing toward the player, feelings and stakes. ${context} ${QUESTION_RULES}`,
 			criteria: STANCE_CRITERIA }]),
-		...(part === 'stance' ? [] : asked).map(candidate => [`manner_${candidate.key}`, { type: 'choice',
+		...(part === 'stance' ? [] : candidates).map(candidate => [`manner_${candidate.key}`, { type: 'choice',
 			instructions: `In what manner does ${candidate.name} (${candidate.key}) respond to the player action this turn? Judge from their own personality, standing toward the player and feelings in this moment. ${context} ${QUESTION_RULES}`,
 			criteria: MANNER_CRITERIA }]),
 	]);
@@ -332,7 +328,7 @@ function reactionManner(answer: Answer | undefined): ReactionManner | null {
 
 /** The leading response for each character asked about; a character with no part in the moment is left out. */
 export function interpretReactions(candidates: FloorCandidate[], answers: Record<string, Answer>): NpcReaction[] {
-	return candidates.slice(0, REACTION_LIMIT).flatMap(candidate => {
+	return candidates.flatMap(candidate => {
 		const answer = answers[`stance_${candidate.key}`];
 		if (!answer) return [];
 		const weights = REACTION_STANCES.map(stance => ({ stance, weight: Math.max(0, answer.probabilities[stance] ?? 0) }));

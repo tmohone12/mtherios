@@ -4,7 +4,8 @@ import { agreements, chapters, entities, entityAliases, npcBeliefs, relationship
 import { readCampaignState } from '$lib/contracts/campaignState';
 import { attachEntityAliases, type TurnContext } from '../turn/context';
 import { asStringArray } from '../values';
-import { compileDocument, graphInput, projectScene, type DocumentBuild, type SceneInput } from './projection';
+import { routeScene } from './routeScene';
+import { compileDocument, graphInput, type DocumentBuild, type SceneInput } from './projection';
 import { scopeDueEvents } from './due';
 import { sceneGraphSourceEntryIds } from './graph';
 import { focusScene, type SceneRegistry } from './selection';
@@ -122,10 +123,10 @@ export async function resolveSceneInput(db:Reader, ctx:TurnContext, action:strin
 		retractedSourceIds:[...ctx.retractedSourceIds ?? [],...orphaned]}};
 }
 
-export async function loadSceneFrame(ctx:TurnContext, action:string, brief:Brief) {
+export async function loadSceneFrame(ctx:TurnContext, action:string, brief:Brief, allowRouting = false) {
 	const input = await getDb().transaction(tx => resolveSceneInput(tx,ctx,action,{brief}),
 		{isolationLevel:'repeatable read',accessMode:'read only'});
-	return projectScene(input);
+	return routeScene(input, allowRouting);
 }
 
 export async function assertSceneRevision(storyId: string, revision: number) {

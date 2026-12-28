@@ -74,6 +74,18 @@ describe('deciding the floor for a turn', () => {
 		generation: { model: 'typesafe/jev-1.13' }, setting: { metadata }, provenance: { enabled: true } });
 	beforeEach(() => { vi.resetAllMocks(); });
 
+	it('sends the whole exchange and accepts a speaker beyond eight', async () => {
+		const crowd = Array.from({ length: 12 }, (_, i) => character('id' + i, 'Guest ' + i));
+		mocks.resolveServiceGeneration.mockResolvedValue({ ...service(), generation: { model: 'liquid/d1' } });
+		mocks.requestSceneFloorDecision.mockResolvedValue({ durationMs: 10, json: { model: 'liquid/d1', answers: {
+			addressee: choice('a11'), floor_a11: choice('answer') } } });
+		const result = await decideTurnSceneFloor({ request: { storyId: 'story', playerText: 'I ask the council.' },
+			cast: crowd, ctx: { ...ctx, entities: crowd as never }, location: null, warnings: [], reactions: true });
+		const questions = Object.assign({}, ...mocks.requestSceneFloorDecision.mock.calls.map(([r]) => r.questions));
+		expect(Object.keys(questions)).toEqual(expect.arrayContaining(['floor_a11', 'stance_a11', 'manner_a11']));
+		expect(result.floor?.addresseeId).toBe('id11');
+	});
+
 	it('makes one Decisions request and returns the interpreted floor', async () => {
 		mocks.resolveServiceGeneration.mockResolvedValue(service());
 		mocks.requestSceneFloorDecision.mockResolvedValue({ durationMs: 10, json: { model: 'typesafe/jev-1.13', answers: {
@@ -270,11 +282,11 @@ describe('the cast a GM-led turn asks about', () => {
 		expect(picked.semantic.map(row => row.id)).toEqual(['aemon']);
 	});
 
-	it('keeps the scene cast as it is when nothing matched, and holds the cast to eight', () => {
+	it('keeps the scene cast as it is when nothing matched, and retains candidates beyond eight', () => {
 		expect(selectFloorCast({ ...base, playerText: 'I wait.', semantic: [] })).toEqual({ cast: sceneCast, semantic: [] });
 		const crowd = Array.from({ length: 12 }, (_, index) => person(`c${index}`, `Soldier${index}`));
 		expect(selectFloorCast({ ...base, entities: [...people, ...crowd], sceneCast: crowd.map(({ id, name }) => ({ id, name })), playerText: 'x',
-			semantic: [{ id: 'mel', score: 0.5 }] }).cast).toHaveLength(8);
+			semantic: [{ id: 'mel', score: 0.5 }] }).cast).toHaveLength(crowd.length + 1);
 	});
 
 	it('follows the scene floor switch and its own off switch', () => {

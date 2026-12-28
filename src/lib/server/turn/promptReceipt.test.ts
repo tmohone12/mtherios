@@ -27,6 +27,28 @@ describe('final prompt receipts', () => {
 		expect(group).toMatchObject({ loaded: 10, selected: 2, sent: 1, partial: 1, omitted: 8,
 			sentIds: ['user'], partialIds: ['reply'] });
 	});
+	it('counts player and actor IDs once and requires every distinct block for full delivery', () => {
+		const player = { kind: 'requiredPlayer', id: 'hero' };
+		const actor = { kind: 'requiredActors', id: 'guard' };
+		const stableContextRecords = [{ ...player, start: 0, end: 10 }];
+		const dynamicContextRecords = [
+			{ ...player, start: 0, end: 10 }, { ...player, start: 10, end: 20 },
+			{ ...actor, start: 20, end: 30 }, { ...actor, start: 30, end: 40 },
+			{ ...actor, id: 'cook', start: 40, end: 50 },
+		];
+		const packet = { stableContextRecords, dynamicContextRecords,
+			contextRecords: [...stableContextRecords, ...dynamicContextRecords] } as TurnPromptPacket;
+		const groups = (ranges: RetainedRange[], loaded = { requiredPlayer: 3, requiredActors: 3 }) =>
+			buildContextSelection({ packet, ranges, loaded, includeDialogue: false }).groups;
+		const full = groups([{ start: 0, end: 50 }]);
+		expect(full[0]).toMatchObject({ loaded: 1, selected: 1, sent: 1, sentIds: ['hero'], omitted: 0 });
+		expect(full[1]).toMatchObject({ loaded: 2, selected: 2, sent: 2, omitted: 0 });
+		// The final budget pass receives the already normalized counts.
+		const clipped = groups([{ start: 0, end: 15 }, { start: 20, end: 30 }], { requiredPlayer: 1, requiredActors: 2 });
+		expect(clipped[0]).toMatchObject({ sent: 0, partialIds: ['hero'], omitted: 0 });
+		expect(clipped[1]).toMatchObject({ sent: 0, partialIds: ['guard'], omitted: 1, omittedIds: ['cook'] });
+	});
+
 	it('counts cached history as sent alongside budgeted scene context', () => {
 		const packet = {
 			contextRecords: [], dynamicContextRecords: [{ kind: 'requiredScene', id: 'scene', start: 0, end: 5 }],
