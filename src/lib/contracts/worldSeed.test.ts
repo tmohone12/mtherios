@@ -115,6 +115,60 @@ Secret Goal: Buy the Dockside Union from within.
 		expect(bundle.worldDatabase.sourceRefs.length).toBeGreaterThan(0);
 	});
 
+	it('retains the playable character, their existing state and source visibility in the tables that import reads', () => {
+		const seed = worldSeedSchema.parse({
+			version: 1, shelf: { name: 'Beacon' }, story: { title: 'Signal' },
+			protagonist: { id: 'pc', type: 'character', name: 'Lei', state: { profession: 'Pilot' } },
+			entities: [{ type: 'character', name: 'Kai' }],
+			relationships: [{ source: 'pc', target: 'Kai', type: 'owes', visibility: 'secret' }],
+		});
+		const bundle = compileWorldSeedToBundle(seed);
+		expect(bundle.worldDatabase.story?.settings).toEqual({ playerEntityId: 'pc' });
+		expect(bundle.worldDatabase.entities[0].state).toEqual({ profession: 'Pilot', isProtagonist: true });
+		expect(bundle.worldDatabase.relationships[0].metadata).toMatchObject({ visibility: 'secret' });
+		expect(seed.protagonist?.state).toEqual({ profession: 'Pilot' });
+	});
+
+	it('keeps generated keys distinct after slug truncation and punctuation folding', () => {
+		const prefix = 'Port '.repeat(22);
+		const { worldDatabase } = compileWorldSeedToBundle(worldSeedSchema.parse({
+			version: 1, shelf: { name: 'Harbors' }, story: { title: 'Maps' },
+			entities: [
+				{ id: 'coast-west', type: 'faction', name: 'West', aliases: ['West Gate', 'West-Gate'] },
+				{ id: 'coast_west', type: 'faction', name: 'West Company' },
+			],
+			rawSources: ['chart-1', 'chart_1'].map(id => ({ id, title: id, sourceType: 'notes', content: 'Notes.' })),
+			threads: ['One', 'Two'].map(word => ({ description: prefix + word })),
+			relationships: ['A', 'B'].map(word => ({ source: 'coast-west', target: 'coast_west', type: prefix + word })),
+		}));
+		const rows = Object.values(worldDatabase).filter(Array.isArray).flat();
+		expect(new Set(rows.map(row => row.id)).size).toBe(rows.length);
+		expect(worldDatabase.entities[0].sourceEntryIds).toEqual(worldDatabase.storyEntries.map(row => row.id));
+	});
+
+	it('previews missing story titles and inconsistent identities before import can write', () => {
+		const base = {
+			version: 1, shelf: { name: 'Ferry' }, story: { title: 'Hope' },
+			entities: [{ id: 'a', type: 'character', name: 'Ren' }, { id: 'b', type: 'character', name: 'Ren' }],
+		};
+		const preview = (changes: object) => previewWorldSeedSource({
+			sourceType: 'mtherios_seed_json', content: JSON.stringify({ ...base, ...changes }),
+		});
+		expect(preview({ story: undefined })).toMatchObject({ ready: false, warnings: [{ code: 'missing_story' }] });
+		expect(preview({ relationships: [{ source: 'a', target: 'b' }] }).ready).toBe(true);
+		for (const changes of [
+			{ relationships: [{ source: 'a', target: 'Ren' }] },
+			{ relationships: [{ source: 'a', target: 'missing' }] },
+			{ entities: [base.entities[0], base.entities[0]] },
+			{ protagonist: { type: 'location', name: 'Inn' } },
+			{ protagonist: { type: 'character', name: 'Inn' }, entities: [{ ...base.entities[0], state: { relationship: 'self' } }] },
+		]) {
+			const result = preview(changes);
+			expect(result).toMatchObject({ ready: false, warnings: [{ code: 'invalid_seed' }] });
+			expect(() => compileWorldSeedToBundle(result.seedDraft)).toThrow(result.warnings[0].message);
+		}
+	});
+
 	it('resolves relationship endpoints from seed entity names', () => {
 		const bundle = compileWorldSeedToBundle(worldSeedSchema.parse({
 			version: 1,

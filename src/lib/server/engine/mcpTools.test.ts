@@ -6,7 +6,8 @@ import { TERMINAL_WORLD_DATABASE_SCHEMA } from '$lib/server/db/worldDatabaseSche
 
 async function importScriptModule(filePath: string): Promise<unknown> {
 	const source = await readFile(resolve(process.cwd(), filePath), 'utf8');
-	const importableSource = source.replace(/^#![^\n]*(\r?\n)/, '').replaceAll("'./runtime-config.mjs'", JSON.stringify(pathToFileURL(resolve('scripts/runtime-config.mjs')).href));
+	const importableSource = source.replace(/^#![^\n]*(\r?\n)/, '')
+		.replace(/'(\.\/[^']+\.mjs)'/g, (_, name) => JSON.stringify(pathToFileURL(resolve('scripts', name)).href));
 	return import(`data:text/javascript;base64,${Buffer.from(importableSource).toString('base64')}`);
 }
 
@@ -32,6 +33,87 @@ describe('mtherios MCP engine tools', () => {
 		await mcp.callTool('mythengine_status', {}, { requestJson });
 		await mcp.callTool('mtherios_status', {}, { requestJson });
 		expect(requests).toEqual(['/api/app/status', '/api/app/status']);
+	});
+
+	it('scopes world creation to new copies and omits the compiler’s temporary ids and private bundle', async () => {
+		const seed = { version: 1, shelf: { name: 'Salt' }, story: { title: 'Ash' }, entities: [{ type: 'character', name: 'Ia' }] };
+		const calls: any[] = [];
+		const requestJson = async (path: string, options?: Record<string, unknown>) => {
+			calls.push({ path, body: JSON.parse(String(options?.body)) });
+			return { status: 'succeeded', result: { ok: true, storyId: 'new', projectId: 'project', serverVersion: 1,
+				bundle: { private: 'GM notes', storyId: 'unmapped' }, counts: { entities: 1 } } };
+		};
+		const result = await mcp.callTool('mythengine_create_world_from_seed', { seed }, { requestJson });
+		expect(calls).toEqual([{ path: '/api/engine/command', body: { storyId: '__app__', command: 'database.seed.import', args: {
+			seed, options: { preserveIds: false, replaceExisting: false, syncWiki: false },
+		} } }]);
+		expect(result).toMatchObject({ storyId: 'new', projectId: 'project', revision: 1 });
+		expect(result).not.toHaveProperty('bundle');
+		await expect(mcp.callTool('mythengine_create_world_from_seed', { seed, replaceExisting: true }, { requestJson })).rejects.toThrow();
+		expect(calls).toHaveLength(1);
+	});
+
+	it('rejects invalid author commands before dispatch, including accidental whole-story writes', async () => {
+		const attempted: string[] = [];
+		const requestJson = async (path: string) => { attempted.push(path); return {}; };
+		const scope = { storyId: 'one', expectedRevision: 4 };
+		for (const [tool, args] of [
+			['get_heritage', { storyId: ' __app__ ' }],
+			['preview_world_seed', { source: { sourceType: 'mtherios_seed_json',
+				content: JSON.stringify({ version: 1, shelf: { name: 'Port' }, invisibleTypo: [] }) } }],
+			['save_lore_definition', { ...scope, kind: 'profile', label: 'Unknown' }],
+			['import_lore_definitions', { ...scope, xml: 'text', sample: true }],
+			['create_lore_entries', { ...scope, entries: [{ type: 'item', name: 'Net', id: 'force_id' }] }],
+			['set_personal_lore', { ...scope, entityId: 'npc' }],
+			['set_character_heritage', { ...scope, entityId: 'npc' }],
+			['set_character_religion', { storyId: 'one', entityId: 'npc', affiliations: [] }],
+			['end_relationship', { ...scope, id: 'link', action: 'close' }],
+			['end_relationship', { ...scope, id: 'link', action: 'revoke', untilPosition: 3 }],
+			['save_location_lore', { ...scope, locationId: 'pier', picture: 'bad' }],
+		] as const) await expect(mcp.callTool('mythengine_' + tool, args, { requestJson })).rejects.toThrow();
+		expect(attempted).toEqual([]);
+	});
+
+	it('separates a catalog page from the server-selected default holder and inherited notes', async () => {
+		const character = { id: 'holder', affiliations: [{ ref: 'vow', visibility: 'holder_only', observance: 'Secret' }] };
+		const definitions = [{ id: 'vow', kind: 'religion', label: 'Harbor', inUse: true, extends: 'sea', cues: [
+			{ id: 'one', originId: 'sea', text: 'Inherited', topics: ['salt'] },
+			{ id: 'two', originId: 'vow', text: 'Own', topics: ['dock'] },
+		] }];
+		const view = { revision: 4, enabled: true, character, definitions, characters: [{ id: 'holder', name: 'Ia' }] };
+		const calls: any[] = [];
+		const requestJson = async (_: string, options?: Record<string, unknown>) => {
+			calls.push(JSON.parse(String(options?.body)));
+			return { status: 'succeeded', result: view };
+		};
+		const scope = { storyId: 'one' };
+		const catalog = await mcp.callTool('mythengine_get_religion', scope, { requestJson });
+		expect(JSON.stringify(catalog)).not.toMatch(/inUse|holder_only|Secret|Inherited/);
+		expect(await mcp.callTool('mythengine_get_religion', { ...scope, entityId: 'holder' }, { requestJson })).toMatchObject({ character });
+		await expect(mcp.callTool('mythengine_get_religion', { ...scope, entityId: 'other' }, { requestJson })).rejects.toThrow(/available/);
+		const edit = { ...scope, expectedRevision: 4, kind: 'religion', id: 'vow', label: 'Harbor' };
+		await mcp.callTool('mythengine_save_lore_definition', edit, { requestJson });
+		expect(calls.at(-1).args.change).toEqual({ action: 'definition', kind: 'religion', id: 'vow', label: 'Harbor', extends: 'sea',
+			cues: [{ id: 'two', text: 'Own', topics: ['dock'] }] });
+		await mcp.callTool('mythengine_save_lore_definition', { ...edit, extends: null, cues: [] }, { requestJson });
+		expect(calls.at(-1).args.change).toEqual({ action: 'definition', kind: 'religion', id: 'vow', label: 'Harbor', cues: [] });
+	});
+
+	it('does not retry or send a stale merged draft, and reports engine refusals as errors', async () => {
+		const calls: string[] = [];
+		const args = { storyId: 'one', entityId: 'hero', expectedRevision: 2, personal: [] };
+		const requestJson = async (_: string, options?: Record<string, unknown>) => {
+			calls.push(JSON.parse(String(options?.body)).command);
+			return { status: 'succeeded', result: { enabled: true, revision: 3 } };
+		};
+		await expect(mcp.callTool('mythengine_set_personal_lore', args, { requestJson })).rejects.toThrow(/changed/);
+		expect(calls).toEqual(['lore.personal.get']);
+		await expect(mcp.callTool('mythengine_get_heritage', { storyId: 'one' }, {
+			requestJson: async () => ({ status: 'failed', error: 'Lore author required.' }),
+		})).rejects.toThrow('Lore author required.');
+		await expect(mcp.callTool('mythengine_get_heritage', { storyId: 'one' }, {
+			requestJson: async () => ({ status: 'succeeded', result: { enabled: false, revision: 0 } }),
+		})).rejects.toThrow(/disabled/);
 	});
 
 	it('publishes bounded capability tools and preserves empty-list clears on the wire', async () => {

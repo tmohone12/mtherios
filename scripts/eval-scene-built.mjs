@@ -10,6 +10,7 @@ import { Socket } from 'node:net';
 import { basename, dirname, resolve } from 'node:path';
 import { resolveRuntimeOptions } from './runtime-config.mjs';
 import { checkLoreEditors } from './eval-lore-editors.mjs';
+import { checkMcpAuthoring } from './eval-mcp-authoring.mjs';
 
 const host = '127.0.0.1';
 const storyId = 'fixture_feast';
@@ -260,7 +261,9 @@ export async function smokeBuilt({project,scratch,url,sql}) {
 		if (!body.includes('"test-gameMaster"')) { res.writeHead(400).end(); return; }
 		const quote='Aruaria loses 1 HP.';
 		const changes={effects:[{op:'resource_delta',resource:'hp',target:'Aruaria',delta:-1,source:{quote}}]};
-		const content='[Day 3 | 09:43 | Hall of Ten Thousand Tigers, Leng Ma]\n'+quote+'\n<update_world>'+JSON.stringify(changes)+'</update_world>';
+		const content=body.includes('I ask Ellis about the bell at the quay.')
+			? '[Day 1 | 09:00 | Port Vale]\nEllis points to the tower.\n<update_world>{}</update_world>'
+			: '[Day 3 | 09:43 | Hall of Ten Thousand Tigers, Leng Ma]\n'+quote+'\n<update_world>'+JSON.stringify(changes)+'</update_world>';
 		res.writeHead(200,{'content-type':'application/json'});
 		res.end(JSON.stringify({id:randomUUID(),model:'test-gameMaster',choices:[{index:0,message:{role:'assistant',content},finish_reason:'stop'}],
 			usage:{prompt_tokens:100,completion_tokens:40,total_tokens:140}}));
@@ -309,6 +312,7 @@ export async function smokeBuilt({project,scratch,url,sql}) {
 			assert(!status.config.turnJobsEnabled && !status.config.memoryEmbeddingsConfigured);
 			console.log('Built server '+status.build.artifact.slice(0,12)+' healthy on isolated loopback with '+health.database+'.');
 			await verifyTurn(origin,endpoint,sql,calls);
+			await checkMcpAuthoring({ project, origin, sql, calls });
 		} catch (error) {
 			console.error((db.password ? log.replaceAll(db.password,'[redacted]') : log).slice(-1200));
 			throw error;

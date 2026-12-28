@@ -13,6 +13,7 @@ The two documents an agent or contributor starts with are at the repository root
 
 ## Guides
 
+- [Build a world with an MCP agent](guides/mcp-authoring.md) covers setup, creating a game from a seed and managing existing Lore. See the [MCP authoring checks](history/mcp-authoring-2026-12-28.md).
 - [Manage race, culture, religion, relationships and personal lore](guides/scene-evidence.md). See the [Lore editor checks](history/lore-editors-2026-12-28.md), [race and culture release](history/lore-heritage-2026-12-28.md) and [Jade Cup engine and model comparisons](history/scene-evidence-2026-12-27.md).
 - [Keeping the Game Master in context](guides/gm-continuity.md) covers recall, request sizes, costs and server settings.
 - [chapter-summary-runner.md](guides/chapter-summary-runner.md): the reviewed chapter-only runner.

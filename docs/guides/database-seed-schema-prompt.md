@@ -1,5 +1,7 @@
 # Database Schema And Seed Prompt
 
+For an agent that should create a playable world directly, start with [MCP world authoring](mcp-authoring.md). Its tools preview a structured seed and create a new game without a file. The longer prompt below is for designing a schema and preparing a full database bundle.
+
 Copy this prompt into an LLM when you want it to design a Mtherios-compatible world database schema and produce a first seed bundle from setting notes, campaign notes, transcript excerpts, wiki pages, or a design brief.
 
 Use this as a side prompt. The output should be treated as a proposal until it is reviewed, validated, and imported through the terminal core server.
@@ -239,14 +241,13 @@ npm run app:database -- sync-wiki --story <storyId> --index --lint
 npm run app:status
 ```
 
-For MCP-oriented import, include this flow:
+For full bundle import through MCP, include the following steps.
 
-1. Start the terminal core with `npm run app:dev`.
-2. Connect MCP to `scripts/mtherios-mcp.mjs`.
-3. Call `mtherios_database_schema` to inspect current schema.
-4. Call `mtherios_import_database` with the seed bundle.
-5. Call `mtherios_sync_wiki` to rebuild wiki and optional Qdrant projection.
-6. Call `mtherios_status` and `mtherios_list_databases` to verify.
+1. Connect the full MCP server at `scripts/mythengine-mcp.mjs` to the running app.
+2. Inspect the current schema with `mythengine_database_schema`.
+3. Pass the reviewed bundle’s `filePath` to `mythengine_import_database` with `preserveIds: false` and `replaceExisting: false` to create a new copy.
+4. Check the returned story ID with `mythengine_list_databases` and inspect the new entries.
+5. Use `mythengine_sync_wiki` if the derived wiki needs refreshing.
 
 In `# Validation Checklist`, include checks for:
 - Valid JSON.
@@ -302,15 +303,15 @@ npm run app:database -- schema --out .\exports\mtherios-world-schema.json
 For Codex or another MCP client, prefer the MCP route once the terminal process is running:
 
 ```toml
-[mcp_servers.mtherios]
-command = 'C:\Program Files\nodejs\node.exe'
-args = ['E:\DEV\Projects\mtherios-master\scripts\mtherios-mcp.mjs']
+[mcp_servers.mythengine]
+command = 'node'
+args = ['C:/DEV/PROJECTS/mtherios-master/scripts/mythengine-mcp.mjs']
 startup_timeout_sec = 120
 tool_timeout_sec = 240
 enabled = true
 
-[mcp_servers.mtherios.env]
-MTHERIOS_APP_URL = 'http://127.0.0.1:5173'
+[mcp_servers.mythengine.env]
+MYTHENGINE_APP_URL = 'http://127.0.0.1:5174'
 ```
 
-The MCP client should inspect `mtherios_database_schema` before import, then use `mtherios_import_database` and `mtherios_sync_wiki` rather than writing directly to Postgres.
+Adjust the path and port to your installation. Full bundle import requires the full MCP server. The authoring-only connection can create a fresh game from a structured seed.

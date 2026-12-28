@@ -1128,7 +1128,8 @@ export async function getStoryEntriesAround(storyId: string, position: number, r
 
 /** Explicit authoring creates a new identity; it must never resolve or merge by name. */
 export async function createWorldRecord(storyId:string,type:string,fields:JsonRecord,transaction:Parameters<Parameters<ReturnType<typeof getDb>['transaction']>[0]>[0],reason='Canonical workspace creation.') {
-  if (!['characters','locations','items','factions'].includes(type) || storyId==='__app__') throw new MutationError('INVALID_FIELD','A supported canonical kind and concrete game are required.');
+  const entityKind = type === 'entities' && (fields.type === 'faction' || fields.type === 'event') ? fields.type : null;
+  if ((!entityKind && !['characters','locations','items','factions','concepts'].includes(type)) || storyId==='__app__') throw new MutationError('INVALID_FIELD','A supported canonical kind and concrete game are required.');
   const name=typeof fields.name==='string'?fields.name.trim():'';
   if (!name || name.length>500) throw new MutationError('INVALID_FIELD','A name of 1–500 characters is required.');
   if(fields.contentFields!==undefined){fields={...fields,metadata:{...asObject(fields.metadata),contentFields:fields.contentFields}};delete fields.contentFields;}
@@ -1136,8 +1137,9 @@ export async function createWorldRecord(storyId:string,type:string,fields:JsonRe
   if(Object.keys(definition.fields??{}).length||asObject(fields.metadata).contentFields!==undefined)fields={...fields,metadata:{...asObject(fields.metadata),contentFields:extensionValues(definition,fields.metadata,true)}};
   const spec=specFor(type),recordId=id(type==='factions'?'faction':'entity');
   // The insert, validated patch, history, audit and outbox share the caller's transaction.
-  const columns=['id','story_id','name',...Object.keys(spec.fixedFilters??{})];
-  const values=[recordId,storyId,name,...Object.values(spec.fixedFilters??{})];
+  const fixed = entityKind ? { type: entityKind } : spec.fixedFilters ?? {};
+  const columns=['id','story_id','name',...Object.keys(fixed)];
+  const values=[recordId,storyId,name,...Object.values(fixed)];
   const [initial]=await transaction.execute(sql`insert into ${sql.raw(q(spec.table))} (${sql.join(columns.map(column=>sql.raw(q(column))),sql`, `)}) values (${sql.join(values.map(value=>sql`${value}`),sql`, `)}) returning ${recordColumns(spec.table)}`);
   const result=await patchWorldRecord(storyId,type,recordId,{updates:{...fields,name},expectedVersion:Number(initial.server_version),jsonMode:'replace',reason},{role:'client',id:'local-client'},transaction);
   if(type!=='factions') await transaction.execute(sql`insert into entity_aliases(id,story_id,entity_id,alias,normalized_alias,server_version) select ${id('alias')},${storyId},${recordId},${name},trim(regexp_replace(lower(${name}), '[^a-z0-9]+', ' ', 'g')),${result.serverVersion} where trim(regexp_replace(lower(${name}), '[^a-z0-9]+', ' ', 'g'))<>''`);
