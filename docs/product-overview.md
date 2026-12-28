@@ -22,4 +22,4 @@ The stack uses SvelteKit/Svelte 5, Node, TypeScript, Zod, Drizzle, PostgreSQL/pg
 - [Vision](vision.md): product priorities and evaluation goals.
 - [README](../README.md): setup and user-facing project introduction.
 
-This overview was reviewed on 2026-09-12. Feature existence in source and behavior verified in a running release are separate claims.
+Feature existence in source and behavior verified in a running release are separate claims.

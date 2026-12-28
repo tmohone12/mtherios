@@ -48,4 +48,4 @@ Before updating a server, back up the library and database and let active turns 
 
 For a manual Node deployment, use `npm run backend:migrate` and `npm run build` before starting the updated server. Changing the context mode leaves the index and campaign intact.
 
-See the [architecture](../../ARCHITECTURE.md#compact-game-master-context) and [comparison report](../history/2026-12-17-gm-continuity.md) for the selection rules, reproducible tests and limits.
+See the [architecture](../../ARCHITECTURE.md#compact-game-master-context) for the selection rules, reproducible tests and limits.

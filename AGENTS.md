@@ -12,16 +12,15 @@ MythEngine is a local AI role-play engine for long campaigns: a Node server that
 | Which part of the system owns a behavior | [Where to look](#where-to-look), then the matching section of [ARCHITECTURE.md](ARCHITECTURE.md) |
 | What the product is for | [docs/product-overview.md](docs/product-overview.md), [docs/vision.md](docs/vision.md) |
 | How to do a recurring authoring or maintenance job | [docs/guides](docs/guides) |
-| Why something was built the way it was | [docs/history](docs/history), dated; evidence of one past run, never a current requirement |
+| Why a decision changed | Inspect Git history for the implementation and tests. |
 
 Do not load every document first. Find the owner, then read the implementation, its callers, its contract in `src/lib/contracts` and its tests. Where a document and the code disagree, the code is right and the document needs fixing.
 
-## This checkout is the live game
+## Protect live installations
 
-The user plays on the app served from this folder. There is no separate production copy.
+Treat the checkout as live until verified otherwise. Match the service manager and working directory to the intended installation. Compare `npm run app:config` with `npm run app:status` before writing. Use the configured URL, not a remembered port.
 
-- The server is `node server.js` on `http://127.0.0.1:5173`, started by [start.ps1](start.ps1). Its process id is in `data/logs/app.pid` and its logs are `data/logs/app.stdout.log` and `data/logs/app.stderr.log`. The user reaches it from other devices through Tailscale Serve, so any downtime shows up for them as a 502.
-- PostgreSQL (port 5433) and Qdrant (port 6335) run in Docker ([docker-compose.yml](docker-compose.yml), `npm run backend:up`). After a PC restart Docker Desktop may be down, and then the app is down too.
+- The local setup uses [Docker Compose](docker-compose.yml) for PostgreSQL and Qdrant. Check the existing services before starting anything.
 - Local settings and secrets are in `mythengine.config.json` and `.env`, both ignored by git. Never print, commit or copy their keys.
 - `data/` holds the stories' uploads, vaults, logs, exports and database dumps. It is ignored by git and is not a database backup by itself.
 - Editing source changes nothing the user sees until the app is rebuilt and restarted. See [Deploying](#deploying).
@@ -39,7 +38,7 @@ The user plays on the app served from this folder. There is no separate producti
 | Task or symptom | Section of ARCHITECTURE.md | Establish before changing behavior |
 | --- | --- | --- |
 | Startup, wrong process, wrong data folder | [Runtime and entrypoints](ARCHITECTURE.md#runtime-and-entrypoints) | Which process is running, its URL and data root, Docker health |
-| A turn: narration, context size, model settings, GM-led turns | [Server turn and prompt flow](ARCHITECTURE.md#server-turn-and-prompt-flow) | A saved example turn, the effective settings, the request that was actually sent |
+| A turn: narration, context size, model settings, GM-led turns | [Turn and prompt flow](ARCHITECTURE.md#turn-and-prompt-flow) | A saved example turn, the effective settings, the request that was actually sent |
 | Missing recall, stuck processing, chapters, arcs, sagas | [Memory, retrieval, and durable processing](ARCHITECTURE.md#memory-retrieval-and-durable-processing) | Which job, its status and receipt, the source turns it covers |
 | HP, conditions or items wrong after a turn | [Gameplay effects](ARCHITECTURE.md#gameplay-effects-hp-conditions-and-items) | The turn's effect receipts, its extraction job, the stored record, the next prompt |
 | Character edits, player sheet, record consistency | [Canonical world editing](ARCHITECTURE.md#canonical-world-editing) | The record's id and revision, the update contract, what was saved |
@@ -63,7 +62,7 @@ The user plays on the app served from this folder. There is no separate producti
 
 ## Story data
 
-- Do not play turns on the user's own stories. Test on the disposable game, "Disposable test game" (`story_554af428-27d3-4f63-b912-e208934ce3db`).
+- Do not play turns on the user's own stories. Use only a confirmed disposable game on the intended installation. If none exists, stop before sending a turn.
 - Change story records through engine commands, not SQL: `npm run app:engine -- command --story <storyId> --command <name> --args '{...}'`. `npm run app:engine -- --help` lists the shortcuts.
 - Before editing or rewinding a story's records, save what is there: a JSON copy of the affected records, or a database dump for anything wide, in `data/backups/` with the story and the date in the name.
 - Real turns cost the user money. Keep test turns few and say what they cost when it is more than a few cents.
@@ -91,14 +90,12 @@ Deploy when the user asks for the change to be live, or when the task plainly in
 1. `npm run build` (writes `build/` and `build/mythengine-build.json` with the build id).
 2. If a migration was added under `drizzle/`, take a database dump first, then `npm run backend:migrate`.
 3. Wait until no turn is running (no `agent_runs` row is `queued` or `running`).
-4. Stop the process named in `data/logs/app.pid`, start `node server.js` again detached with the same log files, and write the new pid. This takes two to three seconds. Running `start.ps1` for a restart is much slower because it also restarts the backend and reruns migrations.
-5. Probe `/api/health`, then play one real turn on the disposable game. Fix or roll back before anything else if that turn fails.
+4. Restart through the service manager that owns the process. Verify the systemd unit and working directory or follow the [VPS Compose guide](docs/vps.md). Never start a competing server or trust a stale PID file.
+5. Verify the served build with `npm run app:status`, probe `/api/health`, then check a real turn on the designated disposable game. Stop and fix or roll back if verification fails.
 
-On this machine `pwsh` is not on PATH; use `powershell.exe -ExecutionPolicy Bypass -File start.ps1 -NoBrowser`. A server started from an agent's own shell can die with that shell, so start it detached (`Invoke-CimMethod Win32_Process Create`) or ask the user to start it from their terminal. After a PC restart the order is Docker Desktop, `npm run backend:up`, then the server.
+## Implementation checks
 
-## Things that have gone wrong before
-
-- **Line endings.** `scripts/**/*.mjs` must stay LF ([.gitattributes](.gitattributes)); `ARCHITECTURE.md` is CRLF. An edit script has to keep the ending the file already has.
+- **Line endings.** `scripts/**/*.mjs` must stay LF ([.gitattributes](.gitattributes)). An edit script has to keep the ending the file already has.
 - **Shell heredocs** mangle backslashes and quotes in source. Write a script file and run it instead.
 - **Bundling.** When a file statically imports a module that another file loads with `await import()`, check the built output for the function you call. A build once dropped an optional parameter this way and refused every turn while tests and the health probe were green.
 - **GM-led is the default.** Tests of the older helper-model pipeline must set `gmLed: false`. Tests that reach summaries or the chapter character refresh mock `gmLedModels`.
@@ -120,10 +117,10 @@ On this machine `pwsh` is not on PATH; use `powershell.exe -ExecutionPolicy Bypa
 | `docs` | Documentation, see [docs/README.md](docs/README.md) |
 | `data`, `build`, `.svelte-kit`, `node_modules` | Local data and generated output, all ignored by git |
 
-Keep the root as it is: configuration, the three entry files, `README.md`, `AGENTS.md`, `ARCHITECTURE.md`. New notes, plans and reports go under `docs/` (a dated report in `docs/history`). Screenshots, logs, probe scripts and other working files go in a scratch folder outside the repository or under `data/`, never in the root. Test evidence files go in `.codex-run/`, which git ignores.
+Keep the root as it is: configuration, the three entry files, `README.md`, `AGENTS.md`, `ARCHITECTURE.md`. Keep reusable procedures in `docs/guides/`. Screenshots, logs, probe scripts and other working files go in a scratch folder outside the repository or under `data/`, never in the root. Test evidence files go in `.codex-run/`, which git ignores.
 
 ## Keeping the documentation true
 
 - Working rules change here. System behavior changes in [ARCHITECTURE.md](ARCHITECTURE.md), in the same change as the code. Product direction changes in [docs/vision.md](docs/vision.md).
-- A measured result goes in a dated report with its date, build and scope, not into the general documents.
+- Keep per-run measurements, plans and release notes out of the handbook. Attach evidence to the change or keep it in the designated artifact store.
 - Link to the owner of a fact instead of copying it. Label a plan as a plan.

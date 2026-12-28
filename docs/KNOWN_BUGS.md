@@ -1,4 +1,4 @@
-# Known issues — P33
+# Troubleshooting and recovery
 
 These risks were identified during code review. They are not all reproduced on live campaigns.
 
