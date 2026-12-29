@@ -362,7 +362,7 @@ export async function processTurn(input: unknown, options: ProcessTurnOptions = 
 	 * GM-led state changes commit in the narration transaction. A failure rolls back the
 	 * narration entries too; a cached turn therefore never exists without its update.
 	 */
-	async function applyGmTurnInTransaction(transaction: NonNullable<NonNullable<Parameters<typeof applyValidatedTurnUpdate>[1]>['transaction']>, turnVersion: number) {
+	async function applyGmTurnInTransaction(transaction: Parameters<Parameters<typeof db.transaction>[0]>[0], turnVersion: number) {
 		const source: ApplyTurnUpdateInput = {
 			...applySourceBase, serverVersion: turnVersion, update: parsedUpdate.update, parseWarnings: parsedUpdate.warnings,
 			authoredByGm: true, locallyNamedCharacters: gmWorldUpdate?.locallyNamedCharacters,
@@ -382,6 +382,18 @@ export async function processTurn(input: unknown, options: ProcessTurnOptions = 
 				});
 			} } : {}),
 		}));
+		// Commit the outbox rows with their source; workers run only after commit.
+		const chapterDedupeKey = `chapter-summary-${assistantEntryId}`;
+		if (applied.eventIds.length || applied.memoryNodeIds.length || applied.patchIds.length) {
+			await enqueueTurnProjectionJobs({
+				storyId: request.storyId, eventIds: applied.eventIds, memoryNodeIds: applied.memoryNodeIds,
+				patchIds: applied.patchIds, serverVersion: turnVersion, chapterDedupeKey, memorySettings,
+			}, transaction);
+		} else {
+			await enqueueChapterSummaryJob({
+				storyId: request.storyId, serverVersion: turnVersion, dedupeKey: chapterDedupeKey, memorySettings,
+			}, transaction);
+		}
 	}
 	const { position, turnVersion, playerEntryValue, assistantEntryValue } = persistedTurn;
 	entriesCommitted = true;
@@ -403,17 +415,6 @@ export async function processTurn(input: unknown, options: ProcessTurnOptions = 
 			stateExtractionStatus = 'failed';
 			stateExtractionError = error instanceof Error ? error.message : String(error);
 			warnings.push(`Post-generation state update failed; narration was saved: ${stateExtractionError}`);
-		}
-	}
-	if (gmWorldUpdate && (applied.eventIds.length || applied.memoryNodeIds.length || applied.patchIds.length)) {
-		try {
-			await enqueueTurnProjectionJobs({
-				storyId: request.storyId, eventIds: applied.eventIds, memoryNodeIds: applied.memoryNodeIds,
-				patchIds: applied.patchIds, serverVersion: turnVersion,
-				chapterDedupeKey: `chapter-summary-${assistantEntryId}`, memorySettings,
-			});
-		} catch (error) {
-			warnings.push(`Queued projection jobs failed: ${error instanceof Error ? error.message : String(error)}`);
 		}
 	}
 
@@ -450,7 +451,7 @@ export async function processTurn(input: unknown, options: ProcessTurnOptions = 
 			warnings.push(`Plot Director retirement failed: ${error instanceof Error ? error.message : String(error)}`);
 		}
 	}
-	if (!oocMode && shouldQueueChapterSummaryWithoutState({
+	if (!gmWorldUpdate && !oocMode && shouldQueueChapterSummaryWithoutState({
 		eventIds: applied.eventIds.length,
 		memoryNodeIds: applied.memoryNodeIds.length,
 		patchIds: applied.patchIds.length,

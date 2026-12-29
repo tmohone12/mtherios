@@ -35,6 +35,10 @@ it('requires GM gameplay before reserving a new turn and never schedules extract
 it('applies GM state inside the narration transaction and never masks apply failure with an empty update', () => {
 	const source = readFileSync('src/lib/server/turn/orchestrator.ts', 'utf8');
 	expect(source).toMatch(/insideTransaction:\s*\(tx,\s*info\)\s*=>\s*applyGmTurnInTransaction\(tx,\s*info\.turnVersion\)/);
+	const atomic = source.slice(source.indexOf('async function applyGmTurnInTransaction'), source.indexOf('entriesCommitted = true'));
+	expect(atomic).toMatch(/await enqueueTurnProjectionJobs\(\{[^;]+\}, transaction\);/);
+	expect(atomic).not.toContain('catch (');
+	expect(source.match(/await enqueueTurnProjectionJobs\(/g)).toHaveLength(1);
 	expect(source).not.toContain('The turn could not be resolved after the failed update');
 	expect(source).not.toMatch(/if \(gmWorldUpdate && !stateApplySucceeded/);
 });

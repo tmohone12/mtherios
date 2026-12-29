@@ -90,6 +90,8 @@ describe('world clock proposals', () => {
 		expect(headerTimeProposal(clock(start), 'Day Third Day, Silver Moon, 300 AC | 00:10')).toMatchObject({ minutes: 1460 });
 		expect(headerTimeProposal({ ...clock(start, 20), label: 'Day Second Day, Silver Moon, 300 AC | 00:10' }, start)).toEqual({ rejected: 'header_time_earlier_than_clock' });
 		expect(parseWorldTimeLabel(start, harvest).anchor).toMatchObject({ kind: 'calendar-date', day: 1 });
+		const legacy = { ...clock(start, 20), label: 'Day First Day, Silver Moon, 300 AC +1d | 00:10' };
+		expect(headerTimeProposal(legacy, 'Day Fourth Day, Silver Moon, 300 AC | 00:10')).toMatchObject({ minutes: 2880 });
 	});
 
 	it('does not count a stated duration on top of a header the same author wrote', () => {

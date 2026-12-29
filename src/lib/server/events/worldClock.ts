@@ -287,7 +287,7 @@ export function headerTimeProposal(state: WorldClockState, header: string | null
 	const currentDay = worldClockDayText(state);
 	// The current label may be the narrator's own wording of the same day.
 	const labelDay = state.label ? parseWorldTimeLabel(state.label, state.calendar).dayText : null;
-	const currentNamed = namedDate(labelDay ?? currentDay ?? '');
+	const currentNamed = (labelDay && !/\+\d+d$/i.test(labelDay) ? namedDate(labelDay) : null) ?? namedDate(currentDay ?? '');
 	const nextNamed = namedDate(parsed.dayText ?? '');
 	const sameDay = Boolean(parsed.dayText) && [currentDay, labelDay].some(text => text && normalized(text) === normalized(parsed.dayText!));
 	let delta: number;
