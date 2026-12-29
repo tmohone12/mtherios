@@ -1,7 +1,8 @@
 import { describe, expect, it, vi } from 'vitest';
 vi.mock('$env/dynamic/private', () => ({ env: process.env }));
 import { readGmWorldUpdateArgs } from './gmLed';
-import { parseStateExtractionResult, type GmWorldUpdate } from './orchestrator';
+import type { GmWorldUpdate } from './orchestrator';
+import { parseStateExtractionResult } from './worldUpdate';
 import { applyWorldVerification as apply, buildWorldVerificationCandidates as build } from './gmVerification';
 
 function parsed(raw: unknown): GmWorldUpdate {

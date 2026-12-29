@@ -65,9 +65,9 @@
 	 */
 	const currentProfile = $derived(mode === 'fallback' || mode === 'onboarding' ? undefined
 		: mode === 'task' ? profileById(view.tasks.find(task => task.definition.id === taskId)?.override?.profileId) : primaryOwnProfile ?? roleProfile);
-	const environmentDefault = $derived(ownerRole === 'gameMaster' || ownerRole === 'classifier' || ownerRole === 'summaries'
+	const environmentDefault = $derived(ownerRole === 'gameMaster' || ownerRole === 'summaries'
 		? view.environmentDefaults?.[ownerRole] ?? null : null);
-	const environmentProblem = $derived(ownerRole === 'gameMaster' || ownerRole === 'classifier' || ownerRole === 'summaries'
+	const environmentProblem = $derived(ownerRole === 'gameMaster' || ownerRole === 'summaries'
 		? view.environmentDefaultProblems?.[ownerRole] ?? null : null);
 	const jobLabel = $derived(mode === 'task' && taskId ? modelTaskDefinition(taskId)?.label ?? taskId
 		: target?.kind === 'task' ? modelTaskDefinition(target.id)?.label ?? target.id : MODEL_ROLES[ownerRole].label);
@@ -184,7 +184,7 @@
 	}
 
 	async function useServerDefault() {
-		if (!environmentDefault || !onIntent || (ownerRole !== 'gameMaster' && ownerRole !== 'classifier' && ownerRole !== 'summaries')) return;
+		if (!environmentDefault || !onIntent || (ownerRole !== 'gameMaster' && ownerRole !== 'summaries')) return;
 		const summary = `${MODEL_ROLES[ownerRole].label} now uses the server default (${environmentDefault.model}).`;
 		onClose();
 		await onIntent({ kind: 'roleServerDefault', role: ownerRole }, summary);
@@ -359,7 +359,7 @@
 			{/if}
 		</div>
 
-		{#if mode === 'role' && (ownerRole === 'gameMaster' || ownerRole === 'classifier' || ownerRole === 'summaries')}
+		{#if mode === 'role' && (ownerRole === 'gameMaster' || ownerRole === 'summaries')}
 			<button type="button" class="model-option server-default" aria-pressed={!roleProfile && !primaryOwnProfile} disabled={!environmentDefault} onclick={useServerDefault}>
 				{#if environmentDefault}
 					<span class="truncate">Server default: {providerName(environmentDefault.providerType)} · <span class="font-mono">{environmentDefault.model}</span> <span class="picker-muted">(environment)</span></span>

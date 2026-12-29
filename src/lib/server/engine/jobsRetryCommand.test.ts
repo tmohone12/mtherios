@@ -25,12 +25,8 @@ describe('job recovery command gateway', () => {
 		expect(listJobs).toHaveBeenCalledExactlyOnceWith({ storyId: 'story_1', limit: 80, allStories: false, status: 'failed' });
 	});
 
-	it('routes one-source memory recovery through the scoped gateway', async () => {
-		const recoverMemory = vi.fn().mockResolvedValue({ ok: true, storyId: 'story_1', queued: [{ assistantEntryId: 'narration_1' }] });
-		const response = await executeEngineCommand({ storyId: 'story_1', command: 'jobs.recoverMemory', args: { limit: 1 } }, { recoverMemory });
-
-		expect(response.status).toBe('succeeded');
-		expect(recoverMemory).toHaveBeenCalledExactlyOnceWith({ storyId: 'story_1', limit: 1 });
-		expect(response.projectionChanges).toEqual({ jobs: { recoverMemory: { ok: true, storyId: 'story_1', queued: [{ assistantEntryId: 'narration_1' }] } } });
+	it('rejects the retired classifier recovery command', async () => {
+		const response = await executeEngineCommand({ storyId: 'story_1', command: 'jobs.recoverMemory', args: { limit: 1 } });
+		expect(response.status).toBe('failed');
 	});
 });

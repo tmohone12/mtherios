@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { withServerProviderHooks } from './provider';
-import { chooseJevOption, generateJevReaction, reviewJevContinuityCandidates, verifyJevTurnMemory } from './jev';
+import { chooseJevOption, generateJevReaction, reviewJevContinuityCandidates } from './jev';
 
 vi.mock('$env/dynamic/private', () => ({ env: process.env }));
 
@@ -201,94 +201,6 @@ describe('Jev bounded world choices', () => {
 		expect(body.state.sourceIds).toContain('faction_1');
 		expect(body.state.sourceIds).toContain('entry_2699');
 		expect(result?.sourceIds).toEqual(body.state.sourceIds);
-	});
-});
-
-describe('Jev turn memory verification', () => {
-	it('checks multiple source-quoted changes in one typed request and abstains on a proposal', async () => {
-		const fetchMock = vi.fn().mockImplementation(() => Response.json({ answers: {
-			change_0: { type: 'choice', choice: 'event', confidence: 0.94, probabilities: { event: 0.94 } },
-			support_0: { type: 'choice', choice: 'supported', confidence: 0.94, probabilities: { supported: 0.94 } },
-			change_1: { type: 'choice', choice: 'proposal', confidence: 0.97, probabilities: { proposal: 0.97 } },
-			support_1: { type: 'choice', choice: 'unsupported', confidence: 0.97, probabilities: { unsupported: 0.97 } },
-		} }));
-		vi.stubGlobal('fetch', fetchMock);
-		const envelope = { version: 1 as const, changes: [
-			{ kind: 'event' as const, quote: 'Mira gave Sansa the key.', visibility: 'player_known' as const, update: { items: [{ name: 'key' }] } },
-			{ kind: 'event' as const, quote: 'Mira offered to open the gate.', visibility: 'player_known' as const, update: { locations: [{ name: 'gate', current: true }] } },
-		] } as any;
-		expect(await verifyJevTurnMemory({ profile: input.profile, model: input.model,
-			narration: 'Mira gave Sansa the key. Mira offered to open the gate.', envelope,
-			sourceIds: ['player_1', 'narration_1'] })).toBe(false);
-		expect(fetchMock).toHaveBeenCalledTimes(1);
-		const body = JSON.parse(fetchMock.mock.calls[0][1].body);
-		expect(Object.keys(body.questions)).toEqual(['change_0', 'support_0', 'change_1', 'support_1']);
-		expect(body.state.sourceIds).toEqual(['player_1', 'narration_1']);
-	});
-	it('accepts only an event whose entire update is supported by its visible quote', async () => {
-		const fetchMock = vi.fn().mockResolvedValueOnce(Response.json({ answers: {
-			change_0: { type: 'choice', choice: 'event', confidence: 0.94, probabilities: { event: 0.94 } },
-			support_0: { type: 'choice', choice: 'supported', confidence: 0.92, probabilities: { supported: 0.92 } },
-		} }));
-		vi.stubGlobal('fetch', fetchMock);
-		const envelope = { version: 1 as const, changes: [{ kind: 'event' as const, quote: 'Mira gave Sansa the key.',
-			visibility: 'player_known' as const, update: { items: [{ name: 'key', location: 'Sansa' }] } }] } as any;
-		const args = { profile: input.profile, model: input.model, narration: 'Mira gave Sansa the key.', envelope, sourceIds: ['narration_1'] };
-		expect(await verifyJevTurnMemory(args)).toBe(true);
-		fetchMock.mockResolvedValueOnce(Response.json({ answers: {
-			change_0: { type: 'choice', choice: 'event', confidence: 0.94, probabilities: { event: 0.94 } },
-			support_0: { type: 'choice', choice: 'unsupported', confidence: 0.95, probabilities: { unsupported: 0.95 } },
-		} }));
-		expect(await verifyJevTurnMemory(args)).toBe(false);
-		expect(await verifyJevTurnMemory({ ...args, envelope: { ...envelope,
-			changes: [{ ...envelope.changes[0], visibility: 'secret' }] } })).toBe(false);
-		expect(fetchMock).toHaveBeenCalledTimes(2);
-	});
-	it('accepts a witnessed NPC belief but not an absent actor or an unrelated update', async () => {
-		const fetchMock = vi.fn().mockImplementation(() => Response.json({ answers: {
-			change_0: { type: 'choice', choice: 'belief', confidence: 0.94, probabilities: { belief: 0.94 } },
-			support_0: { type: 'choice', choice: 'supported', confidence: 0.93, probabilities: { supported: 0.93 } },
-		} }));
-		vi.stubGlobal('fetch', fetchMock);
-		const quote = 'Mara hears Sansa say the gate is closed.';
-		const change = { kind: 'belief', quote, visibility: 'player_known', update: {
-			conversations: [{ npcName: 'Mara', topicSummary: 'Gate access', npcLearned: ['The gate is closed.'] }],
-		} };
-		const args = { profile: input.profile, model: input.model, narration: quote,
-			envelope: { version: 1, changes: [change] }, sourceIds: ['narration_1'] } as any;
-		expect(await verifyJevTurnMemory(args)).toBe(true);
-		expect(Object.keys(JSON.parse(fetchMock.mock.calls[0][1].body).questions)).toEqual(['support_0']);
-		expect(await verifyJevTurnMemory({ ...args, envelope: { version: 1, changes: [{ ...change, update: {
-			conversations: [{ npcName: 'Ilan', topicSummary: 'Gate access', npcLearned: ['The gate is closed.'] }],
-		} }] } })).toBe(false);
-		expect(await verifyJevTurnMemory({ ...args, envelope: { version: 1, changes: [{ ...change, update: {
-			...change.update, items: [{ name: 'key' }],
-		} }] } })).toBe(false);
-		expect(fetchMock).toHaveBeenCalledTimes(1);
-	});
-	it('accepts a made promise as a commitment, not a fulfilled outcome or an offer', async () => {
-		const fetchMock = vi.fn().mockImplementation(() => Response.json({ answers: {
-			change_0: { type: 'choice', choice: 'event', confidence: 0.94, probabilities: { event: 0.94 } },
-			support_0: { type: 'choice', choice: 'supported', confidence: 0.93, probabilities: { supported: 0.93 } },
-		} }));
-		vi.stubGlobal('fetch', fetchMock);
-		const quote = 'Mara promised Sansa she would bring the bread tomorrow.';
-		const change = { kind: 'event', quote, visibility: 'player_known', update: {
-			agreements: [{ action: 'create', category: 'promise', parties: ['Mara', 'Sansa'], terms: 'Mara will bring Sansa bread tomorrow.' }],
-		} };
-		const args = { profile: input.profile, model: input.model, narration: quote,
-			envelope: { version: 1, changes: [change] }, sourceIds: ['narration_1'] } as any;
-		expect(await verifyJevTurnMemory(args)).toBe(true);
-		expect(Object.keys(JSON.parse(fetchMock.mock.calls[0][1].body).questions)).toEqual(['support_0']);
-		expect(await verifyJevTurnMemory({ ...args, envelope: { version: 1, changes: [{ ...change, update: {
-			...change.update, timeline_events: [{ title: 'Bread delivered', status: 'committed' }],
-		} }] } })).toBe(false);
-		expect(fetchMock).toHaveBeenCalledTimes(1);
-		fetchMock.mockImplementationOnce(() => Response.json({ answers: {
-			change_0: { type: 'choice', choice: 'proposal', confidence: 0.95, probabilities: { proposal: 0.95 } },
-			support_0: { type: 'choice', choice: 'unsupported', confidence: 0.93, probabilities: { unsupported: 0.93 } },
-		} }));
-		expect(await verifyJevTurnMemory(args)).toBe(false);
 	});
 });
 

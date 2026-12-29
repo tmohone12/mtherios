@@ -160,21 +160,6 @@ export function attachEntityAliases(
 	});
 }
 
-/** Item records for the classifier's gameplay state: held stacks first, then the rest (bounded). */
-export async function loadGameplayItems(storyId: string): Promise<Array<typeof entities.$inferSelect>> {
-	return getDb().select().from(entities).where(and(eq(entities.storyId, storyId), eq(entities.type, 'item'), ne(entities.status, 'deleted')))
-		.orderBy(desc(sql`case when ${entities.state}->>'ownerId' is not null or ${entities.state}->>'inInventory' = 'true' then 1 else 0 end`), desc(entities.updatedAt))
-		.limit(300);
-}
-
-export async function loadClassifierAgreements(storyId: string, text: string): Promise<Array<typeof agreements.$inferSelect>> {
-	const tokens = memoryQueryTokens(text);
-	const matches = tokens.length ? sql`to_tsvector('english', ${agreements.terms} || ' ' || ${agreements.parties}::text)
-		@@ ${englishTsQuery(tokens.join(' | '))}` : sql`false`;
-	return getDb().select().from(agreements).where(and(eq(agreements.storyId, storyId), sql`${agreements.status} != 'deleted'`))
-		.orderBy(desc(sql`case when ${matches} then 1 else 0 end`), desc(agreements.updatedAt), asc(agreements.id)).limit(40);
-}
-
 export async function loadCanonicalCharacters(storyId: string): Promise<Array<typeof entities.$inferSelect>> {
 	const db = getDb();
 	const [rows, aliases] = await Promise.all([
@@ -182,16 +167,6 @@ export async function loadCanonicalCharacters(storyId: string): Promise<Array<ty
 		db.select().from(entityAliases).where(eq(entityAliases.storyId, storyId)),
 	]);
 	return attachEntityAliases(rows.filter(row => row.status !== 'deleted' && !(asRecord(row.metadata).mergedInto)), aliases);
-}
-
-export async function loadClassifierLocations(storyId: string): Promise<Array<{ id: string; name: string }>> {
-	return getDb().select({ id: entities.id, name: entities.name }).from(entities)
-		.where(and(eq(entities.storyId, storyId), eq(entities.type, 'location'), eq(entities.status, 'active'))).orderBy(asc(entities.id));
-}
-
-export async function loadClassifierFactions(storyId: string): Promise<Array<{ id: string; name: string }>> {
-	return getDb().select({ id: factions.id, name: factions.name }).from(factions)
-		.where(eq(factions.storyId, storyId)).orderBy(asc(factions.id));
 }
 
 export async function loadTurnContext(storyId: string, presentNpcIds: string[] = [], sceneEntityIds: string[] = [], actionText = '', compact = false): Promise<TurnContext> {

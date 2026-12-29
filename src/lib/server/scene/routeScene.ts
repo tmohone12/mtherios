@@ -33,5 +33,5 @@ export async function routeScene(input: SceneInput, allowDecision: boolean) {
 		// The provider has its own deadline. Never retry a failed optional lookup here.
 		return fallback;
 	}
-	return projectScene({...input,routedIds:ids});
+	return ids.length === actors.length ? fallback : projectScene({...input,routedIds:ids});
 }

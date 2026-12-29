@@ -18,9 +18,9 @@ const settingsMock = vi.hoisted(() => ({
 		apiKey: 'sk-browser-key',
 	},
 	getServiceConfig: vi.fn((serviceId: string) => ({
-		model: serviceId === 'classifier' || serviceId === 'characterUpdate' || serviceId === 'continuityReview' ? '' : 'gpt-4.1',
-		temperature: serviceId === 'continuityReview' ? 0.1 : serviceId === 'classifier' || serviceId === 'characterUpdate' ? 0.2 : 0.8,
-		maxTokens: serviceId === 'classifier' ? 1024 : 4096,
+		model: serviceId === 'characterUpdate' || serviceId === 'continuityReview' ? '' : 'gpt-4.1',
+		temperature: serviceId === 'continuityReview' ? 0.1 : serviceId === 'characterUpdate' ? 0.2 : 0.8,
+		maxTokens: 4096,
 		enabled: true,
 		systemPromptOverride: serviceId === 'narrative' ? 'Narrate with teeth.' : '',
 	})),

@@ -13,7 +13,7 @@ import type { TimingRecorder } from '$lib/server/performance/timing';
 import { buildChapterThreadPlan, chapterThreadMetadata, chapterThreadQuietness, type ChapterThreadPlan } from '$lib/server/plotBrain/chapterThreads';
 import { chapterFollowUpJobId, chapterFollowUpKinds, enqueueChapterFollowUpJobs, enqueueChapterSummaryJob, enqueuePlotBrainJob } from './outbox';
 import { CHAPTER_SUMMARIZER_REVISION, type MemoryInput } from './summaryGeneration';
-import { CHAPTER_WINDOW_EXTRACTION_WAITS, CHAPTER_WINDOW_LEASE_RENEW_MS, CHAPTER_WINDOW_EXTRACTION_WAIT_MS, changedChapterWindowRows, chapterWindowDraftHash, chapterWindowExtraction, chapterWindowFailure,
+import { CHAPTER_WINDOW_LEASE_RENEW_MS, changedChapterWindowRows, chapterWindowDraftHash, chapterWindowExtraction, chapterWindowFailure,
 	chapterWindowFrozenRows, chapterWindowIsOpen, chapterWindowLeaseActive, chapterWindowSourceRows, claimChapterWindowGeneration, ensureReviewedChapterFollowUps,
 	freezeChapterWindow, invalidateChapterWindow, latestChapterWindowAttempt, loadChapterWindowRows, markChapterWindowCommitted, renewChapterWindowLease, transitionChapterWindow,
 	type ChapterWindowAttempt } from './chapterWindows';
@@ -21,7 +21,7 @@ import {
 	CHAPTER_PROJECTION_COMPILER, CHARACTER_CONTEXT_AUTO_APPLY_CHAPTER_INTERVAL, asNumber, asRecord, asStringArray, autoApplyChapterCharacterContextUpdates,
 	chapterMemoryEntityIds, chapterMemoryInput, createChapterCharacterContextWindow, createChapterCharacterReferenceProposals,
 	isNarrativeChapterEvent, lastChapterBoundary, loadEntriesAfter, loadEventsForEntries, nowIso, persistChapterThreadPlan, projectionFingerprint,
-	requirePayloadString, shouldAutoApplyChapterCharacterContext, stableId, storedChapterMemoryDigest, summarizeChapterMemoryFromInput, timePhase,
+	shouldAutoApplyChapterCharacterContext, stableId, storedChapterMemoryDigest, summarizeChapterMemoryFromInput, timePhase,
 	uniqueStrings, upsertChapterMemoryNode, type BackendJobRow, type ChapterMemoryDigest, type ChapterRow, type StoryEntryRow, type StoryEventRow,
 } from './processor';
 
@@ -92,17 +92,9 @@ export async function createChapterCheckpoint(job: BackendJobRow, recorder?: Tim
 		return { created: false, reason: 'window_draft_invalid', ...windowRef };
 	}
 	if (!digest) {
-		// Classifier work on these turns finishes first (bounded). Failed, missing or outdated
-		// extraction never consumes or blocks the window; it is recorded with the chapter.
+		// Preserve historical gaps for inspection, but never wait for retired work.
 		const extraction = await timePhase(recorder, 'job.summarize_chapter.extraction_status', {}, () => chapterWindowExtraction(db, job.storyId, chapterEntries));
 		const waits = asNumber(attempt.extraction.waits, 0);
-		if (extraction.pendingEntryIds.length && waits < CHAPTER_WINDOW_EXTRACTION_WAITS) {
-			await transitionChapterWindow(db, attempt, 'waiting', { extraction: { ...extraction, waits: waits + 1 } });
-			await enqueueChapterSummaryJob({ storyId: job.storyId, serverVersion: asNumber(asRecord(job.payload).serverVersion, 0),
-				dedupeKey: `${attempt.windowId}-r${attempt.revision}-wait-${waits + 1}`,
-				runAfter: new Date(Date.now() + CHAPTER_WINDOW_EXTRACTION_WAIT_MS).toISOString() });
-			return { created: false, reason: 'extraction_pending', ...windowRef, pendingEntryIds: extraction.pendingEntryIds };
-		}
 		const extractionRecord = { ...extraction, waits, ...(extraction.pendingEntryIds.length ? { proceededWithPending: true } : {}) };
 		// The exact summarizer request is frozen on first claim; a retry or restart repeats it,
 		// so a checkpointed provider result is reused instead of bought again.
@@ -368,7 +360,8 @@ type ChapterFollowUpTarget = { ok: true; chapter: ChapterRow; payload: Record<st
 /** A follow-up applies only to the exact chapter revision that enqueued it. */
 async function loadChapterFollowUpTarget(job: BackendJobRow): Promise<ChapterFollowUpTarget> {
 	const payload = asRecord(job.payload);
-	const chapterId = requirePayloadString(payload, 'chapterId');
+	const chapterId = typeof payload.chapterId === 'string' ? payload.chapterId.trim() : '';
+	if (!chapterId) throw new Error('Chapter checkpoint requires payload.chapterId');
 	const [chapter] = await getDb().select().from(chapters).where(and(eq(chapters.storyId, job.storyId), eq(chapters.id, chapterId))).limit(1);
 	if (!chapter) return { ok: false, result: { applied: false, reason: 'chapter_missing', chapterId } };
 	const fingerprint = asRecord(chapter.metadata).projectionFingerprint;

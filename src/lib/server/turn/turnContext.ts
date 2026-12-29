@@ -1,7 +1,6 @@
 import { continuityTarget, DEFAULT_RECALL_TOKENS, directedQuestion } from './continuityWindow';
 import { defaultCharsPerToken, turnInputTokenCap } from './inputCap';
 import { narratorCharsPerToken } from '$lib/server/engine/apiCallLogs';
-import { NARRATOR_CHANGES_INSTRUCTION, narratorChangesEnabled } from './narratorChanges';
 import { readCampaignState } from '$lib/contracts/campaignState';
 import { factionCueCandidate } from '$lib/server/events/dueEventFeedback';
 import { turnRequestSchema, type RetrievedMemoryPacket, type TurnRequest } from '$lib/contracts/memory';
@@ -22,7 +21,6 @@ import { buildTurnPrompt, buildPromptSectionTrace, chaptersForPromptContinuity, 
 import { getProviderCapabilities } from './provider';
 import { playerRequestsPlotRetirement } from '$lib/server/plotBrain/lifecycle';
 import { requireResolvedServiceProfile, resolveServiceGeneration } from '$lib/server/engine/llmSettings';
-import { unsettledTurnStateExtractions } from '$lib/server/jobs/outbox';
 import { settleStoryForTurn } from '$lib/server/jobs/turnJobs';
 import { buildEngineCacheKey, engineCacheDependencyHash, recordPromptCacheSegments, type RecordEngineCacheSegmentResult } from '$lib/server/engine/cache';
 import { buildEngineCacheDebug, type EngineCacheDebug } from './debugSnapshot';
@@ -37,7 +35,6 @@ import { buildContextSelection, promptPayloadSections, retainedBlockUsage, type 
 import type { ContextSelection } from '$lib/contracts/memory';
 import { resolveStoryNarrativePreset } from '$lib/server/engine/promptPresets';
 import { nowIso, monotonicNow, stableJson, hashText, type ProviderProfile, type ResolvedGenerationService, type TurnPrompt, clampInt, withBudgetStatus } from './turnValues';
-import { unsettledStateNotice } from './turnRecovery';
 import { buildCampaignContinuityCachePayload, buildProviderPromptCacheKey, TURN_INPUT_CAP_RESERVED_CHARS, narrationContextBudget, readPreparedTurn, writePreparedTurn, calculateDynamicContextBudget, applyPromptContextBudget } from './turnPromptCache';
 import { MEMORY_LOOKBACK_PATTERN, STORY_OPENING_LOOKBACK_PATTERN, isOutOfCharacterTurn, isStoryDirectionTurn } from './turnSignals';
 import { shouldPrefetchWikiContext, wikiContextMaxChars, type ServerWikiContext, WIKI_CONTEXT_BUDGET_MS, emptyServerWikiContext, buildAutomaticWikiQuery, loadServerWikiContextWithCache } from './wikiContext';
@@ -50,10 +47,9 @@ export function buildMemoryRetrievalQuery(playerText: string, recentControlEntri
 }
 
 export function shouldQueueChapterSummaryWithoutState(
-	mode: 'deferred' | 'sync' | 'none',
 	counts: { eventIds: number; memoryNodeIds: number; patchIds: number },
 ): boolean {
-	return mode !== 'deferred' && counts.eventIds === 0 && counts.memoryNodeIds === 0 && counts.patchIds === 0;
+	return counts.eventIds === 0 && counts.memoryNodeIds === 0 && counts.patchIds === 0;
 }
 export const OOC_CONTROL_SYSTEM = [
 	'You are the out-of-character control layer for a roleplaying game.',
@@ -79,19 +75,7 @@ function turnModeDirective(request: Pick<TurnRequest, 'playerText' | 'actionType
 }
 
 /** How the narrator's request labels the player's text. */
-/**
- * What asks the narrator for its change list. It closes the turn's final message in both the Pi
- * investigation and the narration request, so a tool-free draft is still reused as the narration.
- */
-export function narratorChangesInstruction(prepared: { oocMode: boolean }, gmLed = false): string {
-	// A GM-led turn records its changes in its update block (gmLed.ts), so it is not asked for the list as well.
-	return !gmLed && !prepared.oocMode && narratorChangesEnabled() ? NARRATOR_CHANGES_INSTRUCTION : '';
-}
-
-/**
- * Whether this turn can be GM-led: an in-world turn in the story's primary scene. Out-of-character
- * requests and parallel-POV scenes keep the older path, which records nothing for them anyway.
- */
+/** Only primary, in-world turns require a world update. */
 export function gmLedEligible(request: Pick<TurnRequest, 'playerText' | 'actionType'>): boolean {
 	return !isOutOfCharacterTurn(request) && !parseParallelPovCommand(request.playerText);
 }
@@ -438,10 +422,8 @@ export async function prepareTurnContext(
 		});
 		return { ...cached, preparedCacheHit: true };
 	}
-	// The previous turn's memory jobs finish before this turn reads context. Extractions for earlier
-	// turns that are held or backing off run now too: HP, conditions and items must be current.
+	// Finish previous memory work before loading the next turn.
 	if (!options.inspection) await recorder.time('turn.memory.settle', {}, () => settleStoryForTurn(request.storyId));
-	const gameplayNotice = options.inspection ? null : unsettledStateNotice(await unsettledTurnStateExtractions(request.storyId).catch(() => []));
 
 	const playerEntryId = `entry_${request.clientTurnId}`;
 	const warnings: string[] = [];
@@ -658,9 +640,7 @@ export async function prepareTurnContext(
 		...archive,
 		events: frame?.ctx.events ?? (parallelPov ? ctx.events.filter(event => event.visibility === 'public' || event.visibility === 'player_known') : ctx.events),
 		gmBrief,
-		gameplayNotice,
 	};
-	if (gameplayNotice) warnings.push(gameplayNotice);
 	const wikiContext: ServerWikiContext = wikiContextResult.value;
 	if (wikiContextResult.ok) {
 		if (wikiContext.vaultUnavailable) contextSkipped.push({ source: 'wiki_context', reason: 'unavailable' });

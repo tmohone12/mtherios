@@ -9,7 +9,7 @@ const db = vi.hoisted(() => {
 	const updateReturning = vi.fn().mockResolvedValue([]);
 	const updateWhere = vi.fn((_where: SQL) => ({ returning: updateReturning }));
 	const updateSet = vi.fn((_row: Record<string, any>) => ({ where: updateWhere }));
-	const retryLookup = { currentTurn: 12, status: 'failed', type: 'extract_turn_state', lockedAt: null, lockedBy: null, lastError: null as string | null, metadata: {} as Record<string, unknown> };
+	const retryLookup = { currentTurn: 12, status: 'failed', type: 'refresh_scene_checkpoint', lockedAt: null, lockedBy: null, lastError: null as string | null, metadata: {} as Record<string, unknown> };
 	const selectWhere = vi.fn((_where: SQL): unknown => ({ limit: vi.fn().mockResolvedValue([retryLookup]) }));
 	const from = () => ({ where: selectWhere });
 	return {
@@ -32,6 +32,7 @@ vi.mock('$lib/server/db/client', () => ({ getDb: () => db }));
 
 import {
 	backendJobClaimPriorityOrder,
+	cancelRetiredExtractionJobs,
 	claimBackendJobs,
 	listBackendJobScopesQueued,
 	nextBackendJobDueAt,
@@ -43,11 +44,7 @@ import {
 	enqueueImportProjectionJobs,
 	enqueuePlotBrainJob,
 	enqueueStoryVaultSyncJob,
-	enqueueTurnStateExtractionJob,
 	enqueueTurnProjectionJobs,
-	releaseEarlierTurnStateExtractions,
-	releaseTurnStateExtractionJob,
-	TURN_STATE_EXTRACTION_HOLD_MS,
 	markBackendJobComplete,
 	markBackendJobFailed,
 	orderClaimedBackendJobs,
@@ -74,7 +71,7 @@ describe('background job eligibility', () => {
 	it.each(['story', 'project'])('rechecks due work and types after %s selection', async scope => {
 		db.selectWhere.mockReturnValueOnce([]).mockReturnValueOnce({ orderBy: () => ({ limit: () => [{ id: 'j1' }] }) });
 		const story = scope === 'story';
-		const type = story ? 'extract_turn_state' : 'validate_agent_settings';
+		const type = story ? 'refresh_scene_checkpoint' : 'validate_agent_settings';
 		await claimBackendJobs('w', 5, story ? 's1' : undefined, story ? undefined : 'p1', [type]);
 		expect(compiledSql(db.selectWhere.mock.calls[0][0]).params).toContain('running');
 		const selected = waiting(db.selectWhere.mock.calls[1][0], true, false);
@@ -93,9 +90,9 @@ describe('background job eligibility', () => {
 	});
 	it('includes future work in timers and excludes exhausted scopes only at startup', async () => {
 		db.selectWhere.mockReturnValueOnce([{ dueAt: '123' }]).mockReturnValueOnce([]);
-		expect(await nextBackendJobDueAt({ storyId: 's1' }, ['extract_turn_state'])).toBe(123);
+		expect(await nextBackendJobDueAt({ storyId: 's1' }, ['refresh_scene_checkpoint'])).toBe(123);
 		await listBackendJobScopesQueued();
-		expect(waiting(db.selectWhere.mock.calls[0][0], false, false).params).toEqual(expect.arrayContaining(['s1', 'extract_turn_state']));
+		expect(waiting(db.selectWhere.mock.calls[0][0], false, false).params).toEqual(expect.arrayContaining(['s1', 'refresh_scene_checkpoint']));
 		expect(waiting(db.selectWhere.mock.calls[1][0], false, true).sql).toContain('"attempt_count" < "backend_jobs"."max_attempts"');
 	});
 });
@@ -107,7 +104,7 @@ describe('job enqueue conflicts', () => {
 		expect(first).toMatchObject({ projectId: 'project_one', storyId: null, type: 'validate_agent_settings' });
 		await enqueueBackendJob({ projectId: 'project_two', type: 'validate_agent_settings', dedupeKey: 'settings-1' });
 		expect(db.values.mock.calls.at(-1)![0].id).not.toBe(first.id);
-		await expect(enqueueBackendJob({ projectId: 'project_one', type: 'extract_turn_state' } as any)).rejects.toThrow('Invalid project/game scope');
+		await expect(enqueueBackendJob({ projectId: 'project_one', type: 'refresh_scene_checkpoint' } as any)).rejects.toThrow('Invalid project/game scope');
 		await expect(enqueueBackendJob({ projectId: 'project_one', storyId: 'story_one', type: 'validate_agent_settings' } as any)).rejects.toThrow('Invalid project/game scope');
 		await expect(enqueueBackendJob({ projectId: 'project_one', type: 'assistant_batch_child' } as any)).rejects.toThrow(/Batch authoring is retired/);
 		expect(db.values).not.toHaveBeenCalledWith(expect.objectContaining({ type: 'assistant_batch_child' }));
@@ -165,49 +162,6 @@ describe('job enqueue conflicts', () => {
 			type: 'plan_plot_brain',
 			payload: expect.objectContaining({ trigger: 'faction_shock' }),
 		}));
-	});
-
-	it('records the Memory & Context turn-memory task and its transcript sources', async () => {
-		await enqueueTurnStateExtractionJob({ storyId: 'story_1', playerEntryId: 'player_1', assistantEntryId: 'gm_1',
-			playerText: 'I enter.', narration: 'The door opens.', clientTurnId: 'client_1', timelineTurn: 1,
-			serverVersion: 2, retrievedMemoryIds: [] });
-		expect(db.values).toHaveBeenCalledWith(expect.objectContaining({ type: 'extract_turn_state',
-			metadata: { subagent: 'memory_context', task: 'turn_memory', sourceEntryIds: ['player_1', 'gm_1'] } }));
-	});
-
-	it('saves a held extraction with its narration that never replaces a job already queued or run', async () => {
-		const before = Date.now();
-		await enqueueTurnStateExtractionJob({ storyId: 'story_1', playerEntryId: 'player_1', assistantEntryId: 'gm_1',
-			playerText: 'I enter.', narration: 'The door opens.', clientTurnId: 'client_1', timelineTurn: 1,
-			serverVersion: 2, retrievedMemoryIds: [], hold: true });
-		const row = db.values.mock.calls.at(-1)![0];
-		expect(Date.parse(row.runAfter) - before).toBeGreaterThanOrEqual(TURN_STATE_EXTRACTION_HOLD_MS - 1000);
-		expect(db.onConflictDoNothing).toHaveBeenCalled();
-		expect(db.onConflictDoUpdate).not.toHaveBeenCalled();
-	});
-
-	it('never requeues an extraction that already exists when the turn publishes its receipt', async () => {
-		await enqueueTurnStateExtractionJob({ storyId: 'story_1', playerEntryId: 'player_1', assistantEntryId: 'gm_1',
-			playerText: 'I enter.', narration: 'The door opens.', clientTurnId: 'client_1', timelineTurn: 1,
-			serverVersion: 2, retrievedMemoryIds: [], keepExisting: true });
-		expect(db.onConflictDoNothing).toHaveBeenCalled();
-		expect(db.onConflictDoUpdate).not.toHaveBeenCalled();
-		expect(Date.parse(db.values.mock.calls.at(-1)![0].runAfter)).toBeLessThanOrEqual(Date.now());
-	});
-
-	it('releases only a held extraction that has not started, and earlier turns\' held or backing-off ones', async () => {
-		db.updateReturning.mockResolvedValueOnce([{ id: 'job_1' }]);
-		await expect(releaseTurnStateExtractionJob('story_1', 'gm_1')).resolves.toBe('job_1');
-		const release = compiledSql(db.updateWhere.mock.calls.at(-1)![0]);
-		expect(release.sql).toContain('"status" = $');
-		expect(release.sql).toContain('"attempt_count" = $');
-		expect(release.params).toEqual(expect.arrayContaining([stableJobId('story_1', 'extract_turn_state', 'turn-state-gm_1'), 'queued', 0]));
-		await expect(releaseTurnStateExtractionJob('story_1', 'gm_2')).resolves.toBeNull();
-		db.updateReturning.mockResolvedValueOnce([{ id: 'job_a' }, { id: 'job_b' }]);
-		await expect(releaseEarlierTurnStateExtractions('story_1')).resolves.toBe(2);
-		const earlier = compiledSql(db.updateWhere.mock.calls.at(-1)![0]);
-		expect(earlier.params).toEqual(expect.arrayContaining(['story_1', 'extract_turn_state', 'queued', 'retry']));
-		expect(earlier.sql).toContain('"run_after" >');
 	});
 
 	it('deduplicates scheduled refreshes by story turn instead of caller-specific scope', async () => {
@@ -428,10 +382,9 @@ describe('job retry classification', () => {
 	});
 
 	it('limits manual retry to replay-safe failed, unlocked jobs', () => {
-		const job = { type: 'extract_turn_state', status: 'failed', lockedAt: null, lockedBy: null };
+		const job = { type: 'refresh_scene_checkpoint', status: 'failed', lockedAt: null, lockedBy: null };
 		expect(backendJobRetryBlockReason(job)).toBeNull();
 		expect(backendJobRetryBlockReason({ ...job, lastError: 'Server LLM request failed (402): Insufficient Balance' })).toContain('provider account');
-		expect(backendJobRetryBlockReason({ ...job, lastError: 'Classifier returned an empty state extraction response.', metadata: { lastFailure: { retryable: false } } })).toBeNull();
 		expect(backendJobRetryBlockReason({ ...job, type: 'refresh_scene_checkpoint', lastError: 'Classifier returned an invalid state extraction response.' })).toContain('provider output');
 		expect(backendJobRetryBlockReason({ ...job, lastError: 'Projection dependency changed; stale source.' })).toBeNull();
 		expect(backendJobRetryBlockReason({ ...job, type: 'plan_plot_brain' })).toContain('effects need review');
@@ -459,7 +412,7 @@ describe('job retry classification', () => {
 			await expect(retryBackendJob({ storyId: 'story_1', jobId: 'job_1', expectedUpdatedAt: '2026-09-05T21:00:00Z' })).rejects.toThrow(/^Manual retry is blocked/);
 			expect(db.update).not.toHaveBeenCalled();
 		} finally {
-			db.retryLookup.type = 'extract_turn_state';
+			db.retryLookup.type = 'refresh_scene_checkpoint';
 		}
 	});
 
@@ -483,11 +436,30 @@ describe('job retry classification', () => {
 		expect(merge.sql).toContain('lastFailure');
 	});
 
-	it('allows an explicit retry of failed extraction after correcting classifier output', async () => {
-		db.retryLookup.lastError = 'Classifier returned an empty state extraction response.';
-		db.retryLookup.metadata = { lastFailure: { retryable: false } };
-		db.updateReturning.mockResolvedValueOnce([{ id: 'job_1', status: 'retry' }]);
-		await expect(retryBackendJob({ storyId: 'story_1', jobId: 'job_1', expectedUpdatedAt: '2026-09-05T21:00:00Z' })).resolves.toMatchObject({ status: 'retry' });
+	it('cancels only unlocked waiting extraction jobs without rewriting receipts', async () => {
+		await cancelRetiredExtractionJobs();
+		expect(db.updateSet).toHaveBeenCalledWith({ status: 'cancelled', lastError: expect.stringMatching(/retired/), updatedAt: expect.any(String) });
+		const where = compiledSql(db.updateWhere.mock.lastCall![0]);
+		expect(where.params).toEqual(['extract_turn_state', 'queued', 'retry']);
+		expect(where.sql).toContain('"locked_at" is null');
+		expect(where.sql).toContain('"locked_by" is null');
+	});
+
+	it('rejects retired legacy extraction jobs before enqueue or retry', async () => {
+		const type = 'extract_turn_state';
+		await expect(enqueueBackendJob({ storyId: 'story_1', type } as any)).rejects.toThrow(/retired/);
+		expect(backendJobRetryBlockReason({ ...db.retryLookup, type })).toMatch(/retired/);
+	});
+
+	it('rejects a failed retired extraction retry with the retirement reason before writing', async () => {
+		Object.assign(db.retryLookup, { type: 'extract_turn_state', status: 'failed' });
+		try {
+			await expect(retryBackendJob({ storyId: 'story_1', jobId: 'job_1', expectedUpdatedAt: '2026-09-05T21:00:00Z' }))
+				.rejects.toThrow('Turn state extraction is retired.');
+			expect(db.update).not.toHaveBeenCalled();
+		} finally {
+			Object.assign(db.retryLookup, { type: 'refresh_scene_checkpoint', status: 'failed' });
+		}
 	});
 
 	it('blocks manual retry for known permanent provider failures before writing', async () => {
@@ -534,10 +506,10 @@ describe('job retry classification', () => {
 });
 
 describe('claimed job order', () => {
-	it('prioritizes scene checkpoints and fresh turn state ahead of routine plot refreshes', () => {
+	it('prioritizes scene checkpoints ahead of routine plot refreshes', () => {
 		const order = compiledSql(backendJobClaimPriorityOrder);
 		expect(order.sql).toContain('"backend_jobs"."type" = \'refresh_scene_checkpoint\'');
-		expect(order.sql).toContain('"backend_jobs"."type" = \'extract_turn_state\'');
+		expect(order.sql).not.toContain('"backend_jobs"."type" = \'extract_turn_state\'');
 		expect(order.sql).not.toContain('continuity_audit');
 		expect(order.sql).toContain('"backend_jobs"."type" = \'evaluate_world_sim_tick\' then 5');
 		expect(order.sql).toContain('"backend_jobs"."type" = \'simulate_world_happenings\' then 5');

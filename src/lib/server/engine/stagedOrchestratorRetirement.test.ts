@@ -113,7 +113,7 @@ describe('retired standalone staged orchestrator', () => {
 		expect(agentRuns).toContain('GM_RECALL_COMMANDS');
 		expect(agentRuns).toContain('boundedRecallArgs');
 		expect(fs.existsSync(path.join(root, 'src', 'lib', 'server', 'engine', 'gmTools.ts'))).toBe(true);
-		expect(modelTaskDefinition('gmToolPlanner')).toMatchObject({ status: 'active', owner: 'server/engine/agentRuns' });
+		expect(modelTaskDefinition('gmToolPlanner')).toMatchObject({ status: 'retired', owner: 'retired' });
 		expect(typeof turnOrchestrator.prepareTurnRequest).toBe('function');
 		expect(typeof turnOrchestrator.shouldRunActiveRecallInvestigation).toBe('function');
 		expect(turnOrchestrator.GM_RECALL_COMMANDS).toContain('world.search');

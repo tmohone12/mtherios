@@ -86,9 +86,8 @@ describe('retired standalone lorebook file importer', () => {
 		expect(seed).toContain('function parseSillyTavernLorebook');
 
 		const recovery = read('src/lib/components/story/MemoryProcessingStatus.svelte');
-		expect(recovery).toContain('function recoverMissingSource');
-		expect(recovery).toContain('Recover 3 recent turns');
-		expect(recovery).toContain('Queueing recovery');
+		expect(recovery).not.toContain('recoverMissingSource');
+		expect(recovery).not.toContain('jobs.recoverMemory');
 
 		expect(read('src/lib/services/canonicalWrites.ts')).toContain('export async function saveCanonicalLorebookEntry');
 	});

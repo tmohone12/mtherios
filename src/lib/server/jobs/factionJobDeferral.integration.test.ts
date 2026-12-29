@@ -125,14 +125,14 @@ integration('faction and Director jobs in disposable PostgreSQL', () => {
 		});
 	});
 
-	it('waits for due and running local extraction, not another story, future retries or exhausted jobs', async () => {
+	it('waits for due and running local scene checkpoints, not another story, future retries or exhausted jobs', async () => {
 		await fixture(async storyId => fixture(async otherStoryId => {
-			const other = await enqueueBackendJob({ storyId: otherStoryId, type: 'extract_turn_state' });
-			const future = await enqueueBackendJob({ storyId, type: 'extract_turn_state', runAfter: new Date(Date.now() + 120_000).toISOString() });
+			const other = await enqueueBackendJob({ storyId: otherStoryId, type: 'refresh_scene_checkpoint' });
+			const future = await enqueueBackendJob({ storyId, type: 'refresh_scene_checkpoint', runAfter: new Date(Date.now() + 120_000).toISOString() });
 			await getDb().update(backendJobs).set({ status: 'retry', attemptCount: 1 }).where(eq(backendJobs.id, future));
-			const exhausted = await enqueueBackendJob({ storyId, type: 'extract_turn_state', maxAttempts: 1 });
+			const exhausted = await enqueueBackendJob({ storyId, type: 'refresh_scene_checkpoint', maxAttempts: 1 });
 			await getDb().update(backendJobs).set({ status: 'retry', attemptCount: 1 }).where(eq(backendJobs.id, exhausted));
-			const ready = await enqueueBackendJob({ storyId, type: 'extract_turn_state' });
+			const ready = await enqueueBackendJob({ storyId, type: 'refresh_scene_checkpoint' });
 			const jobId = await enqueuePlotBrainJob({ storyId, trigger: 'faction_shock', scopeId: 'event-evidence' });
 			const before = await loadJob(jobId);
 			expect(await runBackendJobNow(jobId)).toMatchObject({ completed: false, result: { reason: 'extraction_has_priority' } });

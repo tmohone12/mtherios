@@ -1,7 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { worldStateUpdateSchema } from '$lib/services/ai/tools/schemas';
 import { factionLoreEntry, GM_WORLD_UPDATE_FIELDS, readGmWorldUpdateArgs } from './gmLed';
-import { buildStateExtractionResponseSchema } from './orchestrator';
 import { mergeFactionList } from './patchValidator';
 
 describe('factions in the GameMaster\'s update', () => {
@@ -35,13 +34,6 @@ describe('factions in the GameMaster\'s update', () => {
 		expect(factionLoreEntry({ name: ' The Golden Company ', disposition: 'wary' })).toMatchObject({ name: 'The Golden Company', type: 'faction' });
 		expect(factionLoreEntry({ name: 'The Golden Company', disposition: 'wary' })).not.toHaveProperty('faction_disposition');
 		expect(factionLoreEntry({ description: 'nameless' })).toBeNull();
-	});
-
-	it('does not show the Classifier the lists only the GameMaster writes', () => {
-		const text = JSON.stringify(buildStateExtractionResponseSchema());
-		expect(text).toContain('known_members');
-		expect(text).not.toContain('members_left');
-		expect(text).not.toContain('territory_lost');
 	});
 
 	it('adds what a turn names to a faction\'s list and removes only what it says was lost', () => {

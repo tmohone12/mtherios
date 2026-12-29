@@ -31,8 +31,8 @@
 	let { onNavigate, onDirtyChange, focusRole, navigationNotice = '' }: Props = $props();
 
 	/** The task whose api_call_logs rows give a row its recent-calls line. */
-	const RECENT_TASK: Partial<Record<ModelRoleId, RecentCallTaskId>> = { gameMaster: 'narrative', classifier: 'classifier', summaries: 'memory', decisions: 'actorDecision' };
-	const CORE_ROLES = ['gameMaster', 'classifier', 'summaries'] as const;
+	const RECENT_TASK: Partial<Record<ModelRoleId, RecentCallTaskId>> = { gameMaster: 'narrative', summaries: 'memory', decisions: 'actorDecision' };
+	const CORE_ROLES = ['gameMaster', 'summaries'] as const;
 
 	let view = $state<ModelSettingsView | null>(null);
 	let recentCalls = $state<Record<RecentCallTaskId, RecentCalls | null> | null>(null);

@@ -45,7 +45,7 @@ function view(gmTier: ModelServiceTier | null, gmProvider: 'openrouter' | 'nanog
 				overriddenParameters: [], fallbackProfileIds: [], limits: { maxTokens: null, contextWindowTokens: null, maxRequests: definition.budget.maxRequests },
 				settingsRevision: 'r1', status: used ? 'ready' : 'needs_configuration', reason: null } };
 		}),
-		environmentDefaults: { gameMaster: null, classifier: null, summaries: null },
+		environmentDefaults: { gameMaster: null, summaries: null },
 		keys: [],
 		retiredOverrides: [],
 	};

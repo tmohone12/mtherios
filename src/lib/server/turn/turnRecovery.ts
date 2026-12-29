@@ -28,6 +28,46 @@ export function isCompletePersistedTurnPair(
 	);
 }
 
+/**
+ * Whether a persisted helper turn's metadata proves its GM state update was applied.
+ * Turns from before GM-led gameplay have no GM metadata and stay readable.
+ */
+export function isVerifiedGmTurnMetadata(metadata: unknown): boolean {
+	const meta = asRecord(metadata);
+	const extraction = asRecord(meta.stateExtraction);
+	const gmLed = meta.gmLed === undefined ? undefined : asRecord(meta.gmLed);
+	const declaresGmUpdate = extraction.source === 'gm_update' || gmLed !== undefined;
+	const rawReceipt = asRecord(meta.gmTurnReceipt);
+	const receipt = gmTurnReceiptSchema.safeParse(meta.gmTurnReceipt);
+	const rawStatus = String(rawReceipt.stateExtractionStatus ?? '');
+	const rawMode = String(rawReceipt.stateExtractionMode ?? '');
+	if (['failed', 'queued', 'running'].includes(rawStatus)) return false;
+	if (receipt.success) {
+		if (receipt.data.stateExtractionMode !== 'sync' || receipt.data.stateExtractionStatus !== 'succeeded') return false;
+		return true;
+	}
+	if (Object.keys(rawReceipt).length && rawStatus === 'succeeded' && rawMode === 'sync') return true;
+	if (Object.keys(rawReceipt).length && rawMode && rawMode !== 'sync') return false;
+	if (gmLed) {
+		if (extraction.mode && extraction.mode !== 'sync') return false;
+		if (extraction.source && extraction.source !== 'gm_update') return false;
+		return gmLed.used === true;
+	}
+	if (declaresGmUpdate) return false;
+	return true;
+}
+
+/** Fail closed when a cached GM-led turn exists without proof its state update committed. */
+export function assertPersistedGmTurnComplete(entries: ReadonlyArray<Record<string, unknown>>): void {
+	const assistant = entries.find(entry => entry.type === 'narration')
+		?? entries.find(entry => typeof entry.id === 'string' && entry.id.startsWith('narration_'))
+		?? [...entries].reverse().find(entry => typeof entry.content === 'string');
+	if (!assistant) throw new Error('Persisted GameMaster turn is incomplete: its narration entry is missing.');
+	const metadata = asRecord(asRecord(assistant).metadata);
+	if (isVerifiedGmTurnMetadata(metadata)) return;
+	throw new Error('Persisted GameMaster turn is incomplete: its state update was not applied.');
+}
+
 export async function existingTurn(storyId: string, clientTurnId: string, localVersion = 0): Promise<TurnResponse | null> {
 	const db = getDb();
 	const playerEntryId = `entry_${clientTurnId}`;

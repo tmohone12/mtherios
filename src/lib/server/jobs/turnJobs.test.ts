@@ -185,7 +185,8 @@ describe('turn jobs', () => {
 	it('classifies every runnable job type exactly once', () => {
 		const groups = [...memoryJobTypes, ...historyJobTypes, ...worldJobTypes, ...backgroundJobTypes, ...projectJobTypes];
 		expect(new Set(groups).size).toBe(groups.length);
-		expect(memoryJobTypes).toEqual(expect.arrayContaining(['extract_turn_state', 'refresh_scene_checkpoint']));
+		expect(memoryJobTypes).toContain('refresh_scene_checkpoint');
+		expect(groups).not.toContain('extract_turn_state');
 		// Chapters and arcs can take minutes; a turn reads unwritten chapters' turns verbatim and never waits for them.
 		expect(memoryJobTypes).not.toContain('summarize_chapter');
 		expect(memoryJobTypes).not.toContain('rollup_arc');

@@ -1,103 +1,15 @@
-import { EXTRACTION_SHAPE_INSTRUCTION, repairExtractionAliases } from './extractionShape';
-import { checkSceneEnvelope, sceneResponseSchema } from '../scene/contract';
-import type { ClassifierPrior } from '../scene/classifier';
-import { buildStateExtractionPrompt } from './promptPacket';
-import { renderNarratorChangesForExtraction } from './narratorChanges';
-import { campaignStateExtractionContext } from '$lib/contracts/campaignState';
+import { repairExtractionAliases } from './extractionShape';
+import { checkSceneEnvelope } from '../scene/contract';
 import { z } from 'zod';
 import { dueEventFeedbackSchema, type DueEventCandidate } from '$lib/server/events/dueEventFeedback';
 import { worldStateUpdateSchema } from '$lib/services/ai/tools/schemas';
 import { removeMisplacedMechanics } from '$lib/contracts/gameplayEffects';
-import { ACTOR_KNOWLEDGE_EXTRACTION_INSTRUCTION, GAMEPLAY_EFFECT_EXTRACTION_INSTRUCTION, buildCharacterCreationInstructions, buildClassifierLocationContext, buildGameplayStatePacket, stateExtractionNarration, type GameplayItemRecord, type LocationIdentityRecord } from './promptPacket';
-import { buildClassifierCharacterContext, buildClassifierAgreementContext, type AgreementContextRecord } from './promptPacket';
-import type { CharacterContextRecord } from '$lib/utils/characterState';
-import { NPC_AGENCY_EXTRACTION_INSTRUCTION } from '$lib/contracts/npcAgency';
-import { parseJsonFromGeneratedText, type ResponseSchemaOptions, type ServerGenerationResult } from './provider';
+import { parseJsonFromGeneratedText } from './provider';
 import { turnUpdateOperationCount } from './patchValidator';
-import { toWellFormedText } from './wellFormedText';
-import { type ResolvedGenerationService, asRecord } from './turnValues';
-
-
-function stripJsonSchemaMeta(schema: Record<string, unknown>): Record<string, unknown> {
-	const { $schema: _schema, ...rest } = schema;
-	return rest;
-}
-
-/**
- * The update schema the Classifier is shown. A character's `developments` are the GameMaster's to write
- * (gmLed.ts): a helper model that is shown a list field fills it on every turn, as it did with traits.
- */
-function classifierUpdateSchema(): Record<string, unknown> {
-	const schema = stripJsonSchemaMeta(z.toJSONSchema(worldStateUpdateSchema) as Record<string, unknown>);
-	const characters = (schema.properties as Record<string, { items?: { properties?: Record<string, unknown>; required?: string[] } }> | undefined)?.characters?.items;
-	for (const key of ['developments', 'evidence']) {
-		if (characters?.properties) delete characters.properties[key];
-		if (characters?.required) characters.required = characters.required.filter(name => name !== key);
-	}
-	// Who left a faction and what it lost are the GameMaster's to write as well (gmLed.ts `factions`).
-	const lore = (schema.properties as Record<string, { items?: { properties?: Record<string, unknown>; required?: string[] } }> | undefined)?.lorebook_entries?.items;
-	for (const key of ['members_left', 'territory_lost']) {
-		if (lore?.properties) delete lore.properties[key];
-		if (lore?.required) lore.required = lore.required.filter(name => name !== key);
-	}
-	// So are the story's threads: a helper shown the list would open one for every scene.
-	delete (schema.properties as Record<string, unknown> | undefined)?.threads;
-	if (Array.isArray(schema.required)) schema.required = schema.required.filter(key => key !== 'threads');
-	return schema;
-}
-
-export function buildStateExtractionResponseSchema(scene = false): ResponseSchemaOptions {
-	if (scene) return { name: 'mtherios_state_patch', strict: true, schema: sceneResponseSchema() };
-	return {
-		name: 'mtherios_state_patch',
-		strict: true,
-		schema: {
-			type: 'object',
-			additionalProperties: false,
-			properties: {
-				update: classifierUpdateSchema(),
-				dueEventFeedback: stripJsonSchemaMeta(z.toJSONSchema(z.array(dueEventFeedbackSchema).max(16)) as Record<string, unknown>),
-			},
-			required: ['update', 'dueEventFeedback'],
-		},
-	};
-}
+import { asRecord } from './turnValues';
 
 const strictWorldStateUpdateSchema = worldStateUpdateSchema.strict();
 const strictExtractedUpdateSchema = z.object({ update: strictWorldStateUpdateSchema, dueEventFeedback: z.array(dueEventFeedbackSchema).max(16).optional() }).strict();
-
-export const DEFAULT_STATE_EXTRACTION_SYSTEM = 'You extract canonical state changes for a text adventure. Return strict JSON only.';
-
-export function classifierGenerationMaxTokens(
-	generation: Pick<ResolvedGenerationService['generation'], 'maxTokens'>,
-	fallback = 2048,
-): number {
-	return generation.maxTokens ?? fallback;
-}
-
-export function classifierRepairGeneration(
-	generation: { maxTokens?: number; reasoningEffort?: string | null },
-	result: Pick<ServerGenerationResult, 'finishReason'>,
-) {
-	const maxTokens = classifierGenerationMaxTokens(generation);
-	const exhausted = ['length', 'max_tokens'].includes(result.finishReason ?? '');
-	return {
-		maxTokens: exhausted ? Math.max(maxTokens, Math.min(16384, maxTokens * 2)) : maxTokens,
-		reasoningEffort: exhausted ? 'low' : generation.reasoningEffort ?? 'off',
-	};
-}
-
-export function classifierRepairRequest(
-	system: string, generation: Parameters<typeof classifierRepairGeneration>[0],
-	answer: ServerGenerationResult, error: unknown, context: Omit<Parameters<typeof buildStateExtractionRepairPrompt>[0], 'attemptedOutput' | 'validationError'>,
-) {
-	return {
-		...classifierRepairGeneration(generation, answer), temperature: 0, maxRetries: 0,
-		system: `${system}\nRepair invalid extraction JSON. Return strict JSON only.`,
-		prompt: buildStateExtractionRepairPrompt({ ...context, attemptedOutput: answer.text,
-			validationError: error instanceof Error ? error.message : String(error) }),
-	};
-}
 
 function normalizeExtractedCharacter(value: Record<string, unknown>): Record<string, unknown> {
 	const character = { ...value };
@@ -373,22 +285,6 @@ function validateStateExtraction(raw: unknown): ParsedStateExtraction {
 	return { update: direct.data, dueEventFeedback: [], warnings: [], operationCount: turnUpdateOperationCount(direct.data) };
 }
 
-/**
- * Parse a repaired extraction. If it is still invalid, keep the valid parts of it (or of the first
- * answer): malformed list items and unknown keys are dropped and the rest is validated again.
- */
-export function parseRepairedStateExtraction(repairedText: string, initialText?: string | null): ParsedStateExtraction {
-	try {
-		return parseStateExtractionResult(repairedText);
-	} catch (error) {
-		for (const text of [repairedText, initialText]) {
-			const salvaged = text ? salvageStateExtractionResult(text) : null;
-			if (salvaged) return salvaged;
-		}
-		throw error;
-	}
-}
-
 const SALVAGE_ROUNDS = 6;
 
 /**
@@ -447,62 +343,4 @@ function valueAtPath(root: unknown, path: readonly PropertyKey[]): unknown {
 		current = (current as Record<PropertyKey, unknown>)[segment];
 	}
 	return current;
-}
-
-export function buildStateExtractionRepairPrompt(input: {
-	scenePrior?: ClassifierPrior;
-	campaignMetadata?: unknown;
-	dueEventCandidates?: DueEventCandidate[];
-	playerText: string;
-	narration: string;
-	attemptedOutput?: string | null;
-	validationError?: string | null;
-	attempt?: number;
-	characters?: CharacterContextRecord[];
-	agreements?: AgreementContextRecord[];
-	locations?: LocationIdentityRecord[];
-	factions?: LocationIdentityRecord[];
-	items?: GameplayItemRecord[];
-	narratorChanges?: readonly string[];
-}): string {
-	const clip = (value: string, max: number) => toWellFormedText(value).trim().slice(0, max);
-	if (input.scenePrior) return [
-		buildStateExtractionPrompt(input.playerText, input.narration, sceneResponseSchema(), input.characters, input.agreements,
-			input.locations, input.factions, input.campaignMetadata, input.dueEventCandidates, input.items, input.narratorChanges, input.scenePrior),
-		'Repair the extraction. Validation error: ' + clip(input.validationError ?? '', 500),
-	].join('\n\n');
-	return [
-		'Return one strict JSON object with root keys "update" and "dueEventFeedback".',
-		'Keep only explicit durable changes from this turn. Omit unsupported fields and enum values. Return {"update":{}} when nothing durable changed.',
-		input.attempt && input.attempt > 1 ? `Compact recovery attempt ${input.attempt}.` : 'Repair the prior invalid extraction.',
-		input.validationError ? `Validation error: ${clip(input.validationError, 800)}` : '',
-		EXTRACTION_SHAPE_INSTRUCTION,
-		buildCharacterCreationInstructions(input.factions, input.narration),
-		campaignStateExtractionContext(input.campaignMetadata),
-		NPC_AGENCY_EXTRACTION_INSTRUCTION,
-		ACTOR_KNOWLEDGE_EXTRACTION_INSTRUCTION,
-		GAMEPLAY_EFFECT_EXTRACTION_INSTRUCTION,
-		buildClassifierCharacterContext(input.characters ?? [], input.playerText, input.narration),
-		buildGameplayStatePacket(input.characters ?? [], input.items ?? [], input.campaignMetadata, input.playerText, input.narration),
-		buildClassifierAgreementContext(input.agreements),
-		buildClassifierLocationContext(input.locations, input.narration),
-		input.dueEventCandidates?.length ? `Due event candidates: ${JSON.stringify(input.dueEventCandidates.slice(0, 16).map(item => ({ id: item.id, title: item.title, body: clip(item.body, 220) })))}. Return realized, signal, deferred, or uncertain with an exact final narration evidenceSpan for realized outcomes; hypothetical or reported events are not realized.` : '',
-		input.dueEventCandidates?.some(item => item.id.startsWith('faction_cue_'))
-			? 'For faction_cue_ presentation checks, return signal with an exact narration evidenceSpan of at least 12 characters only if the cue is visible in this final narration. Otherwise return deferred or uncertain. Never mark a faction_cue_ as realized.' : '',
-		renderNarratorChangesForExtraction(input.narratorChanges),
-		`Player action:\n${clip(input.playerText, 2_000)}`,
-		`Narration:\n${stateExtractionNarration(input.narration)}`,
-		`Prior output:\n${clip(input.attemptedOutput ?? '', 3_000) || '(empty)'}`,
-	].filter(Boolean).join('\n\n');
-}
-
-export const DURABLE_STATE_SIGNAL_PATTERN = /\b(accepts?|allies?|arrives?|attacks?|betrays?|burns?|buys?|dead|dies?|discovers?|destroys?|enters?|exits?|finds?|gives?|gave|hands?|injures?|kills?|learns?|leaves?|locks?|moves?|oaths?|opens?|promises?|reveals?|sells?|steals?|takes?|travels?|unlocks?|wounds?)\b/i;
-/** Gameplay consequences: any of these sends the turn to the Classifier for effects. */
-export const GAMEPLAY_SIGNAL_PATTERN = /\b(damage[ds]?|heal(?:s|ed|ing)?|hp|hit points?|hurt|bleed(?:s|ing)?|poison(?:s|ed)?|drinks?|drank|consum(?:e|es|ed)|potions?|equip(?:s|ped)?|unequip(?:s|ped)?|wields?|donn(?:ed|ing)|loot(?:s|ed)?|spends?|spent|strikes?|struck|stabs?|stabbed|slash(?:es|ed)?|wounded|broken|fractured?|exhaust(?:ed|ion)|cursed?|cured?|restores?|restored|used up)\b/i;
-const EXPLICIT_NO_DURABLE_STATE_PATTERN = /\b(no durable|no lasting|nothing lasting changes|nothing changes|remains unchanged|state does not change|without lasting change)\b/i;
-
-export function shouldExtractDurableState(playerText: string, narration: string): boolean {
-	const text = `${playerText}\n${narration}`;
-	if (DURABLE_STATE_SIGNAL_PATTERN.test(text) || GAMEPLAY_SIGNAL_PATTERN.test(text) || text.includes('{{dice:') || text.includes('{{odds:')) return true;
-	return !EXPLICIT_NO_DURABLE_STATE_PATTERN.test(text);
 }

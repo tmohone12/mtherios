@@ -3,7 +3,7 @@ import type { TurnRequest } from '$lib/contracts/memory';
 import type { getDb } from '$lib/server/db/client';
 import { stories, storyEntries, syncOps } from '$lib/server/db/schema';
 import { allocateStoryEntryPosition } from '$lib/server/db/storyEntryPositions';
-import { enqueueBackendJob, enqueueTurnStateExtractionJob } from '$lib/server/jobs/outbox';
+import { enqueueBackendJob } from '$lib/server/jobs/outbox';
 import type { TimingRecorder } from '$lib/server/performance/timing';
 import type { parseParallelPovCommand } from '$lib/services/ai/context/parallelPov';
 import { applySecretLeakOutcome } from './secretLeaks';
@@ -13,7 +13,7 @@ import { saveScenePacket } from '../scene/operation';
 import type { ClassifierPrior } from '../scene/classifier';
 
 type Db = ReturnType<typeof getDb>;
-type Extraction = Parameters<typeof enqueueTurnStateExtractionJob>[0];
+type Tx = Parameters<Parameters<Db['transaction']>[0]>[0];
 type SecretUpdate = Parameters<typeof applySecretLeakOutcome>[0];
 
 interface TurnSave {
@@ -34,13 +34,16 @@ interface TurnSave {
 	secrets: (Pick<SecretUpdate, 'currentTurn' | 'evaluation' | 'verifiedFactIds'> & {
 		receipt: { triggered: number; asked: number; verified: number };
 	}) | null;
-	deferredExtraction: Pick<Extraction, 'timelineTurn' | 'retrievedMemoryIds' | 'dueEventCandidates' | 'factionCue' | 'memorySettings'> | null;
+	/** State changes that must commit or roll back with the narration entries. */
+	insideTransaction?: (tx: Tx, info: {
+		turnVersion: number; position: number; playerEntryId: string; assistantEntryId: string;
+	}) => Promise<void>;
 }
 
 /** Owns the top-level transaction. Returned entry values describe intended inserts, not a database readback. */
 export async function persistTurnEntries(input: TurnSave) {
 	const { db, assertCanCommit, recorder, request, effectiveActionType, oocMode, parallelPov, playerEntryId,
-		assistantEntryId, createdAt, narration, assistantEntryMetadata, factionPresentationUpdate, secrets, deferredExtraction } = input;
+		assistantEntryId, createdAt, narration, assistantEntryMetadata, factionPresentationUpdate, secrets, insideTransaction } = input;
 	return db.transaction(async (tx) => {
 		// Lock the run before the story. Open undo before the first logged write.
 		await assertCanCommit(tx);
@@ -94,15 +97,10 @@ export async function persistTurnEntries(input: TurnSave) {
 			}));
 			secretUpdateFailed = outcome.failed;
 		}
+		if (insideTransaction) await insideTransaction(tx, { turnVersion, position, playerEntryId, assistantEntryId });
 		if (!oocMode && !parallelPov) await enqueueBackendJob({
 			storyId: request.storyId, type: 'refresh_scene_checkpoint',
 			dedupeKey: `scene-${assistantEntryId}`, requeueExisting: false, maxAttempts: 3,
-		}, tx);
-		// Held until post-commit processing releases it; never publish a job without its narration.
-		if (deferredExtraction) await enqueueTurnStateExtractionJob({
-			storyId: request.storyId, playerEntryId, assistantEntryId, playerText: request.playerText, narration,
-			clientTurnId: request.clientTurnId, ...deferredExtraction, serverVersion: turnVersion, hold: true,
-			...(input.scenePacket ? {scenePriorRevision:input.scenePacket.prior.revision} : {}),
 		}, tx);
 		await tx.update(syncOps).set({
 			payload: { playerText: request.playerText, actionType: request.actionType ?? null,

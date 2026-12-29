@@ -258,9 +258,7 @@ function fixCharacters(update: Json, fixes: string[]): void {
 				fixes.push('characters.affinity_delta rounded to integer range');
 			}
 		}
-		// A blank reason reads as no reason. The change itself is kept: the answer then fails validation and the
-		// Decisions model picks the narration sentence that shows it, or drops it (classifierDecisions.ts).
-		// Dropping it here skipped that step for every such answer from 2026-11-24 to 2026-11-27.
+		// Preserve the proposed delta for validation, but never treat a blank reason as evidence.
 		if (character.affinity_reason !== undefined && text(character.affinity_reason).length < 3) {
 			delete character.affinity_reason;
 			fixes.push('characters.affinity_reason blank read as missing');
@@ -334,16 +332,3 @@ export function repairExtractionAliases(raw: unknown): string[] {
 
 const UPDATE_KEYS = new Set(['characters', 'locations', 'items', 'effects', 'conversations', 'relationships', 'story_beats',
 	'timeline_events', 'agreements', 'lorebook_entries', 'campaign_state', 'threads', 'faction_standing', 'meter_changes', 'time_delta', 'mood']);
-
-/**
- * The shapes a Classifier most often guesses wrong, stated once in its prompt. Providers that are not sent
- * the JSON schema (json_object mode) otherwise see field names only where an instruction happens to mention them.
- */
-export const EXTRACTION_SHAPE_INSTRUCTION = [
-	'Exact shapes; use only these field names and options:',
-	'story_beats: [{"title","description","significance":"minor"|"moderate"|"major"|"critical"}], never a bare sentence.',
-	'timeline_events: [{"title" (required),"description","type","status":"proposed"|"scheduled"|"due"|"committed"|"cancelled","world_time","actor_claims":[]}]. actor_claims sits inside an event with its own title.',
-	'agreements: [{"action" (required):"create"|"update"|"break"|"fulfill"|"expire"|"annul"|"supersede","id" when changing a listed one,"parties":[],"category":"treaty"|"pact"|"alliance"|"oath"|"debt"|"promise"|"marriage"|"bond"|"contract"|"vassalage"|"bargain-with-entity","terms","secrecy":"public"|"known"|"secret"}]. No "status" field.',
-	'characters[].eventMemory: {"did":[],"saw":[],"knew":[],"knows":[]}. time_delta: one string such as "20 minutes".',
-	'dueEventFeedback: [{"id","outcome":"realized"|"signal"|"deferred"|"uncertain","evidenceSpan": exact narration quote, "" when deferred or uncertain}].',
-].join('\n');

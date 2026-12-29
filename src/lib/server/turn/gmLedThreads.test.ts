@@ -2,7 +2,6 @@ import { describe, expect, it } from 'vitest';
 import { worldStateUpdateSchema } from '$lib/services/ai/tools/schemas';
 import { buildTurnThreadPlan, type ChapterCanonicalThread } from '$lib/server/plotBrain/chapterThreads';
 import { GM_WORLD_UPDATE_FIELDS, gmWorldUpdateQuoteProblems, readGmWorldUpdateArgs } from './gmLed';
-import { buildStateExtractionResponseSchema } from './orchestrator';
 
 const passage = 'Malaquo slid the purse across the table. "The debt is paid in full," he said, and the Tiger captain counted every coin before he nodded.';
 
@@ -16,9 +15,8 @@ function plan(changes: Parameters<typeof buildTurnThreadPlan>[0]['changes'], exi
 }
 
 describe('threads in the GameMaster\'s update', () => {
-	it('describes the threads list to the GameMaster and keeps it from the Classifier', () => {
+	it('describes the threads list to the GameMaster', () => {
 		expect(new Map(GM_WORLD_UPDATE_FIELDS).get('threads')).toContain('resolve and abandon need quote');
-		expect(JSON.stringify(buildStateExtractionResponseSchema())).not.toContain('"threads"');
 	});
 
 	it('reads loose thread items as meant and leaves out the ones it cannot read', () => {

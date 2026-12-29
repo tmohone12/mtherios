@@ -1,7 +1,7 @@
 <script lang="ts">
 	import { sendEngineCommand } from '$lib/services/serverStories';
 	import { RefreshCw } from 'lucide-svelte';
-	import { Button, IconButton, Notice, StatusDot } from '$lib/components/ui';
+	import { IconButton, Notice, StatusDot } from '$lib/components/ui';
 	let { storyId }: { storyId: string } = $props();
 	const uid = $props.id();
 	let counts = $state<{ complete: number; failed: number; waiting: number; running: number } | null>(null);
@@ -22,8 +22,6 @@
 	} | null>(null);
 	let error = $state('');
 	let providerCooldownMs = $state(0);
-	let recoveryMessage = $state('');
-	let recovering = $state(false);
 	let loading = $state(false);
 	let request = 0;
 
@@ -36,7 +34,6 @@
 		stages = null;
 		coverage = null;
 		providerCooldownMs = 0;
-		recoveryMessage = '';
 		error = '';
 		loading = false;
 	});
@@ -53,9 +50,6 @@
 			if (response.status !== 'succeeded') throw new Error('Memory processing status unavailable.');
 			const stats = (response.result as Record<string, unknown> | undefined)?.stats as Record<string, unknown> | undefined;
 			providerCooldownMs = typeof stats?.providerCooldownMs === 'number' ? stats.providerCooldownMs : 0;
-			const value = stats?.memoryProcessing as Record<string, unknown> | undefined;
-			if (!value || !['complete', 'failed', 'waiting', 'running'].every(key => typeof value[key] === 'number')) throw new Error('Memory processing status unavailable.');
-			counts = { complete: value.complete as number, failed: value.failed as number, waiting: value.waiting as number, running: value.running as number };
 			const stageValue = stats?.memoryStageFreshness as Record<string, unknown> | undefined;
 			const parsedStages: Record<string, { status: 'current' | 'updating' | 'attention' | 'unknown'; jobCount: number; completedCount: number; activeCount: number; failedCount: number; latestUpdatedAt: string | null }> = {};
 			for (const key of ['checkpoint', 'consolidation', 'optionalIndex']) {
@@ -97,29 +91,20 @@
 					oldestUnresolvedPosition: derived.oldestUnresolvedPosition as number | null,
 					oldestUnresolvedReason: typeof derived.oldestUnresolvedReason === 'string' ? derived.oldestUnresolvedReason : null,
 				};
+				counts = {
+					complete: coverage.completeSources,
+					failed: coverage.missingSources + coverage.failedSources + coverage.outdatedSources,
+					waiting: coverage.waitingSources,
+					running: coverage.runningSources,
+				};
+			} else {
+				throw new Error('Memory coverage unavailable.');
 			}
 			error = '';
 		} catch {
 			if (requestId === request) error = 'Could not refresh memory processing. Choose Refresh to try again.';
 		} finally {
 			if (requestId === request) loading = false;
-		}
-	}
-
-	async function recoverMissingSource(order: 'oldest' | 'recent' = 'oldest'): Promise<void> {
-		if (recovering) return;
-		recovering = true;
-		recoveryMessage = '';
-		try {
-			const response = await sendEngineCommand({ storyId, command: 'jobs.recoverMemory', args: { limit: order === 'recent' ? 3 : 1, order } });
-			if (response.status !== 'succeeded') throw new Error('Recovery command failed.');
-			const result = response.result as Record<string, unknown> | undefined;
-			const queued = Array.isArray(result?.queued) ? result.queued.length : 0;
-			recoveryMessage = queued > 0 ? `${queued} unresolved source${queued === 1 ? '' : 's'} queued for recovery.` : 'No recoverable source was queued; review the unresolved item below.';
-		} catch (cause) {
-			recoveryMessage = cause instanceof Error ? cause.message : String(cause);
-		} finally {
-			recovering = false;
 		}
 	}
 
@@ -158,21 +143,13 @@
 					<span class="coverage-line">{coverage.recentUnresolvedSources} of the latest 5 turns awaiting memory processing</span>
 				</Notice>
 				{#if coverage.status !== 'current'}
-					<p class="ui-hint">Oldest unresolved source: {coverage.oldestUnresolvedReason ?? 'unknown'}{coverage.oldestUnresolvedPosition === null ? '' : ` at position ${coverage.oldestUnresolvedPosition}`}. Recover missing sources below or choose Refresh to check again.</p>
-				{/if}
-				{#if coverage.missingSources > 0 || coverage.outdatedSources > 0}
-					<div class="recover-actions">
-						<Button variant="secondary" size="sm" loading={recovering} onclick={() => recoverMissingSource('recent')}>{recovering ? 'Queueing recovery…' : 'Recover 3 recent turns'}</Button>
-						<Button variant="ghost" size="sm" disabled={recovering} onclick={() => recoverMissingSource('oldest')}>Recover oldest missing source</Button>
-					</div>
+					<p class="ui-hint">Oldest unresolved source: {coverage.oldestUnresolvedReason ?? 'unknown'}{coverage.oldestUnresolvedPosition === null ? '' : ` at position ${coverage.oldestUnresolvedPosition}`}. Review the affected turns in Turn Details.</p>
 				{/if}
 			{/if}
 			{#if providerCooldownMs > 0}<Notice tone="warning">Provider cooling down · retry in about {Math.ceil(providerCooldownMs / 1000)} seconds</Notice>{/if}
-			<p class="ui-meta"><span>{counts.complete.toLocaleString()} turn extractions complete</span><span>{counts.waiting} waiting</span><span>{counts.running} running</span></p>
+			<p class="ui-meta"><span>{counts.complete.toLocaleString()} turn updates complete</span><span>{counts.waiting} waiting</span><span>{counts.running} running</span></p>
 			{#if counts.failed > 0}
-				<Notice tone="danger" title="Failed turn extractions: {counts.failed}">Some lasting facts may be missing from memory. The original transcript remains available for recall. Recover missing sources below or choose Refresh to check again.</Notice>
-			{:else if !coverage}
-				<p class="ui-hint">No failed turn extractions. Coverage is still being assessed.</p>
+				<Notice tone="danger" title="Unresolved turn updates: {counts.failed}">Some lasting facts may be missing from memory. The original transcript remains available for recall. Review the affected turns in Turn Details.</Notice>
 			{/if}
 		{:else if loading}
 			<p class="ui-hint">Refreshing memory processing…</p>
@@ -180,7 +157,6 @@
 			<p class="ui-hint">Memory processing not loaded. Choose Refresh to check.</p>
 		{/if}
 		{#if error}<Notice tone="warning">{error}</Notice>{/if}
-		{#if recoveryMessage}<p class="ui-hint" role="status">{recoveryMessage}</p>{/if}
 	</div>
 </section>
 
@@ -196,5 +172,4 @@
 	.stage-status.is-attention { color: var(--warning); }
 	.stage-counts { grid-column: 2 / -1; color: var(--text-muted); font-size: var(--fs-12); }
 	.coverage-line { display: block; color: var(--text-secondary); }
-	.recover-actions { display: flex; flex-wrap: wrap; gap: var(--space-2); }
 </style>

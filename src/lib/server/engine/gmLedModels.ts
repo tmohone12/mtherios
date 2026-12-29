@@ -1,5 +1,4 @@
 import { sql } from 'drizzle-orm';
-import { agentSettingsDocumentSchema, resolveAgentSettings, type AgentSettingsDocument } from '$lib/contracts/agentTools';
 import { modelTaskDefinition } from '$lib/contracts/modelTasks';
 import { getDb } from '$lib/server/db/client';
 import { resolveServiceGeneration } from './llmSettings';
@@ -8,16 +7,10 @@ type ResolvedService = Awaited<ReturnType<typeof resolveServiceGeneration>>;
 /** A task resolved onto the GameMaster's profile and model. */
 export type GmLedTaskGeneration = ResolvedService & { profile: NonNullable<ResolvedService['profile']> };
 
-function agentDocument(settings: unknown): AgentSettingsDocument {
-	const stored = settings && typeof settings === 'object' && !Array.isArray(settings) ? (settings as Record<string, unknown>).agentTools : undefined;
-	const parsed = stored === undefined ? null : agentSettingsDocumentSchema.safeParse(stored);
-	return parsed?.success ? parsed.data : { schemaVersion: 1, revision: 0, overrides: {} };
-}
-
-/** Whether a story's turns are GM-led: the `gmLed` agent setting, the game's over the project's over the shipped default. */
+/** Old saved switches do not change the pipeline. Do not resolve a missing story. */
 export async function storyIsGmLed(storyId: string): Promise<boolean> {
-	const [row] = await getDb().execute(sql`select s.settings as game, p.settings as project from stories s join shelves p on p.id = s.shelf_id where s.id = ${storyId}`);
-	return row ? resolveAgentSettings(agentDocument(row.project), agentDocument(row.game)).effective.gmLed === true : false;
+	const [row] = await getDb().execute(sql`select 1 from stories s join shelves p on p.id = s.shelf_id where s.id = ${storyId}`);
+	return Boolean(row);
 }
 
 /**

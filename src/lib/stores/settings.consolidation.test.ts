@@ -6,9 +6,9 @@ const config = (model: string): ServiceConfig => ({
 });
 
 describe('service profile consolidation', () => {
-	it('assigns turn memory to its own subagent and removes the retired browser helpers', () => {
-		expect(SERVICE_DEFINITIONS.classifier.profile).toBe('memoryContext');
-		expect(SERVICE_PROFILES.find(profile => profile.id === 'memoryContext')?.serviceIds).toContain('classifier');
+	it('does not offer retired extraction or browser helpers', () => {
+		expect(SERVICE_DEFINITIONS).not.toHaveProperty('classifier');
+		expect(SERVICE_PROFILES.find(profile => profile.id === 'memoryContext')?.serviceIds).not.toContain('classifier');
 		expect(SERVICE_PROFILES.find(profile => profile.id === 'guidance')).toBeUndefined();
 		expect(SERVICE_DEFINITIONS).not.toHaveProperty('suggestions');
 		expect(SERVICE_DEFINITIONS).not.toHaveProperty('storySetupAssist');
@@ -30,7 +30,8 @@ describe('service profile consolidation', () => {
 		const models = { narrative: 'narrator', worldState: 'old-world', lorebook: 'old-lore' };
 		const migrated = migrateConsolidatedProfiles(original, models);
 		expect(migrated.configs.actorDecision).toEqual(original.actorDecision);
-		expect(migrated.configs.classifier.model).toBe('old-world');
+		expect(migrated.configs).not.toHaveProperty('classifier');
+		expect(migrated.configs.characterUpdate.model).toBe('old-world');
 		expect(migrated.configs.loreManagement).toEqual({ ...original.loreManagement, model: 'old-lore' });
 		expect(migrated.models.memoryContext).toBe('old-lore');
 		expect(migrateConsolidatedProfiles(migrated.configs, migrated.models)).toEqual(migrated);

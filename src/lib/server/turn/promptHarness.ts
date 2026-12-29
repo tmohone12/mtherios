@@ -1,7 +1,7 @@
 import { countTokens } from '$lib/utils/tokens';
 import type { RetrievedMemoryPacket } from '$lib/contracts/memory';
 import type { TurnContext } from './context';
-import { buildTurnPrompt, buildPromptSectionTrace, buildStateExtractionPrompt, type CompiledPrompt, type PromptSectionTrace, type TurnPromptOptions } from './promptPacket';
+import { buildTurnPrompt, buildPromptSectionTrace, type CompiledPrompt, type PromptSectionTrace, type TurnPromptOptions } from './promptPacket';
 
 export interface TurnPromptHarnessScenario {
 	name: string;
@@ -10,7 +10,6 @@ export interface TurnPromptHarnessScenario {
 	retrieved?: RetrievedMemoryPacket;
 	currentEntryId?: string;
 	options?: TurnPromptOptions;
-	narrationForExtraction?: string;
 }
 
 export interface PromptHarnessReport {
@@ -21,12 +20,10 @@ export interface PromptHarnessReport {
 	messages: Array<{ role: 'user' | 'assistant'; content: string }>;
 	compiledPrompt: CompiledPrompt;
 	promptSectionTrace: PromptSectionTrace[];
-	extractionPrompt: string;
 	tokens: {
 		system: number;
 		prompt: number;
 		messages: number;
-		extraction: number;
 		totalBeforeGeneration: number;
 	};
 	retrievedMemoryIds: string[];
@@ -76,10 +73,6 @@ export function buildPromptHarnessReport(scenario: TurnPromptHarnessScenario): P
 	const retrieved = scenario.retrieved ?? emptyRetrievedMemoryPacket(scenario.ctx.story.id, scenario.playerText);
 	const promptPacket = buildTurnPrompt(scenario.ctx, retrieved, currentEntryId,
 		{ playerAction: scenario.playerText, ...scenario.options });
-	const extractionPrompt = buildStateExtractionPrompt(
-		scenario.playerText,
-		scenario.narrationForExtraction ?? 'Harness placeholder narration. A few minutes pass and the scene state changes plainly.',
-	);
 	const messageTokens = promptPacket.messages.reduce((sum, message) => sum + countTokens(message.content), 0);
 
 	return {
@@ -90,12 +83,10 @@ export function buildPromptHarnessReport(scenario: TurnPromptHarnessScenario): P
 		messages: promptPacket.messages,
 		compiledPrompt: promptPacket.compiledPrompt,
 		promptSectionTrace: buildPromptSectionTrace(promptPacket.compiledPrompt),
-		extractionPrompt,
 		tokens: {
 			system: countTokens(promptPacket.system),
 			prompt: countTokens(promptPacket.prompt),
 			messages: messageTokens,
-			extraction: countTokens(extractionPrompt),
 			totalBeforeGeneration: countTokens(promptPacket.system) + countTokens(promptPacket.prompt) + messageTokens,
 		},
 		retrievedMemoryIds: retrieved.nodes.map((node) => node.id),

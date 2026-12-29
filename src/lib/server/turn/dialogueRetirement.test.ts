@@ -34,7 +34,7 @@ describe('retired NPC dialogue rewrite pass', () => {
 			status: 'retired',
 		});
 		expect(activeModelTasks().map(task => task.id)).not.toContain('dialogue');
-		for (const control of ['narrative', 'classifier', 'actorDecision']) {
+		for (const control of ['narrative', 'memory', 'actorDecision']) {
 			expect(activeModelTasks().map(task => task.id)).toContain(control);
 		}
 	});

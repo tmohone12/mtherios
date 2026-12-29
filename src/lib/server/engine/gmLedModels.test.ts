@@ -18,10 +18,10 @@ beforeEach(() => {
 });
 
 describe('storyIsGmLed', () => {
-	it('follows the game setting over the project setting over the shipped default', async () => {
+	it('ignores legacy opt-outs but rejects missing stories', async () => {
 		expect(await storyIsGmLed('story')).toBe(true);
 		mocks.execute.mockResolvedValue([{ game: {}, project: overrides(false) }]);
-		expect(await storyIsGmLed('story')).toBe(false);
+		expect(await storyIsGmLed('story')).toBe(true);
 		mocks.execute.mockResolvedValue([{ game: overrides(true), project: overrides(false) }]);
 		expect(await storyIsGmLed('story')).toBe(true);
 		mocks.execute.mockResolvedValue([]);
@@ -40,8 +40,8 @@ describe('gmLedTaskGeneration', () => {
 		expect((await gmLedTaskGeneration('story', 'characterUpdate'))?.generation).toMatchObject({ temperature: 0.2, maxTokens: 8192 });
 	});
 
-	it('leaves the task to its own model when the story is not GM-led, the task is off or the GameMaster is not set up', async () => {
-		mocks.execute.mockResolvedValue([{ game: overrides(false), project: {} }]);
+	it('leaves the task to its own model when the story is missing, the task is off or the GameMaster is not set up', async () => {
+		mocks.execute.mockResolvedValue([]);
 		expect(await gmLedTaskGeneration('story', 'memory')).toBeNull();
 		expect(mocks.resolveServiceGeneration).not.toHaveBeenCalled();
 

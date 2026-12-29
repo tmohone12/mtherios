@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { and, asc, eq, inArray, isNull, lt, lte, sql } from 'drizzle-orm';
 import { getDb } from '$lib/server/db/client';
-import { backendJobs, stories, storyEntries } from '$lib/server/db/schema';
+import { backendJobs, stories } from '$lib/server/db/schema';
 import { classifyBackendJobFailure, describeBackendJobError, manualRetryBlockCause } from './failureClassification';
 import { nowIso } from '$lib/server/values';
 
@@ -26,7 +26,6 @@ export const backendJobTypes = [
 	'rebuild_retrieval_projection',
 	'index_canonical_records',
 	'sync_story_vault',
-	'extract_turn_state',
 	'continuity_audit',
 	'plan_plot_brain',
 	'simulate_world_happenings',
@@ -72,10 +71,9 @@ export const historyJobTypes = [
 	'rebuild_summaries',
 ] as const satisfies readonly BackendJobType[];
 
-/** What a turn's context reads right away (extracted state, memory nodes, scene checkpoint); the next turn waits for these. */
+/** What a turn's context reads right away (memory nodes, scene checkpoint); the next turn waits for these. */
 export const memoryJobTypes = [
 	'refresh_scene_checkpoint',
-	'extract_turn_state',
 	'create_memory_nodes_from_events',
 	'rebuild_retrieval_projection',
 	'embed_memory_nodes',
@@ -97,7 +95,6 @@ export const manuallyRetryableBackendJobTypes = [
 	'rebuild_retrieval_projection',
 	'embed_memory_nodes',
 	'backfill_memory_embeddings',
-	'extract_turn_state',
 	// Chapter follow-ups commit their effects with a receipt on their own job row
 	// (threads) or are keyed by stable proposal/event receipts, so a retry never
 	// regenerates the chapter or repeats another consumer's effects.
@@ -127,6 +124,7 @@ type BackendJobRetryInspection = Pick<typeof backendJobs.$inferSelect, 'status' 
 	Partial<Pick<typeof backendJobs.$inferSelect, 'lastError' | 'metadata'>>;
 
 export function backendJobRetryBlockReason(job: BackendJobRetryInspection): string | null {
+	if (job.type === 'extract_turn_state') return 'Turn state extraction is retired.';
 	if (job.status !== 'failed') return 'Only failed jobs can be retried.';
 	if (job.lockedAt !== null || job.lockedBy !== null) return 'This job still has a worker lock. Refresh after recovery.';
 	const cause = typeof job.lastError === 'string' ? classifyBackendJobFailure(job.lastError).cause : null;
@@ -141,11 +139,9 @@ export function backendJobRetryBlockReason(job: BackendJobRetryInspection): stri
 	const recordedRetryable = metadata?.lastFailure && typeof metadata.lastFailure === 'object' && !Array.isArray(metadata.lastFailure)
 		? (metadata.lastFailure as Record<string, unknown>).retryable
 		: undefined;
-	// A changed classifier can repair bad output; the explicit retry remains source- and lock-guarded.
-	const correctedExtraction = job.type === 'extract_turn_state' && cause === 'provider_output';
 	// A configuration failure is permanent until settings change; then an explicit retry is the fix.
-	if (recordedRetryable === false && !correctedExtraction && cause !== 'configuration') return 'Manual retry is blocked for this recorded permanent failure; correct the source or configuration first.';
-	if (cause && manualRetryBlockCause(cause) && !correctedExtraction) {
+	if (recordedRetryable === false && cause !== 'configuration') return 'Manual retry is blocked for this recorded permanent failure; correct the source or configuration first.';
+	if (cause && manualRetryBlockCause(cause)) {
 		return `Manual retry is blocked for ${cause.replaceAll('_', ' ')} failures; correct the source or configuration first.`;
 	}
 	return null;
@@ -174,7 +170,7 @@ export async function retryBackendJob(input: { storyId: string | null; projectId
 		.limit(1);
 	if (current?.status === 'failed') {
 		const retryReason = backendJobRetryBlockReason(current);
-		if (retryReason?.startsWith('Manual retry is blocked')) throw new Error(retryReason);
+		if (retryReason?.startsWith('Manual retry is blocked') || retryReason === 'Turn state extraction is retired.') throw new Error(retryReason);
 	}
 	const requestedAt = nowIso();
 	const [job] = await getDb().update(backendJobs).set({
@@ -197,7 +193,6 @@ export async function retryBackendJob(input: { storyId: string | null; projectId
 
 export const backendJobClaimPriorityOrder = sql<number>`case
 	when ${backendJobs.type} = 'refresh_scene_checkpoint' then 0
-	when ${backendJobs.type} = 'extract_turn_state' then 1
 	when ${backendJobs.type} = 'evaluate_world_sim_tick' then 5
 	when ${backendJobs.type} = 'simulate_world_happenings' then 5
 	when ${backendJobs.type} = 'plan_plot_brain'
@@ -262,6 +257,7 @@ export async function enqueueBackendJob(
 	input: EnqueueBackendJobInput,
 	db: Pick<OutboxDb, 'insert'> = getDb(),
 ): Promise<string> {
+	if ((input.type as string) === 'extract_turn_state') throw new Error('Turn state extraction is retired.');
 	// Phase 1 retirement: leftover assistant_batch_child rows remain claimable, but nothing may enqueue new work.
 	if ((input.type as string) === 'assistant_batch_child') throw new Error('Batch authoring is retired; assistant_batch_child jobs can only be drained, not enqueued.');
 	if (input.type === 'validate_agent_settings' ? (!input.projectId || !!input.storyId) : input.type === 'generate_image' ? !input.projectId : !input.storyId) throw new Error('Invalid project/game scope for job type.');
@@ -379,6 +375,14 @@ export async function requeueJobsOfDeadLanes(isAlive: (pid: number) => boolean =
 	return updated.length;
 }
 
+/** Cancel only unclaimed legacy work, retaining all payloads, receipts and finished rows. */
+export async function cancelRetiredExtractionJobs(): Promise<void> {
+	await getDb().update(backendJobs).set({
+		status: 'cancelled', lastError: 'Turn state extraction is retired.', updatedAt: nowIso(),
+	}).where(and(eq(backendJobs.type, 'extract_turn_state'), inArray(backendJobs.status, ['queued', 'retry']),
+		isNull(backendJobs.lockedAt), isNull(backendJobs.lockedBy)));
+}
+
 export async function listBackendJobScopesQueued(): Promise<Array<{ storyId: string | null; projectId: string }>> {
 	const rows = await getDb()
 		.selectDistinct({ storyId: backendJobs.storyId, projectId: backendJobs.projectId })
@@ -406,122 +410,8 @@ export async function enqueueStoryVaultSyncJob(input: {
 	}, db);
 }
 
-export function turnStateExtractionDedupeKey(input: { assistantEntryId: string }): string {
-	return `turn-state-${input.assistantEntryId}`;
-}
-
 export function turnStateSourceFingerprint(playerText: string, narration: string): string {
 	return createHash('sha256').update(JSON.stringify([playerText, narration])).digest('hex');
-}
-
-export async function enqueueTurnStateExtractionJob(input: {
-	scenePriorRevision?: number;
-	storyId: string;
-	playerEntryId: string;
-	assistantEntryId: string;
-	playerText: string;
-	narration: string;
-	clientTurnId: string;
-	timelineTurn: number;
-	serverVersion: number;
-	retrievedMemoryIds: string[];
-	dueEventCandidates?: import('$lib/server/events/dueEventFeedback').DueEventCandidate[];
-	factionCue?: { cardId: string; sourceKey: string; sceneKey: string; title: string; logline: string };
-	memorySettings?: {
-		chapterThreshold?: number;
-		postChapterBuffer?: number;
-		chaptersPerArc?: number;
-	};
-	/** Saved with the narration but held until its turn finishes (see releaseTurnStateExtractionJob). */
-	hold?: boolean;
-	/** Insert only: an existing job for this narration (queued, running or finished) is left untouched. */
-	keepExisting?: boolean;
-}, db: OutboxDb | OutboxTx = getDb()): Promise<string> {
-	return enqueueBackendJob({
-		storyId: input.storyId,
-		type: 'extract_turn_state',
-		dedupeKey: turnStateExtractionDedupeKey({ assistantEntryId: input.assistantEntryId }),
-		...(input.hold ? { runAfter: new Date(Date.now() + TURN_STATE_EXTRACTION_HOLD_MS).toISOString() } : {}),
-		...(input.hold || input.keepExisting ? { requeueExisting: false } : {}),
-		payload: {
-			playerEntryId: input.playerEntryId,
-			assistantEntryId: input.assistantEntryId,
-			playerText: input.playerText,
-			narration: input.narration,
-			sourceFingerprint: turnStateSourceFingerprint(input.playerText, input.narration),
-			...(input.scenePriorRevision !== undefined ? {scenePriorRevision:input.scenePriorRevision} : {}),
-			clientTurnId: input.clientTurnId,
-			timelineTurn: input.timelineTurn,
-			serverVersion: input.serverVersion,
-			retrievedMemoryIds: input.retrievedMemoryIds,
-			dueEventCandidates: input.dueEventCandidates ?? [],
-			...(input.factionCue ? { factionCue: input.factionCue } : {}),
-			memorySettings: input.memorySettings ?? {},
-		},
-		maxAttempts: 3,
-		metadata: { subagent: 'memory_context', task: 'turn_memory', sourceEntryIds: [input.playerEntryId, input.assistantEntryId] },
-	}, db);
-}
-
-/**
- * A deferred extraction is queued in the transaction that saves its narration, held this long so
- * it never runs before its own turn has finished. The turn releases it when it ends; if the process
- * stops first, the next turn's state boundary (or this delay) still runs it, so no narration is
- * left without extraction.
- */
-export const TURN_STATE_EXTRACTION_HOLD_MS = 30 * 60_000;
-
-/** Makes a held extraction due now. Null when it already started or no held job exists. */
-export async function releaseTurnStateExtractionJob(storyId: string, assistantEntryId: string, db: Pick<OutboxDb, 'update'> = getDb()): Promise<string | null> {
-	const now = nowIso();
-	const [row] = await db.update(backendJobs).set({ runAfter: now, updatedAt: now }).where(and(
-		eq(backendJobs.id, stableJobId(storyId, 'extract_turn_state', turnStateExtractionDedupeKey({ assistantEntryId }))),
-		eq(backendJobs.status, 'queued'), eq(backendJobs.attemptCount, 0),
-	)).returning({ id: backendJobs.id });
-	return row?.id ?? null;
-}
-
-/**
- * Before a turn reads state: extractions held or backing off for earlier turns become due now.
- * Returns how many were released (the caller runs them before building context).
- */
-export async function releaseEarlierTurnStateExtractions(storyId: string, db: Pick<OutboxDb, 'update'> = getDb()): Promise<number> {
-	const now = nowIso();
-	const released = await db.update(backendJobs).set({ runAfter: now, updatedAt: now }).where(and(
-		eq(backendJobs.storyId, storyId), eq(backendJobs.type, 'extract_turn_state'), inArray(backendJobs.status, ['queued', 'retry']),
-		sql`${backendJobs.runAfter} > ${now}`, sql`${backendJobs.attemptCount} < ${backendJobs.maxAttempts}`,
-	)).returning({ id: backendJobs.id });
-	return released.length;
-}
-
-/** Extractions for the story's latest narrations that have not settled (pending, running or failed). */
-export async function unsettledTurnStateExtractions(storyId: string, db: Pick<OutboxDb, 'select'> = getDb()): Promise<Array<{
-	assistantEntryId: string; status: string; lastError: string | null;
-}>> {
-	const recent = await db.select({ id: storyEntries.id }).from(storyEntries)
-		.where(and(eq(storyEntries.storyId, storyId), eq(storyEntries.type, 'narration'))).orderBy(sql`${storyEntries.position} desc`).limit(5);
-	if (!recent.length) return [];
-	const rows = await db.select({ status: backendJobs.status, lastError: backendJobs.lastError, payload: backendJobs.payload }).from(backendJobs).where(and(
-		eq(backendJobs.storyId, storyId), eq(backendJobs.type, 'extract_turn_state'), inArray(backendJobs.status, ['queued', 'retry', 'running', 'failed']),
-		inArray(sql<string>`${backendJobs.payload}->>'assistantEntryId'`, recent.map(row => row.id)),
-	));
-	return rows.map(row => ({ assistantEntryId: String((row.payload as Record<string, unknown>).assistantEntryId), status: row.status, lastError: row.lastError ?? null }));
-}
-
-export async function recordCompletedInlineTurnMemory(input: Parameters<typeof enqueueTurnStateExtractionJob>[0] & {
-	changeCount: number; patchIds: string[]; eventIds: string[];
-}): Promise<string> {
-	return getDb().transaction(async tx => {
-		const jobId = await enqueueTurnStateExtractionJob(input, tx);
-		const [completed] = await tx.update(backendJobs).set({
-			status: 'complete', lastError: null, updatedAt: nowIso(),
-			metadata: sql`${backendJobs.metadata} || ${JSON.stringify({ inlineTurnMemory: {
-				version: 1, changeCount: input.changeCount, patchIds: input.patchIds, eventIds: input.eventIds,
-			} })}::jsonb`,
-		}).where(and(eq(backendJobs.id, jobId), eq(backendJobs.status, 'queued'))).returning({ id: backendJobs.id });
-		if (!completed) throw new Error('Inline turn memory job was not queued for this source.');
-		return jobId;
-	});
 }
 
 export async function enqueueChapterSummaryJob(input: {
@@ -530,7 +420,6 @@ export async function enqueueChapterSummaryJob(input: {
 	eventIds?: string[];
 	patchIds?: string[];
 	dedupeKey?: string;
-	/** A deferred re-check, e.g. while classifier work on the window's turns finishes. */
 	runAfter?: string;
 	memorySettings?: {
 		chapterThreshold?: number;

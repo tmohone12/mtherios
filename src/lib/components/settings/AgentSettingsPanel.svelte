@@ -16,13 +16,12 @@
 	let requestNumber = 0;
 	const groups: Array<{ title: string; description: string; keys: AgentSettingKey[] }> = [
 		{ title: 'Run your conversations', description: 'Choose how the Assistant runs its tools. GM turns always use the recoverable runtime; saved runs keep their original runtime and selected model.', keys: ['assistantPiRuntime'] },
-		{ title: 'At the game table', description: 'Give the GM tools to investigate the world and involve you in the scene.', keys: ['gmLed', 'gmInvestigation', 'gmResearch', 'gmNames', 'gmPlayerRolls', 'gmQuestions'] },
+		{ title: 'At the game table', description: 'All turns are GM-led. The GameMaster narrates and records changes. Choose which tools it can use.', keys: ['gmInvestigation', 'gmResearch', 'gmNames', 'gmPlayerRolls', 'gmQuestions'] },
 		{ title: 'Your writing Assistant', description: 'Control how the Assistant asks for direction and works on project material.', keys: ['assistantQuestions'] },
 	];
 	const descriptions: Partial<Record<AgentSettingKey, string>> = {
 		assistantPiRuntime: 'Saves tool activity so a run can recover after a restart. Off uses the older Assistant runtime.',
-		gmLed: 'The GameMaster model runs the whole turn: it rolls its own dice, writes the passage and records what changed itself. No helper model decides the scene, the outcome or the state update. The same model writes the chapters, arcs and sagas of the story and how its characters changed in each chapter, with the Summaries and Character continuity models as backup. It looks records up only where "GM investigation" is on; each lookup or dice roll adds a request to the turn. Off: the older pipeline, where separate models set up the scene before narration and extract the changes after it.',
-		gmInvestigation: 'Allow the GM to look up missing details. Each follow-up can resend the turn and increase cost. GM-led turns can still use enabled dice and questions when this is off.',
+		gmInvestigation: 'Allow the GM to look up missing details. Each follow-up can resend the turn and increase cost. Dice and questions remain available if enabled when this is off.',
 		gmResearch: 'With GM Investigation enabled, let the GM search story history and read original passages.',
 		gmNames: 'Let the GM name new NPCs with local name profiles (ASOIAF stories only).',
 		gmPlayerRolls: 'Let the GM request a roll from you. GM dice remain available independently.',
@@ -40,10 +39,12 @@
 		return body.result;
 	}
 
+	const editableKeys = groups.flatMap(group => group.keys);
+
 	function setView(value: SettingsView) {
 		view = value;
 		const overrides = (gameId ? value.game : value.project)?.overrides ?? {};
-		choices = Object.fromEntries((Object.keys(agentSettingLabels) as AgentSettingKey[]).map(key => [key, overrides[key] === undefined ? 'inherit' : String(overrides[key])]));
+		choices = Object.fromEntries(editableKeys.map(key => [key, overrides[key] === undefined ? 'inherit' : String(overrides[key])]));
 	}
 
 	async function loadScope() {
@@ -75,8 +76,7 @@
 		if (!view) return;
 		const current = gameId ? view.game! : view.project;
 		const changes: Record<string, boolean | null> = {};
-		for (const key of Object.keys(agentSettingLabels) as AgentSettingKey[]) {
-			if (['gmImages', 'assistantImages', 'automaticCovers'].includes(key)) continue;
+		for (const key of editableKeys) {
 			const value = choices[key] === 'inherit' ? undefined : choices[key] === 'true';
 			if (value !== current.overrides[key]) changes[key] = value ?? null;
 		}

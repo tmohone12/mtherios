@@ -275,8 +275,12 @@ export function selectFloorCast(input: {
 		...joining.filter(row => !named(row.id)).map(row => ({ id: row.id, name: byId.get(row.id)!.name })),
 		...(closest ? [{ id: closest.id, name: byId.get(closest.id)!.name, unconfirmed: true }] : []),
 	];
-	const cast = ordered.filter((actor, index) => ordered.findIndex(other => other.id === actor.id) === index);
-	const onFloor = new Set(cast.map(actor => actor.id));
+	const onFloor = new Set<string>();
+	const cast = ordered.filter(actor => {
+		if (onFloor.has(actor.id)) return false;
+		onFloor.add(actor.id);
+		return true;
+	});
 	return { cast, semantic: matched.map(row => ({ id: row.id, name: byId.get(row.id)!.name, score: Math.round(row.score * 1000) / 1000, onFloor: onFloor.has(row.id) })) };
 }
 

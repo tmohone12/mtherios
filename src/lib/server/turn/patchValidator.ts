@@ -1208,7 +1208,7 @@ export async function applyValidatedTurnUpdate(
 			if (headerRejected) warnings.push(`World clock kept ${clock.label ?? 'its time'}: the narration header was not applied (${headerRejected}).`);
 			if (proposal) {
 				clockChange = await applyWorldTimeChange(tx, { storyId: input.storyId, opKey: `turn:${input.assistantEntryId}`, proposal, proposer,
-					reason: proposer === 'gm_header' ? 'Narration header time for this turn.' : 'Classifier elapsed time for this turn.',
+					reason: proposer === 'gm_header' ? 'Narration header time for this turn.' : 'Elapsed time for this turn.',
 					sourceEntryId: input.assistantEntryId, sourceTurn: isSupplemental ? timelineTurn : currentTurn,
 					storyLabel: currentWorldTime, writeStoryLabel: false, serverVersion: input.serverVersion });
 				if (clockChange.status === 'rejected') warnings.push(`World clock rejected this turn's time change: ${clockChange.reason}.`);
@@ -1306,7 +1306,7 @@ export async function applyValidatedTurnUpdate(
 				if (!input.narration.includes(change.quote.trim())) { warnings.push(`Faction standing skipped for ${faction.name}: the quote is not in the narration.`); continue; }
 				const metadata = recordValue(faction.metadata);
 				const next = shiftFactionStanding(readFactionStanding(metadata), {
-					delta: change.delta, reason: change.reason, turn: currentTurn, at: createdAt, by: 'classifier', entryId: input.assistantEntryId,
+					delta: change.delta, reason: change.reason, turn: currentTurn, at: createdAt, by: 'gm', entryId: input.assistantEntryId,
 				});
 				if (!next) continue;
 				await tx.update(factions).set({

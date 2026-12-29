@@ -4,7 +4,7 @@ import { z } from 'zod';
  * Per-faction standing of the player character: how a faction's people currently treat the
  * player, as a five-step tier with the reason and source behind the latest change. Stored on
  * `factions.metadata.playerStanding` (the normalized faction row stays authoritative), changed by
- * the turn classifier's `faction_standing` entries or by the author through
+ * the Game Master's `faction_standing` entries or by the author through
  * `world.faction.standing.save`. It is perception and policy, not objective truth, and it is
  * separate from the single fallible public reputation string on the story.
  */
@@ -30,7 +30,7 @@ export const factionStandingChangeSchema = z.object({
 	reason: z.string().trim().min(1).max(400),
 	turn: z.number().int().min(0),
 	at: z.string(),
-	by: z.enum(['classifier', 'author']),
+	by: z.enum(['gm', 'classifier', 'author']),
 	entryId: z.string().nullable().default(null),
 }).strict();
 export type FactionStandingChange = z.infer<typeof factionStandingChangeSchema>;
@@ -64,7 +64,7 @@ export function readFactionStanding(metadata: unknown): FactionStanding | null {
 }
 
 /**
- * The next standing after a change. A classifier change moves one step from the current tier
+ * The next standing after a change. An automatic change moves one step from the current tier
  * (a missing standing counts as neutral); an author change sets the tier outright. Returns null
  * when nothing would change, so callers skip the write.
  */
@@ -74,7 +74,7 @@ export function shiftFactionStanding(current: FactionStanding | null, change: {
 	reason: string;
 	turn: number;
 	at: string;
-	by: 'classifier' | 'author';
+	by: 'gm' | 'classifier' | 'author';
 	entryId?: string | null;
 }): FactionStanding | null {
 	const previousTier = current ? current.tier : null;

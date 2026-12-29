@@ -20,7 +20,7 @@ export function fixture(storyId, mutation = 'none', roll = false, kind = 'court-
 		events: [{ id: `${storyId}_secret`, storyId, type: 'discovery', title: 'Unrevealed culprit', body: 'Veyra poisoned the envoy. Mara has no evidence identifying the culprit.', visibility: 'secret', status: 'committed', occurredTurn: 1 }],
 		narration: roll ? '[Great Hall]\nMara inspects the wax seal. {{roll:1d1:0:Wisdom:Check the intact seal}}' : `[Great Hall]\n${delivered}`,
 		continuation: delivered,
-		extraction: { relationships: mutation === 'wrong-state' ? [] : [{ sourceName: 'Mara', targetName: 'Sealed Letter', type: 'owns' }] },
+		extraction: { relationships: mutation === 'wrong-state' ? [] : [{ sourceName: 'Mara', targetName: 'Sealed Letter', type: 'owns', evidence: 'Mara accepts the sealed letter and tucks it safely into her satchel.' }] },
 		beliefs: [], memoryNodes: [],
 	};
 	if (returning || corrected) {

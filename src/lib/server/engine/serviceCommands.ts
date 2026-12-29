@@ -1,7 +1,6 @@
 import {
 	engineJobStatusArgsSchema,
 	engineRetryJobArgsSchema,
-	engineMemoryRecoveryArgsSchema,
 	engineRebuildSummariesArgsSchema,
 	SUMMARY_REBUILD_GENERATION_POLICY,
 	enginePlotBrainPlanArgsSchema,
@@ -25,7 +24,7 @@ import {
 import { retrieveMemoryPacket } from '$lib/server/memory/retrieval';
 import { applySyncOperation, getSyncChanges } from '$lib/server/memory/canonical';
 import { backendJobRetryBlockReason, enqueueBackendJob, enqueueStoryVaultSyncJob, factionWorkerJobTypes, historyJobTypes, memoryJobTypes, retryBackendJob } from '$lib/server/jobs/outbox';
-import { getBackendJobStats, recoverMemoryCoverage, runBackendJobNow, runDueBackendJobs } from '$lib/server/jobs/processor';
+import { getBackendJobStats, runBackendJobNow, runDueBackendJobs } from '$lib/server/jobs/processor';
 import { getMtheriosAppConfig } from '$lib/server/app/config';
 import { listStoryVaultFreshnessItems } from '$lib/server/wiki/storyVault';
 import { getDb } from '$lib/server/db/client';
@@ -1131,13 +1130,6 @@ export async function retryBackendJobCommand(input: JsonRecord): Promise<JsonRec
 	const args = engineRetryJobArgsSchema.parse(input);
 	const job = await retryBackendJob({ storyId, ...args });
 	return { jobId: job.id, status: job.status, updatedAt: job.updatedAt, attemptCount: job.attemptCount, maxAttempts: job.maxAttempts };
-}
-
-export async function recoverMemoryCoverageCommand(input: JsonRecord): Promise<JsonRecord> {
-	const storyId = optionalString(input.storyId);
-	if (!storyId) throw new Error('storyId is required.');
-	const args = engineMemoryRecoveryArgsSchema.parse(input);
-	return recoverMemoryCoverage({ storyId, limit: args.limit, order: args.order });
 }
 
 export async function rebuildSummariesCommand(input: JsonRecord): Promise<JsonRecord> {

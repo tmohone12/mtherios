@@ -31,7 +31,7 @@
 	let { shelfId = null, onComplete, onSkip }: Props = $props();
 
 	/** The jobs a new server needs before turns can run; "Use these models" fills them. */
-	const CORE_ROLES: readonly ModelEnvironmentDefaultRole[] = ['gameMaster', 'classifier', 'summaries'];
+	const CORE_ROLES: readonly ModelEnvironmentDefaultRole[] = ['gameMaster', 'summaries'];
 	/** The connection form's Popular group; "More providers…" opens the rest. */
 	const ONBOARDING_PROVIDERS = ['openrouter', 'nanogpt', 'anthropic', 'openai'];
 
@@ -45,7 +45,7 @@
 	let checkingServer = $state(true);
 	let serverError = $state('');
 	let connection = $state<ModelConnection | null>(null);
-	let suggestedModels = $state<Record<ModelEnvironmentDefaultRole, string | null>>({ gameMaster: null, classifier: null, summaries: null });
+	let suggestedModels = $state<Record<ModelEnvironmentDefaultRole, string | null>>({ gameMaster: null, summaries: null });
 	let listedModels = $state<string[] | null>(null);
 	let pickingFor = $state<ModelEnvironmentDefaultRole | null>(null);
 	let applyingModels = $state(false);
@@ -132,7 +132,7 @@
 		applyError = '';
 		try {
 			const outcome = await saveIntent(() => modelView ?? view, (next) => { modelView = next; },
-				{ kind: 'recommendedRoles', connection: target, models }, `GameMaster, Classifier and Summaries now run on ${providerName(target.providerType)}.`);
+				{ kind: 'recommendedRoles', connection: target, models }, `GameMaster and Summaries now run on ${providerName(target.providerType)}.`);
 			if (outcome.status === 'conflict') applyError = 'Settings changed on another device or tab. The values shown are current; press Use these models again.';
 			else if (outcome.status === 'unchanged') applyMessage = 'Those jobs already have models; nothing changed.';
 			else applyMessage = serverReady ? 'Saved. The server is ready to play.' : 'Saved, but the server is not ready yet:';

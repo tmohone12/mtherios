@@ -42,9 +42,6 @@ export const CHAPTER_WINDOW_TRANSITIONS: Readonly<Record<ChapterWindowState, rea
 	invalidated: [],
 });
 export const OPEN_CHAPTER_WINDOW_STATES: readonly ChapterWindowState[] = CHAPTER_WINDOW_STATES.filter(state => state !== 'committed' && state !== 'invalidated');
-/** Bounded wait for classifier work on the window's turns; afterwards the transcript summary proceeds and the gap is recorded. */
-export const CHAPTER_WINDOW_EXTRACTION_WAITS = 8;
-export const CHAPTER_WINDOW_EXTRACTION_WAIT_MS = 45_000;
 export const CHAPTER_WINDOW_LEASE_MS = 10 * 60_000;
 export const CHAPTER_WINDOW_LEASE_RENEW_MS = 60_000;
 
@@ -241,9 +238,7 @@ export function chapterWindowFailure(error: unknown): { state: 'needs_configurat
 	return { state, failure: { code, message, retryable: state === 'retryable_failure' && retryable, at: nowIso() } };
 }
 
-/** Classifier work on the window's turns. Waiting/running extraction holds the window
- * (bounded); failed or outdated extraction is recorded and never blocks it. Turns with no
- * extraction record (imports, inline or skipped extraction) are only counted. */
+/** Read turn state receipts and legacy extraction jobs for chapter diagnostics only. */
 export async function chapterWindowExtraction(db: ChapterWindowDb, storyId: string, entries: TranscriptRow[]): Promise<{
 	pendingEntryIds: string[]; gaps: Array<{ entryId: string; reason: string }>; unrecordedTurns: number;
 }> {

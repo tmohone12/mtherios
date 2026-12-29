@@ -17,7 +17,7 @@ describe('stateTrackingNotice', () => {
 		const notice = stateTrackingNotice([ok, failed(providerError), failed(providerError), failed(providerError)]);
 		expect(notice?.failedTurns).toBe(3);
 		expect(notice?.message).toContain('World state has not been saved for the last 3 turns.');
-		expect(notice?.message).toContain('The Classifier model failed: JSON schema keyword `propertyNames` is not supported for structured outputs');
+		expect(notice?.message).toContain('State update failed: JSON schema keyword `propertyNames` is not supported for structured outputs');
 		expect(notice?.message).not.toContain('{"error"');
 	});
 
@@ -28,7 +28,7 @@ describe('stateTrackingNotice', () => {
 	});
 
 	it('uses a plain error as it is and caps a long outage', () => {
-		expect(stateTrackingNotice([failed('Server LLM request timed out after 120000ms'), failed()])?.message).toContain('The Classifier model failed: Server LLM request timed out after 120000ms');
+		expect(stateTrackingNotice([failed('Server LLM request timed out after 120000ms'), failed()])?.message).toContain('State update failed: Server LLM request timed out after 120000ms');
 		expect(stateTrackingNotice(Array.from({ length: 40 }, () => failed()))?.message).toContain('the last 12 turns or more');
 	});
 });

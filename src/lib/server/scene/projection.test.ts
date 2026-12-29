@@ -5,8 +5,6 @@ import { selectClassifierPrior } from './classifier';
 import { sceneFloorActors } from './actorTools';
 import { currentPresentation, resolveCampaignFacts, resolveCurrent } from './current';
 import { compileDocument, projectScene, sceneRecallClaims } from './projection';
-import { buildStateExtractionPrompt } from '../turn/promptPacket';
-import { sceneResponseSchema } from './contract';
 import type { TurnContext } from '../turn/context';
 
 function project(sample:ReturnType<typeof feast>, action=question) {
@@ -15,10 +13,9 @@ function project(sample:ReturnType<typeof feast>, action=question) {
 	return projectScene({ctx,action,position:709,document});
 }
 
-function classifier(frame:ReturnType<typeof projectScene>,action:string, narration=prose) {
+function validationPrior(frame:ReturnType<typeof projectScene>,action:string, narration=prose) {
 	const p = selectClassifierPrior(frame.registry,action,narration);
-	return buildStateExtractionPrompt(action,narration,sceneResponseSchema(),p.characters,p.agreements,
-		p.locations,p.factions,p.campaignMetadata,[],p.items,[],p);
+	return JSON.stringify(p);
 }
 
 it.each([classic, compact])('sends reviewed labels even without matching cues, without turning them into claims (%j)', async mode => {
@@ -45,7 +42,7 @@ it.each([classic, compact])('sends reviewed labels even without matching cues, w
 	expect(frame.view.cards.find(row => row.id === 'aureon')!.text).toContain('Ancestry "High Valyrian" · Bloodline "Dragonlord"');
 	for (const text of ['Lengii','Court of Leng','Culture (adopted)','Dragonlord']) expect(wire.text).toContain(text);
 	expect(wire.text).not.toMatch(/Gods of Old Valyria|Saffron Straits|deep amethyst|<characterLibrary/);
-	expect(classifier(frame,action)).not.toMatch(/Court of Leng|Dragonlord|Saffron Straits/);
+	expect(validationPrior(frame,action)).not.toMatch(/Court of Leng|Dragonlord|Saffron Straits/);
 	const typo = projectScene({ctx,document,action:'Aruria',position:709});
 	expect(typo.view.focus.tentative).toEqual(['aruaria']);
 	expect(typo.view.cards.find(row => row.id === 'aruaria')?.text).not.toContain('Lengii');
@@ -72,7 +69,7 @@ it.each([classic, compact])('keeps private background on the addressed character
 		expect(wire).toContain('Private to this character · ' + JSON.stringify(part).slice(1,-1));
 	}
 	const markers = /Lengii|Dragonlord|Court of Leng/;
-	expect(classifier(frame,action)).not.toMatch(markers);
+	expect(validationPrior(frame,action)).not.toMatch(markers);
 	for (const prompt of ['I ask Aruaria and Mhea about ' + details, 'I ask Mhea about ' + details,
 		'I ask Aruaria about the price of bread.', 'Aruria']) {
 		expect((await ask(prompt)).wire).not.toMatch(markers);
@@ -143,7 +140,7 @@ it.each([compact,classic])('keeps a returning POV inside its own scene in the fi
 	expect(wire.text).toContain('FOCAL_GOAL');
 	expect(wire.text).toContain('PRIVATE_LANTERN');
 	expect(sceneFloorActors(frame.ctx)).toEqual([]);
-	for (const body of [wire.text,classifier(frame,action)]) {
+	for (const body of [wire.text,validationPrior(frame,action)]) {
 		expect(body).not.toMatch(/PRIVATE_(?:GOAL|GOWN|ACTION|RECALL|WOUND)|Marahai/);
 	}
 	narration.content=narration.content.replace('Leng Ma','Leng Yi');
@@ -158,7 +155,7 @@ it.each([compact,classic])('keeps a returning POV inside its own scene in the fi
 	ctx.sceneActorId=null;
 	const unknown=project(x,'/pov Continue');
 	expect(sceneRecallClaims(unknown)).toBeUndefined();
-	expect(classifier(unknown,'/pov Continue')).not.toMatch(/PRIVATE_|FOCAL_GOAL/);
+	expect(validationPrior(unknown,'/pov Continue')).not.toMatch(/PRIVATE_|FOCAL_GOAL/);
 });
 
 it('protects offstage values in a direction and only sends current facts for a supported subject',()=>{
@@ -167,9 +164,9 @@ it('protects offstage values in a direction and only sends current facts for a s
 	remote.state.currentPlan='UNSENT_PLAN';
 	const action='I ask Aruaria if she has heard of Jon Arryn.';
 	const frame=project(x,action);
-	expect(classifier(frame,action)).toContain('Jon Arryn');
-	expect(classifier(frame,action)).not.toContain('UNSENT_PLAN');
-	expect(classifier(frame,action,'A letter from Jon Arryn reaches Aruaria.')).toContain('UNSENT_PLAN');
+	expect(validationPrior(frame,action)).toContain('Jon Arryn');
+	expect(validationPrior(frame,action)).not.toContain('UNSENT_PLAN');
+	expect(validationPrior(frame,action,'A letter from Jon Arryn reaches Aruaria.')).toContain('UNSENT_PLAN');
 });
 
 it('keeps authored goals and makes no assumption about an unrelated match',()=>{
@@ -236,8 +233,8 @@ it('rechecks supporting narration when only the final prose mentions an existing
 	ctx.story.metadata={campaignState:[existing]};
 	const text='Aruaria asks about the second wedding on Marahai.';
 	const turn = (context:TurnContext) => projectScene({ctx:context,position:709,action:'I nod.'});
-	expect(classifier(turn(ctx),'I nod.',text)).toContain('"expected_source_entry_id":"feast_705"');
-	expect(classifier(turn({...ctx,retractedSourceIds:[source.id]}),'I nod.',text)).not.toContain('second_rite');
+	expect(validationPrior(turn(ctx),'I nod.',text)).toContain('"sourceEntryId":"feast_705"');
+	expect(validationPrior(turn({...ctx,retractedSourceIds:[source.id]}),'I nod.',text)).not.toContain('second_rite');
 	source.content='The herald falls silent.';
-	expect(classifier(turn(ctx),'I nod.',text)).not.toContain('second_rite');
+	expect(validationPrior(turn(ctx),'I nod.',text)).not.toContain('second_rite');
 });

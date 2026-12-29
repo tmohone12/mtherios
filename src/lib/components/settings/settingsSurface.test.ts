@@ -67,8 +67,7 @@ describe('settings modal', () => {
 		expect(order).not.toContain("'suggestions'");
 		expect(order).not.toContain("'storySetupAssist'");
 		expect(order).not.toContain("'dialogue'");
-		const retired = prompts.slice(prompts.indexOf('const RETIRED_SERVICES'), prompts.indexOf(';', prompts.indexOf('const RETIRED_SERVICES')));
-		expect(retired).toContain("'dialogue'");
+		expect(order).not.toContain("'classifier'");
 		expect(prompts).not.toContain("serviceId === 'dialogue'");
 		expect(prompts).not.toContain('Style guidance + core dialogue rules');
 		const advanced = read('settings/models/AdvancedModels.svelte');

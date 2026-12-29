@@ -1,4 +1,5 @@
 import { asRecord } from '$lib/server/values';
+import { gmTurnReceiptSchema, type GmTurnReceipt } from '$lib/contracts/memory';
 
 export type MemoryCoverageEntry = {
 	id: string;
@@ -68,6 +69,36 @@ function jobMatchesSource(job: MemoryCoverageJob, assistant: MemoryCoverageEntry
 	return job.payload.narration === assistant.content && job.payload.playerText === player.content;
 }
 
+function storedReceipt(entry: MemoryCoverageEntry): GmTurnReceipt | null {
+	const parsed = gmTurnReceiptSchema.safeParse(asRecord(entry.metadata).gmTurnReceipt);
+	return parsed.success ? parsed.data : null;
+}
+
+function isParallelViewpoint(entry: MemoryCoverageEntry): boolean {
+	const metadata = asRecord(entry.metadata);
+	return metadata.narrativeMode === 'parallel_pov' || Boolean(metadata.parallelPov);
+}
+
+function legacyJobGap(job: MemoryCoverageJob | null, assistant: MemoryCoverageEntry, player: MemoryCoverageEntry): MemoryCoverageGap['reason'] | null {
+	if (!job) return 'missing';
+	if (job.status === 'running') return 'running';
+	if (job.status === 'queued' || job.status === 'retry') return 'waiting';
+	if (!jobMatchesSource(job, assistant, player)) return 'outdated';
+	if (job.status === 'failed') return 'failed';
+	if (job.status !== 'complete') return 'outdated';
+	return null;
+}
+
+function receiptGap(receipt: GmTurnReceipt, assistant: MemoryCoverageEntry): MemoryCoverageGap['reason'] | null {
+	if (receipt.stateExtractionStatus === 'failed') return 'failed';
+	if (receipt.stateExtractionStatus === 'queued') return 'waiting';
+	if (receipt.stateExtractionStatus === 'running') return 'running';
+	if (receipt.stateExtractionStatus === 'succeeded') return null;
+	// A skipped parallel viewpoint is intentionally outside primary state. Other skipped
+	// receipts keep the historical missing-source verdict: their skipped work was never recorded.
+	return isParallelViewpoint(assistant) ? null : 'missing';
+}
+
 export function findMemoryCoverageGaps(entries: MemoryCoverageEntry[], jobs: MemoryCoverageJob[]): MemoryCoverageGap[] {
 	const byId = new Map(entries.map((entry) => [entry.id, entry]));
 	const eligible = entries
@@ -78,13 +109,12 @@ export function findMemoryCoverageGaps(entries: MemoryCoverageEntry[], jobs: Mem
 	for (const assistant of eligible) {
 		const player = assistant.parentId ? byId.get(assistant.parentId) ?? null : null;
 		const job = player ? latestJobs.get(assistant.id) ?? null : null;
+		const receipt = storedReceipt(assistant);
 		let reason: MemoryCoverageGap['reason'] | null = null;
-		if (!job) reason = 'missing';
-		else if (job.status === 'running') reason = 'running';
-		else if (job.status === 'queued' || job.status === 'retry') reason = 'waiting';
-		else if (!player || !jobMatchesSource(job, assistant, player)) reason = 'outdated';
-		else if (job.status === 'failed') reason = 'failed';
-		else if (job.status !== 'complete') reason = 'outdated';
+		if (receipt?.stateExtractionStatus === 'failed') reason = 'failed';
+		else if (job && player) reason = legacyJobGap(job, assistant, player);
+		else if (receipt) reason = receiptGap(receipt, assistant);
+		else reason = 'missing';
 		if (reason) gaps.push({ assistant, player, job, reason });
 	}
 	return gaps;

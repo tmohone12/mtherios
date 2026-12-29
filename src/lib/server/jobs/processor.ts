@@ -1,15 +1,13 @@
 import { advanceNegotiation, isFactionLaneHold, reviewFactionIntentions, reviewGardener } from '$lib/server/factions/workflow';
-import { serviceTierOption } from '$lib/contracts/modelTasks';
 import { validateProjectAgentSettings } from '$lib/server/engine/agentSettings';
 import { processImageJob } from '$lib/server/engine/imageJobs';
 import { processAssistantBatchJob } from '$lib/server/engine/assistantBatchWorker';
 import { createHash } from 'node:crypto';
 import { and, asc, desc, eq, gt, inArray, notInArray, sql } from 'drizzle-orm';
 import { makePgArray } from 'drizzle-orm/pg-core/utils/array';
-import { z } from 'zod';
 import { getDb } from '$lib/server/db/client';
-import { agreements, arcs, backendJobs, chapters, continuityWarnings, entities, factionGoals, factionProjects, factionResources, factions, memoryNodes, npcBeliefs, npcEventLinks, patchProposals, sagas, stories, storyEntries, storyEvents, storyThreads } from '$lib/server/db/schema';
-import { gmTurnReceiptSchema, type MemoryNode } from '$lib/contracts/memory';
+import { arcs, backendJobs, chapters, entities, factionGoals, factionProjects, factionResources, factions, memoryNodes, npcEventLinks, patchProposals, sagas, stories, storyEntries, storyEvents, storyThreads } from '$lib/server/db/schema';
+import type { MemoryNode } from '$lib/contracts/memory';
 import { type CampaignStateFact, type ChapterCampaignFactAction } from '$lib/contracts/campaignState';
 import { CHAPTER_TURN_COUNT, CHAPTERS_PER_ARC, selectArcRollupBatches, selectCompletedChapterTurns, selectNextChapterWindow } from '$lib/services/chapterCadence';
 import { generateChronologicalMemory, generateSagaMemory, type MemoryInput, type SagaMemory, type SagaSource } from './summaryGeneration';
@@ -24,63 +22,25 @@ import {
 import { getMtheriosAppConfig } from '$lib/server/app/config';
 import { getStoryVaultStatus, materializeStoryVault, type StoryVaultStatus } from '$lib/server/wiki/storyVault';
 import { indexWiki } from '$lib/server/wiki/wikiCore';
-import { claimBackendJob, claimBackendJobs, claimedBackendJobWhere, deferClaimedBackendJob, enqueueBackendJob, enqueueChapterSummaryJob, enqueuePlotBrainJob, enqueueStoryVaultSyncJob, enqueueTurnProjectionJobs, backendJobFailure, enqueueTurnStateExtractionJob, markBackendJobComplete, markBackendJobFailed, turnStateSourceFingerprint, type BackendJobType } from './outbox';
+import { claimBackendJob, claimBackendJobs, deferClaimedBackendJob, enqueueBackendJob, enqueuePlotBrainJob, enqueueStoryVaultSyncJob, markBackendJobComplete, markBackendJobFailed, type BackendJobType } from './outbox';
 import { refreshSceneCheckpoint } from '$lib/server/memory/sceneCheckpoint';
 import { indexCanonicalRecords } from '$lib/server/engine/canonicalSearch';
-import { recordApiCallLog } from '$lib/server/engine/apiCallLogs';
-import { generationAttemptResult, recordGenerationApiCalls } from '$lib/server/engine/generationAccounting';
 import { publishEngineEvent } from '$lib/server/engine/events';
-import { resolveServiceGeneration } from '$lib/server/engine/llmSettings';
 import { getJevCooldownRemainingMs } from '$lib/server/turn/jev';
 import { createTimingRecorder, type TimingEntry, type TimingRecorder } from '$lib/server/performance/timing';
 import { mapWithConcurrency, readGenerationConcurrency } from '$lib/server/performance/concurrency';
-import { buildTurnDebugSnapshot } from '$lib/server/turn/debugSnapshot';
 import { filterNarrativeContextEntries } from '$lib/server/turn/context';
-import { extractionInputs } from '$lib/server/turn/extractionInputs';
-import { closeEmptySceneOperation, loadScenePrior, validScenePair } from '../scene/operation';
-import type { ClassifierPrior } from '../scene/classifier';
-import { guardDueFeedback } from '../scene/due';
-import type { CharacterContextRecord } from '$lib/utils/characterState';
 import { classifyBackendJobFailure, describeBackendJobError, type BackendJobFailureCause, type BackendJobFailureClass } from './failureClassification';
 export { classifyBackendJobFailure } from './failureClassification';
 export type { BackendJobFailureCause, BackendJobFailureClass } from './failureClassification';
-import { applyValidatedTurnUpdate, turnUpdateOperationCount, type ApplyTurnUpdateResult } from '$lib/server/turn/patchValidator';
-import { gameplayEffectSummarySchema, summarizeGameplayEffect, type GameplayEffectSummary } from '$lib/contracts/gameplayEffects';
-import type { WorldStateUpdate } from '$lib/services/ai/tools/schemas';
-import { decideExtractionJudgments, verifyExtractedChanges } from '$lib/server/turn/classifierDecisions';
-import { sceneBasicsFallback } from '$lib/server/turn/sceneBasics';
-import { narratorChangesFromMetadata } from '$lib/server/turn/narratorChanges';
-import { resolveDecisionService, type DecisionService } from '$lib/server/turn/decisionService';
-import { buildStateExtractionPrompt, isPlayerCorrectionEntry, type AgreementContextRecord, type GameplayItemRecord, type LocationIdentityRecord } from '$lib/server/turn/promptPacket';
-import {
-	buildStateExtractionResponseSchema,
-	buildStateExtractionRepairPrompt,
-	classifierRepairRequest,
-	parseRepairedStateExtraction,
-	classifierGenerationMaxTokens,
-	classifierRepairGeneration,
-	DEFAULT_STATE_EXTRACTION_SYSTEM,
-	parseStateExtractionResult,
-	shouldExtractDurableState,
-} from '$lib/server/turn/classifierExtraction';
 import { applyChapterScribeCharacterContextProposals, type PreparedChapterCharacterUpdate } from '$lib/server/engine/canonRepair';
 import { refineChapterCharacterUpdates } from '$lib/server/engine/characterDrafts';
 import { ACTOR_KNOWLEDGE_LINK_ROLES } from '$lib/server/engine/gmTools';
 import { isCharacterTitleOnlyName, resolveEntityIdentity, shouldReuseResolvedEntity } from '$lib/server/memory/entityResolver';
-import { deriveMemoryCoverage, findMemoryCoverageGaps, type MemoryCoverage } from './memoryCoverage';
-import {
-	ServerGenerationError,
-	generateServerTextWithMetrics,
-	getProviderCapabilities,
-	getProviderCooldownRemainingMs,
-	parseJsonFromGeneratedText,
-	emptyServerGenerationUsage,
-	type ServerGenerationResult,
-	type ServerGenerationAttempt,
-} from '$lib/server/turn/provider';
+import { deriveMemoryCoverage, type MemoryCoverage } from './memoryCoverage';
+import { getProviderCooldownRemainingMs } from '$lib/server/turn/provider';
 import { extractMtheriosSummarySection, formatMtheriosMemorySummary, summarizeMtheriosMemoryForContext, summarizeMtheriosMemoryForRollup, type MtheriosCharacterState } from '$lib/services/ai/context/mtheriosSummaryFormat';
 import { closeThreadPressure } from '$lib/server/engine/plotEditing';
-import { applyDueEventFeedback, applyFactionCueFeedback, dueEventCandidateSchema, isFactionCueCandidate, type DueEventCandidate } from '$lib/server/events/dueEventFeedback';
 import {
 	coerceChapterThreadDirectives,
 	formatChapterThreadCatalog,
@@ -104,9 +64,6 @@ type ProcessorDb = ReturnType<typeof getDb>;
 type ProcessorTransaction = Parameters<Parameters<ProcessorDb['transaction']>[0]>[0];
 type DbWriter = Pick<ReturnType<typeof getDb>, 'insert'>;
 type ProjectionWriter = Pick<ProcessorDb, 'insert'>;
-import { generationErrorResult } from '$lib/server/turn/turnDiagnostics';
-type GenerationResult = ServerGenerationResult | ServerGenerationError['result'];
-
 const ARC_ROLLUP_THREAD_LIMIT = 20;
 export const CHARACTER_CONTEXT_AUTO_APPLY_CHAPTER_INTERVAL = 1;
 export const CHAPTER_PROJECTION_COMPILER = 'chapter-projection-v3';
@@ -358,7 +315,6 @@ export interface BackendJobStats {
 	nextRunAfter: string | null;
 	recentFailures: BackendJobPreview[];
 	runningJobs: BackendJobPreview[];
-	memoryProcessing: { complete: number; failed: number; waiting: number; running: number };
 	memoryStageFreshness: MemoryStageFreshnessReport;
 	memoryCoverage?: MemoryCoverage;
 	providerCooldownMs?: number;
@@ -427,17 +383,6 @@ export function factionIsOperational(
 		|| asStringArray(faction.territoryIds).length > 0;
 }
 
-function asOptionalInt(value: unknown, min: number, max: number): number | undefined {
-	if (typeof value !== 'number' || !Number.isFinite(value)) return undefined;
-	return clamp(Math.trunc(value), min, max);
-}
-
-export function requirePayloadString(payload: Record<string, unknown>, key: string): string {
-	const value = payload[key];
-	if (typeof value === 'string' && value.trim()) return value;
-	throw new Error(`extract_turn_state job is missing payload.${key}`);
-}
-
 export function uniqueStrings(values: string[]): string[] {
 	return [...new Set(values.filter(Boolean))];
 }
@@ -449,180 +394,6 @@ function compactWhitespace(value: string): string {
 function snippet(value: string, max = 220): string {
 	const clean = compactWhitespace(value);
 	return clean.length > max ? `${clean.slice(0, Math.max(0, max - 1)).trimEnd()}...` : clean;
-}
-
-type DeferredExtractionSourceEntry = Pick<StoryEntryRow, 'id' | 'type' | 'content' | 'parentId' | 'metadata'> & {
-	position?: number;
-	branchId?: string | null;
-};
-
-export function deferredExtractionSourcePairError(input: {
-	playerEntryId: string;
-	assistantEntryId: string;
-	playerText: string;
-	narration: string;
-	entries: DeferredExtractionSourceEntry[];
-}): string | null {
-	const player = input.entries.find((entry) => entry.id === input.playerEntryId);
-	const assistant = input.entries.find((entry) => entry.id === input.assistantEntryId);
-	if (!player || !assistant) return 'source_entries_missing';
-	if (player.type !== 'user_action' || assistant.type !== 'narration') return 'source_entry_types_changed';
-	if (assistant.parentId !== player.id) return 'source_entry_pair_changed';
-	if (player.content !== input.playerText || assistant.content !== input.narration) return 'source_entry_content_changed';
-	const revision = asRecord(assistant.metadata).scenePriorRevision;
-	if (revision !== undefined && !validScenePair(player,assistant,revision)) return 'source_scene_scope_changed';
-	for (const entry of [player, assistant]) {
-		const metadata = asRecord(entry.metadata);
-		if (metadata.nonCanon === true || metadata.actionType === 'ooc' || metadata.narrativeMode === 'ooc') {
-			return 'source_entries_non_canon';
-		}
-	}
-	return null;
-}
-
-async function loadDeferredExtractionSourcePair(input: {
-	storyId: string;
-	playerEntryId: string;
-	assistantEntryId: string;
-	playerText: string;
-	narration: string;
-}, db: Pick<ProcessorDb, 'select'> | ProcessorTransaction = getDb(), lock = false): Promise<{ entries: DeferredExtractionSourceEntry[]; error: string | null }> {
-	const query = db.select({
-		id: storyEntries.id,
-		type: storyEntries.type,
-		content: storyEntries.content,
-		position: storyEntries.position,
-		branchId: storyEntries.branchId,
-		parentId: storyEntries.parentId,
-		metadata: storyEntries.metadata,
-	}).from(storyEntries).where(and(
-		eq(storyEntries.storyId, input.storyId),
-		inArray(storyEntries.id, [input.playerEntryId, input.assistantEntryId]),
-	));
-	const entries = lock
-		? await query.for('update').limit(2)
-		: await query.limit(2);
-	return { entries, error: deferredExtractionSourcePairError({ ...input, entries }) };
-}
-
-export function deferredExtractionStoryLockSql(storyId: string) {
-	return sql`select pg_advisory_xact_lock(hashtextextended(${`mtherios:story-entry:${storyId}`}, 0))`;
-}
-
-type DeferredExtractionAppliedReceipt = {
-	assistantEntryId: string;
-	serverVersion: number;
-	operationCount: number;
-	suppressedTransientState: boolean;
-	noChanges: boolean;
-	eventIds: string[];
-	patchIds: string[];
-	memoryNodeIds: string[];
-	warnings: string[];
-	appliedAt: string | null;
-	sourceFingerprint?: string;
-	effects?: GameplayEffectSummary[];
-};
-
-const DEFERRED_STALE_TRANSIENT_WARNING = 'Skipped obsolete transient state because a later canonical turn exists; durable facts were preserved.';
-
-export function deferredExtractionAppliedReceipt(
-	job: Pick<BackendJobRow, 'metadata' | 'payload'>,
-): DeferredExtractionAppliedReceipt | null {
-	const payload = asRecord(job.payload);
-	const marker = asRecord(asRecord(job.metadata).deferredExtractionApplyReceipt);
-	const assistantEntryId = typeof payload.assistantEntryId === 'string' ? payload.assistantEntryId : '';
-	if (!assistantEntryId || marker.assistantEntryId !== assistantEntryId) return null;
-	const payloadFingerprint = typeof payload.sourceFingerprint === 'string' ? payload.sourceFingerprint : null;
-	const markerFingerprint = typeof marker.sourceFingerprint === 'string' ? marker.sourceFingerprint : null;
-	if (payloadFingerprint && markerFingerprint !== payloadFingerprint) return null;
-	if (typeof marker.serverVersion !== 'number' || !Number.isFinite(marker.serverVersion)) return null;
-	const receipt: DeferredExtractionAppliedReceipt = {
-		assistantEntryId,
-		serverVersion: Math.max(0, Math.trunc(marker.serverVersion)),
-		operationCount: typeof marker.operationCount === 'number' && Number.isFinite(marker.operationCount)
-			? Math.max(0, Math.trunc(marker.operationCount))
-			: 0,
-		suppressedTransientState: marker.suppressedTransientState === true,
-		noChanges: marker.noChanges === true,
-		eventIds: asStringArray(marker.eventIds),
-		patchIds: asStringArray(marker.patchIds),
-		memoryNodeIds: asStringArray(marker.memoryNodeIds),
-		warnings: asStringArray(marker.warnings),
-		appliedAt: typeof marker.appliedAt === 'string' ? marker.appliedAt : null,
-	};
-	const effects = z.array(gameplayEffectSummarySchema).safeParse(marker.effects);
-	if (effects.success && effects.data.length) receipt.effects = effects.data;
-	if (markerFingerprint) receipt.sourceFingerprint = markerFingerprint;
-	return receipt;
-}
-
-function hasDurableCharacterState(character: WorldStateUpdate['characters'][number]): boolean {
-	const eventMemory = asRecord(character.eventMemory);
-	return Boolean(
-		character.status
-		|| character.creation_evidence?.trim()
-		|| character.description?.trim()
-		|| character.aliases.length
-		|| character.traits.length
-		|| character.pressures.length
-		|| character.faction_tags.length
-		|| typeof character.party_member === 'boolean'
-		|| character.party_role?.trim()
-		|| (typeof character.affinity_delta === 'number' && character.affinity_delta !== 0)
-		|| character.appearance?.trim()
-		|| character.background?.trim()
-		|| character.goals.length
-		|| Boolean(character.lastIndependentAction)
-		|| character.speechStyle?.trim()
-		|| character.speech_style?.trim()
-		|| Object.values(eventMemory).some((value) => Array.isArray(value) && value.length > 0)
-	);
-}
-
-/** Keep append-only/durable facts from an old turn while withholding its obsolete "current" state. */
-export function preserveDurableDeferredState(update: WorldStateUpdate): WorldStateUpdate {
-	const characters = update.characters.flatMap((character) => {
-		const {
-			present: _present,
-			relationship: _relationship,
-			currentLocation: _currentLocation,
-			current_location: _currentLocationSnake,
-			currentAction: _currentAction,
-			current_action: _currentActionSnake,
-			currentGoal: _currentGoal,
-			currentPlan: _currentPlan,
-			nextOpportunity: _nextOpportunity,
-			constraint: _constraint,
-			emotionalState: _emotionalState,
-			emotional_state: _emotionalStateSnake,
-			...durable
-		} = character;
-		return hasDurableCharacterState(character) ? [{ ...durable, relationship: null }] : [];
-	});
-	const locations = update.locations.map(({ current: _current, connections, ...location }) => ({
-		...location,
-		...(connections?.length ? { connections } : {}),
-	})) as WorldStateUpdate['locations'];
-	const items = update.items.map(({ quantity: _quantity, equipped: _equipped, location: _location, ...item }) => item);
-	return {
-		...update,
-		characters,
-		locations,
-		items,
-		// Absolute upserts from an overtaken turn can regress newer canon. Without
-		// source-ordered field versions, dropping them is the only monotonic merge.
-		relationships: [],
-		lorebook_entries: [],
-		time_delta: null,
-		mood: null,
-		player_reputation: null,
-		player_ledger: null,
-	};
-}
-
-function deferredStateUpdateHasOperations(update: WorldStateUpdate): boolean {
-	return turnUpdateOperationCount(update) > 0;
 }
 
 export function backendJobStatusEventData(
@@ -679,108 +450,8 @@ export function projectionFingerprint(value: unknown): string {
 	return createHash('sha256').update(JSON.stringify(value)).digest('hex').slice(0, 32);
 }
 
-export function buildDeferredStateExtractionPrompt(input: {
-	scenePrior?: ClassifierPrior;
-	campaignMetadata?: unknown;
-	playerText: string;
-	narration: string;
-	responseSchema: Record<string, unknown>;
-	attemptCount: number;
-	lastError?: string | null;
-	characters?: CharacterContextRecord[];
-	agreements?: AgreementContextRecord[];
-	locations?: LocationIdentityRecord[];
-	factions?: LocationIdentityRecord[];
-	dueEventCandidates?: DueEventCandidate[];
-	items?: GameplayItemRecord[];
-	narratorChanges?: readonly string[];
-}): { prompt: string; compactRecovery: boolean } {
-	if (input.attemptCount <= 1) {
-		return {
-			prompt: buildStateExtractionPrompt(input.playerText, input.narration, input.responseSchema, input.characters, input.agreements, input.locations, input.factions, input.campaignMetadata, input.dueEventCandidates, input.items, input.narratorChanges, input.scenePrior),
-			compactRecovery: false,
-		};
-	}
-	return {
-		prompt: buildStateExtractionRepairPrompt({
-			scenePrior: input.scenePrior,
-			campaignMetadata: input.campaignMetadata,
-			dueEventCandidates: input.dueEventCandidates,
-			characters: input.characters,
-			agreements: input.agreements,
-			locations: input.locations,
-			factions: input.factions,
-			items: input.items,
-			narratorChanges: input.narratorChanges,
-			playerText: input.playerText,
-			narration: input.narration,
-			validationError: input.lastError,
-			attempt: input.attemptCount,
-		}),
-		compactRecovery: true,
-	};
-}
-
 function normalizedCharacterReference(value: string): string {
 	return value.toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
-}
-
-async function reconcileDeferredExtractionReceipt(
-	job: Pick<BackendJobRow, 'id' | 'storyId' | 'payload' | 'attemptCount' | 'lockedBy' | 'lockedAt'>,
-	status: 'running' | 'succeeded' | 'skipped' | 'queued' | 'failed',
-	details: { result?: Record<string, unknown>; error?: string } = {},
-): Promise<void> {
-	if (job.payload == null) return;
-	const assistantEntryId = asRecord(job.payload).assistantEntryId;
-	if (typeof assistantEntryId !== 'string' || !assistantEntryId.trim()) return;
-	try {
-		await getDb().transaction(async tx => {
-			// A retry may have been claimed again between settlement and receipt publication.
-			const guard = status === 'running' ? claimedBackendJobWhere(job) : and(
-				eq(backendJobs.id, job.id), eq(backendJobs.attemptCount, job.attemptCount),
-				eq(backendJobs.status, status === 'queued' ? 'retry' : status === 'failed' ? 'failed' : 'complete'),
-			);
-			const [owner] = await tx.select({ id: backendJobs.id }).from(backendJobs).where(guard).for('update');
-			if (!owner) return;
-			const [entry] = await tx.select({ metadata: storyEntries.metadata })
-				.from(storyEntries)
-				.where(and(eq(storyEntries.storyId, job.storyId), eq(storyEntries.id, assistantEntryId)))
-				.for('update').limit(1);
-			const metadata = asRecord(entry?.metadata);
-			const parsed = gmTurnReceiptSchema.safeParse(metadata.gmTurnReceipt);
-			if (!parsed.success) return;
-			const result = details.result ?? {};
-			const count = (key: string) => Array.isArray(result[key]) ? result[key].length : 0;
-			const receipt = {
-				...parsed.data,
-				stateExtractionStatus: status,
-				stateExtractionJobId: job.id,
-				stateExtractionError: details.error ?? null,
-				changes: status === 'succeeded' ? {
-					statePatches: count('patchIds'),
-					events: count('eventIds'),
-					memoryNodes: count('memoryNodeIds'),
-				} : parsed.data.changes,
-				effects: status === 'succeeded' ? z.array(gameplayEffectSummarySchema).max(32).catch([]).parse(result.effects ?? []) : parsed.data.effects,
-				steps: parsed.data.steps.map((step) => step.id === 'canon' ? {
-					...step,
-					status: status === 'queued' || status === 'running' ? 'running' as const : status,
-					detail: details.error ?? (typeof result.status === 'string' ? result.status : job.id),
-				} : step),
-			};
-			await tx.update(storyEntries).set({
-				metadata: sql`${storyEntries.metadata} || ${JSON.stringify({ gmTurnReceipt: receipt })}::jsonb`,
-				updatedAt: nowIso(),
-			}).where(and(eq(storyEntries.storyId, job.storyId), eq(storyEntries.id, assistantEntryId)));
-		});
-	} catch (error) {
-		console.warn('[jobs] deferred extraction receipt reconciliation failed:', error);
-	}
-}
-
-export function deferredExtractionTerminalReceiptStatus(result: Record<string, unknown>): 'succeeded' | 'skipped' {
-	const status = typeof result.status === 'string' ? result.status : '';
-	return status === 'classifier_disabled' || status.startsWith('skipped_') ? 'skipped' : 'succeeded';
 }
 
 export function chapterCharacterNamesMatch(left: string, right: string): boolean {
@@ -3095,513 +2766,6 @@ async function indexCanonicalRecordsJob(job: BackendJobRow): Promise<Record<stri
 	return result;
 }
 
-export async function extractTurnState(job: BackendJobRow, recorder?: TimingRecorder): Promise<Record<string, unknown>> {
-	const payload = asRecord(job.payload);
-	const priorReceipt = deferredExtractionAppliedReceipt(job);
-	if (priorReceipt) {
-		return {
-			status: 'already_applied',
-			...priorReceipt,
-		};
-	}
-	const playerEntryId = requirePayloadString(payload, 'playerEntryId');
-	const assistantEntryId = requirePayloadString(payload, 'assistantEntryId');
-	const playerText = requirePayloadString(payload, 'playerText');
-	const narration = requirePayloadString(payload, 'narration');
-	const dueEventCandidates = z.array(dueEventCandidateSchema).max(16).catch([]).parse(payload.dueEventCandidates);
-	const factionCue = z.object({ cardId: z.string(), sourceKey: z.string(), sceneKey: z.string(),
-		title: z.string(), logline: z.string(), mode: z.enum(['ambient', 'direct']).optional() }).strict().safeParse(payload.factionCue);
-	const sourceFingerprint = typeof payload.sourceFingerprint === 'string'
-		? payload.sourceFingerprint
-		: turnStateSourceFingerprint(playerText, narration);
-	const validateSources = () => loadDeferredExtractionSourcePair({
-		storyId: job.storyId,
-		playerEntryId,
-		assistantEntryId,
-		playerText,
-		narration,
-	});
-	const initialSources = await timePhase(recorder, 'job.extract_turn_state.validate_sources', {}, validateSources);
-	if (initialSources.error) return skip(initialSources.error, 'initial');
-	// The narrator's own list of what this passage changed, saved with the narration.
-	const sourceMetadata = initialSources.entries.find(entry => entry.id === assistantEntryId)?.metadata;
-	const narratorChanges = narratorChangesFromMetadata(sourceMetadata);
-	// A restart, flag change, rewrite or edit must never downgrade a frozen job to a live-state read.
-	const frozenRevision = asRecord(sourceMetadata).scenePriorRevision;
-	if (frozenRevision !== payload.scenePriorRevision) return skip('scene_marker_changed','initial');
-	const scenePrior = frozenRevision === undefined ? undefined
-		: await loadScenePrior(getDb(), job.storyId, assistantEntryId, playerText, narration);
-	if (frozenRevision !== undefined && (!scenePrior || scenePrior.revision !== frozenRevision
-		|| sourceFingerprint !== turnStateSourceFingerprint(playerText, narration))) return skip('stale_scene_revision', 'initial');
-	const scene = scenePrior ? {dueEventCandidates, narration} : undefined;
-	const memorySettingsPayload = asRecord(payload.memorySettings);
-	const memorySettings = {
-		chapterThreshold: asOptionalInt(memorySettingsPayload.chapterThreshold, 5, 200),
-		postChapterBuffer: asOptionalInt(memorySettingsPayload.postChapterBuffer, 0, 100),
-		chaptersPerArc: asOptionalInt(memorySettingsPayload.chaptersPerArc, 2, 50),
-	};
-	const chapterSummaryJobId = await timePhase(recorder, 'job.extract_turn_state.enqueue_chapter_summary', {
-		assistantEntryId,
-	}, () => enqueueChapterSummaryJob({
-		storyId: job.storyId,
-		serverVersion: asNumber(payload.serverVersion, 0),
-		dedupeKey: `chapter-summary-${assistantEntryId}`,
-		memorySettings,
-	}));
-	if (!dueEventCandidates.length && !shouldExtractDurableState(playerText, narration)) {
-		return {
-			status: 'no_changes',
-			operationCount: 0,
-			skipped: 'deterministic_no_durable_state',
-			chapterSummaryJobId,
-		};
-	}
-	const clientTurnId = typeof payload.clientTurnId === 'string' && payload.clientTurnId.trim()
-		? payload.clientTurnId
-		: job.id;
-	const timelineTurn = typeof payload.timelineTurn === 'number' && Number.isFinite(payload.timelineTurn)
-		? Math.max(0, Math.trunc(payload.timelineTurn))
-		: null;
-	const classifierService = await timePhase(recorder, 'job.extract_turn_state.resolve_service', {}, () => resolveServiceGeneration('classifier'));
-	if (classifierService.setting?.enabled === false) {
-		return {
-			status: 'classifier_disabled',
-			missingReason: classifierService.missingReason,
-			chapterSummaryJobId,
-		};
-	}
-	// The Classifier role never borrows the GameMaster model implicitly.
-	const useNarrativeFallback = false;
-	const classifierProfile = classifierService.profile;
-	if (!classifierProfile) throw new Error(classifierService.missingReason ?? 'Model configuration needed: Classifier is unavailable.');
-	const classifierGeneration = classifierService.generation;
-	const classifierMaxTokens = classifierGenerationMaxTokens(classifierGeneration);
-	const classifierSystem = classifierService.systemPromptOverride?.trim() || DEFAULT_STATE_EXTRACTION_SYSTEM;
-	const stateExtractionResponseSchema = buildStateExtractionResponseSchema(Boolean(scenePrior));
-	const inputs = await extractionInputs(job.storyId, playerText, narration, scenePrior);
-	const {characters:classifierCharacters, locations:classifierLocations} = inputs;
-	let decisionService: Promise<DecisionService | null> | null = null;
-	// Resolved once, only when needed; an unavailable Decisions role leaves the Classifier path unchanged.
-	const classifierDecisionService = () => decisionService ??= resolveDecisionService().catch(() => null);
-	const [campaignStory] = scenePrior ? [] : await getDb().select({ metadata: stories.metadata }).from(stories).where(eq(stories.id, job.storyId)).limit(1);
-	const context = {
-		campaignMetadata: scenePrior?.campaignMetadata ?? campaignStory?.metadata,
-		...inputs, scenePrior,
-		dueEventCandidates,
-		narratorChanges,
-		playerText,
-		narration,
-	};
-	const extractionPlan = buildDeferredStateExtractionPrompt({
-		...context, responseSchema: stateExtractionResponseSchema.schema,
-		attemptCount: job.attemptCount,
-		lastError: job.lastError,
-	});
-	const initialGeneration = extractionPlan.compactRecovery
-		? classifierRepairGeneration(classifierGeneration, { finishReason: 'length' })
-		: { maxTokens: classifierMaxTokens, reasoningEffort: classifierGeneration.reasoningEffort ?? 'off' };
-	let request = {
-		...initialGeneration, temperature: classifierGeneration.temperature, prompt: extractionPlan.prompt,
-		system: extractionPlan.compactRecovery
-			? `${classifierSystem}\nRecover the prior invalid extraction. Return strict JSON only.` : classifierSystem,
-	};
-	const effectiveServiceId = 'classifier';
-	const responseFormat = getProviderCapabilities(classifierProfile, classifierGeneration.model).structuredOutputs
-		? 'json_schema'
-		: 'json_object';
-	const logMetadata = {
-		configuredServiceId: 'classifier',
-		effectiveServiceId,
-		legacyNarrativeFallback: useNarrativeFallback,
-		maxOutputTokens: initialGeneration.maxTokens,
-		responseFormat,
-		responseSchemaName: 'mtherios_state_patch',
-		compactRecovery: extractionPlan.compactRecovery,
-	};
-	let extractionResult: ServerGenerationResult;
-	let attempt = { n: 1, logged: false };
-	const nextAttempt = () => {
-		attempt = { n: attempt.n + 1, logged: false };
-	};
-	const log = async (
-		status: 'success' | 'error',
-		result: GenerationResult,
-		outcome: { parseOutcome: string; applyOutcome: string; [key: string]: unknown },
-		options: { snapshot: 'none' | 'prompt' | 'output'; error?: unknown; provider?: boolean },
-	) => {
-		// Provider callbacks are independent of the single terminal log for this attempt.
-		if (!options.provider && attempt.logged) return;
-		const snapshot = options.snapshot === 'none' ? {} : {
-			debugSnapshot: buildTurnDebugSnapshot({
-				kind: 'state_extraction', playerText, system: request.system, prompt: request.prompt,
-				...(options.snapshot === 'output' ? { output: extractionResult.text } : {}),
-			}),
-		};
-		await recordGenerationApiCalls({
-			storyId: job.storyId,
-			serviceId: 'classifier',
-			operation: 'turn.state_extraction',
-			profile: classifierProfile,
-			result, status, error: options.error,
-			metadata: {
-				jobId: job.id, clientTurnId, deferred: true,
-				...logMetadata, ...outcome, ...snapshot,
-				extractionAttempt: attempt.n,
-				extractionAttemptKind: attempt.n === 1 ? 'initial' : 'json_repair',
-			},
-		});
-		if (!options.provider) attempt.logged = true;
-	};
-	async function skip(reason: string, parseOutcome: 'initial' | 'before_repair' | 'not_started' | 'valid') {
-		const skipped = { status: 'skipped_source_invalid', reason, operationCount: 0 };
-		if (parseOutcome === 'initial') return skipped;
-		if (parseOutcome !== 'before_repair') {
-			await log('success', extractionResult, { parseOutcome, applyOutcome: 'skipped_source_invalid', reason },
-				{ snapshot: 'none' });
-		}
-		return { ...skipped, chapterSummaryJobId };
-	}
-	const callClassifier = async (kind: 'initial' | 'repair') => {
-		const repair = kind === 'repair';
-		if (repair) {
-			logMetadata.maxOutputTokens = request.maxTokens;
-			logMetadata.compactRecovery = true;
-			nextAttempt();
-		}
-		const notStarted = { parseOutcome: 'not_started', applyOutcome: 'not_started' };
-		try {
-			const result = await timePhase(recorder, repair ? 'job.extract_turn_state.llm_repair' : 'job.extract_turn_state.llm', {
-				serviceId: 'classifier',
-				effectiveServiceId,
-				model: classifierGeneration.model ?? null,
-			}, () => generateServerTextWithMetrics({
-				profile: classifierProfile,
-				model: classifierGeneration.model,
-				...serviceTierOption(classifierGeneration), ...request,
-				responseSchema: stateExtractionResponseSchema,
-				onAttempt: (provider: ServerGenerationAttempt) => log(provider.status, generationAttemptResult(provider),
-					notStarted, { snapshot: 'none', provider: true, error: provider.error ?? undefined }),
-			}));
-			return { ok: true, result } as const;
-		} catch (error) {
-			const failedResult = generationErrorResult(error);
-			if (failedResult) {
-				const statusCode = failedResult.statusCode ?? null;
-				const recordFailure = () => log('error', failedResult, {
-					...notStarted,
-					...(repair ? {} : { reasoningTokens: failedResult.usage?.reasoningTokens ?? null, statusCode }),
-				}, { snapshot: 'prompt', error });
-				if (repair) await recordFailure();
-				else await timePhase(recorder, 'job.extract_turn_state.log_error', { statusCode }, recordFailure);
-			} else if (repair) {
-				// No repair result to account for. The original parse failure was already logged.
-				attempt.logged = true;
-			}
-			return { ok: false, error } as const;
-		}
-	};
-	const initial = await callClassifier('initial');
-	if (initial.ok) {
-		extractionResult = initial.result;
-	} else {
-		const { error } = initial;
-		// No retry is coming (the provider refused the request, or the attempts are spent): rather than record
-		// nothing for this turn, let the Decisions model settle where the player is and who is present.
-		const lastChance = backendJobFailure(job, error).status === 'failed';
-		const basics = lastChance ? await timePhase(recorder, 'job.extract_turn_state.scene_basics_fallback', {}, async () => {
-			const [scene] = scenePrior ? [{currentLocationId:scenePrior.currentLocationId, settings:{playerEntityId:scenePrior.playerEntityId}}]
-				: await getDb().select({ currentLocationId: stories.currentLocationId, settings: stories.settings }).from(stories).where(eq(stories.id, job.storyId)).limit(1);
-			const playerEntityId = typeof asRecord(scene?.settings).playerEntityId === 'string' ? String(asRecord(scene?.settings).playerEntityId)
-				: classifierCharacters.find(row => asRecord(row.state).isProtagonist === true)?.id ?? null;
-			return sceneBasicsFallback({
-				service: await classifierDecisionService(), narration, playerText, storyId: job.storyId,
-				characters: classifierCharacters.filter(row => row.status === 'active').map(row => { const state = asRecord(row.state);
-					return { id: row.id, name: row.name, aliases: asStringArray(state.aliases), present: state.isPresent === true || state.present === true }; }),
-				locations: classifierLocations, currentLocationId: scene?.currentLocationId ?? null, playerEntityId,
-			});
-		}).catch(() => null) : null;
-		if (!basics) throw error;
-		Object.assign(logMetadata, { classifierFailed: describeBackendJobError(error).slice(0, 300), fallback: 'decisions_scene_basics', fallbackModel: basics.model });
-		extractionResult = { text: basics.text, model: basics.model, endpoint: '', durationMs: 0, promptChars: 0, responseChars: basics.text.length, usage: emptyServerGenerationUsage() };
-	}
-	const postGenerationSources = await timePhase(recorder, 'job.extract_turn_state.revalidate_sources_after_generation', {}, validateSources);
-	if (postGenerationSources.error) return skip(postGenerationSources.error, 'not_started');
-
-	let parsedUpdate: ReturnType<typeof parseStateExtractionResult> | null = null;
-	let applyStarted = false;
-	try {
-		try {
-			parsedUpdate = timePhaseSync(recorder, 'job.extract_turn_state.parse_update', {}, () => parseStateExtractionResult(extractionResult.text,scene));
-		} catch (validationError) {
-			// A retried (compact recovery) answer gets the same repair and salvage as a first answer.
-			await log('error', extractionResult, {
-				parseOutcome: 'error', applyOutcome: 'not_started', repairPlanned: true,
-			}, { snapshot: 'output', error: validationError });
-			// The Decisions model fills invalid judgment fields before a second Classifier call is spent.
-			const decisions = await classifierDecisionService();
-			const judged = decisions ? await timePhase(recorder, 'job.extract_turn_state.decision_judgments', {}, () => decideExtractionJudgments({
-				service: decisions, text: extractionResult.text, narration, characters: classifierCharacters, storyId: job.storyId, scene,
-			})) : null;
-			if (judged) {
-				parsedUpdate = judged.parsed;
-				Object.assign(logMetadata, { decisionJudgments: judged.decided });
-			} else {
-				const repairSources = await timePhase(recorder, 'job.extract_turn_state.revalidate_sources_before_repair', {}, validateSources);
-				if (repairSources.error) return skip(repairSources.error, 'before_repair');
-				request = classifierRepairRequest(classifierSystem, classifierGeneration, extractionResult, validationError, context);
-				const initialExtractionText = extractionResult.text;
-				const repaired = await callClassifier('repair');
-				if (!repaired.ok) throw repaired.error;
-				extractionResult = repaired.result;
-				const repairedSources = await timePhase(recorder, 'job.extract_turn_state.revalidate_sources_after_repair', {}, validateSources);
-				if (repairedSources.error) return await skip(repairedSources.error, 'not_started');
-				parsedUpdate = timePhaseSync(recorder, 'job.extract_turn_state.parse_repaired_update', {}, () => scene
-					? parseStateExtractionResult(extractionResult.text,scene) : parseRepairedStateExtraction(extractionResult.text, initialExtractionText));
-				if (parsedUpdate.warnings.length) Object.assign(logMetadata, { salvageWarnings: parsedUpdate.warnings });
-			}
-		}
-		if (parsedUpdate.shapeFixes?.length) Object.assign(logMetadata, { shapeFixes: parsedUpdate.shapeFixes.slice(0, 12) });
-		if (parsedUpdate.operationCount > 0) {
-			const decisions = await classifierDecisionService();
-			if (decisions) {
-				const verified = await timePhase(recorder, 'job.extract_turn_state.decision_verify', {
-					operationCount: parsedUpdate.operationCount,
-				}, () => verifyExtractedChanges({ service: decisions, parsed: parsedUpdate!, playerText, narration, storyId: job.storyId }));
-				if (verified.dropped.length) Object.assign(logMetadata, { decisionDropped: verified.dropped });
-				parsedUpdate = verified.parsed;
-			}
-		}
-		const realDueEventCandidates = dueEventCandidates.filter(candidate => !isFactionCueCandidate(candidate.id));
-		const feedback = scenePrior ? guardDueFeedback(dueEventCandidates,parsedUpdate.dueEventFeedback,narration)
-			: parsedUpdate.dueEventFeedback;
-		const applyFeedback = async (transaction?: ProcessorTransaction) => {
-			const source = {storyId: job.storyId, assistantEntryId, playerText, narration, sourceFingerprint, feedback,
-				...(transaction ? {transaction} : {})};
-			const ids = realDueEventCandidates.length ? await applyDueEventFeedback({
-				...source, currentTurn: timelineTurn ?? 0, candidates: realDueEventCandidates,
-			}) : [];
-			if (factionCue.success && dueEventCandidates.some(candidate => isFactionCueCandidate(candidate.id))) {
-				await applyFactionCueFeedback({...source, cue: factionCue.data});
-			}
-			return ids;
-		};
-		const feedbackAppliedEventIds = scenePrior ? [] : await applyFeedback();
-		if (!scenePrior && parsedUpdate.operationCount === 0) {
-			await timePhase(recorder, 'job.extract_turn_state.log_success', {}, () => log('success', extractionResult, {
-				parseOutcome: 'valid', applyOutcome: 'no_changes', operationCount: 0,
-				finishReason: extractionResult.finishReason ?? null,
-				reasoningTokens: extractionResult.usage.reasoningTokens ?? null,
-			}, { snapshot: 'output' }));
-			return { status: feedbackAppliedEventIds.length ? 'event_feedback_applied' : 'no_changes',
-				operationCount: 0, eventIds: feedbackAppliedEventIds, chapterSummaryJobId };
-		}
-
-		applyStarted = true;
-		const serializedApply = await timePhase(recorder, 'job.extract_turn_state.serialized_apply', {
-			operationCount: parsedUpdate.operationCount,
-		}, () => getDb().transaction(async (tx) => {
-			await tx.execute(deferredExtractionStoryLockSql(job.storyId));
-			const [currentJob] = await tx.select({
-				status: backendJobs.status,
-				lockedAt: backendJobs.lockedAt,
-				lockedBy: backendJobs.lockedBy,
-				metadata: backendJobs.metadata,
-			}).from(backendJobs)
-				.where(and(eq(backendJobs.id, job.id), eq(backendJobs.storyId, job.storyId)))
-				.for('update')
-				.limit(1);
-			if (!currentJob
-				|| currentJob.status !== 'running'
-				|| currentJob.lockedAt !== job.lockedAt
-				|| currentJob.lockedBy !== job.lockedBy) {
-				throw new Error(`Deferred extraction job claim was lost before apply: ${job.id}`);
-			}
-			const currentReceipt = deferredExtractionAppliedReceipt({ metadata: currentJob.metadata, payload: job.payload });
-			if (currentReceipt) return { alreadyApplied: currentReceipt } as const;
-			const persistApplyReceipt = async (receipt: Omit<DeferredExtractionAppliedReceipt, 'appliedAt'>) => {
-				const appliedAt = nowIso();
-				const storedReceipt: DeferredExtractionAppliedReceipt = { ...receipt, appliedAt };
-				const [marked] = await tx.update(backendJobs).set({
-					metadata: {
-						...asRecord(currentJob.metadata),
-						deferredExtractionApplyReceipt: storedReceipt,
-					},
-					updatedAt: appliedAt,
-				}).where(claimedBackendJobWhere(job)).returning({ id: backendJobs.id });
-				if (!marked) throw new Error(`Deferred extraction job claim was lost while recording apply: ${job.id}`);
-				return storedReceipt;
-			};
-			const [story] = await tx.select({ serverVersion: stories.serverVersion })
-				.from(stories)
-				.where(eq(stories.id, job.storyId))
-				.for('update')
-				.limit(1);
-			if (!story) throw new Error(`Story not found: ${job.storyId}`);
-
-			if (scenePrior && story.serverVersion !== scenePrior.revision + 1) {
-				return {sourceError:'stale_scene_revision'} as const;
-			}
-			const applySources = await loadDeferredExtractionSourcePair({
-				storyId: job.storyId,
-				playerEntryId,
-				assistantEntryId,
-				playerText,
-				narration,
-			}, tx, true);
-			if (applySources.error) {
-				return { sourceError: applySources.error } as const;
-			}
-			if (scenePrior && asRecord(applySources.entries.find(e=>e.id===assistantEntryId)?.metadata).scenePriorRevision!==scenePrior.revision) {
-				return {sourceError:'scene_marker_changed'} as const;
-			}
-			const sourcePosition = applySources.entries.find((entry) => entry.id === assistantEntryId)?.position;
-			if (typeof sourcePosition !== 'number') {
-				return { sourceError: 'source_entry_position_missing' } as const;
-			}
-			const [laterNarration] = await tx.select({ id: storyEntries.id })
-				.from(storyEntries)
-				.where(and(
-					eq(storyEntries.storyId, job.storyId),
-					eq(storyEntries.type, 'narration'),
-					gt(storyEntries.position, sourcePosition),
-					sql`coalesce(${storyEntries.metadata}->>'nonCanon', 'false') <> 'true'`,
-					sql`coalesce(${storyEntries.metadata}->>'actionType', '') <> 'ooc'`,
-					sql`coalesce(${storyEntries.metadata}->>'narrativeMode', '') <> 'ooc'`,
-				))
-				.orderBy(asc(storyEntries.position))
-				.limit(1);
-			const suppressedTransientState = Boolean(laterNarration);
-			if (scenePrior && laterNarration) return {sourceError:'later_scene'} as const;
-			const update = suppressedTransientState
-				? preserveDurableDeferredState(parsedUpdate!.update)
-				: parsedUpdate!.update;
-			const hasOps = deferredStateUpdateHasOperations(update);
-			let serverVersion = story.serverVersion;
-			let applied;
-			if (hasOps) {
-				const [versionRow] = await tx.update(stories).set({
-					serverVersion: sql`${stories.serverVersion} + 1`,
-					updatedAt: nowIso(),
-				}).where(eq(stories.id, job.storyId)).returning({ serverVersion: stories.serverVersion });
-				if (!versionRow) throw new Error(`Story not found while applying deferred state: ${job.storyId}`);
-				serverVersion = versionRow.serverVersion;
-				applied = await applyValidatedTurnUpdate({
-					...(scenePrior ? {sceneEvidence:true} : {}),
-					storyId: job.storyId,
-					playerEntryId,
-					assistantEntryId,
-					narration: suppressedTransientState ? '' : narration,
-					update,
-					parseWarnings: parsedUpdate!.warnings,
-					retrievedMemoryIds: asStringArray(payload.retrievedMemoryIds),
-					serverVersion,
-					mode: 'supplemental',
-					timelineTurn,
-					suppressCurrentNpcAgency: suppressedTransientState,
-					memorySettings,
-				}, {
-					transaction: tx,
-					enqueueProjectionJobs: false,
-				});
-			} else {
-				applied = {
-					eventIds: [] as string[],
-					patchIds: [] as string[],
-					memoryNodeIds: [] as string[],
-					warnings: [] as string[],
-					effects: [] as ApplyTurnUpdateResult['effects'],
-				};
-			}
-			if (scenePrior) {
-				if (!hasOps) await closeEmptySceneOperation(tx,job.storyId,assistantEntryId,scenePrior.revision,sourceFingerprint,sourcePosition);
-				applied.eventIds.push(...await applyFeedback(tx));
-				if (dueEventCandidates.length) {
-					const [current] = await tx.select({version:stories.serverVersion}).from(stories).where(eq(stories.id,job.storyId));
-					serverVersion = current.version;
-				}
-			}
-			if (suppressedTransientState) applied.warnings.push(DEFERRED_STALE_TRANSIENT_WARNING);
-			if (hasOps && (applied.eventIds.length > 0 || applied.memoryNodeIds.length > 0 || applied.patchIds.length > 0)) {
-				await enqueueTurnProjectionJobs({
-					storyId: job.storyId,
-					eventIds: applied.eventIds,
-					memoryNodeIds: applied.memoryNodeIds,
-					patchIds: applied.patchIds,
-					serverVersion,
-					chapterDedupeKey: `chapter-summary-${assistantEntryId}`,
-					memorySettings,
-				}, tx);
-			}
-			await persistApplyReceipt({
-				assistantEntryId,
-				serverVersion,
-				operationCount: hasOps ? parsedUpdate!.operationCount : 0,
-				suppressedTransientState,
-				noChanges: !hasOps,
-				eventIds: applied.eventIds,
-				patchIds: applied.patchIds,
-				memoryNodeIds: applied.memoryNodeIds,
-				warnings: applied.warnings,
-				sourceFingerprint,
-				effects: applied.effects.map(summarizeGameplayEffect),
-			});
-			return {
-				serverVersion,
-				applied,
-				suppressedTransientState,
-				noChanges: !hasOps,
-			} as const;
-		}));
-		if ('alreadyApplied' in serializedApply) {
-			await log('success', extractionResult, { parseOutcome: 'valid', applyOutcome: 'already_applied' }, { snapshot: 'none' });
-			return {
-				status: 'already_applied',
-				...serializedApply.alreadyApplied,
-				chapterSummaryJobId,
-			};
-		}
-		if ('sourceError' in serializedApply) {
-			return await skip(serializedApply.sourceError!, 'valid');
-		}
-		const { applied, serverVersion, suppressedTransientState, noChanges } = serializedApply;
-		await timePhase(recorder, 'job.extract_turn_state.log_success', {}, () => log('success', extractionResult, {
-			parseOutcome: 'valid',
-			applyOutcome: noChanges ? 'no_changes' : 'applied',
-			operationCount: noChanges ? 0 : parsedUpdate!.operationCount,
-			suppressedTransientState,
-			appliedEventCount: applied.eventIds.length,
-			appliedPatchCount: applied.patchIds.length,
-			appliedMemoryNodeCount: applied.memoryNodeIds.length,
-			applyWarningCount: applied.warnings.length,
-			finishReason: extractionResult.finishReason ?? null,
-			reasoningTokens: extractionResult.usage.reasoningTokens ?? null,
-		}, { snapshot: 'output' }));
-		return {
-			status: noChanges ? scenePrior && applied.eventIds.length ? 'event_feedback_applied' : 'no_changes' : 'applied',
-			serverVersion,
-			operationCount: noChanges ? 0 : parsedUpdate.operationCount,
-			...(noChanges && suppressedTransientState ? { skipped: 'later_turn_transient_state' } : {}),
-			suppressedTransientState,
-			parseWarnings: parsedUpdate.warnings.length,
-			warnings: applied.warnings,
-			eventIds: applied.eventIds,
-			patchIds: applied.patchIds,
-			memoryNodeIds: applied.memoryNodeIds,
-			effects: applied.effects.map(summarizeGameplayEffect),
-			chapterSummaryJobId,
-		};
-	} catch (error) {
-		await timePhase(recorder, 'job.extract_turn_state.log_error', {}, () => log('error', extractionResult, {
-			parseOutcome: parsedUpdate ? 'valid' : 'error',
-			applyOutcome: applyStarted ? 'error' : 'not_started',
-			operationCount: parsedUpdate?.operationCount ?? null,
-			finishReason: extractionResult.finishReason ?? null,
-			reasoningTokens: extractionResult.usage.reasoningTokens ?? null,
-		}, { snapshot: 'output', error }));
-		throw error;
-	}
-}
-
 async function processBackendJob(job: BackendJobRow, recorder?: TimingRecorder): Promise<Record<string, unknown>> {
 	const type = job.type as BackendJobType;
 	return timePhase(recorder, `job.${type}.total`, {
@@ -3647,8 +2811,6 @@ async function processBackendJob(job: BackendJobRow, recorder?: TimingRecorder):
 				return indexCanonicalRecordsJob(job);
 			case 'sync_story_vault':
 				return syncStoryVault(job, recorder);
-			case 'extract_turn_state':
-				return extractTurnState(job, recorder);
 			case 'continuity_audit':
 				// Retired: nothing reads its warnings. Older queued rows complete without work.
 				return { status: 'retired' };
@@ -3694,7 +2856,7 @@ async function runClaimedJob(job: AnyBackendJobRow): Promise<{
 	const campaignJob = job.storyId ? { ...job, storyId: job.storyId } : null;
 	try {
 		publishBackendJobStatus(job, 'running');
-		if (job.type === 'extract_turn_state' && campaignJob) await reconcileDeferredExtractionReceipt(campaignJob, 'running');
+		if (job.type === 'extract_turn_state') throw Object.assign(new Error('Turn state extraction is retired.'), { retryable: false });
 		const result = job.type === 'generate_image' ? await processImageJob(job)
 			: job.type === 'assistant_batch_child' ? await processAssistantBatchJob(job)
 			: campaignJob ? await processBackendJob(campaignJob, recorder)
@@ -3710,9 +2872,6 @@ async function runClaimedJob(job: AnyBackendJobRow): Promise<{
 			return { completed: false, result, timing: jobTimingReport(job, 'deferred', recorder.timings) };
 		}
 		const marked = await timePhase(recorder, 'job.mark_complete', {}, () => markBackendJobComplete(job));
-		if (marked && job.type === 'extract_turn_state' && campaignJob) {
-			await reconcileDeferredExtractionReceipt(campaignJob, deferredExtractionTerminalReceiptStatus(result), { result });
-		}
 		if (marked) publishBackendJobStatus(job, 'completed', { result });
 		return {
 			completed: marked,
@@ -3722,9 +2881,6 @@ async function runClaimedJob(job: AnyBackendJobRow): Promise<{
 	} catch (error) {
 		const message = describeBackendJobError(error);
 		const marked = await timePhase(recorder, 'job.mark_failed', { error: message }, () => markBackendJobFailed(job, error));
-		if (marked && job.type === 'extract_turn_state' && campaignJob) {
-			await reconcileDeferredExtractionReceipt(campaignJob, marked === 'failed' ? 'failed' : 'queued', { error: message });
-		}
 		if (marked) publishBackendJobStatus(job, 'failed', { error: message });
 		return {
 			completed: false,
@@ -3754,7 +2910,6 @@ export async function runDueBackendJobs(workerId = `worker_${Date.now()}`, limit
 	}
 	const concurrency = readGenerationConcurrency();
 	await mapWithConcurrency([...byStory.values()], concurrency, async (storyJobs) => {
-		// One turn per extraction, in order: each gets its own state packet, receipts and failure.
 		for (const job of storyJobs) {
 			const result = await runClaimedJob(job);
 			timings.push(result.timing);
@@ -3917,49 +3072,6 @@ function loadMemoryCoverageInputs(db: ProcessorDb, storyId: string) {
 	]);
 }
 
-export async function recoverMemoryCoverage(input: { storyId: string; limit?: number; order?: 'oldest' | 'recent' }): Promise<Record<string, unknown>> {
-	const limit = Math.max(1, Math.min(25, Math.trunc(input.limit ?? 1)));
-	const db = getDb();
-	const [[entries, jobs], story] = await Promise.all([
-		loadMemoryCoverageInputs(db, input.storyId),
-		db.select({ serverVersion: stories.serverVersion }).from(stories).where(eq(stories.id, input.storyId)).limit(1),
-	]);
-	const gaps = findMemoryCoverageGaps(entries, jobs);
-	const recoverable = gaps.filter((gap) => gap.reason === 'missing' || gap.reason === 'outdated');
-	const queued: Array<Record<string, unknown>> = [];
-	const ordered = input.order === 'recent' ? [...recoverable].reverse() : recoverable;
-	for (const gap of ordered.slice(0, limit)) {
-		if (!gap.player) continue;
-		const metadata = asRecord(gap.assistant.metadata);
-		const clientTurnId = typeof metadata.clientTurnId === 'string' && metadata.clientTurnId.trim()
-			? metadata.clientTurnId.trim()
-			: gap.assistant.id.replace(/^narration_/, '');
-		const jobId = await enqueueTurnStateExtractionJob({
-			storyId: input.storyId,
-			playerEntryId: gap.player.id,
-			assistantEntryId: gap.assistant.id,
-			playerText: gap.player.content,
-			narration: gap.assistant.content,
-			clientTurnId,
-			timelineTurn: typeof metadata.timelineTurn === 'number' ? Math.max(0, Math.trunc(metadata.timelineTurn)) : Math.max(0, Math.floor(gap.assistant.position / 2)),
-			serverVersion: gap.assistant.serverVersion ?? story[0]?.serverVersion ?? 0,
-			retrievedMemoryIds: Array.isArray(metadata.retrievedMemoryIds) ? metadata.retrievedMemoryIds.filter((value): value is string => typeof value === 'string') : [],
-			memorySettings: asRecord(metadata.memorySettings) as { chapterThreshold?: number; postChapterBuffer?: number; chaptersPerArc?: number },
-		});
-		queued.push({ assistantEntryId: gap.assistant.id, position: gap.assistant.position, jobId, reason: gap.reason });
-	}
-	return {
-		ok: true,
-		storyId: input.storyId,
-		order: input.order ?? 'oldest',
-		inspectedGaps: gaps.length,
-		recoverableSources: recoverable.length,
-		queued,
-		remainingRecoverable: Math.max(0, recoverable.length - queued.length),
-		manualReview: gaps.filter((gap) => gap.reason === 'failed' || gap.reason === 'outdated').map((gap) => ({ assistantEntryId: gap.assistant.id, position: gap.assistant.position, reason: gap.reason })),
-	};
-}
-
 const MEMORY_STAGE_JOB_TYPES: Record<keyof MemoryStageFreshnessReport, readonly string[]> = {
 	checkpoint: ['refresh_scene_checkpoint'],
 	consolidation: ['summarize_chapter', 'rollup_arc', 'rollup_saga'],
@@ -4050,7 +3162,6 @@ export function summarizeBackendJobs(
 	const delayedJobs = { ...readyJobs };
 	const runningJobs: BackendJobPreview[] = [];
 	const recentFailures: BackendJobPreview[] = [];
-	const memoryProcessing = { complete: 0, failed: 0, waiting: 0, running: 0 };
 
 	let total = 0;
 	for (const row of rows) {
@@ -4058,15 +3169,10 @@ export function summarizeBackendJobs(
 		total += weight;
 		byStatus[row.status] = (byStatus[row.status] ?? 0) + weight;
 		byType[row.type] = (byType[row.type] ?? 0) + weight;
-		if (row.type === 'extract_turn_state') {
-			if (row.status === 'complete') memoryProcessing.complete += weight;
-			else if (row.status === 'failed') memoryProcessing.failed++;
-			else if (row.status === 'running') memoryProcessing.running++;
-			else if (row.status === 'queued' || row.status === 'retry') memoryProcessing.waiting++;
-		}
 		if (row.storyId) storyIds.add(row.storyId);
 
-		if (row.status === 'queued' || row.status === 'retry') {
+		const retiredExtraction = row.type === 'extract_turn_state';
+		if (!retiredExtraction && (row.status === 'queued' || row.status === 'retry')) {
 			const due = Date.parse(row.runAfter);
 			const bucket = due <= now ? readyJobs : delayedJobs;
 			bucket.count++;
@@ -4074,8 +3180,10 @@ export function summarizeBackendJobs(
 			if (bucket === readyJobs) readyByType[row.type] = (readyByType[row.type] ?? 0) + 1;
 		}
 
-		if (row.status === 'running') runningJobs.push(row);
-		if (row.status === 'failed' || (row.status === 'retry' && row.lastError)) {
+		if (!retiredExtraction && row.status === 'running') runningJobs.push(row);
+		// Retired extraction rows stay visible in historical status/type totals and the job list,
+		// but they are not live work or active failures after the workflow was removed.
+		if (!retiredExtraction && (row.status === 'failed' || (row.status === 'retry' && row.lastError))) {
 			if (!isSupersededJobFailure(row, latestCompletedCreatedAt)) {
 				const classification = classifyBackendJobFailure(row.lastError);
 				const sourceVersion = backendJobSourceVersion(row);
@@ -4114,7 +3222,6 @@ export function summarizeBackendJobs(
 
 	return {
 		total,
-		memoryProcessing,
 		memoryStageFreshness: stageFreshness(rows, latestCompletedCreatedAt),
 		queued: byStatus.queued ?? 0,
 		retry: byStatus.retry ?? 0,

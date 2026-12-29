@@ -82,19 +82,19 @@ describe('terminal prompt settings client', () => {
 	it('builds prompt override patches without changing provider or model settings', () => {
 		const rows = [
 			setting('narrative', 'Old custom prompt'),
-			setting('classifier', null),
+			setting('memory', null),
 		];
 
 		const patch = buildPromptOverridePatch(rows, {
 			narrative: '',
-			classifier: 'Return strict JSON.',
+			memory: 'Return strict JSON.',
 		});
 
 		// Exactly the prompt field: a resolved provider, model or sampling value would reach the
 		// server as a connection/parameter patch and could create profiles or phantom overrides.
 		expect(patch).toEqual([
 			{ serviceId: 'narrative', systemPromptOverride: null },
-			{ serviceId: 'classifier', systemPromptOverride: 'Return strict JSON.' },
+			{ serviceId: 'memory', systemPromptOverride: 'Return strict JSON.' },
 		]);
 		for (const row of patch) {
 			for (const key of ['providerType', 'baseUrl', 'model', 'apiKeyRef', 'temperature', 'maxTokens', 'contextBudget', 'enabled', 'metadata']) {
@@ -104,13 +104,13 @@ describe('terminal prompt settings client', () => {
 	});
 
 	it('leaves unchanged prompts out of the patch', () => {
-		const rows = [setting('narrative', 'Same prompt'), setting('classifier', null)];
-		expect(buildPromptOverridePatch(rows, { narrative: 'Same prompt', classifier: '   ' })).toEqual([]);
+		const rows = [setting('narrative', 'Same prompt'), setting('memory', null)];
+		expect(buildPromptOverridePatch(rows, { narrative: 'Same prompt', memory: '   ' })).toEqual([]);
 	});
 
 	it('loads terminal LLM settings from the shared settings endpoint', async () => {
 		fetchMock.mockResolvedValue(engineResponse('settings.llm.list', {
-			settings: [setting('narrative', 'Old custom prompt')],
+			settings: [setting('narrative', 'Old custom prompt'), setting('classifier', 'Obsolete')],
 		}));
 
 		const rows = await loadTerminalPromptSettings();

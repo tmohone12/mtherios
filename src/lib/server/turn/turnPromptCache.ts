@@ -5,7 +5,6 @@ import type { TurnRequest } from '$lib/contracts/memory';
 import { chaptersForPromptContinuity } from './promptPacket';
 import type { ServerGenerationOptions } from './provider';
 import { resolveServiceGeneration } from '$lib/server/engine/llmSettings';
-import { unsettledTurnStateExtractions } from '$lib/server/jobs/outbox';
 import type { TurnContext } from './context';
 import { countTokens, truncateToTokenBudget } from '$lib/utils/tokens';
 import { sliceWellFormedText, toWellFormedText } from './wellFormedText';
@@ -14,7 +13,6 @@ import type { RetainedMapping, RetainedRange } from './promptReceipt';
 import { serviceTierOption } from '$lib/contracts/modelTasks';
 import { resolveStoryNarrativePreset } from '$lib/server/engine/promptPresets';
 import { stableJson, hashText, type ResolvedGenerationService, asRecord } from './turnValues';
-import { unsettledStateNotice } from './turnRecovery';
 import type { PreparedTurnContext } from './turnContext';
 
 
@@ -210,7 +208,6 @@ function preparedTurnFreshness(prepared: PreparedTurnContext): PreparedCacheEntr
 		narrativeSettingFingerprint: preparedNarrativeSettingFingerprint(prepared.narrativeService.setting),
 		authoredContextFingerprint: prepared.authoredContext.fingerprint,
 		narrativePresetFingerprint: stableJson(prepared.narrativePresetUse),
-		gameplayNotice: prepared.ctxWithTimeline.gameplayNotice ?? null,
 	};
 }
 
@@ -224,9 +221,7 @@ async function isPreparedTurnFresh(entry: PreparedCacheEntry): Promise<boolean> 
 	const setting = narrative.setting;
 	const authoredContext = await loadAuthoredGmContext(entry.prepared.ctxWithTimeline);
 	const preset = entry.prepared.oocMode ? null : await resolveStoryNarrativePreset(entry.prepared.request.storyId);
-	const gameplayNotice = unsettledStateNotice(await unsettledTurnStateExtractions(entry.prepared.request.storyId).catch(() => []));
 	return Boolean(story)
-		&& gameplayNotice === entry.freshness.gameplayNotice
 		&& stableJson(preset?.use ?? null) === entry.freshness.narrativePresetFingerprint
 		&& hashText(stableJson(asRecord(story.metadata).sceneCheckpoint ?? null)) === entry.freshness.sceneCheckpointFingerprint
 		&& preparedSceneSelectionFingerprint(story) === entry.freshness.sceneSelectionFingerprint
@@ -297,7 +292,6 @@ type PreparedCacheEntry = {
 		authoredContextFingerprint: string;
 		narrativePresetFingerprint: string;
 		/** An earlier turn's extraction can finish or fail without changing the story version. */
-		gameplayNotice: string | null;
 	};
 	prepared: PreparedTurnContext;
 };

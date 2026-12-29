@@ -5,7 +5,6 @@ vi.mock('$lib/server/engine/llmSettings', () => ({ resolveServiceGeneration: vi.
 vi.mock('./jev', async original => ({ ...await original<typeof import('./jev')>(), askJevChoices: mocks.ask }));
 import { checkActorRecord, resolveNarrationCheck } from './decisionCheck';
 import { resolveTurnCheck } from './orchestrator';
-import { stateExtractionNarration } from './promptPacket';
 import { checkTierFromRoll, drawCheckTier, encodeOddsMarker, normalizeCheckOdds, parseCheckMarker } from '$lib/utils/dice';
 import { formatNarrative } from '$lib/utils/narrativeHtml';
 
@@ -75,6 +74,5 @@ describe('turn wiring and display', () => {
 		const marker = encodeOddsMarker({ ability: 'Swordplay', description: 'Disarm the guard', tier: 'success_cost', odds: normalizeCheckOdds({ success: 0.5, success_cost: 0.3, failure: 0.15, failure_complication: 0.05 }), source: 'decisions' });
 		const html = formatNarrative(`Before.\n\n${marker}\n\nAfter.`);
 		expect(html).toContain('Swordplay check'); expect(html).toContain('Success at a cost'); expect(html).toContain('%');
-		expect(stateExtractionNarration(`Before. ${marker}`)).toBe('Before. [Check: Swordplay (Disarm the guard): success at a cost]');
 	});
 });

@@ -3,8 +3,7 @@ import { afterAll, beforeAll, beforeEach, expect, test, vi } from 'vitest';
 import { sql, eq } from 'drizzle-orm';
 import { applyValidatedTurnUpdate, parseTurnUpdate } from '$lib/server/turn/patchValidator';
 import { enqueueFactionCadenceJob, enqueueTurnProjectionJobs, stableJobId } from '$lib/server/jobs/outbox';
-import { buildTurnPrompt, buildStateExtractionPrompt } from '$lib/server/turn/promptPacket';
-import { preserveDurableDeferredState } from '$lib/server/jobs/processor';
+import { buildTurnPrompt } from '$lib/server/turn/promptPacket';
 import { stories, entities, factions, factionGoals, factionMemberships, factionResources, npcBeliefs, npcEventLinks, relationships, agreements, storyEvents, storyThreads } from '$lib/server/db/schema';
 import { actorPacket, intentionBrief, record } from './intentions';
 import type { TurnContext } from '$lib/server/turn/context';
@@ -179,7 +178,7 @@ integration.each(['aid','pressure'])('closes the actual extraction → %s intent
  const persist=async(entry:string,position:number,narration:string,update:unknown,stale=false)=>{
   await db.execute(sql`insert into story_entries(id,story_id,type,content,position) values(${entry},${f.key},'narration',${narration},${position}) on conflict do nothing`);
   const parsed=parseTurnUpdate({update});expect(parsed.warnings).toEqual([]);
-  return applyValidatedTurnUpdate({storyId:f.key,playerEntryId:entry+'_player',assistantEntryId:entry,narration,update:stale?preserveDurableDeferredState(parsed.update):parsed.update,parseWarnings:[],retrievedMemoryIds:[],serverVersion:position,mode:'supplemental',timelineTurn:position,suppressCurrentNpcAgency:stale},{enqueueProjectionJobs:false});
+  return applyValidatedTurnUpdate({storyId:f.key,playerEntryId:entry+'_player',assistantEntryId:entry,narration,update:parsed.update,parseWarnings:[],retrievedMemoryIds:[],serverVersion:position,mode:'supplemental',timelineTurn:position,suppressCurrentNpcAgency:stale},{enqueueProjectionJobs:false});
  };
  const firstEntry=f.key+'_first';const applied=await persist(firstEntry,10,learned,initial);
  expect(applied.warnings).toEqual([]);
@@ -197,7 +196,6 @@ integration.each(['aid','pressure'])('closes the actual extraction → %s intent
  expect(wakes).toHaveLength(2);expect(wakes.find(row=>row.type==='evaluate_world_sim_tick')?.payload).toMatchObject({materialFactionIds:[f.supplier]});
  expect(packet.actor.relationships).toEqual([expect.objectContaining({kind:disposition})]);expect(packet.actor.obligations).toEqual([expect.objectContaining({status:'active',terms:learned.slice(0,240)})]);
  expect(JSON.stringify(packet)).not.toMatch(/PRIVATE_RIVAL_PLAN|UNSHARED_MEMBER_SECRET/);
- expect(buildStateExtractionPrompt('',learned)).toContain('timeline_events.actor_claims');
  expect(await reviewFactionIntentions(f.key,'observed-council',[f.supplier])).toMatchObject({reviewed:1,createdEvents:0});
  const latest=controls.plannerPackets.at(-1);expect(latest.evidence.some((e:any)=>e.claim===learned)).toBe(true);expect(latest.actor.decisionActorIds).toEqual([maera]);
  const [story]=await db.select().from(stories).where(eq(stories.id,f.key));const workflow=record(record(story.metadata).factionWorkflow),attempt=(workflow.attempts as any[]).at(-1);
@@ -1096,16 +1094,10 @@ integration.each(['failed','refused'])('stage three sourced %s after verificatio
  expect(await advanceNegotiation(f.key,'observed_non_delivery',a.adapter,f.projectId)).toMatchObject({repeated:true});await advanceNegotiation(f.key,'later_non_delivery',a.adapter,f.projectId);
  expect((await getDb().select().from(factionResources).where(eq(factionResources.id,f.sr)))[0]).toMatchObject({amount:100,metadata:{reservedGrain:0}});expect((await getDb().select().from(factionResources).where(eq(factionResources.id,f.rr)))[0].amount).toBe(10);expect(a.counts).toEqual({plan:3,decide:3});
 },30000);
-integration('stage three early private report enters only the named actor packet, and stale extraction cannot overwrite a newer relationship',async()=>{
- const f=await verificationFixture(),db=getDb(),a=verificationAdapter(),relation=f.key+'_canon_relation',packets:any[]=[];await day(f.key,1);const r=await receivedReport(f);
+integration('stage three early private report enters only the named actor packet',async()=>{
+ const f=await verificationFixture(),packets:any[]=[];await day(f.key,1);const r=await receivedReport(f);
  const scoped=verificationAdapter(packets);await reusableCommit(f,f.projectId,scoped.adapter);
  expect(JSON.stringify(packets.find(p=>p.actor.id===f.supplier))).not.toContain('observer reports');expect(packets.find(p=>p.actor.id===f.supplier).verification.status).toBe('unknown');expect(packets.find(p=>p.actor.id===f.recipient).verification.claim).toMatchObject({eventId:r.eventId,text:r.input.claimText});
- await db.execute(sql`insert into relationships(id,story_id,source_entity_id,target_entity_id,type,label,strength,metadata,source_event_ids) values(${relation},${f.key},${f.owner},${f.recipientOwner},'allied-with','Reviewed newer gratitude',0.8,${JSON.stringify({knownBy:[f.owner]})}::jsonb,${JSON.stringify([f.subjectId])}::jsonb)`);
- const narration='League steward and Regency steward review an earlier harvest estimate.';
- const stale=preserveDurableDeferredState(parseTurnUpdate({update:{relationships:[{sourceName:'League steward',targetName:'Regency steward',type:'allied-with',label:'Obsolete earlier suspicion',strength:-50,bidirectional:false,known_by:['League steward'],evidence:narration}]}}).update);expect(stale.relationships).toEqual([]);
- const entry=f.key+'_stale_report';await db.execute(sql`insert into story_entries(id,story_id,type,content,position) values(${entry},${f.key},'narration',${narration},10)`);
- await applyValidatedTurnUpdate({storyId:f.key,playerEntryId:entry+'_player',assistantEntryId:entry,narration,update:stale,parseWarnings:[],retrievedMemoryIds:[],serverVersion:10,mode:'supplemental',timelineTurn:0,suppressCurrentNpcAgency:true},{enqueueProjectionJobs:false});
- expect((await db.select().from(relationships).where(eq(relationships.id,relation)))[0]).toMatchObject({label:'Reviewed newer gratitude',strength:.8});
 },30000);
 integration('stage three new sourced contradiction during acceptance rejects all agreement/reservation mutations',async()=>{
  const f=await verificationFixture(),a=verificationAdapter();await advanceNegotiation(f.key,'offer',a.adapter,f.projectId);await advanceNegotiation(f.key,'counter',a.adapter,f.projectId);await day(f.key,1);

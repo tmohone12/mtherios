@@ -74,14 +74,3 @@ export function selectClassifierPrior(registry: FrozenRegistry, playerText: stri
 		characters, agreements, factions, locations, items, campaignMetadata: { campaignState, meters },
 		ambiguous: where.ambiguous + mentioned.ambiguous + focus.ambiguous + focus.tentative.length };
 }
-
-export function renderPriorCharacters(prior: ClassifierPrior) {
-	return [
-		'People before this turn (revision ' + prior.revision + '). Reuse exact IDs. A mention does not imply presence. Never restate a prior fact.',
-		prior.ambiguous ? 'Some names are unresolved. Do not add aliases or resolve ambiguous names from proximity.' : '',
-		JSON.stringify(prior.characters.map(({id,name,status,state}) => {
-			const {conditions:_conditions,playerSheet:_sheet,isProtagonist,aliases,...current} = state;
-			return {entityId:id,name,...(isProtagonist ? {player:true}:{}), ...(aliases.length ? {aliases}:{}), status, ...current};
-		})),
-	].filter(Boolean).join('\n');
-}

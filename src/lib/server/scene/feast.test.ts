@@ -3,9 +3,7 @@ import { feast, question, prose, candle, voyage, minimal, repeatClaim, queries }
 import { capture, compact } from '../evals/gmContinuity';
 import { compileDocument, projectScene } from './projection';
 import { guardSceneUpdate } from './integrity';
-import { parseStateExtractionResult } from '../turn/classifierExtraction';
-import { buildStateExtractionPrompt } from '../turn/promptPacket';
-import { buildStateExtractionResponseSchema } from '../turn/classifierExtraction';
+import { parseStateExtractionResult } from '../turn/worldUpdate';
 import { sceneFloorActors } from './actorTools';
 import { focusScene } from './selection';
 import { selectClassifierPrior } from './classifier';
@@ -34,15 +32,14 @@ it('passes every addressed guest and resolved heritage to Decisions and the GM, 
 	}
 });
 
-it('the classifier sees the existing holders, not every known agreement', () => {
+it('the validation snapshot includes the existing holders, not every known agreement', () => {
 	const {ctx} = feast();
 	const prior = selectClassifierPrior({...ctx,focus:focusScene(ctx,question,ctx,709),campaignMetadata:{}}, question, prose);
-	const prompt = buildStateExtractionPrompt(question, prose, buildStateExtractionResponseSchema(true).schema,
-		prior.characters, prior.agreements, prior.locations, prior.factions, prior.campaignMetadata, [voyage], prior.items, [], prior);
+	const prompt = JSON.stringify(prior);
 	expect(prior.characters.map(c => c.name)).toEqual(['Aureon','Aruaria','Mhea','Khiara IV','Vaeraerion']);
 	expect(prior.locations.map(l => l.id)).toEqual(['hall_ma']);
 	expect(prompt.includes('unrelated_')).toBe(false);
-	expect(prompt.split(candle).length - 1).toBeGreaterThanOrEqual(3);
+	expect(prior.characters.filter(row => JSON.stringify(row).includes(candle)).map(row => row.name)).toEqual(['Aruaria','Mhea']);
 });
 
 it('walks the dated wedding and renders only the addressed evidence in the serialized provider request',async () => {

@@ -41,7 +41,7 @@ const results = [];
 const replaySources = ['scripts/eval-turns.mjs', 'scripts/eval-pi-agent-loop.mjs', 'scripts/eval-gm-turns.mjs',
 	'src/lib/server/turn/continuityWindow.ts', 'src/lib/server/turn/chapterEvidence.ts', 'src/lib/server/evals/gmContinuity.ts', 'src/lib/server/turn/narrativePreset.ts', 'src/lib/server/turn/situationalRules.ts', 'src/lib/server/turn/gmLed.ts', 'scripts/eval-faction-settlement.mjs', 'evals/replay/court-intrigue.mjs',
 	'src/lib/server/evals/replayRunner.ts', 'src/lib/server/turn/orchestrator.ts', 'src/lib/server/turn/promptPacket.ts',
-	'src/lib/server/turn/provider.ts', 'src/lib/server/turn/jev.ts', 'src/lib/server/turn/turnMemoryEnvelope.ts',
+	'src/lib/server/turn/provider.ts', 'src/lib/server/turn/jev.ts', 'src/lib/server/turn/worldUpdate.ts',
 	'src/lib/contracts/memory.ts', 'src/lib/contracts/sourceFiles.ts', 'src/lib/server/engine/agentRuns.ts',
 	'src/lib/server/engine/agentRuntime.ts', 'src/lib/server/engine/sourceFiles.ts', 'src/lib/server/engine/assistantConversations.ts',
 	'src/lib/server/engine/assistantTools.ts', 'src/lib/server/memory/retrieval.ts', 'src/lib/server/memory/ranking.ts',
@@ -240,7 +240,7 @@ try {
 		: values['jev-inline-trial'] ? `Opt-in Jev inline replay: synthetic narration, real Decisions API, ${spendCapUsd} USD reported-spend cap.`
 			: 'Deterministic replay: real turn pipeline, synthetic provider responses, no model calls.');
 	process.env.REPLAY_API_KEY = modelConfig?.apiKey ?? (values['jev-inline-trial'] ? process.env.REPLAY_JEV_API_KEY : 'synthetic-only');
-	const { processTurn } = await load('turn/orchestrator');
+	const { submitAgentTurn: processTurn } = await load('engine/agentRuns');
 	const { promptRequestSummary } = await load('turn/promptReceipt');
 	function verifyNarrationReceipt(body, summary) {
 		const systemChars = summary.sections.find((section) => section.id === 'system').chars;
@@ -274,7 +274,7 @@ try {
 			migratedOverridePresetDocument('Always introduce a distant war courier during every quiet meal.') });
 		await selectStoryPromptPreset({ storyId, presetId: saved.preset.id });
 	};
-	await upsertLlmServiceSettings(['narrative', 'classifier'].map((serviceId) => ({ serviceId, enabled: true, providerType: modelConfig?.provider ?? 'openai', baseUrl: modelConfig?.baseUrl ?? 'http://replay.invalid/v1', model: modelConfig?.model ?? `replay-${serviceId}`, apiKeyRef: 'REPLAY_API_KEY', contextBudget: 12000, maxTokens: modelConfig ? 4096 : 2048, temperature: 0 })));
+	await upsertLlmServiceSettings([{ serviceId: 'narrative', enabled: true, providerType: modelConfig?.provider ?? 'openai', baseUrl: modelConfig?.baseUrl ?? 'http://replay.invalid/v1', model: modelConfig?.model ?? 'replay-narrative', apiKeyRef: 'REPLAY_API_KEY', contextBudget: 12000, maxTokens: modelConfig ? 4096 : 2048, temperature: 0 }]);
 	const scenarioFiles = (await readdir(resolve(root, 'evals/scenarios'))).filter((file) => file.endsWith('.jsonl')).sort();
 	const scenarios = (await Promise.all(scenarioFiles.map(async (file) => parseReplayScenarioJsonl(await readFile(resolve(root, 'evals/scenarios', file), 'utf8'), file)))).flat();
 	assert(scenarios.length > 0, 'No replay scenarios');
@@ -291,6 +291,12 @@ try {
 		for (const id of [...scenario.mustIncludeFactIds, ...scenario.mustNotRevealFactIds, ...(scenario.mustNotIncludeFactIds ?? [])]) assert(Object.hasOwn(factText, id), `No fact detector for ${id}`);
 		const storyId = `replay_story_${index}`;
 		const data = fixture(storyId, values.mutation, values.roll, scenario.storyFixture);
+		const clockCheck = !modelConfig && !values.roll && scenario.storyFixture === 'court-intrigue';
+		if (clockCheck) {
+			data.story.currentWorldTime = 'Day First Day, Silver Moon, 300 AC | 23:50';
+			data.narration = data.narration.replace('[Great Hall]', '[Time 23:50 | First Day, Silver Moon, 300 AC | Great Hall]');
+			data.extraction.time_delta = '20 minutes';
+		}
 		await db.insert(schema.stories).values(data.story);
 		await db.insert(schema.entities).values(data.entities);
 		await db.insert(schema.storyEntries).values(data.entries);
@@ -305,10 +311,7 @@ try {
 			if (modelConfig && url === `${modelConfig.baseUrl}/chat/completions`) {
 				assert(requests.length < 6, 'Replay exceeded six bounded model requests');
 				const body = JSON.parse(init.body);
-				if (values['prose-only'] && body.response_format) {
-					requests.push(body);
-					return Response.json({ id: `synthetic_classifier_${requests.length}`, model: body.model, choices: [{ message: { role: 'assistant', content: JSON.stringify(data.extraction) }, finish_reason: 'stop' }], usage: { prompt_tokens: 100, completion_tokens: 40, total_tokens: 140, cost: 0.0001 } });
-				}
+				assert(!body.response_format, 'Unexpected extraction request');
 				const remainingUsd = spendCapUsd - providerSpendUsd;
 				const observedRequestCap = costs.length ? Math.max(...costs) : 0;
 				if (remainingUsd <= 0 || (observedRequestCap && remainingUsd < observedRequestCap)) throw new Error(`Replay stopped before another model request: ${remainingUsd} USD remains under the spend cap`);
@@ -327,9 +330,9 @@ try {
 			}
 			if (url !== 'http://replay.invalid/v1/chat/completions') { forbiddenRequests.push(url); throw new Error(`Replay forbids external request: ${url}`); }
 			const body = JSON.parse(init.body);
-			assert(['replay-narrative', 'replay-classifier'].includes(body.model), 'Unexpected model request');
+			assert.equal(body.model, 'replay-narrative', 'Unexpected model request');
 			requests.push(body);
-			const content = body.model === 'replay-narrative' ? body.messages.at(-1).content.includes('Continue immediately after the result.') ? data.continuation : data.narration : JSON.stringify(data.extraction);
+			const content = `${data.narration}\n\n<update_world>${JSON.stringify(data.extraction)}</update_world>`;
 			return Response.json({ id: `fake_${requests.length}`, model: body.model, choices: [{ message: { role: 'assistant', content }, finish_reason: 'stop' }], usage: { prompt_tokens: 100, completion_tokens: 40, total_tokens: 140, prompt_tokens_details: { cached_tokens: 20 }, input_tokens_details: { cache_creation_tokens: 5 }, cost: 0.0001 } });
 		};
 		const request = { storyId, clientTurnId: `replay_turn_${index}`, playerText: scenario.playerAction, actionType: 'do', localVersion: 0,
@@ -339,7 +342,7 @@ try {
 		const totalLatencyMs = performance.now() - start;
 		assert.equal(forbiddenRequests.length, 0, 'Turn attempted an unapproved external service');
 		assert(requests.some((item) => !item.response_format), 'Narration provider was not exercised');
-		assert(requests.some((item) => item.response_format), `Extraction provider was not exercised: ${response.warnings.join('; ')}`);
+		assert(!requests.some(item => item.response_format), 'Unexpected classifier request');
 		assert.equal(response.gmTurnReceipt?.stateExtractionStatus, 'succeeded', JSON.stringify(response.gmTurnReceipt));
 		const generationCosts = (response.generationTimings ?? []).map((timing) => timing.providerCostUsd);
 		assert(generationCosts.length > 0, 'Completed turn did not return generation telemetry');
@@ -384,6 +387,10 @@ try {
 		assert.deepEqual(repeat.contextReceipt, response.contextReceipt, 'Idempotent replay lost the saved context receipt');
 		assert.equal(requests.length, requestCount, 'Idempotent replay generated again');
 		assert.deepEqual(await snapshot(), before, 'Idempotent replay duplicated canonical writes or jobs');
+		if (clockCheck) {
+			const [saved] = await db.select({ time: schema.stories.currentWorldTime }).from(schema.stories).where(eq(schema.stories.id, storyId));
+			assert.equal(saved.time, 'Day Second Day, Silver Moon, 300 AC | 00:10', 'Elapsed time must cross midnight exactly once');
+		}
 		results.push({ ...score, mutation: values.mutation, observed, idempotencyPassed: true, contextReceiptPassed: true, contextReceipt: response.contextReceipt, providerRequests: requests, narration: response.narration, warnings: response.warnings });
 		console.log(`${score.passed ? 'PASS' : 'FAIL'} ${scenario.id}: ${score.findings.map((finding) => `${finding.passed ? 'ok' : 'FAIL'} ${finding.label}`).join(', ')}`);
 	}
@@ -520,8 +527,6 @@ try {
 		console.log(`${passed ? 'PASS' : 'FAIL'} quiet-prose-model-001: quiet breakfast, relevant booking, two ordinary follow-ups, local danger`);
 	}
 	if (values['agent-loop']) {
-		// Separate classifier fixtures explicitly select helper-model mode.
-		await db.execute(sql`update shelves set settings=settings || jsonb_build_object('agentTools',jsonb_build_object('schemaVersion',1,'revision',1,'overrides',jsonb_build_object('gmLed',false)))`);
 		results.push(await runMemoryHealthFault({ db, schema, load }));
 		results.push(await runPiAgentLoop({ root: process.env.MYTHENGINE_REPLAY_SOURCE_PARENT || root, db, schema, load }));
 		results.push(await runAssistantApproval({ db, schema, load }));

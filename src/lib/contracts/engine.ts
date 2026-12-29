@@ -231,11 +231,6 @@ export const engineRetryJobArgsSchema = z.object({
 	expectedUpdatedAt: z.string().min(1).refine((value) => Number.isFinite(Date.parse(value)), 'Expected a valid job update timestamp.'),
 });
 
-export const engineMemoryRecoveryArgsSchema = z.object({
-	limit: z.number().int().min(1).max(25).default(1),
-	order: z.enum(['oldest', 'recent']).optional(),
-});
-
 export const SUMMARY_REBUILD_GENERATION_POLICY = 'historical-transcript-only-v4';
 
 export const engineRebuildSummariesArgsSchema = z.object({
@@ -587,6 +582,5 @@ export type EngineSecretSaveArgs = z.infer<typeof engineSecretSaveArgsSchema>;
 export type EngineFactionStandingSaveArgs = z.infer<typeof engineFactionStandingSaveArgsSchema>;
 export type EngineJobStatusArgs = z.infer<typeof engineJobStatusArgsSchema>;
 export type EngineRetryJobArgs = z.infer<typeof engineRetryJobArgsSchema>;
-export type EngineMemoryRecoveryArgs = z.infer<typeof engineMemoryRecoveryArgsSchema>;
 export type EngineStoryVaultSyncJobArgs = z.infer<typeof engineStoryVaultSyncJobArgsSchema>;
 export type EnginePromptPacketDebugArgs = z.infer<typeof enginePromptPacketDebugArgsSchema>;

@@ -1,5 +1,4 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { buildStateExtractionResponseSchema } from './orchestrator';
 import { generateServerTextWithMetrics, portableResponseSchema, resetResponseSchemaRefusals } from './provider';
 
 describe('a provider that refuses the response schema', () => {
@@ -54,11 +53,5 @@ describe('portableResponseSchema', () => {
 	it('keeps a field that is itself named propertyNames', () => {
 		const schema = { type: 'object', properties: { propertyNames: { type: 'string' } }, required: ['propertyNames'] };
 		expect(portableResponseSchema(schema)).toEqual(schema);
-	});
-
-	it('leaves no propertyNames keyword in the turn-state extraction schema', () => {
-		const sent = JSON.stringify(portableResponseSchema(buildStateExtractionResponseSchema().schema));
-		expect(JSON.stringify(buildStateExtractionResponseSchema().schema)).toContain('"propertyNames"');
-		expect(sent).not.toContain('"propertyNames"');
 	});
 });

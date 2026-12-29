@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import type { GmTimelineBrief, MemoryNode, RetrievedMemoryPacket } from '$lib/contracts/memory';
 import type { TurnContext } from './context';
 import { buildPromptHarnessReport, evaluatePromptHarness } from './promptHarness';
-import { buildServerNarrativeSystemPrompt, buildTurnPrompt, buildStateExtractionPrompt, dialogueRhythmGuidance, renderCanonTimeline, shouldUseStrategicFrame } from './promptPacket';
+import { buildServerNarrativeSystemPrompt, buildTurnPrompt, dialogueRhythmGuidance, renderCanonTimeline, shouldUseStrategicFrame } from './promptPacket';
 import { resolveLocationLore } from '$lib/server/memory/locationLore';
 import { applyNarrativePromptOverride } from '$lib/services/ai/context/gmAuthority';
 import { countTokens } from '$lib/utils/tokens';
@@ -558,18 +558,6 @@ describe('turn prompt harness', () => {
 		])).toBe('');
 	});
 
-	it('registers significant NPCs with evidence while excluding passing names', () => {
-		const prompt = buildStateExtractionPrompt(
-			'I listen for the name whispered in the crowd.',
-			'Someone mutters Ser Olyvar, but no one by that name is present or identified.',
-		);
-
-		expect(prompt).toContain('Register significant named NPCs');
-		expect(prompt).toContain('creation_evidence: one verbatim passage of 12–1200 characters');
-		expect(prompt).toContain('appearance, background, currentLocation, currentAction, emotionalState, goals, speechStyle, eventMemory.did/saw/knew/knows');
-		expect(prompt).toContain('Never create generic crowds, hypothetical people, or passing name-drops');
-		expect(prompt).toContain('faction_evidence:[{faction,quote}]');
-	});
 
 	it('builds a Balaerys nameday prompt with retrieved temporal memory', () => {
 		const oldBlood = memoryNode('mem_old_blood', 'Old Blood Etiquette', 'Invitations, seating, and marriage memory are weapons inside the Black Walls.');

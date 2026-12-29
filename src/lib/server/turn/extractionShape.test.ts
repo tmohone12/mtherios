@@ -2,9 +2,8 @@ import { describe, expect, it, vi } from 'vitest';
 
 vi.mock('$lib/server/db/client', () => ({ getDb: vi.fn() }));
 
-import { EXTRACTION_SHAPE_INSTRUCTION, repairExtractionAliases } from './extractionShape';
-import { parseStateExtractionResult } from './orchestrator';
-import { buildStateExtractionPrompt } from './promptPacket';
+import { repairExtractionAliases } from './extractionShape';
+import { parseStateExtractionResult } from './worldUpdate';
 
 const QUOTE = 'Vaeron names the four unwed women of his house on his fingers.';
 
@@ -122,13 +121,5 @@ describe('repairExtractionAliases', () => {
 
 	it('still rejects an answer it cannot read', () => {
 		expect(() => parseStateExtractionResult(JSON.stringify({ update: { items: [{ item: 'soaked jacket' }] } }))).toThrow(/items/);
-	});
-});
-
-describe('extraction prompt', () => {
-	it('states the exact shapes ahead of the turn text', () => {
-		const prompt = buildStateExtractionPrompt('I wait.', 'Nothing happens at the ford.', {});
-		expect(prompt).toContain(EXTRACTION_SHAPE_INSTRUCTION);
-		expect(prompt.indexOf(EXTRACTION_SHAPE_INSTRUCTION)).toBeLessThan(prompt.indexOf('Player action:'));
 	});
 });
