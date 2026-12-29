@@ -1,6 +1,6 @@
 import { readFile } from 'node:fs/promises';
 import path from 'node:path';
-import { normalizeTitle, stripMarkdown } from './vault.mjs';
+import { stripMarkdown } from './vault.mjs';
 
 const CORE_FILES = ['index.md', 'log.md', 'AGENTS.md'];
 const DERIVED_LAYERS = new Set(['wiki', 'chapter', 'arc', 'agreement']);
@@ -12,6 +12,7 @@ export async function lintVault(vault, {
 	const missingCoreFiles = coreFileReport(vault);
 	const duplicateTitles = duplicateTitleReport(vault);
 	const brokenLinks = brokenLinkReport(vault);
+	const ambiguousLinks = ambiguousLinkReport(vault);
 	const orphanPages = orphanPageReport(vault, orphanLayer);
 	const thinPages = thinPageReport(vault, thinChars);
 	const emptyPages = emptyPageReport(vault);
@@ -20,6 +21,7 @@ export async function lintVault(vault, {
 		missingCoreFiles.filter((item) => !item.exists).length +
 		duplicateTitles.length +
 		brokenLinks.length +
+		ambiguousLinks.length +
 		orphanPages.length +
 		thinPages.length +
 		emptyPages.length;
@@ -34,6 +36,7 @@ export async function lintVault(vault, {
 			missingCoreFiles: missingCoreFiles.filter((item) => !item.exists).length,
 			duplicateTitles: duplicateTitles.length,
 			brokenLinks: brokenLinks.length,
+			ambiguousLinks: ambiguousLinks.length,
 			orphanPages: orphanPages.length,
 			thinPages: thinPages.length,
 			emptyPages: emptyPages.length,
@@ -42,6 +45,7 @@ export async function lintVault(vault, {
 		missingCoreFiles,
 		duplicateTitles,
 		brokenLinks,
+		ambiguousLinks,
 		orphanPages,
 		thinPages,
 		emptyPages,
@@ -73,12 +77,42 @@ function duplicateTitleReport(vault) {
 function brokenLinkReport(vault) {
 	const rows = [];
 	for (const page of vault.pages) {
-		for (const target of page.links ?? []) {
-			if (!vault.titleToPath.has(normalizeTitle(target))) {
+		for (const detail of page.linkDetails ?? []) {
+			if (detail.status !== 'broken') continue;
+			rows.push({
+				pagePath: page.relPath,
+				pageTitle: page.title,
+				target: detail.target,
+			});
+		}
+		if (!page.linkDetails) {
+			for (const target of page.brokenLinks ?? []) {
+				rows.push({ pagePath: page.relPath, pageTitle: page.title, target });
+			}
+		}
+	}
+	return rows.sort((a, b) => a.pagePath.localeCompare(b.pagePath) || a.target.localeCompare(b.target));
+}
+
+function ambiguousLinkReport(vault) {
+	const rows = [];
+	for (const page of vault.pages) {
+		for (const detail of page.linkDetails ?? []) {
+			if (detail.status !== 'ambiguous') continue;
+			rows.push({
+				pagePath: page.relPath,
+				pageTitle: page.title,
+				target: detail.target,
+				candidates: [...(detail.candidates ?? [])].sort(),
+			});
+		}
+		if (!page.linkDetails) {
+			for (const item of page.ambiguousLinks ?? []) {
 				rows.push({
 					pagePath: page.relPath,
 					pageTitle: page.title,
-					target,
+					target: typeof item === 'string' ? item : item.target,
+					candidates: [...(typeof item === 'string' ? [] : item.candidates ?? [])].sort(),
 				});
 			}
 		}
@@ -95,7 +129,7 @@ function orphanPageReport(vault, mode) {
 			title: page.title,
 			layer: page.layer,
 			outboundLinks: (page.resolvedLinks ?? []).length,
-			textChars: stripMarkdown(page.body).length,
+			textChars: stripMarkdown(page.body ?? page.text ?? '').length,
 		}))
 		.sort((a, b) => layerSort(a.layer, b.layer) || a.title.localeCompare(b.title));
 }
@@ -107,7 +141,7 @@ function thinPageReport(vault, thinChars) {
 			path: page.relPath,
 			title: page.title,
 			layer: page.layer,
-			textChars: stripMarkdown(page.body).length,
+			textChars: stripMarkdown(page.body ?? page.text ?? '').length,
 		}))
 		.filter((page) => page.textChars > 0 && page.textChars < thinChars)
 		.sort((a, b) => a.textChars - b.textChars || a.title.localeCompare(b.title));
@@ -120,7 +154,7 @@ function emptyPageReport(vault) {
 			path: page.relPath,
 			title: page.title,
 			layer: page.layer,
-			textChars: stripMarkdown(page.body).length,
+			textChars: stripMarkdown(page.body ?? page.text ?? '').length,
 		}))
 		.filter((page) => page.textChars === 0)
 		.sort((a, b) => a.title.localeCompare(b.title));

@@ -99,8 +99,6 @@ export async function materializeWikiStoryVault(input: unknown): Promise<unknown
 			storyId,
 			recreate: args.recreate === true,
 			dryRun: args.dryRun === true,
-			provider: typeof args.provider === 'string' ? args.provider : null,
-			model: typeof args.model === 'string' ? args.model : null,
 		})
 		: null;
 	const status = await getStoryVaultStatus(storyId);
@@ -126,12 +124,7 @@ export function getWikiRuntimeStatus(): JsonRecord {
 		defaultVaultInitialized: ['AGENTS.md', 'index.md', 'log.md'].every((file) =>
 			fs.existsSync(path.join(config.defaultVault, file)),
 		),
-		qdrantUrl: config.qdrantUrl,
-		qdrantCollection: config.qdrantCollection,
-		embedding: {
-			provider: config.wikiEmbedProvider,
-			model: config.wikiEmbedModel,
-		},
+		retrieval: 'markdown-links',
 	};
 }
 

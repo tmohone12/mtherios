@@ -16,14 +16,5 @@ services:
       interval: 5s
       timeout: 5s
       retries: 20
-  qdrant:
-    image: qdrant/qdrant:latest
-    restart: unless-stopped
-    ports:
-      - "127.0.0.1:${MYTHENGINE_QDRANT_PORT:-6335}:6333"
-      - "127.0.0.1:6336:6334"
-    volumes:
-      - mythengine_qdrant:/qdrant/storage
 volumes:
   mythengine_pgdata:
-  mythengine_qdrant:

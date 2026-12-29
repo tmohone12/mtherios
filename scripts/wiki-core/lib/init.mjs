@@ -11,6 +11,7 @@ const DEFAULT_DIRS = [
 	'wiki/entities',
 	'wiki/concepts',
 	'wiki/synthesis',
+	'curated',
 	'.obsidian',
 	'.mtherios',
 ];
@@ -163,7 +164,8 @@ function renderAgents({ title }) {
 		'6. Update derived pages, `index.md`, and `log.md` after ingest or durable analysis.',
 		'',
 		'## Boundaries',
-		'- Qdrant is an index, not canon. Rebuild it from markdown when needed.',
+		'- Local markdown links and the local search index are navigation aids, not canon. Rebuild the index from markdown when needed.',
+		'- `curated/` notes are gm-only and revision history under hidden folders (for example `.history`) is not part of the active wiki.',
 		'- The browser is a frontend. The terminal app process owns long-running wiki operations.',
 		'- Generated story vaults are read-only projections from the terminal world database. Standalone vaults like this one can be maintained directly.',
 		'',

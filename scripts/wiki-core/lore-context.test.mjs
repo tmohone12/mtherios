@@ -1,7 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { searchVault } from './lib/search.mjs';
-import { searchPoints } from './lib/qdrant.mjs';
 import { buildContextPack } from './lib/context.mjs';
 
 test('automatic lore seeds search the whole lore collection before capping, while explicit search includes history', async () => {
@@ -14,28 +13,10 @@ test('automatic lore seeds search the whole lore collection before capping, whil
 	assert.equal(lore.results[0].path, 'wiki/volantis.md');
 	const all = await searchVault(vault, 'Volantis fleet', { exact: true, limit: 30, followDepth: 0 });
 	assert.equal(all.results.length, 21);
+	assert.equal(all.semanticError, null);
 });
 
-test('semantic lore filtering keeps canonical-vector isolation and applies before the result cap', async () => {
-	const originalFetch = globalThis.fetch;
-	let request;
-	globalThis.fetch = async (_url, init) => {
-		request = JSON.parse(init.body);
-		return new Response(JSON.stringify({ result: [] }));
-	};
-	try {
-		await searchPoints([1, 0], { url: 'http://qdrant.test', collection: 'campaign' }, { limit: 8, layer: 'wiki' });
-		assert.deepEqual(request.filter, {
-			must_not: [{ key: 'kind', match: { value: 'canonical_record' } }],
-			must: [{ key: 'layer', match: { value: 'wiki' } }],
-		});
-		assert.equal(request.limit, 8);
-	} finally {
-		globalThis.fetch = originalFetch;
-	}
-});
-
-test('automatic lore keeps relevant local expansion and cites only retained page bodies', () => {
+test('local lore search keeps relevant local expansion and cites only retained page bodies', () => {
 	const pages = [
 		{ relPath: 'wiki/qarth.md', title: 'Qarth harbor', layer: 'wiki', body: 'Qarth harbor customs and gates. '.repeat(18), resolvedLinks: ['wiki/customs.md', 'wiki/index.md', 'wiki/volantis.md'] },
 		{ relPath: 'wiki/customs.md', title: 'Qarth customs', layer: 'wiki', body: 'Harbor customs officials inspect arrivals. '.repeat(18) },

@@ -1189,12 +1189,7 @@ export async function importWorldDatabaseBundle(input: unknown, recovery?: impor
 		warnings.push(`Source history for ${skippedContentTypeHistory.length} content type(s) was not merged into compatible existing destination types: ${skippedContentTypeHistory.join(', ')}.`);
 	if (existing && request.options.replaceExisting) {
 		try {
-			const cleanup = await deleteStoryVaultArtifacts(storyId);
-			if (cleanup.qdrantError) {
-				const warning = `Imported replacement committed, but old generated wiki artifacts could not be fully deleted: ${cleanup.qdrantError}`;
-				warnings.push(warning);
-				console.warn(`[WorldDatabaseImport] ${warning}`);
-			}
+			await deleteStoryVaultArtifacts(storyId);
 		} catch (error) {
 			const warning = `Imported replacement committed, but old generated wiki artifacts could not be deleted: ${error instanceof Error ? error.message : String(error)}`;
 			warnings.push(warning);

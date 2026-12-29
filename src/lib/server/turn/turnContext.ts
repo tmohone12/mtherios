@@ -36,8 +36,8 @@ import type { ContextSelection } from '$lib/contracts/memory';
 import { resolveStoryNarrativePreset } from '$lib/server/engine/promptPresets';
 import { nowIso, monotonicNow, stableJson, hashText, type ProviderProfile, type ResolvedGenerationService, type TurnPrompt, clampInt, withBudgetStatus } from './turnValues';
 import { buildCampaignContinuityCachePayload, buildProviderPromptCacheKey, TURN_INPUT_CAP_RESERVED_CHARS, narrationContextBudget, readPreparedTurn, writePreparedTurn, calculateDynamicContextBudget, applyPromptContextBudget } from './turnPromptCache';
-import { MEMORY_LOOKBACK_PATTERN, STORY_OPENING_LOOKBACK_PATTERN, isOutOfCharacterTurn, isStoryDirectionTurn } from './turnSignals';
-import { shouldPrefetchWikiContext, wikiContextMaxChars, type ServerWikiContext, WIKI_CONTEXT_BUDGET_MS, emptyServerWikiContext, buildAutomaticWikiQuery, loadServerWikiContextWithCache } from './wikiContext';
+import { MEMORY_LOOKBACK_PATTERN, STORY_OPENING_LOOKBACK_PATTERN, isOutOfCharacterTurn, isStoryDirectionTurn, textReferencesName, entityAliases } from './turnSignals';
+import { shouldPrefetchWikiContext, wikiContextMaxChars, type ServerWikiContext, type CuratedWikiAnchors, WIKI_CONTEXT_BUDGET_MS, emptyServerWikiContext, buildAutomaticWikiQuery, loadServerWikiContextWithCache } from './wikiContext';
 import { type TurnContextReceipt, countUnresolvedCharacterReferences, summarizeUnresolvedCharacterReferences, summarizeContinuityLedger, buildTurnContextReceipt } from './turnDiagnostics';
 
 
@@ -146,8 +146,47 @@ function timelineBriefReadKey(input: {
 	return stableJson(input);
 }
 
-function wikiContextReadKey(storyId: string, query: string, inspection: boolean, maxChars: number, existingVersion?: number): string {
-	return stableJson({ storyId, query, inspection, maxChars, existingVersion });
+function wikiContextReadKey(storyId: string, query: string, inspection: boolean, maxChars: number, existingVersion?: number,
+	anchors?: CuratedWikiAnchors, curatedOnly = false, storyRevision?: number, excludedSourceIds: string[] = []): string {
+	return stableJson({ storyId, query, inspection, maxChars, existingVersion, anchors, curatedOnly, storyRevision,
+		excludedSourceIds: [...new Set(excludedSourceIds)].sort() });
+}
+
+/** Graph-first curated retrieval anchors: Decisions-selected scene actors, the
+ * current location and entities the action directly names or selects. */
+export function buildCuratedWikiAnchors(input: {
+	ctx: Pick<TurnContext, 'story' | 'sceneLocationId' | 'sceneActorId' | 'entities'>;
+	request: Pick<TurnRequest, 'playerText' | 'clientContext'>;
+	frame?: { view?: { cards?: Array<{ id: string }>; focus?: { addressed?: string[]; mentioned?: string[];
+		locationId?: string | null } } } | null;
+}): CuratedWikiAnchors {
+	const selected = new Set<string>();
+	const direct = new Set<string>();
+	const focus = input.frame?.view?.focus;
+	for (const card of input.frame?.view?.cards ?? []) if (card.id?.trim()) selected.add(card.id.trim());
+	for (const id of focus?.addressed ?? []) if (id?.trim()) selected.add(id.trim());
+	for (const id of input.request.clientContext?.presentNpcIds ?? []) if (id?.trim()) selected.add(id.trim());
+	for (const id of input.request.clientContext?.sceneEntityIds ?? []) if (id?.trim()) direct.add(id.trim());
+	for (const id of focus?.mentioned ?? []) if (id?.trim()) direct.add(id.trim());
+	const playerId = typeof input.ctx.story.settings?.playerEntityId === 'string'
+		? input.ctx.story.settings.playerEntityId.trim() : '';
+	if (playerId) selected.add(playerId);
+	for (const entity of input.ctx.entities) {
+		if (entity.type === 'character' && (entity.id === input.ctx.sceneActorId
+			|| [entity.name, ...(entityAliases(entity))].some((name) => textReferencesName(input.request.playerText, name)))) {
+			selected.add(entity.id);
+		} else if (entity.type !== 'character' && [entity.name, ...(entityAliases(entity))]
+			.some((name) => textReferencesName(input.request.playerText, name))) {
+			direct.add(entity.id);
+		}
+	}
+	const locationId = focus?.locationId !== undefined ? focus.locationId
+		: input.ctx.sceneLocationId !== undefined ? input.ctx.sceneLocationId : input.ctx.story.currentLocationId;
+	return {
+		selectedActorIds: [...selected].filter(Boolean).sort(),
+		locationId: locationId?.trim() || null,
+		directEntityIds: [...direct].filter((id) => !selected.has(id)).sort(),
+	};
 }
 
 function emptyRetrievedMemoryPacket(storyId: string, query: string): RetrievedMemoryPacket {
@@ -438,13 +477,18 @@ export async function prepareTurnContext(
 	});
 	const sceneMode = !oocMode && sceneEvidenceEnabled();
 	const target = oocMode ? undefined : continuityTarget(process.env, modelInputRoom);
-	const continuityInputRoom = target ? Math.min(modelInputRoom,
-		turnInputTokenCap(process.env, narrativeGeneration.model) || modelInputRoom) : undefined;
-	const memoryTokenBudget = Math.min(target ? DEFAULT_RECALL_TOKENS : 2400,
+	const continuityInputRoom = target;
+	// Keep the small preset for constrained windows, not every compact turn.
+	const constrained = Boolean(request.clientContext?.economyMode || (target && target <= 8_000));
+	const memoryTokenBudget = Math.min(constrained ? DEFAULT_RECALL_TOKENS : 2400,
 		clampInt(request.clientContext?.memoryTokenBudget, 160, 2400, DEFAULT_BACKEND_MEMORY_TOKEN_BUDGET));
 	// Context search operates on the whole GM vault. Never supply its private notes to a parallel scene.
 	const prefetchLore = !sceneMode && !parallelPov && shouldPrefetchWikiContext(request, target ? { retrievedNodeCount: 0 } : undefined);
-	const wikiLimit = prefetchLore ? target ? 2_000 : wikiContextMaxChars(request) : 0;
+	// In scene-evidence mode, graph-first curated synthesis is scoped to the
+	// Decisions-selected actors, current location and direct entities.
+	const prefetchCuratedGraph = !oocMode && !parallelPov && (sceneMode || prefetchLore);
+	const wikiLimit = !prefetchCuratedGraph ? 0 : constrained ? 900
+		: Math.min(wikiContextMaxChars(request), target ? Math.floor(target / 4) : Infinity);
 	const wikiBudget = target ? 1_500 : WIKI_CONTEXT_BUDGET_MS;
 	const useSemanticRecall = !request.clientContext?.economyMode && (!target || prefetchLore
 		|| MEMORY_LOOKBACK_PATTERN.test(request.playerText) || STORY_OPENING_LOOKBACK_PATTERN.test(request.playerText));
@@ -481,7 +525,7 @@ export async function prepareTurnContext(
 			}),
 			() => loadTurnContext(request.storyId, retrievalRequest.presentNpcIds, retrievalRequest.sceneEntityIds, request.playerText, Boolean(target)),
 		));
-	const [retrievalResult, ctx, gmBriefResult, wikiContextResult] = await recorder.time('turn.context_assembly', {
+	const [retrievalResult, ctx, gmBriefResult] = await recorder.time('turn.context_assembly', {
 		parallel: true,
 		memoryTokenBudget,
 	}, () => Promise.all([
@@ -565,39 +609,6 @@ export async function prepareTurnContext(
 				return { ok: false as const, error, value: emptyGmTimelineBrief(request.storyId), budgetExceeded: false };
 			}
 		}),
-		!prefetchLore ? Promise.resolve({
-			ok: true as const,
-			value: emptyServerWikiContext(),
-			budgetExceeded: false,
-		}) : recorder.time('turn.wiki_context', {
-			budgetMs: wikiBudget,
-			maxChars: wikiLimit,
-		}, async () => {
-			try {
-				const scene = await turnContextPromise;
-				const existingVersion = target ? scene.story.serverVersion : undefined;
-				const wikiQuery = buildAutomaticWikiQuery(scene, request.playerText);
-				const result = await withBudgetStatus(
-					() => coalesceActiveRead(
-						inFlightWikiContexts,
-						wikiContextReadKey(request.storyId, wikiQuery, Boolean(options.inspection), wikiLimit, existingVersion),
-						() => loadServerWikiContextWithCache(request.storyId, wikiQuery, {
-							inspection: options.inspection, maxChars: wikiLimit, exact: Boolean(target), existingVersion,
-						}),
-					),
-					wikiBudget,
-					emptyServerWikiContext(),
-				);
-				return { ok: true as const, ...result };
-			} catch (error) {
-				return {
-					ok: false as const,
-					error,
-					value: emptyServerWikiContext(),
-					budgetExceeded: false,
-				};
-			}
-		}),
 	]));
 	let retrieved = retrievalResult.value;
 	warnings.push(...retrieved.retrievalDebug.filter(line => line.endsWith('other memory sources retained.')));
@@ -641,6 +652,43 @@ export async function prepareTurnContext(
 		events: frame?.ctx.events ?? (parallelPov ? ctx.events.filter(event => event.visibility === 'public' || event.visibility === 'player_known') : ctx.events),
 		gmBrief,
 	};
+	const graphAnchors = buildCuratedWikiAnchors({ ctx: ctxWithTimeline, request, frame });
+	const excludedSourceIds = [...new Set([...(ctxWithTimeline.retractedSourceIds ?? []),
+		...(frame?.view.focus.retractedSourceIds ?? [])])];
+	const wikiContextResult = !prefetchCuratedGraph ? {
+		ok: true as const, value: emptyServerWikiContext(), budgetExceeded: false,
+	} : await recorder.time('turn.wiki_context', {
+		budgetMs: wikiBudget,
+		maxChars: wikiLimit,
+		curatedGraph: true,
+	}, async () => {
+		try {
+			const existingVersion = target ? ctxWithTimeline.story.serverVersion : undefined;
+			const wikiQuery = buildAutomaticWikiQuery(ctxWithTimeline, request.playerText);
+			const result = await withBudgetStatus(
+				() => coalesceActiveRead(
+					inFlightWikiContexts,
+					wikiContextReadKey(request.storyId, wikiQuery, Boolean(options.inspection), wikiLimit, existingVersion,
+						graphAnchors, !prefetchLore, ctxWithTimeline.story.serverVersion, excludedSourceIds),
+					() => loadServerWikiContextWithCache(request.storyId, wikiQuery, {
+						inspection: options.inspection, maxChars: wikiLimit, exact: Boolean(target), existingVersion,
+						graphAnchors, curatedOnly: !prefetchLore, storyRevision: ctxWithTimeline.story.serverVersion,
+						excludedSourceIds,
+					}),
+				),
+				wikiBudget,
+				emptyServerWikiContext(),
+			);
+			return { ok: true as const, ...result };
+		} catch (error) {
+			return {
+				ok: false as const,
+				error,
+				value: emptyServerWikiContext(),
+				budgetExceeded: false,
+			};
+		}
+	});
 	const wikiContext: ServerWikiContext = wikiContextResult.value;
 	if (wikiContextResult.ok) {
 		if (wikiContext.vaultUnavailable) contextSkipped.push({ source: 'wiki_context', reason: 'unavailable' });
@@ -659,7 +707,7 @@ export async function prepareTurnContext(
 	const contextCounts = turnContextCounts(ctxWithTimeline);
 	// The cap is in the provider's own tokens, so it is converted with what this model's recent narrator calls
 	// measured. A lookup that fails falls back to the model family's usual ratio.
-	const inputCapTokens = oocMode || target ? 0 : turnInputTokenCap(process.env, narrativeGeneration.model);
+	const inputCapTokens = oocMode || target ? 0 : turnInputTokenCap();
 	const inputCapCharsPerToken = inputCapTokens > 0
 		? await narratorCharsPerToken(narrativeGeneration.model ?? null).catch(() => null) ?? defaultCharsPerToken(narrativeGeneration.model) : 0;
 	const prompt = recorder.timeSync('turn.prompt_assembly', {
@@ -671,6 +719,7 @@ export async function prepareTurnContext(
 		sceneEntityIds: request.clientContext?.sceneEntityIds ?? [],
 		presentNpcIds: request.clientContext?.presentNpcIds ?? [],
 		wikiContextMarkdown: wikiContext?.markdown ?? null,
+		anchoredWiki: wikiContext.curatedGraph === true && wikiContext.seedCount > 0,
 		appendOnlyDialogue: !target,
 		continuityTarget: target,
 		continuityInputRoom,
@@ -930,7 +979,7 @@ export async function prepareTurnContext(
 	selection.sections = promptPayloadSections(narrativeSystem, narrativeSystemDynamic, prompt.messages, narrativePrompt, contextAfterDialogue);
 	selection.retrievals = wikiContext?.sourcePaths.length ? [{
 		kind: 'wikiBlocks', query: buildAutomaticWikiQuery(ctxWithTimeline, request.playerText),
-		reason: 'Bounded search for scene setting and the player action', sourceIds: wikiContext.sourcePaths,
+		reason: wikiContext.curatedGraph ? 'Graph-first curated GM synthesis leads anchored to selected actors, location and direct entities' : 'Bounded search for scene setting and the player action', sourceIds: wikiContext.sourcePaths,
 		sent: (selection.groups.find(group => group.kind === 'wikiBlocks')?.sent ?? 0) > 0,
 	}] : [];
 	const sent = (kind: string) => selection.groups.find(group => group.kind === kind)?.sent ?? 0;

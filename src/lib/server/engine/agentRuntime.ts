@@ -511,8 +511,9 @@ export async function runAgentRuntime(input: AgentRuntimeOptions): Promise<Agent
     },
     transformContext: async messages => {
       const native = preparedMessages ?? messages.flatMap(message => { const converted = nativeMessage(message); return converted ? [converted] : []; });
-      const contextBudget = limits.contextTokens ?? model.contextWindow;
-      const framing = countTokens(JSON.stringify({ system, systemDynamic, tools: sentTools })) + model.maxTokens + 1024;
+      const contextBudget = Math.min((limits.contextTokens ?? model.contextWindow) - model.maxTokens,
+        input.generation.maxInputTokens ?? Infinity);
+      const framing = countTokens(JSON.stringify({ system, systemDynamic, tools: sentTools })) + 1024;
       const projection = compactAgentRuntimeMessages(native, Math.max(0, contextBudget - framing));
       await input.onContext?.(projection);
       if (!projection.fits) fail('context_budget_exhausted');

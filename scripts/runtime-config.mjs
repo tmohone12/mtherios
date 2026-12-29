@@ -16,7 +16,7 @@ export function normalizeRuntimeEnv(input = process.env) {
 	for (const [key, value] of Object.entries(input)) {
 		if (key.startsWith('MYTHENGINE_')) env[key.replace('MYTHENGINE_', 'MTHERIOS_')] = value;
 	}
-	for (const key of ['HOST', 'PORT', 'DATABASE_URL', 'QDRANT_URL', 'QDRANT_COLLECTION', 'OLLAMA_URL']) {
+	for (const key of ['HOST', 'PORT', 'DATABASE_URL', 'OLLAMA_URL']) {
 		env[key] = input['MYTHENGINE_' + key] ?? input['MTHERIOS_' + key] ?? input[key];
 	}
 	return env;
@@ -71,22 +71,20 @@ export function assertRuntimeIsolation(options) {
 	for (const value of [options.port]) {
 		if (!Number.isInteger(value) || value < 1 || value > 65535) throw new Error('Invalid application port.');
 	}
-	let database, qdrant, app;
+	let database, app;
 	try {
 		database = new URL(options.databaseUrl);
-		qdrant = new URL(options.qdrantUrl);
 		app = new URL(options.appUrl);
-	} catch { throw new Error('Invalid runtime URL; check database, Qdrant and app configuration.'); }
-	if (!['postgres:', 'postgresql:'].includes(database.protocol) || !['http:', 'https:'].includes(qdrant.protocol) || !['http:', 'https:'].includes(app.protocol)) throw new Error('Unsupported runtime URL protocol.');
+	} catch { throw new Error('Invalid runtime URL; check database and app configuration.'); }
+	if (!['postgres:', 'postgresql:'].includes(database.protocol) || !['http:', 'https:'].includes(app.protocol)) throw new Error('Unsupported runtime URL protocol.');
 	if (options.isolatedTestCopy) {
   if (options.turnJobs) throw new Error('Test copy must run with turnJobs off; run its jobs by hand with jobs.runDue.');
-  if (!loopback(database) || database.pathname !== '/mythengine_faction_copy_20261001' || options.port !== 5174 || !options.dataRoot.endsWith('data-faction-test') || !options.qdrantCollection.startsWith('mythengine_faction_copy_20261001')) throw new Error('Test copy isolation guard: dedicated database, data root, collection and port required.');
+  if (!loopback(database) || database.pathname !== '/mythengine_faction_copy_20261001' || options.port !== 5174 || !options.dataRoot.endsWith('data-faction-test')) throw new Error('Test copy isolation guard: dedicated database, data root and port required.');
  }
  if (options.allowSharedRuntime) return;
 	// The application may replace Mtherios on its old HTTP port. Keep the
-	// database, vector store and filesystem isolation independent of that port.
-	if ((loopback(database) && (database.port === '5432' || database.pathname === '/mtherios')) ||
-		(loopback(qdrant) && qdrant.port === '6333')) {
+	// database and filesystem isolation independent of that port.
+	if (loopback(database) && (database.port === '5432' || database.pathname === '/mtherios')) {
 		throw new Error('MythEngine isolation: configuration targets a reserved Mtherios service. Use the MythEngine defaults or explicitly opt in with MYTHENGINE_ALLOW_SHARED_RUNTIME=true.');
 	}
 	for (const name of ['configPath', 'dataRoot', 'vaultRoot', 'defaultVault']) assertLocalPath(options[name], options.cwd);
@@ -104,12 +102,11 @@ export function safeRuntimeSummary(options) {
 		appUrl: safeUrl(options.appUrl), host: options.host, port: options.port,
 		dataRoot: options.dataRoot, vaultRoot: options.vaultRoot, defaultVault: options.defaultVault,
 		database: { host: database.hostname, port: database.port || '5432', name: database.pathname.slice(1) },
-		qdrantUrl: safeUrl(options.qdrantUrl), qdrantCollection: options.qdrantCollection,
 		turnJobs: options.turnJobs, wikiAutoIndex: options.wikiAutoIndexStoryVaults,
 		chapterRunnerEnabled: options.chapterRunnerEnabled, chapterRunnerStoryId: options.chapterRunnerStoryId,
 		allowSharedRuntime: options.allowSharedRuntime,
 		localKevEnabled: options.localKevEnabled, localEmbeddingsEnabled: options.localEmbeddingsEnabled,
-		environmentKeys: Object.keys(process.env).filter(key => /^(MYTHENGINE_|MTHERIOS_|DATABASE_URL$|PORT$|QDRANT_)/.test(key) && !/KEY|SECRET|TOKEN/.test(key)),
+		environmentKeys: Object.keys(process.env).filter(key => /^(MYTHENGINE_|MTHERIOS_|DATABASE_URL$|PORT$)/.test(key) && !/KEY|SECRET|TOKEN/.test(key)),
 	};
 }
 
@@ -126,8 +123,6 @@ export function resolveRuntimeOptions(argv = [], { cwd: workingDirectory = proce
 	const defaultVault = path.resolve(vaultRoot, flags.vault ?? env.MTHERIOS_DEFAULT_VAULT ?? fileConfig.defaultVault ?? './default');
 	const host = String(flags.host ?? env.HOST ?? fileConfig.host ?? '127.0.0.1');
 	const port = Number(flags.port ?? env.PORT ?? fileConfig.port ?? 5174);
-	const qdrantUrl = String(flags['qdrant-url'] ?? env.QDRANT_URL ?? fileConfig.qdrantUrl ?? 'http://127.0.0.1:6335');
-	const qdrantCollection = String(flags.collection ?? env.QDRANT_COLLECTION ?? fileConfig.qdrantCollection ?? 'mythengine_wiki');
 	const ollamaUrl = String(flags['ollama-url'] ?? env.OLLAMA_URL ?? fileConfig.ollamaUrl ?? 'http://127.0.0.1:11434');
 	const ollamaEmbedNumGpu = String(flags['ollama-embed-num-gpu'] ?? env.OLLAMA_EMBED_NUM_GPU ?? fileConfig.ollamaEmbedNumGpu ?? '');
 	const localKevEnabled = booleanOption(flags['local-kev'], env.MTHERIOS_LOCAL_KEV, fileConfig.localKevEnabled, false);
@@ -171,8 +166,6 @@ export function resolveRuntimeOptions(argv = [], { cwd: workingDirectory = proce
 		defaultVault,
 		host,
 		port,
-		qdrantUrl,
-		qdrantCollection,
 		ollamaUrl,
 		ollamaEmbedNumGpu,
 		localKevEnabled,
@@ -283,8 +276,6 @@ export function buildRuntimeEnv(options, inputEnv = process.env) {
 		MTHERIOS_VAULT_ROOT: options.vaultRoot,
 		MTHERIOS_DEFAULT_VAULT: options.defaultVault,
 		MTHERIOS_ALLOW_EXTERNAL_VAULTS: options.allowExternalVaults ? 'true' : 'false',
-		QDRANT_URL: options.qdrantUrl,
-		QDRANT_COLLECTION: options.qdrantCollection,
 		OLLAMA_URL: options.ollamaUrl,
 		OLLAMA_EMBED_NUM_GPU: options.ollamaEmbedNumGpu,
 		MTHERIOS_LOCAL_KEV: options.localKevEnabled ? 'true' : 'false',
@@ -316,6 +307,6 @@ export function buildRuntimeEnv(options, inputEnv = process.env) {
 	for (const [key, value] of Object.entries(result)) {
 		if (key.startsWith('MTHERIOS_')) result[key.replace('MTHERIOS_', 'MYTHENGINE_')] = value;
 	}
-	for (const key of ['HOST','PORT','DATABASE_URL','QDRANT_URL','QDRANT_COLLECTION','OLLAMA_URL']) result['MYTHENGINE_' + key] = result[key];
+	for (const key of ['HOST','PORT','DATABASE_URL','OLLAMA_URL']) result['MYTHENGINE_' + key] = result[key];
 	return result;
 }

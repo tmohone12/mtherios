@@ -64,7 +64,6 @@ describe('engine command envelope', () => {
 					mode: 'terminal-process',
 					scope: { storyId: input.storyId },
 					services: {
-						qdrant: { ok: true, status: 200 },
 						ollama: { ok: false, status: 503 },
 					},
 					jobs: { total: 3 },
@@ -84,7 +83,6 @@ describe('engine command envelope', () => {
 				ok: true,
 				mode: 'terminal-process',
 				storyId: 'story_alpha',
-				qdrantOk: true,
 				ollamaOk: false,
 			},
 		});
@@ -3206,7 +3204,6 @@ describe('engine command envelope', () => {
 				ok: true,
 				defaultVaultExists: true,
 				defaultVaultInitialized: true,
-				qdrantCollection: 'mtherios_wiki',
 			}),
 		});
 
@@ -3215,7 +3212,6 @@ describe('engine command envelope', () => {
 			ok: true,
 			defaultVaultExists: true,
 			defaultVaultInitialized: true,
-			qdrantCollection: 'mtherios_wiki',
 		});
 		expect(status.projectionChanges).toEqual({
 			wiki: {

@@ -20,13 +20,8 @@ export interface CharacterProjectionInput {
 	eventMemoryLines?: string[];
 	relatedFactions: string[];
 	relationships: string[];
-	beliefsHeld: string[];
-	beliefsAbout: string[];
 	relatedEvents: string[];
 	relatedMemory: string[];
-	sourceEntryIds: string[];
-	sourceEventIds: string[];
-	canonState: unknown;
 	schemaVersion?: number;
 }
 

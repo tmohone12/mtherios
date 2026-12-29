@@ -22,17 +22,12 @@ function dialogueWindow(count: number): Message[] {
 }
 
 describe('turnInputTokenCap', () => {
-	it('defaults to 80,000, reads the environment, and lets 0 turn the cap off', () => {
-		expect(turnInputTokenCap({})).toBe(DEFAULT_TURN_INPUT_TOKEN_CAP);
-		expect(DEFAULT_TURN_INPUT_TOKEN_CAP).toBe(80_000);
-		expect(turnInputTokenCap({ MTHERIOS_TURN_INPUT_TOKEN_CAP: '80000' })).toBe(80_000);
-		expect(turnInputTokenCap({ MTHERIOS_TURN_INPUT_TOKEN_CAP: '0' })).toBe(0);
-		// A narrator with a cheap automatic cache gets room for a whole chapter window; a set value still wins.
-		expect(turnInputTokenCap({}, 'google/gemini-4-argon')).toBe(110_000);
-		expect(turnInputTokenCap({}, 'claude-opus-5-5')).toBe(80_000);
-		expect(turnInputTokenCap({ MTHERIOS_TURN_INPUT_TOKEN_CAP: '60000' }, 'google/gemini-4-argon')).toBe(60_000);
-		expect(turnInputTokenCap({ MTHERIOS_TURN_INPUT_TOKEN_CAP: 'lots' })).toBe(DEFAULT_TURN_INPUT_TOKEN_CAP);
-		expect(turnInputTokenCap({ MTHERIOS_TURN_INPUT_TOKEN_CAP: '-5' })).toBe(DEFAULT_TURN_INPUT_TOKEN_CAP);
+	it('applies one GM ceiling regardless of model and honors smaller configured limits', () => {
+		expect(DEFAULT_TURN_INPUT_TOKEN_CAP).toBe(40_000);
+		for (const value of [undefined, 'lots', '0', '-5', '80000']) {
+			expect(turnInputTokenCap({ MTHERIOS_TURN_INPUT_TOKEN_CAP: value })).toBe(40_000);
+		}
+		expect(turnInputTokenCap({ MTHERIOS_TURN_INPUT_TOKEN_CAP: '16000' })).toBe(16_000);
 	});
 
 	it('assumes fewer characters per token for Claude models than for others', () => {

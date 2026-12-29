@@ -98,7 +98,6 @@ function printBanner(options) {
 	console.log(`  data:     ${options.dataRoot}`);
 	console.log(`  vaults:   ${options.vaultRoot}`);
 	console.log(`  default:  ${options.defaultVault}`);
-	console.log(`  qdrant:   ${options.qdrantUrl} / ${options.qdrantCollection}`);
 	console.log(`  database: ${redactDatabaseUrl(options.databaseUrl)}`);
 	console.log(`  jobs:     ${options.turnJobs ? 'run after each turn' : 'off (run by hand with jobs.runDue)'}`);
 	console.log(`  wiki:     ${options.wikiEmbedProvider} / ${options.wikiEmbedModel}, auto-index ${options.wikiAutoIndexStoryVaults ? 'on' : 'off'}`);

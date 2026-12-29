@@ -349,7 +349,7 @@
 						<div class="section-top">
 							<div class="models-section-head">
 								<h4 id="memory-live-title">Live context</h4>
-								<p>Compact play aims for at most 8,000 input tokens in the first GM request. The server also reserves room for the reply.</p>
+								<p>GM input is limited to 40,000 estimated tokens per request. Smaller model windows still apply. Reply space is reserved separately.</p>
 							</div>
 							<Pill>{settings.contextBudget === 0 ? 'Auto' : `${settings.contextBudget.toLocaleString()} tokens`}</Pill>
 						</div>

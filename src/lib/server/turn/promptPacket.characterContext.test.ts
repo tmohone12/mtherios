@@ -1232,9 +1232,178 @@ describe('server turn prompt character context', () => {
 	});
 });
 
+ it('makes room for an anchored GM note without clipping the last exchange or polluting stable identity', () => {
+	const ctx = context();
+	const [action,reply] = ctx.recentEntries;
+	ctx.recentEntries = Array.from({length:6},(_,i)=>[
+		{...action, id:`action_${i}`,position:2*i+1},
+		{...reply, id:`reply_${i}`,parentId:`action_${i}`,position:2*i+2,content:`${reply.content} ${'The guard waited. '.repeat(70)} End ${i}.`},
+	]).flat();
+	const opts = {continuityTarget:8000,continuityInputRoom:16000, recentDialogueTokens:2400,
+		wikiContextMarkdown:'# Wiki Context\nGM-only synthesis leads (curated), not authoritative.\nSource: curated/gate.md\nThe witness marked the eastern gate.'};
+	const base = buildTurnPrompt(ctx,packet(),'next',opts);
+	const extraReserveTokens = Math.max(0,8000 - base.continuity!.estimated + base.continuity!.dialogue - 1300);
+	const unanchored = buildTurnPrompt(ctx,packet(),'next',{...opts,extraReserveTokens});
+	expect(unanchored.continuity!.held).toContain('wiki');
+	const prompt = buildTurnPrompt(ctx,packet(),'next',{...opts,extraReserveTokens,anchoredWiki:true});
+	expect(prompt.dynamicPrompt).toContain('The witness marked the eastern gate.');
+	expect(prompt.stableContext).not.toContain('eastern gate');
+	expect(prompt.messages.at(-1)?.content).toContain('End 5.');
+	expect(prompt.continuity!.overTarget).toBe(0);
+ });
  it('retains detailed lore beyond the old 4000-character cap in the actual GM packet', () => {
 	const lore = '# Wiki Context\n' + 'A city custom with its condition. '.repeat(220) + '\nOnly invited guests are exempt.';
 	const prompt = buildTurnPrompt(context(), packet(), 'lore_test', { wikiContextMarkdown: lore });
 	expect(prompt.prompt).toContain('Only invited guests are exempt.');
 	expect(prompt.contextRecords.find(record => record.kind === 'wikiBlocks')).toBeDefined();
  });
+ it('unifies identity, XML-scoped scene data, state, beliefs and actor memories once', () => {
+	const ctx = context();
+	const maera = ctx.entities.find(entity => entity.id === 'npc_maera')!;
+	maera.state = {
+		present: true,
+		rank: 'Keeper of the archive',
+		appearance: 'Silver hair and salt-stained robes.',
+		personality: 'Patient and watchful.',
+		speechStyle: 'Dry and guarded.',
+		bio: 'She kept the harbor ledgers for thirty years.',
+		goals: ['Protect her granddaughter.'],
+		knownFacts: ['The silver key opens the chapel crypt.'],
+		eventMemory: { saw: ['Saw the magistrate burn the ledger.'] },
+		currentAction: 'Inspecting the map table.',
+		conditions: [{ id: 'knee', name: 'Old knee injury', severity: 'minor' }],
+		playerSheet: { hitPoints: { current: 8, max: 12 } },
+	};
+	ctx.entities.push(entity('item_key', 'item', 'Brass archive key', '', { ownerId: 'npc_maera', quantity: 1 }));
+	ctx.beliefs = [row({ id: 'belief_maera', storyId: ctx.story.id, believerEntityId: 'npc_maera', subjectEntityId: null,
+		belief: 'The silver key must stay hidden from the watch.', confidence: 0.8, visibility: 'player_known',
+		evidenceEventIds: [], sourceEntryIds: [], sourceEventIds: [], sourcePatchIds: [] })] as TurnContext['beliefs'];
+	ctx.sceneEvidence = {
+		focus: { storyId: ctx.story.id, position: 2, revision: 1, playerId: 'pc_aurion', povId: null, locationId: 'loc_study',
+			addressed: ['npc_maera'], tentative: [], topics: ['ledger'], open: [], ambiguous: 0 },
+		cards: [{
+			id: 'npc_maera', reason: 'addressed', paths: [], excluded: {},
+			text: [
+				'Only Maera Belaerys · addressed',
+				'Role Keeper of the archive',
+				'Identity The relevant grandmother. She kept the harbor ledgers for thirty years.',
+				'Now [entry:narration_1] Maera studies the room.',
+				'Condition Old knee injury',
+				'Voice Dry and guarded.',
+				'Disposition Patient and watchful.',
+				'Wants Protect her granddaughter.',
+				'Plan not established',
+				'Optional [@culture/harbor ← library] Harbor custom cue',
+			].join('\n'),
+		}],
+	};
+	const retrieved = {
+		...packet('I ask Maera about the ledger.'),
+		packet: 'Only npc_maera [memory_maera] Maera remembers the harbor gate.\nThe ferry sailed earlier.',
+		renderedItems: [{ id: 'memory_maera', text: 'Only npc_maera [memory_maera] Maera remembers the harbor gate.\nThe ferry sailed earlier.' }],
+	};
+	const prompt = buildTurnPrompt(ctx, retrieved, 'entry_current', {
+		playerAction: 'I ask Maera Belaerys about the ledger.', presentNpcIds: ['npc_maera'],
+		continuityTarget: 8000,
+		wikiContextMarkdown: '# Wiki Context\nGM_WIKI_ONLY: Maera secretly serves the crown.',
+	});
+	for (const text of ['Only Maera Belaerys · addressed', 'Optional [@culture/harbor ← library] Harbor custom cue',
+		'She kept the harbor ledgers for thirty years.', 'Dry and guarded.', 'Patient and watchful.',
+		'The silver key opens the chapel crypt.', 'Saw the magistrate burn the ledger.',
+		'HP: 8/12', 'Old knee injury', 'Brass archive key',
+		'The silver key must stay hidden from the watch.', 'Maera remembers the harbor gate.']) {
+		expect(prompt.prompt).toContain(text);
+	}
+	for (const text of ['Dry and guarded.', 'Patient and watchful.', 'The relevant grandmother.',
+		'Protect her granddaughter.', 'Maera remembers the harbor gate.', 'The silver key must stay hidden from the watch.']) {
+		expect(prompt.prompt.split(text)).toHaveLength(2);
+	}
+	expect(prompt.contextRecords.filter(record => record.kind === 'requiredActors' && record.id === 'npc_maera').length).toBeGreaterThan(0);
+	expect(prompt.contextRecords.some(record => record.kind === 'beliefs' && record.id === 'belief_maera' && record.believerEntityId === 'npc_maera')).toBe(true);
+	expect(prompt.contextRecords.some(record => record.kind === 'memoryNodes' && record.id === 'memory_maera')).toBe(true);
+	expect(prompt.stableContext).not.toContain('Only Maera Belaerys · addressed');
+	const actor = prompt.dialogueActorCards.find(card => card.id === 'npc_maera')!.text;
+	expect(actor).toContain('Character npc_maera / Maera Belaerys');
+	expect(actor).toContain('Optional [@culture/harbor ← library] Harbor custom cue');
+	expect(actor).toContain('Maera remembers the harbor gate.');
+	expect(actor.split('Maera remembers the harbor gate.')).toHaveLength(2);
+	expect(actor).not.toContain('GM_WIKI_ONLY');
+	expect(prompt.dynamicPrompt).toContain('GM_WIKI_ONLY');
+});
+it('keeps a custom character template with its scoped card, actor memory and narrator-only links separated once', () => {
+	const ctx = context();
+	const maera = ctx.entities.find(entity => entity.id === 'npc_maera')!;
+	maera.state = {
+		present: true,
+		personality: 'Patient and watchful.',
+		eventMemory: { did: ['Promised to keep Aurion hidden.'] },
+		promptTemplate: [
+			'Character {{id}} / {{name}}',
+			'Personality: {{personality}}',
+			'Memory:',
+			'{{eventMemory}}',
+		].join('\n'),
+	};
+	ctx.gmBrief = { storyId: ctx.story.id, currentTurn: 2, currentWorldTime: null, dueEvents: [], recentEvents: [], scheduledEvents: [],
+		npcEvents: [{ npcEntityId: 'npc_maera', eventIds: ['event_secret'], summary: 'GM_SECRET_LINK_PLOT.', visibility: 'secret' }] };
+	ctx.sceneEvidence = {
+		focus: { storyId: ctx.story.id, position: 2, revision: 1, playerId: 'pc_aurion', povId: null, locationId: 'loc_study',
+			addressed: ['npc_maera'], tentative: [], topics: ['gate'], open: [], ambiguous: 0 },
+		cards: [{ id: 'npc_maera', reason: 'addressed', paths: [], excluded: {},
+			text: 'Only Maera Belaerys · addressed\nRole SCOPED_CARD_MARKER\nIdentity The relevant grandmother.' }],
+	};
+	const retrieved = {
+		...packet('I ask Maera about the harbor gate.'),
+		packet: 'Only npc_maera [memory_maera] Maera remembers the harbor gate.',
+		renderedItems: [{ id: 'memory_maera', text: 'Only npc_maera [memory_maera] Maera remembers the harbor gate.' }],
+	};
+	const prompt = buildTurnPrompt(ctx, retrieved, 'entry_current', {
+		playerAction: 'I ask Maera Belaerys about the harbor gate.', presentNpcIds: ['npc_maera'],
+	});
+	expect(prompt.prompt).toContain('Character npc_maera / Maera Belaerys');
+	expect(prompt.prompt).toContain('Personality: Patient and watchful.');
+	expect(prompt.prompt).toContain('- did: Promised to keep Aurion hidden.');
+	expect(prompt.prompt).not.toContain('{{eventMemory}}');
+	expect(prompt.prompt).toContain('SCOPED_CARD_MARKER');
+	expect(prompt.prompt).toContain('Maera remembers the harbor gate.');
+	expect(prompt.prompt).toContain('[secret narrator-only] linked: GM_SECRET_LINK_PLOT.');
+	expect(prompt.prompt.split('SCOPED_CARD_MARKER')).toHaveLength(2);
+	expect(prompt.prompt.split('Maera remembers the harbor gate.')).toHaveLength(2);
+	const actor = prompt.dialogueActorCards.find(card => card.id === 'npc_maera')!.text;
+	expect(actor).toContain('Character npc_maera / Maera Belaerys');
+	expect(actor).toContain('Personality: Patient and watchful.');
+	expect(actor).toContain('- did: Promised to keep Aurion hidden.');
+	expect(actor).toContain('SCOPED_CARD_MARKER');
+	expect(actor).toContain('Maera remembers the harbor gate.');
+	expect(actor.split('SCOPED_CARD_MARKER')).toHaveLength(2);
+	expect(actor.split('Maera remembers the harbor gate.')).toHaveLength(2);
+	expect(actor).not.toContain('GM_SECRET_LINK_PLOT');
+	expect(actor).not.toContain('[secret narrator-only]');
+});
+ it('keeps GM-only wiki notes and secret links out of unified actor context', () => {
+	const ctx = context();
+	const maera = ctx.entities.find(entity => entity.id === 'npc_maera')!;
+	maera.state = { present: true, personality: 'Patient and watchful.', speechStyle: 'Dry and guarded.', knownFacts: ['The chapel key is hidden.'] };
+	ctx.gmBrief = { storyId: ctx.story.id, currentTurn: 2, currentWorldTime: null, dueEvents: [], recentEvents: [], scheduledEvents: [],
+		npcEvents: [{ npcEntityId: 'npc_maera', eventIds: ['event_secret'], summary: 'GM_SECRET_LINK_PLOT.', visibility: 'secret' }] };
+	ctx.sceneEvidence = {
+		focus: { storyId: ctx.story.id, position: 2, revision: 1, playerId: 'pc_aurion', povId: null, locationId: 'loc_study',
+			addressed: ['npc_maera'], tentative: [], topics: ['key'], open: [], ambiguous: 0 },
+		cards: [{ id: 'npc_maera', reason: 'addressed', paths: [], excluded: {},
+			text: 'Only Maera Belaerys · addressed\nVoice Dry and guarded.\nRemembers The chapel key is hidden.' }],
+	};
+	const prompt = buildTurnPrompt(ctx, packet('I ask Maera about the key.'), 'entry_current', {
+		playerAction: 'I ask Maera about the key.', presentNpcIds: ['npc_maera'],
+		wikiContextMarkdown: '# Wiki Context\nGM_WIKI_ONLY: Maera secretly serves the crown.',
+	});
+	expect(prompt.prompt).toContain('[secret narrator-only] linked: GM_SECRET_LINK_PLOT.');
+	expect(prompt.dynamicPrompt).toContain('GM_WIKI_ONLY: Maera secretly serves the crown.');
+	expect(prompt.stableContext).not.toContain('GM_WIKI_ONLY');
+	const actor = prompt.dialogueActorCards.find(card => card.id === 'npc_maera')!.text;
+	expect(actor).toContain('Character npc_maera / Maera Belaerys');
+	expect(actor).toContain('Dry and guarded.');
+	expect(actor).toContain('The chapel key is hidden.');
+	expect(actor).not.toContain('GM_WIKI_ONLY');
+	expect(actor).not.toContain('GM_SECRET_LINK_PLOT');
+	expect(actor).not.toContain('[secret narrator-only]');
+});

@@ -40,6 +40,15 @@ function stubStreamingFetch(chunks: string[]) {
 }
 
 describe('server generation provider cache hints', () => {
+	it('checks the serialized GM input before dispatch without counting reserved reply tokens as input', async () => {
+		stubFetch({choices:[{ message:{ content:'OK' }, finish_reason:'stop' }]});
+		const request = {profile:{providerType:'openai',apiKey:'test-key',contextWindowTokens:128000} as any,
+			model:'test-model', system:'GM', maxTokens:5000, maxInputTokens:40_000, maxRetries:0};
+		await expect(generateServerTextWithMetrics({...request, prompt:' copper'.repeat(41_000)})).rejects.toThrow(/GM input limit/);
+		expect(requests).toHaveLength(0);
+		await generateServerTextWithMetrics({...request, prompt:' copper'.repeat(36_000)});
+		expect(requests).toHaveLength(1);
+	});
 	beforeEach(() => {
 		requests.length = 0;
 		vi.useRealTimers();

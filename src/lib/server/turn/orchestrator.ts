@@ -27,7 +27,7 @@ import { playerRequestsPlotRetirement } from '$lib/server/plotBrain/lifecycle';
 import { retirePlotBrainFrame } from '$lib/server/plotBrain/reconciler';
 import { appendTurnEvidence } from '$lib/server/engine/campaignVault';
 import { getCampaignProjection } from '$lib/server/engine/projections';
-import { enqueueChapterSummaryJob, enqueuePlotBrainJob, enqueueTurnProjectionJobs, turnStateSourceFingerprint } from '$lib/server/jobs/outbox';
+import { enqueueChapterSummaryJob, enqueueStoryVaultSyncJob, shouldQueueTurnStoryVaultSync, enqueuePlotBrainJob, enqueueTurnProjectionJobs, turnStateSourceFingerprint } from '$lib/server/jobs/outbox';
 import { kickStoryJobs } from '$lib/server/jobs/turnJobs';
 import { createTimingRecorder } from '$lib/server/performance/timing';
 import { countTokens } from '$lib/utils/tokens';
@@ -199,13 +199,16 @@ export async function processTurn(input: unknown, options: ProcessTurnOptions = 
 		start: stableOffset + record.start, end: stableOffset + record.end,
 	}));
 	const requestSourceSpans = [...stableSourceSpans, ...requestSourceSpansFromMappings(narrativeContextRecords.filter(record =>
-		['contentPinned', 'contentPartial', 'playerCorrections', 'requiredPlayer', 'requiredScene', 'requiredActors', 'requiredBeliefs'].includes(record.kind)), finalRetainedMappings)];
+		['contentPinned', 'contentPartial', 'playerCorrections', 'requiredPlayer', 'requiredScene', 'requiredActors', 'requiredBeliefs', 'wikiBlocks'].includes(record.kind)), finalRetainedMappings)];
 	if (contextReceipt.selection) {
 		const finalSelection = buildContextSelection({ packet: prompt,
 			ranges: finalRetainedMappings.map(mapping => ({ start: mapping.sourceStart, end: mapping.sourceEnd })),
 			loaded: Object.fromEntries(contextReceipt.selection.groups.map(group => [group.kind, group.loaded])),
 			includeDialogue: !oocMode, includeStable: Boolean(stableContextSent), dynamicRecords: narrativeContextRecords });
 		contextReceipt.selection.groups = finalSelection.groups;
+		for (const retrieval of contextReceipt.selection.retrievals ?? []) {
+			if (retrieval.kind === 'wikiBlocks') retrieval.sent = finalSelection.groups.some(group => group.kind === 'wikiBlocks' && group.sent > 0);
+		}
 		for (const [kind, key] of [['recentEntries', 'recentEntries'], ['memoryNodes', 'memoryNodes'],
 			['wikiBlocks', 'wikiChunks'], ['timelineEvents', 'timelineEvents'], ['chapters', 'chapters'], ['arcs', 'arcs']] as const) {
 			contextReceipt.included[key] = finalSelection.groups.find(group => group.kind === kind)?.sent ?? 0;
@@ -390,6 +393,9 @@ export async function processTurn(input: unknown, options: ProcessTurnOptions = 
 				patchIds: applied.patchIds, serverVersion: turnVersion, chapterDedupeKey, memorySettings,
 			}, transaction);
 		} else {
+			if (shouldQueueTurnStoryVaultSync(turnVersion)) {
+				await enqueueStoryVaultSyncJob({ storyId: request.storyId, serverVersion: turnVersion, reason: 'narration' }, transaction);
+			}
 			await enqueueChapterSummaryJob({
 				storyId: request.storyId, serverVersion: turnVersion, dedupeKey: chapterDedupeKey, memorySettings,
 			}, transaction);

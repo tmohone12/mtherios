@@ -60,7 +60,7 @@ describe('directory collection lock', () => {
 		await plantLock(lockPath, { ownerToken: 'someone-else', pid: process.pid, hostname: os.hostname(), acquiredAt: new Date(0).toISOString() });
 
 		await expect(acquireDirectoryCollectionLock({ lockPath, collection: 'story_test', timeoutMs: 150, pollMs: 5 }))
-			.rejects.toThrow('Timed out waiting for Qdrant collection lock for "story_test"');
+			.rejects.toThrow('Timed out waiting for collection lock for "story_test"');
 		expect(JSON.parse(await readFile(resolve(lockPath, 'owner.json'), 'utf8')).ownerToken).toBe('someone-else');
 	});
 
@@ -70,7 +70,7 @@ describe('directory collection lock', () => {
 		await plantLock(lockPath, { ownerToken: 'other-host', pid, hostname: `${os.hostname()}-elsewhere`, acquiredAt: new Date(0).toISOString() });
 
 		await expect(acquireDirectoryCollectionLock({ lockPath, collection: 'story_test', timeoutMs: 150, pollMs: 5 }))
-			.rejects.toThrow('Timed out waiting for Qdrant collection lock');
+			.rejects.toThrow('Timed out waiting for collection lock');
 		expect(JSON.parse(await readFile(resolve(lockPath, 'owner.json'), 'utf8')).ownerToken).toBe('other-host');
 	});
 
@@ -80,7 +80,7 @@ describe('directory collection lock', () => {
 		await writeFile(resolve(lockPath, 'owner.json'), '{ not json', 'utf8');
 
 		await expect(acquireDirectoryCollectionLock({ lockPath, collection: 'story_test', timeoutMs: 150, pollMs: 5 }))
-			.rejects.toThrow('Timed out waiting for Qdrant collection lock');
+			.rejects.toThrow('Timed out waiting for collection lock');
 		expect(await readFile(resolve(lockPath, 'owner.json'), 'utf8')).toBe('{ not json');
 	});
 

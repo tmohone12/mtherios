@@ -3,11 +3,11 @@
 	/**
 	 * World panel, GM view. Everything here may include hidden plot information: campaign facts, secrets,
 	 * NPC belief seeds, the Director, raw character and protagonist text, character creation, presence
-	 * across locations, the faction roster and diagnostics. The Player view (WorldSheet.svelte) imports
+	 * across locations, the faction roster, wiki Explore and diagnostics. The Player view (WorldSheet.svelte) imports
 	 * none of it. Diagnostics data loads only while the Diagnostics tab is showing.
 	 */
 	import { tick, untrack } from 'svelte';
-	import { ArrowLeft, BookOpen, ChartNoAxesColumn, Database, Feather, Flag, Globe, Image, Lock, Network, Users, MapPin, Plus, RefreshCw, RotateCcw, ScrollText, X } from 'lucide-svelte';
+	import { ArrowLeft, BookOpen, ChartNoAxesColumn, Compass, Database, Feather, Flag, Globe, Image, Lock, Network, Users, MapPin, Plus, RefreshCw, RotateCcw, ScrollText, X } from 'lucide-svelte';
 	import { normalizeRelation } from '$lib/services/ai/tools/helpers';
 	import { story } from '$lib/stores/story.svelte';
 	import { app } from '$lib/stores/app.svelte';
@@ -21,6 +21,7 @@
 	import CampaignFacts from './CampaignFacts.svelte';
 	import SecretsPanel from './SecretsPanel.svelte';
 	import PlotDirectorPanel from './PlotDirectorPanel.svelte';
+	import WikiBrowser from '$lib/components/wiki/WikiBrowser.svelte';
 	import ThreadManager from './ThreadManager.svelte';
 	import CommitmentManager from './CommitmentManager.svelte';
 	import WorldChroniclePanel from './WorldChroniclePanel.svelte';
@@ -41,7 +42,7 @@
 	import GmArt from './GmArt.svelte';
 	import type { StoryEntry, Character, ConversationMemoryEntry, Entry, FactionActionRecord, FactionEntryState, SyncOutboxOp } from '$lib/types';
 
-	type GmTab = 'brief' | 'cast' | 'plot' | 'world' | 'factions' | 'art' | 'diagnostics';
+	type GmTab = 'brief' | 'explore' | 'cast' | 'plot' | 'world' | 'factions' | 'art' | 'diagnostics';
 	interface Props {
 		open: boolean;
 		tab?: string;
@@ -55,6 +56,7 @@
 	const PANEL_ID = 'world-gm-panel';
 	const GM_TABS: TabItem[] = [
 		{ id: 'brief', label: 'Brief', icon: BookOpen },
+		{ id: 'explore', label: 'Explore', icon: Compass },
 		{ id: 'cast', label: 'Cast', icon: Users },
 		{ id: 'plot', label: 'Plot', icon: Feather },
 		{ id: 'world', label: 'World', icon: Globe },
@@ -925,6 +927,8 @@
 					</ul>
 				</Section>
 			{/if}
+		{:else if currentTab === 'explore'}
+			<WikiBrowser storyId={story.currentStory?.serverStoryId ?? null} />
 		{:else}
 			{#if story.currentStory?.serverStoryId}
 				<MemoryProcessingStatus storyId={story.currentStory.serverStoryId} />

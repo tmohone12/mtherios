@@ -1,16 +1,19 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 const state = vi.hoisted(() => ({
- mode: 'success', calls: 0,
+ mode: 'success', calls: 0, sync: vi.fn(async () => 'vault-job'),
  story: { id: 'accounting-story', currentTurn: 5, currentWorldTime: 'Day 1', serverVersion: 1, metadata: {} } as any,
  receipts: new Map<string, any>(), writes: 0,
 }));
 
+vi.mock('$lib/server/jobs/outbox', async importOriginal => ({
+ ...await importOriginal<typeof import('$lib/server/jobs/outbox')>(), enqueueStoryVaultSyncJob: state.sync,
+}));
 vi.mock('$lib/server/db/client', () => {
  const query = (table: any): any => {
   const rows = () => {
    const name = table?.[Symbol.for('drizzle:Name')];
-   return name === 'stories' ? [state.story] : name === 'story_threads' ? [{ id: 'request', description: 'A request for relief remains open.', status: 'open' }] : [];
+   return name === 'stories' ? [{ ...state.story }] : name === 'story_threads' ? [{ id: 'request', description: 'A request for relief remains open.', status: 'open' }] : [];
   };
   const chain: any = { then: (resolve: any, reject: any) => Promise.resolve(rows()).then(resolve, reject) };
   for (const method of ['where', 'orderBy', 'limit', 'for']) chain[method] = () => chain;
@@ -65,6 +68,7 @@ beforeEach(() => {
 describe('faction provider accounting', () => {
  it('retains usage and provider identity once across callback and result logging', async () => {
   expect(await reviewGardener(state.story.id)).toMatchObject({ status: 'reviewed', forecastCount: 0 });
+  expect(state.sync).toHaveBeenCalledWith(expect.objectContaining({ storyId: state.story.id, serverVersion: 2 }), expect.anything());
   expect(state.calls).toBe(1); expect(state.receipts.size).toBe(1);
   expect(state.receipts.get('provider-attempt')).toMatchObject({ status: 'success', requestTokens: 30, responseTokens: 8,
    metadata: { providerRequestId: 'provider-request', providerCostUsd: 0.005, cachedInputTokens: 10, reasoningTokens: 2 } });

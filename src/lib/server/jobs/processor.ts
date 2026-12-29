@@ -2678,8 +2678,6 @@ export function storyVaultSyncOptions(payload: Record<string, unknown>, sourceJo
 	const recreate = payload.recreate === true;
 	const options = {
 		clean: payload.clean !== false, index: payload.index === true,
-		provider: typeof payload.provider === 'string' ? payload.provider : null,
-		model: typeof payload.model === 'string' ? payload.model : null,
 	};
 	const dryRun = payload.dryRun === true;
 	return { ...options, dryRun, recreate, followup: { ...options, dryRun, sourceJobId } };
@@ -2687,24 +2685,25 @@ export function storyVaultSyncOptions(payload: Record<string, unknown>, sourceJo
 
 async function syncStoryVault(job: BackendJobRow, recorder?: TimingRecorder): Promise<Record<string, unknown>> {
 	const payload = asRecord(job.payload);
-	const { clean, index, recreate, dryRun, provider, model, followup } = storyVaultSyncOptions(payload, job.id);
+	const { clean, index, recreate, dryRun, followup } = storyVaultSyncOptions(payload, job.id);
 	const config = getMtheriosAppConfig();
 	const requestedVersion = asNumber(payload.serverVersion, 0);
 	const beforeStatus = await timePhase(recorder, 'job.sync_story_vault.status_before', { requestedVersion }, () => getStoryVaultStatus(job.storyId, config));
 	const alreadyFresh = beforeStatus.exists &&
 		beforeStatus.vaultFresh &&
 		(requestedVersion <= 0 || (beforeStatus.manifestVersion ?? 0) >= requestedVersion);
-	const vault = alreadyFresh
+	const curate = !dryRun && process.env.MTHERIOS_WIKI_CURATOR === '1';
+	const vault = alreadyFresh && !curate
 		? {
 			vaultPath: beforeStatus.vaultPath,
 			collection: beforeStatus.collection,
 			counts: beforeStatus.manifest?.counts ?? {},
 		}
 		: await timePhase(recorder, 'job.sync_story_vault.materialize', { clean }, () =>
-			materializeStoryVault({ storyId: job.storyId, clean }));
+			materializeStoryVault({ storyId: job.storyId, clean, curate }));
 	const indexed = index || config.wikiAutoIndexStoryVaults
 		? await timePhase(recorder, 'job.sync_story_vault.index', { recreate, dryRun }, () =>
-			indexWiki({ storyId: job.storyId, recreate, dryRun, provider, model }))
+			indexWiki({ storyId: job.storyId, recreate, dryRun }))
 		: null;
 	const status = await timePhase(recorder, 'job.sync_story_vault.status_after', {}, () => getStoryVaultStatus(job.storyId, config));
 	const followupVersion = storyVaultFollowupVersion(status);

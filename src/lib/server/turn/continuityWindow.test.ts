@@ -386,7 +386,9 @@ describe('long campaign continuity', () => {
 	});
 
 	it('honors classic rollback, smaller budgets and Unicode boundaries', () => {
-		expect(continuityTarget({})).toBe(8000);
+		expect(continuityTarget({})).toBe(40_000);
+		expect(continuityTarget({}, 64_000)).toBe(40_000);
+		expect(continuityTarget({}, 24_000)).toBe(24_000);
 		expect(continuityTarget({}, 5980)).toBe(5980);
 		expect(continuityTarget({ MTHERIOS_TURN_INPUT_TOKEN_CAP: '5400' }, 5980)).toBe(5400);
 		expect(continuityTarget({ MYTHENGINE_CONTEXT_MODE: 'classic' })).toBeUndefined();

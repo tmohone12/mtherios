@@ -8,8 +8,6 @@ export interface MtheriosAppConfig {
 	vaultRoot: string;
 	defaultVault: string;
 	allowExternalVaults: boolean;
-	qdrantUrl: string;
-	qdrantCollection: string;
 	ollamaUrl: string;
 	localKevEnabled: boolean;
 	localEmbeddingsEnabled: boolean;
@@ -28,8 +26,7 @@ export function getMtheriosAppConfig(): MtheriosAppConfig {
 	const options = resolveRuntimeOptions([], { env });
 	return {
 		dataRoot: options.dataRoot, vaultRoot: options.vaultRoot, defaultVault: options.defaultVault,
-		allowExternalVaults: options.allowExternalVaults, qdrantUrl: options.qdrantUrl,
-		qdrantCollection: options.qdrantCollection, ollamaUrl: options.ollamaUrl,
+		allowExternalVaults: options.allowExternalVaults, ollamaUrl: options.ollamaUrl,
 		localKevEnabled: options.localKevEnabled, localEmbeddingsEnabled: options.localEmbeddingsEnabled,
 		wikiEmbedProvider: options.wikiEmbedProvider, wikiEmbedModel: options.wikiEmbedModel,
 		wikiEmbedBaseUrl: options.wikiEmbedBaseUrl, wikiEmbedApiKey: options.wikiEmbedApiKey,

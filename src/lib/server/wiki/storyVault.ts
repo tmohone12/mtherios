@@ -1,8 +1,8 @@
 import { and, asc, desc, eq, sql } from 'drizzle-orm';
 import JSZip from 'jszip';
+import { createHash } from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import { withQdrantCollectionLock } from '../../../../scripts/wiki-core/lib/collection-lock.mjs';
 import { getDb } from '$lib/server/db/client';
 import {
 	agreements,
@@ -36,8 +36,17 @@ import {
 	CHARACTER_PROJECTION_SCHEMA_VERSION,
 	resolveCharacterProjectionPath,
 	scanCharacterProjectionPages,
+	type CharacterProjectionInput,
 	type ExistingCharacterProjectionRecord,
 } from './characterProjection';
+import {
+	isStoredPageCurrent,
+	readPageStore,
+	writeGeneratedPages,
+	type PageStoreState,
+	type PageSummaryRecord,
+} from './pageStore';
+import { curateStoryWiki } from './curator';
 import { nowIso, asRecord } from '$lib/server/values';
 
 type StoryRow = typeof stories.$inferSelect;
@@ -74,6 +83,8 @@ export interface StoryVaultTarget {
 export interface MaterializeStoryVaultInput {
 	storyId: string;
 	clean?: boolean;
+	/** Only the background story-vault job asks the curator to generate new notes. */
+	curate?: boolean;
 }
 
 export interface MaterializedStoryVault {
@@ -84,6 +95,9 @@ export interface MaterializedStoryVault {
 	counts: Record<string, number>;
 	manifest: StoryVaultManifest;
 	files: string[];
+	incremental?: {
+		characterPages: { total: number; reused: number; rebuilt: number };
+	};
 }
 
 export interface StoryVaultManifest {
@@ -174,9 +188,6 @@ export interface StoryVaultArtifactCleanup {
 	vaultPath: string;
 	collection: string;
 	vaultDeleted: boolean;
-	qdrantDeleted: boolean | null;
-	qdrantStatus: number | null;
-	qdrantError: string | null;
 }
 
 export interface StoryVaultArchive {
@@ -188,6 +199,31 @@ export interface StoryVaultArchive {
 	status: StoryVaultStatus;
 	materialized: boolean;
 }
+
+interface RawCitation {
+	title: string;
+	relPath: string;
+}
+
+interface CitationIndex {
+	entries: Map<string, RawCitation>;
+	events: Map<string, { title: string }>;
+}
+
+interface SynthesisSummaryEntry {
+	key: string;
+	group: string;
+	title: string;
+	link: string;
+	summary: string;
+	citations: string[];
+}
+
+type StoryVaultData = Awaited<ReturnType<typeof loadStoryVaultData>>;
+
+const LOCAL_COLLECTION_NAMESPACE = 'mythengine_wiki';
+// Bump when the character projection compiler changes independently of data.
+const CHARACTER_PROJECTION_COMPILER_VERSION = 1;
 
 const storyVaultLocks = new Map<string, Promise<void>>();
 
@@ -230,7 +266,7 @@ export function resolveWikiTarget(
 	return {
 		storyId: null,
 		vaultPath: resolveVaultPath(input.vaultPath, config),
-		collection: input.collection?.trim() || config.qdrantCollection,
+		collection: input.collection?.trim() || LOCAL_COLLECTION_NAMESPACE,
 	};
 }
 
@@ -239,8 +275,8 @@ export function storyVaultPath(storyId: string, config: MtheriosAppConfig = getM
 	return path.resolve(config.vaultRoot, 'stories', storyScopedSegment(storyId));
 }
 
-export function storyVaultCollection(storyId: string, config: MtheriosAppConfig = getMtheriosAppConfig()): string {
-	return storyScopedCollection(config.qdrantCollection, storyId);
+export function storyVaultCollection(storyId: string, _config?: MtheriosAppConfig): string {
+	return storyScopedCollection(LOCAL_COLLECTION_NAMESPACE, storyId);
 }
 
 export async function materializeStoryVault(input: MaterializeStoryVaultInput): Promise<MaterializedStoryVault> {
@@ -258,24 +294,27 @@ async function materializeStoryVaultUnlocked(input: MaterializeStoryVaultInput):
 	assertPathInside(config.vaultRoot, vaultPath);
 
 	const data = await loadStoryVaultData(storyId);
-	const existingCharacterPages = input.clean === false
-		? await scanCharacterProjectionPages(vaultPath)
-		: new Map<string, ExistingCharacterProjectionRecord>();
+	// The vault is persistent: never delete it on materialize. Existing pages are
+	// updated in place, stale generated pages are corrected, and user pages stay.
+	const existingCharacterPages: Map<string, ExistingCharacterProjectionRecord> = await scanCharacterProjectionPages(vaultPath);
 	const previousManifest = await readStoryVaultManifest(storyId, config);
-	if (input.clean !== false) {
-		await fs.rm(vaultPath, { recursive: true, force: true, maxRetries: 8, retryDelay: 150 });
-	}
+	const previousStore = await readPageStore(vaultPath);
 	await fs.mkdir(vaultPath, { recursive: true });
 
 	const files = new Map<string, string>();
 	const entityAliasMap = aliasesByEntity(data.aliases);
 	const entityTitleMap = new Map(data.entities.map((entity) => [entity.id, entity.name]));
+	const citations = buildCitationIndex(data);
+	const summaryBook = buildSummaryBook(data, previousStore);
+	const characterIndexes = buildCharacterProjectionIndexes(data);
+	const characterDependencies: Record<string, string> = {};
+	const characterPages = { total: 0, reused: 0, rebuilt: 0 };
 
 	addFile(files, 'README.md', renderReadme(data.story, data));
 	addFile(files, 'AGENTS.md', renderAgents(data.story));
 	addFile(files, 'index.md', renderIndex(data, entityAliasMap));
-	addFile(files, 'log.md', renderLog(data.story));
-	addFile(files, 'synthesis.md', renderSynthesis(data));
+	addFile(files, 'log.md', renderLog(data.story, previousStore));
+	addFile(files, 'synthesis.md', renderSynthesis(data, summaryBook.entries, citations));
 	addFile(files, 'world-database.md', renderWorldDatabase(data));
 
 	for (const entry of data.entries) {
@@ -284,48 +323,79 @@ async function materializeStoryVaultUnlocked(input: MaterializeStoryVaultInput):
 
 	for (const entity of data.entities) {
 		if (entity.type === 'character') {
+			characterPages.total += 1;
 			const existing = existingCharacterPages.get(entity.id);
 			const relativePath = resolveCharacterProjectionPath({
 				canonicalName: entity.name,
 				id: entity.id,
 				existingPages: existingCharacterPages,
 			});
-			addFile(files, relativePath, renderCharacterProjection(entity, entityAliasMap.get(entity.id) ?? [], data, entityTitleMap, existing?.content ?? null));
+			const aliases = entityAliasMap.get(entity.id) ?? [];
+			const input = buildCharacterProjectionInput(entity, aliases, data, entityTitleMap, characterIndexes);
+			const sources = sourceLinks(entity.sourceEntryIds, entity.sourceEventIds, citations);
+			const dependencyHash = characterProjectionDependencyHash(input, entity, sources);
+			characterDependencies[relativePath] = dependencyHash;
+			if (isStoredPageCurrent(previousStore, {
+				relPath: relativePath,
+				dependencyHash,
+				existingContent: existing?.content ?? null,
+			})) {
+				// The stored projection and its human edits are current; reuse the file
+				// verbatim instead of rebuilding the generated markdown.
+				files.set(toSlashPath(relativePath), existing!.content);
+				characterPages.reused += 1;
+			} else {
+				addFile(files, relativePath, renderCharacterProjection(entity, input, existing?.content ?? null, sources));
+				characterPages.rebuilt += 1;
+			}
 			continue;
 		}
-		addFile(files, entityRelPath(entity), renderEntity(entity, entityAliasMap.get(entity.id) ?? [], data, entityTitleMap));
+		addFile(files, entityRelPath(entity), renderEntity(entity, entityAliasMap.get(entity.id) ?? [], data, entityTitleMap, citations));
 	}
 
 	for (const faction of data.factions) {
-		addFile(files, `wiki/factions/${pageFile(faction.name, faction.id)}`, renderFaction(faction, data, entityTitleMap));
+		addFile(files, `wiki/factions/${pageFile(faction.name, faction.id)}`, renderFaction(faction, data, entityTitleMap, citations));
 	}
 
 	for (const chapter of data.chapters) {
-		addFile(files, `chapters/${String(chapter.number).padStart(3, '0')}-${slug(chapter.title || `chapter-${chapter.number}`)}.md`, renderChapter(chapter, entityTitleMap));
+		addFile(files, `chapters/${String(chapter.number).padStart(3, '0')}-${slug(chapter.title || `chapter-${chapter.number}`)}.md`, renderChapter(chapter, entityTitleMap, citations));
 	}
 
 	for (const arc of data.arcs) {
-		addFile(files, `arcs/${String(arc.number).padStart(3, '0')}-${slug(arc.title || `arc-${arc.number}`)}.md`, renderArc(arc));
+		addFile(files, `arcs/${String(arc.number).padStart(3, '0')}-${slug(arc.title || `arc-${arc.number}`)}.md`, renderArc(arc, citations));
 	}
 
 	for (const saga of data.sagas) {
-		addFile(files, `sagas/${String(saga.number).padStart(3, '0')}-${slug(saga.title || `saga-${saga.number}`)}.md`, renderSaga(saga));
+		addFile(files, `sagas/${String(saga.number).padStart(3, '0')}-${slug(saga.title || `saga-${saga.number}`)}.md`, renderSaga(saga, citations));
 	}
 
 	for (const event of data.events) {
-		addFile(files, `events/${pageFile(eventPageTitle(event), event.id)}`, renderEvent(event, entityTitleMap));
+		addFile(files, `events/${pageFile(eventPageTitle(event), event.id)}`, renderEvent(event, entityTitleMap, citations));
 	}
 
 	for (const node of data.memoryNodes) {
-		addFile(files, `memory/${pageFile(memoryPageTitle(node), node.id)}`, renderMemoryNode(node, entityTitleMap));
+		addFile(files, `memory/${pageFile(memoryPageTitle(node), node.id)}`, renderMemoryNode(node, entityTitleMap, citations));
 	}
 
-	if (data.agreements.length > 0) addFile(files, 'agreements/index.md', renderAgreements(data.agreements));
-	addFile(files, 'threads.md', renderThreads(data.threads, entityTitleMap));
+	if (data.agreements.length > 0) addFile(files, 'agreements/index.md', renderAgreements(data.agreements, citations));
+	addFile(files, 'threads.md', renderThreads(data.threads, entityTitleMap, citations));
 	addFile(files, 'relationships.md', renderRelationships(data.relationships, entityTitleMap));
 
+	const versionChanged = previousManifest?.serverVersion !== data.story.serverVersion
+		|| previousManifest.storyId !== storyId;
+	const generatedAt = versionChanged
+		? nowIso()
+		: previousManifest?.generatedAt ?? nowIso();
+	const stored = await writeGeneratedPages(vaultPath, files, {
+		storyId,
+		serverVersion: data.story.serverVersion,
+		generatedAt,
+		summaries: summaryBook.records,
+		dependencies: characterDependencies,
+	});
+
 	const counts = {
-		files: files.size,
+		files: stored.files.length,
 		entries: data.entries.length,
 		entities: data.entities.length,
 		factions: data.factions.length,
@@ -345,7 +415,7 @@ async function materializeStoryVaultUnlocked(input: MaterializeStoryVaultInput):
 		storyId,
 		storyTitle: data.story.title,
 		serverVersion: data.story.serverVersion,
-		generatedAt: nowIso(),
+		generatedAt,
 		vaultPath,
 		collection: target.collection,
 		counts,
@@ -359,12 +429,15 @@ async function materializeStoryVaultUnlocked(input: MaterializeStoryVaultInput):
 		manifest.index = previousManifest.index;
 	}
 
-	for (const [relPath, contents] of files) {
-		const abs = path.join(vaultPath, relPath);
-		assertPathInside(vaultPath, abs);
-		await fs.mkdir(path.dirname(abs), { recursive: true });
-		await fs.writeFile(abs, contents, 'utf8');
-	}
+	// Curated notes live under curated/ and read only the generated pages. They
+	// are published before the manifest marks this revision complete.
+	await curateStoryWiki({
+		vaultPath,
+		storyId,
+		serverVersion: data.story.serverVersion,
+		files: stored.contents,
+		generate: input.curate === true,
+	});
 	await writeStoryVaultManifest(storyId, manifest, config);
 
 	return {
@@ -374,7 +447,8 @@ async function materializeStoryVaultUnlocked(input: MaterializeStoryVaultInput):
 		collection: target.collection,
 		counts,
 		manifest,
-		files: [...files.keys()].sort((a, b) => a.localeCompare(b)),
+		files: stored.files,
+		incremental: { characterPages },
 	};
 }
 
@@ -537,7 +611,7 @@ async function ensureFreshStoryVaultUnlocked(
 	if (status.exists && status.vaultFresh && await storyVaultTranscriptComplete(storyId, config)) {
 		return { materialized: false, status };
 	}
-	await materializeStoryVaultUnlocked({ storyId, clean: true });
+	await materializeStoryVaultUnlocked({ storyId, clean: false });
 	return {
 		materialized: true,
 		status: await getStoryVaultStatus(storyId, config),
@@ -574,8 +648,6 @@ export async function archiveStoryVault(
 export async function markStoryVaultIndexed(input: {
 	storyId: string;
 	collection: string;
-	provider?: string | null;
-	model?: string | null;
 	recreate?: boolean;
 	output?: string;
 }, config: MtheriosAppConfig = getMtheriosAppConfig()): Promise<StoryVaultManifest | null> {
@@ -587,8 +659,6 @@ export async function markStoryVaultIndexed(input: {
 			collection: input.collection,
 			serverVersion: manifest.serverVersion,
 			indexedAt: nowIso(),
-			provider: input.provider ?? null,
-			model: input.model ?? null,
 			recreate: input.recreate === true,
 			outputTail: tailLines(input.output ?? '', 8),
 		},
@@ -609,15 +679,11 @@ export async function deleteStoryVaultArtifacts(
 
 		const vaultDeleted = await pathExists(target.vaultPath);
 		await fs.rm(target.vaultPath, { recursive: true, force: true });
-		const qdrant = await deleteQdrantCollection(target.collection, config);
 		return {
 			storyId: cleanStoryId,
 			vaultPath: target.vaultPath,
 			collection: target.collection,
 			vaultDeleted,
-			qdrantDeleted: qdrant.deleted,
-			qdrantStatus: qdrant.status,
-			qdrantError: qdrant.error,
 		};
 	});
 }
@@ -688,9 +754,123 @@ async function loadStoryVaultData(storyId: string) {
 	};
 }
 
-function renderReadme(story: StoryRow, data: Awaited<ReturnType<typeof loadStoryVaultData>>): string {
+function buildCitationIndex(data: StoryVaultData): CitationIndex {
+	return {
+		entries: new Map(data.entries.map((entry) => [
+			entry.id,
+			{ title: rawEntryTitle(entry), relPath: toSlashPath(`raw/transcript/${rawEntryFilename(entry)}`) },
+		])),
+		events: new Map(data.events.map((event) => [event.id, { title: eventPageTitle(event) }])),
+	};
+}
+
+function buildSummaryBook(data: StoryVaultData, previousStore: PageStoreState | null): {
+	entries: SynthesisSummaryEntry[];
+	records: Record<string, PageSummaryRecord>;
+} {
+	const entries: SynthesisSummaryEntry[] = [];
+	const records: Record<string, PageSummaryRecord> = {};
+	const add = (
+		key: string,
+		group: string,
+		title: string,
+		link: string,
+		summary: string,
+		citationIds: string[],
+		kind: string,
+	): void => {
+		const prior = previousStore?.summaries?.[key];
+		const cleanSummary = compactText(summary || prior?.summary || '', 240);
+		const citations = uniqueStrings(citationIds, prior?.citations ?? []);
+		if (!cleanSummary && citations.length === 0) return;
+		records[key] = { title, summary: cleanSummary, citations, kind };
+		if (cleanSummary) entries.push({ key, group, title, link, summary: cleanSummary, citations });
+	};
+	const entriesForEvents = (eventIds: string[]): string[] => {
+		const eventById = new Map(data.events.map((event) => [event.id, event]));
+		return uniqueStrings(...eventIds.map((id) => eventById.get(id)?.sourceEntryIds ?? []));
+	};
+
+	for (const entity of data.entities) {
+		const state = asRecord(entity.state);
+		const summary = firstString(state, ['bio', 'background']) || entity.description || '';
+		const group = entity.type === 'character'
+			? 'Characters'
+			: entity.type === 'location'
+				? 'Places'
+				: entity.type === 'item'
+					? 'Items'
+					: entity.type === 'faction'
+						? 'Factions'
+						: 'Concepts';
+		add(`entity:${entity.id}`, group, entity.name, wikilink(entity.name), summary, entity.sourceEntryIds, entity.type);
+	}
+
+	for (const faction of data.factions) {
+		const goals = data.factionGoals
+			.filter((goal) => goal.factionId === faction.id)
+			.sort((a, b) => (b.priority - a.priority) || a.goal.localeCompare(b.goal));
+		const summary = goals.length
+			? goals.slice(0, 2).map((goal) => goal.goal).join('; ')
+			: faction.goals.slice(0, 2).join('; ') || `Pressure ${faction.pressure}`;
+		const citationIds = uniqueStrings(
+			faction.sourceEntryIds,
+			...goals.map((goal) => goal.sourceEntryIds),
+		);
+		add(`faction:${faction.id}`, 'Factions', faction.name, wikilink(faction.name), summary, citationIds, 'faction');
+	}
+
+	for (const chapter of data.chapters) {
+		const title = `Chapter ${chapter.number}: ${chapter.title || 'Untitled'}`;
+		add(`chapter:${chapter.id}`, 'Chapters', title, wikilink(title), chapter.sceneOutcome, chapter.sourceEntryIds, 'chapter');
+	}
+
+	for (const arc of data.arcs) {
+		const title = `Arc ${arc.number}: ${arc.title}`;
+		add(`arc:${arc.id}`, 'Arcs', title, wikilink(title), arc.summary, entriesForEvents(arc.sourceEventIds), 'arc');
+	}
+
+	for (const saga of data.sagas) {
+		const title = `Saga ${saga.number}: ${saga.title}`;
+		add(`saga:${saga.id}`, 'Sagas', title, wikilink(title), saga.summary, entriesForEvents(saga.sourceEventIds), 'saga');
+	}
+
+	for (const event of data.events) {
+		const title = eventPageTitle(event);
+		add(`event:${event.id}`, 'Events', title, wikilink(title), event.title ? `${event.title}. ${event.body}` : event.body, event.sourceEntryIds, 'event');
+	}
+
+	for (const node of data.memoryNodes) {
+		const title = memoryPageTitle(node);
+		add(`memory:${node.id}`, 'Memory', title, wikilink(title), node.summary || node.content, uniqueStrings(node.sourceEntryIds, entriesForEvents(node.sourceEventIds)), 'memory');
+	}
+
+	return { entries, records };
+}
+
+function entryCitation(id: string, citations: CitationIndex | undefined): string {
+	const entry = citations?.entries.get(id);
+	if (!entry) return `\`${id}\``;
+	return `[[${entry.title}]] (\`${entry.relPath}\`)`;
+}
+
+function eventCitation(id: string, citations: CitationIndex | undefined): string {
+	const event = citations?.events.get(id);
+	if (!event) return `\`${id}\``;
+	return `[[${event.title}]] (\`${id}\`)`;
+}
+
+function synthesisSourceRefs(entryIds: string[], citations: CitationIndex): string {
+	const refs = uniqueStrings(entryIds).slice(0, 4).map((id) => {
+		const entry = citations.entries.get(id);
+		return entry ? `[[${entry.title}]]` : `\`${id}\``;
+	});
+	return refs.length ? ` (${refs.join(', ')})` : '';
+}
+
+function renderReadme(story: StoryRow, data: StoryVaultData): string {
 	return [
-		frontmatter({ title: `${story.title} Wiki`, storyId: story.id, generatedAt: nowIso(), type: 'vault_readme' }),
+		frontmatter({ title: `${story.title} Wiki`, storyId: story.id, type: 'vault_readme' }),
 		`# ${story.title} Wiki`,
 		'',
 		'This vault is generated by the Mtherios terminal process from the terminal world database.',
@@ -709,7 +889,7 @@ function renderReadme(story: StoryRow, data: Awaited<ReturnType<typeof loadStory
 		`- Events: ${data.events.length}`,
 		`- Memory nodes: ${data.memoryNodes.length}`,
 		'',
-		'Raw transcript files are evidence. Derived wiki pages can be regenerated.',
+		'Raw transcript files are evidence. Derived wiki pages are updated incrementally and keep version history.',
 	].join('\n');
 }
 
@@ -727,30 +907,46 @@ function renderAgents(story: StoryRow): string {
 		'- Use [[world-database|World Database]] for the current database-to-wiki schema and dossier shape.',
 		'- Prefer Obsidian wikilinks when connecting people, places, factions, concepts, chapters, events, and memories.',
 		'- When claims conflict, prefer the terminal world database and the newest source entries.',
-		'- Qdrant is an index, not canon. Rebuild it from markdown when needed.',
+		'- Generated pages update in place; put manual notes in Human Edits blocks or pages outside the generated set.',
 	].join('\n');
 }
 
-function renderLog(story: StoryRow): string {
-	return [
+function renderLog(story: StoryRow, previousStore: PageStoreState | null): string {
+	const priorEntries = [...(previousStore?.log ?? [])]
+		.filter((entry) => entry.serverVersion < story.serverVersion)
+		.sort((a, b) => a.serverVersion - b.serverVersion);
+	const lines = [
 		frontmatter({ title: 'Log', storyId: story.id, type: 'wiki_log' }),
 		'# Log',
 		'',
 		'Chronological record of terminal wiki maintenance.',
 		'',
-		`## [${nowIso().slice(0, 10)}] sync | Generated from terminal world database`,
+	];
+	for (const entry of priorEntries) {
+		lines.push(`## [version ${entry.serverVersion}] sync`);
+		if (entry.added.length) lines.push(`- Added: ${entry.added.join(', ')}`);
+		if (entry.updated.length) lines.push(`- Updated: ${entry.updated.join(', ')}`);
+		if (entry.removed.length) lines.push(`- Removed: ${entry.removed.join(', ')}`);
+		if (entry.preserved.length) lines.push(`- Preserved user edits: ${entry.preserved.join(', ')}`);
+		if (!entry.added.length && !entry.updated.length && !entry.removed.length) lines.push('- No page changes');
+		lines.push('');
+	}
+	lines.push(
+		`## [version ${story.serverVersion}] sync`,
 		`- Story: ${story.title}`,
 		`- Terminal database version: ${story.serverVersion}`,
-	].join('\n');
+	);
+	return lines.join('\n');
 }
 
-function renderIndex(data: Awaited<ReturnType<typeof loadStoryVaultData>>, aliasMap: Map<string, string[]>): string {
+function renderIndex(data: StoryVaultData, aliasMap: Map<string, string[]>): string {
 	const lines = [
 		frontmatter({ title: 'Index', storyId: data.story.id, type: 'index' }),
 		'# Index',
 		'',
 		'## Core',
 		'- [[synthesis|Synthesis]]',
+		'- [[curated/atlas|Atlas]]',
 		'- [[world-database|World Database]]',
 		'- [[log|Log]]',
 		'- [[relationships|Relationships]]',
@@ -777,15 +973,14 @@ function renderIndex(data: Awaited<ReturnType<typeof loadStoryVaultData>>, alias
 	return lines.join('\n');
 }
 
-function renderSynthesis(data: Awaited<ReturnType<typeof loadStoryVaultData>>): string {
+function renderSynthesis(data: StoryVaultData, summaryEntries: SynthesisSummaryEntry[], citations: CitationIndex): string {
 	const activeThreads = data.threads.filter((thread) => thread.status === 'open').slice(0, 20);
-	const highPressure = data.factions.filter((faction) => faction.pressure >= 25).slice(0, 20);
-	return [
-		frontmatter({ title: 'Synthesis', storyId: data.story.id, type: 'synthesis' }),
-		`# ${data.story.title} Synthesis`,
-		'',
-		data.story.description ? `## Premise\n\n${data.story.description}` : '',
-		'## Current Shape',
+	const groupOrder = ['Characters', 'Places', 'Items', 'Concepts', 'Factions', 'Chapters', 'Arcs', 'Sagas', 'Events', 'Memory'];
+	const sections: string[] = [];
+	sections.push(frontmatter({ title: 'Synthesis', storyId: data.story.id, type: 'synthesis' }));
+	sections.push(`# ${data.story.title} Synthesis`);
+	if (data.story.description) sections.push(`## Premise\n\n${data.story.description}`);
+	sections.push('## Current Shape\n' + [
 		`- Terminal database version: ${data.story.serverVersion}`,
 		`- Transcript entries: ${data.entries.length}`,
 		`- Known entities: ${data.entities.length}`,
@@ -793,19 +988,31 @@ function renderSynthesis(data: Awaited<ReturnType<typeof loadStoryVaultData>>): 
 		`- Faction goals: ${data.factionGoals.length}`,
 		`- NPC beliefs: ${data.npcBeliefs.length}`,
 		`- Memory nodes: ${data.memoryNodes.length}`,
-		'',
-		'## Active Threads',
-		activeThreads.length ? activeThreads.map((thread) => `- ${thread.description} (${thread.significance})`).join('\n') : '- None recorded.',
-		'',
-		'## High Pressure Factions',
-		highPressure.length ? highPressure.map((faction) => `- [[${faction.name}]]: pressure ${faction.pressure}`).join('\n') : '- None over threshold.',
-		'',
-		'## Canon Notes',
-		'This synthesis is generated from the terminal world database, not browser cache. Use it as the current entry point for the story vault, then follow links into raw transcript entries, event pages, memory nodes, chapters, arcs, factions, and entity pages for evidence. When the story is still small, this page is intentionally sparse but remains the place where the broader shape of the campaign should accumulate.',
-	].filter(Boolean).join('\n');
+		'- Curated synthesis: [[curated/atlas|Atlas]]',
+	].join('\n'));
+	for (const group of groupOrder) {
+		const entries = summaryEntries.filter((entry) => entry.group === group).slice(0, group === 'Events' || group === 'Memory' ? 20 : 24);
+		if (!entries.length) continue;
+		sections.push(`## ${group}\n` + entries.map((entry) =>
+			`- ${entry.link} — ${entry.summary}${synthesisSourceRefs(entry.citations, citations)}`,
+		).join('\n'));
+	}
+	if (activeThreads.length) {
+		sections.push('## Active Threads\n' + activeThreads.map((thread) =>
+			`- ${compactText(thread.description, 220)} (${thread.significance})${synthesisSourceRefs(thread.sourceEntryIds, citations)}`,
+		).join('\n'));
+	}
+	const recentTurns = [...data.entries].sort((a, b) => b.position - a.position).slice(0, 8);
+	if (recentTurns.length) {
+		sections.push('## Recent Turns\n' + recentTurns.map((entry) =>
+			`- [[${rawEntryTitle(entry)}]] — ${compactText(entry.content, 180)}`,
+		).join('\n'));
+	}
+	sections.push('## Canon Notes\nThis synthesis is assembled from accumulated page summaries and cites raw transcript turns. Follow links into entity, chapter, arc, saga, event, and memory pages for full evidence; use [[curated/atlas|Atlas]] for curated commentary.');
+	return sections.join('\n\n');
 }
 
-function renderWorldDatabase(data: Awaited<ReturnType<typeof loadStoryVaultData>>): string {
+function renderWorldDatabase(data: StoryVaultData): string {
 	const entityCounts = countBy(data.entities.map((entity) => entity.type || 'entity'));
 	const openGoals = data.factionGoals.filter((goal) => goal.status !== 'closed').length;
 	const activeMemberships = data.factionMemberships.filter((membership) => membership.status === 'active').length;
@@ -813,7 +1020,7 @@ function renderWorldDatabase(data: Awaited<ReturnType<typeof loadStoryVaultData>
 		frontmatter({ title: 'World Database', storyId: data.story.id, type: 'world_database' }),
 		'# World Database',
 		'',
-		'This page describes the canon-to-wiki contract for this story vault. Postgres is the canon database. Markdown is a generated, searchable, link-followable projection. Qdrant is an index over that projection and can be rebuilt.',
+		'This page describes the canon-to-wiki contract for this story vault. Postgres is the canon database. Markdown is a persistent, incrementally updated, link-followable projection with version history.',
 		'',
 		'## Current Counts',
 		`- Story entries: ${data.entries.length}`,
@@ -858,7 +1065,7 @@ function renderWorldDatabase(data: Awaited<ReturnType<typeof loadStoryVaultData>
 		'',
 		'## Exploration Workflow',
 		'- Start at [[index|Index]] or this page for orientation.',
-		'- Search the vault or Qdrant for the question.',
+		'- Search the vault for the question.',
 		'- Follow Obsidian links and backlinks into character, faction, event, chapter, arc, and raw transcript evidence pages.',
 		'- If a generated page looks stale, regenerate the story vault from the terminal process instead of editing generated markdown by hand.',
 	].join('\n');
@@ -879,7 +1086,7 @@ function renderRawEntry(entry: StoryEntryRow): string {
 	].filter(Boolean).join('\n');
 }
 
-function renderEntity(entity: EntityRow, aliases: string[], data: Awaited<ReturnType<typeof loadStoryVaultData>>, entityTitleMap: Map<string, string>): string {
+function renderEntity(entity: EntityRow, aliases: string[], data: StoryVaultData, entityTitleMap: Map<string, string>, citations: CitationIndex): string {
 	const outgoing = data.relationships.filter((rel) => rel.sourceEntityId === entity.id || rel.targetEntityId === entity.id);
 	const relatedFactionLines = factionLinesForEntity(entity, data, entityTitleMap);
 	const profileLines = entityProfileLines(entity, entityTitleMap);
@@ -946,18 +1153,54 @@ function renderEntity(entity: EntityRow, aliases: string[], data: Awaited<Return
 		'## Canon State',
 		codeJson(entity.state),
 		'',
-		sourceLinks(entity.sourceEntryIds, entity.sourceEventIds),
+		sourceLinks(entity.sourceEntryIds, entity.sourceEventIds, citations),
 	].filter(Boolean).join('\n');
 }
 
-function renderCharacterProjection(
+interface CharacterProjectionIndexes {
+	relationships: Map<string, RelationshipRow[]>;
+	events: Map<string, EventRow[]>;
+	memoryNodes: Map<string, MemoryNodeRow[]>;
+}
+
+function indexByEntity<T>(rows: T[], entityIds: (row: T) => string[]): Map<string, T[]> {
+	const index = new Map<string, T[]>();
+	for (const row of rows) {
+		const ids = new Set(entityIds(row).filter(Boolean));
+		for (const id of ids) {
+			const list = index.get(id);
+			if (list) list.push(row);
+			else index.set(id, [row]);
+		}
+	}
+	return index;
+}
+
+function buildCharacterProjectionIndexes(data: StoryVaultData): CharacterProjectionIndexes {
+	return {
+		relationships: indexByEntity(data.relationships, (row) =>
+			row.sourceEntityId === row.targetEntityId
+				? [row.sourceEntityId]
+				: [row.sourceEntityId, row.targetEntityId],
+		),
+		events: indexByEntity(data.events, (row) => [
+			...row.actorEntityIds,
+			...row.targetEntityIds,
+			...(row.locationId ? [row.locationId] : []),
+		]),
+		memoryNodes: indexByEntity(data.memoryNodes, (row) => row.entityIds),
+	};
+}
+
+function buildCharacterProjectionInput(
 	entity: EntityRow,
 	aliases: string[],
-	data: Awaited<ReturnType<typeof loadStoryVaultData>>,
+	data: StoryVaultData,
 	entityTitleMap: Map<string, string>,
-	existingContent: string | null,
-): string {
-	const outgoing = data.relationships.filter((rel) => rel.sourceEntityId === entity.id || rel.targetEntityId === entity.id);
+	indexes: CharacterProjectionIndexes,
+): CharacterProjectionInput {
+	const outgoing = indexes.relationships.get(entity.id)
+		?? data.relationships.filter((rel) => rel.sourceEntityId === entity.id || rel.targetEntityId === entity.id);
 	const relatedFactionLines = factionLinesForEntity(entity, data, entityTitleMap);
 	const profileLines = entityProfileLines(entity, entityTitleMap);
 	const state = asRecord(entity.state);
@@ -973,18 +1216,16 @@ function renderCharacterProjection(
 		...(entity.sourceEventIds ?? []),
 		...(entity.sourcePatchIds ?? []),
 	]);
-	const beliefsHeld = data.npcBeliefs.filter((belief) => belief.believerEntityId === entity.id).slice(0, 25);
-	const beliefsAbout = data.npcBeliefs.filter((belief) => belief.subjectEntityId === entity.id).slice(0, 25);
-	const relatedEvents = data.events
-		.filter((event) =>
+	const relatedEvents = (indexes.events.get(entity.id)
+		?? data.events.filter((event) =>
 			event.actorEntityIds.includes(entity.id) ||
 			event.targetEntityIds.includes(entity.id) ||
 			event.locationId === entity.id
-		)
-		.slice(0, 20);
-	const relatedMemory = data.memoryNodes.filter((node) => node.entityIds.includes(entity.id)).slice(0, 20);
+		)).slice(0, 20);
+	const relatedMemory = (indexes.memoryNodes.get(entity.id)
+		?? data.memoryNodes.filter((node) => node.entityIds.includes(entity.id))).slice(0, 20);
 
-	return buildCharacterProjectionMarkdown({
+	return {
 		id: entity.id,
 		canonicalName: entity.name,
 		aliases,
@@ -998,18 +1239,37 @@ function renderCharacterProjection(
 		eventMemoryLines: characterEventMemoryLines(entity),
 		relatedFactions: relatedFactionLines,
 		relationships: outgoing.map((rel) => relationshipLine(rel, entityTitleMap)),
-		beliefsHeld: beliefsHeld.map((belief) => beliefLine(belief, entityTitleMap)),
-		beliefsAbout: beliefsAbout.map((belief) => beliefLine(belief, entityTitleMap)),
 		relatedEvents: relatedEvents.map((event) => `- [[${eventPageTitle(event)}|${event.title || event.type}]] (${event.type}, ${event.visibility})`),
 		relatedMemory: relatedMemory.map((node) => `- [[${memoryPageTitle(node)}|${node.title}]] (${node.type}, importance ${node.importance})`),
-		sourceEntryIds: entity.sourceEntryIds,
-		sourceEventIds: entity.sourceEventIds,
-		canonState: entity.state,
 		schemaVersion: CHARACTER_PROJECTION_SCHEMA_VERSION,
-	}, existingContent);
+	};
 }
 
-function renderFaction(faction: FactionRow, data: Awaited<ReturnType<typeof loadStoryVaultData>>, entityTitleMap: Map<string, string>): string {
+function characterProjectionDependencyHash(
+	input: CharacterProjectionInput,
+	entity: EntityRow,
+	sources: string,
+): string {
+	return createHash('sha256')
+		.update(JSON.stringify([CHARACTER_PROJECTION_COMPILER_VERSION, input, entity.storyId, entity.id, sources]))
+		.digest('hex');
+}
+
+function renderCharacterProjection(
+	entity: EntityRow,
+	input: CharacterProjectionInput,
+	existingContent: string | null,
+	sources: string,
+): string {
+	const markdown = buildCharacterProjectionMarkdown(input, existingContent);
+	const withIdentityFrontmatter = addFrontmatterFields(markdown, {
+		storyId: entity.storyId,
+		entityId: entity.id,
+	});
+	return sources ? `${withIdentityFrontmatter.trimEnd()}\n\n${sources}\n` : withIdentityFrontmatter;
+}
+
+function renderFaction(faction: FactionRow, data: StoryVaultData, entityTitleMap: Map<string, string>, citations: CitationIndex): string {
 	const goals = data.factionGoals
 		.filter((goal) => goal.factionId === faction.id)
 		.sort((a, b) => (b.priority - a.priority) || a.goal.localeCompare(b.goal));
@@ -1099,11 +1359,11 @@ function renderFaction(faction: FactionRow, data: Awaited<ReturnType<typeof load
 		'',
 		Object.keys(asRecord(faction.metadata)).length ? `## Metadata\n${codeJson(faction.metadata)}` : '',
 		'',
-		sourceLinks(sourceEntryIds, sourceEventIds),
+		sourceLinks(sourceEntryIds, sourceEventIds, citations),
 	].filter(Boolean).join('\n');
 }
 
-function renderChapter(chapter: ChapterRow, entityTitleMap: Map<string, string>): string {
+function renderChapter(chapter: ChapterRow, entityTitleMap: Map<string, string>, citations: CitationIndex): string {
 	const title = `Chapter ${chapter.number}: ${chapter.title || 'Untitled'}`;
 	return [
 		frontmatter({ title, storyId: chapter.storyId, chapterId: chapter.id, type: 'chapter', number: chapter.number }),
@@ -1116,11 +1376,11 @@ function renderChapter(chapter: ChapterRow, entityTitleMap: Map<string, string>)
 		sectionList('Relationship Changes', chapter.relationshipChanges),
 		sectionList('Faction Changes', chapter.factionChanges),
 		sectionList('Open Threads', chapter.openThreads.map((id) => entityTitleMap.get(id) ?? id)),
-		sourceLinks(chapter.sourceEntryIds, chapter.sourceEventIds),
+		sourceLinks(chapter.sourceEntryIds, chapter.sourceEventIds, citations),
 	].filter(Boolean).join('\n');
 }
 
-function renderArc(arc: ArcRow): string {
+function renderArc(arc: ArcRow, citations: CitationIndex): string {
 	return [
 		frontmatter({ title: `Arc ${arc.number}: ${arc.title}`, storyId: arc.storyId, arcId: arc.id, type: 'arc', number: arc.number }),
 		`# Arc ${arc.number}: ${arc.title}`,
@@ -1128,11 +1388,11 @@ function renderArc(arc: ArcRow): string {
 		arc.summary,
 		sectionList('Chapters', arc.chapterIds),
 		sectionList('Open Threads', arc.openThreadIds),
-		sourceLinks([], arc.sourceEventIds),
+		sourceLinks([], arc.sourceEventIds, citations),
 	].filter(Boolean).join('\n');
 }
 
-function renderSaga(saga: SagaRow): string {
+function renderSaga(saga: SagaRow, citations: CitationIndex): string {
 	return [
 		frontmatter({ title: `Saga ${saga.number}: ${saga.title}`, storyId: saga.storyId, sagaId: saga.id, type: 'saga', number: saga.number }),
 		`# Saga ${saga.number}: ${saga.title}`,
@@ -1144,14 +1404,15 @@ function renderSaga(saga: SagaRow): string {
 		sectionList('Lingering Threads', saga.lingeringThreads),
 		saga.overallTone ? `## Overall Tone\n\n${saga.overallTone}` : '',
 		sectionList('Open Threads', saga.openThreadIds),
-		sourceLinks([], saga.sourceEventIds),
+		sourceLinks([], saga.sourceEventIds, citations),
 	].filter(Boolean).join('\n');
 }
 
-function renderEvent(event: EventRow, entityTitleMap: Map<string, string>): string {
+function renderEvent(event: EventRow, entityTitleMap: Map<string, string>, citations: CitationIndex): string {
 	const title = eventPageTitle(event);
 	return [
-		frontmatter({ title, storyId: event.storyId, eventId: event.id, type: 'event', eventType: event.type, visibility: event.visibility }),
+		frontmatter({ title, storyId: event.storyId, eventId: event.id, type: 'event', eventType: event.type, visibility: event.visibility,
+			sourceIds: [...event.actorEntityIds, ...event.targetEntityIds, ...event.sourceEntryIds, ...(event.locationId ? [event.locationId] : [])] }),
 		`# ${title}`,
 		'',
 		`- Canon event title: ${event.title || event.type}`,
@@ -1161,14 +1422,15 @@ function renderEvent(event: EventRow, entityTitleMap: Map<string, string>): stri
 		sectionList('Actors', event.actorEntityIds.map((id) => wikilink(entityTitleMap.get(id) ?? id))),
 		sectionList('Targets', event.targetEntityIds.map((id) => wikilink(entityTitleMap.get(id) ?? id))),
 		sectionList('Threads', event.threadIds),
-		sourceLinks(event.sourceEntryIds, []),
+		sourceLinks(event.sourceEntryIds, [], citations),
 	].filter(Boolean).join('\n');
 }
 
-function renderMemoryNode(node: MemoryNodeRow, entityTitleMap: Map<string, string>): string {
+function renderMemoryNode(node: MemoryNodeRow, entityTitleMap: Map<string, string>, citations: CitationIndex): string {
 	const title = memoryPageTitle(node);
 	return [
-		frontmatter({ title, storyId: node.storyId, memoryNodeId: node.id, type: 'memory', memoryType: node.type, importance: node.importance }),
+		frontmatter({ title, storyId: node.storyId, memoryNodeId: node.id, type: 'memory', memoryType: node.type, importance: node.importance,
+			sourceIds: [...node.entityIds, ...node.sourceEntryIds, ...node.sourceEventIds] }),
 		`# ${title}`,
 		'',
 		`- Canon memory title: ${node.title}`,
@@ -1179,11 +1441,11 @@ function renderMemoryNode(node: MemoryNodeRow, entityTitleMap: Map<string, strin
 		node.summary ? `\n## Summary\n\n${node.summary}` : '',
 		sectionList('Keywords', node.keywords),
 		sectionList('Entities', node.entityIds.map((id) => wikilink(entityTitleMap.get(id) ?? id))),
-		sourceLinks(node.sourceEntryIds, node.sourceEventIds),
+		sourceLinks(node.sourceEntryIds, node.sourceEventIds, citations),
 	].filter(Boolean).join('\n');
 }
 
-function renderAgreements(rows: AgreementRow[]): string {
+function renderAgreements(rows: AgreementRow[], citations: CitationIndex): string {
 	return [
 		frontmatter({ title: 'Agreements', type: 'agreement_index' }),
 		'# Agreements',
@@ -1195,12 +1457,12 @@ function renderAgreements(rows: AgreementRow[]): string {
 			'',
 			row.terms,
 			sectionList('Consequences', row.consequences),
-			sourceLinks(row.sourceEntryIds, row.sourceEventIds),
+			sourceLinks(row.sourceEntryIds, row.sourceEventIds, citations),
 		].filter(Boolean).join('\n')),
 	].join('\n\n');
 }
 
-function renderThreads(rows: ThreadRow[], entityTitleMap: Map<string, string>): string {
+function renderThreads(rows: ThreadRow[], entityTitleMap: Map<string, string>, citations: CitationIndex): string {
 	const body = rows.length > 0
 		? rows.map((row) => [
 			`## ${row.description}`,
@@ -1208,7 +1470,7 @@ function renderThreads(rows: ThreadRow[], entityTitleMap: Map<string, string>): 
 			`- Significance: ${row.significance}`,
 			sectionList('Related Entities', row.relatedEntityIds.map((id) => wikilink(entityTitleMap.get(id) ?? id))),
 			sectionList('Related Factions', row.relatedFactionIds),
-			sourceLinks(row.sourceEntryIds, row.sourceEventIds),
+			sourceLinks(row.sourceEntryIds, row.sourceEventIds, citations),
 		].filter(Boolean).join('\n'))
 		: [
 			'No open or resolved story threads are recorded yet.',
@@ -1439,10 +1701,21 @@ function aliasesByEntity(rows: EntityAliasRow[]): Map<string, string[]> {
 	return map;
 }
 
-function sourceLinks(entryIds: string[], eventIds: string[]): string {
+function addFrontmatterFields(markdown: string, fields: Record<string, unknown>): string {
+	const match = /^---\n([\s\S]*?)\n---/.exec(markdown);
+	if (!match) return markdown;
+	const lines = match[1].split('\n');
+	for (const [key, value] of Object.entries(fields)) {
+		if (lines.some((line) => line.startsWith(`${key}:`))) continue;
+		lines.push(`${key}: ${JSON.stringify(value)}`);
+	}
+	return `---\n${lines.join('\n')}\n---${markdown.slice(match[0].length)}`;
+}
+
+function sourceLinks(entryIds: string[], eventIds: string[], citations?: CitationIndex): string {
 	const lines = [
-		...entryIds.map((id) => `- source entry: ${id}`),
-		...eventIds.map((id) => `- source event: ${id}`),
+		...entryIds.map((id) => `- source entry: ${entryCitation(id, citations)}`),
+		...eventIds.map((id) => `- source event: ${eventCitation(id, citations)}`),
 	];
 	return lines.length ? `## Sources\n${lines.join('\n')}` : '';
 }
@@ -1631,8 +1904,21 @@ async function writeStoryVaultManifest(
 ): Promise<void> {
 	const manifestPath = storyVaultManifestPath(storyId, config);
 	assertPathInside(storyVaultPath(storyId, config), manifestPath);
+	const contents = `${JSON.stringify(manifest, null, 2)}\n`;
+	try {
+		const existing = await fs.readFile(manifestPath, 'utf8');
+		if (existing === contents) return;
+	} catch (error) {
+		if ((error as { code?: string }).code !== 'ENOENT') throw error;
+	}
 	await fs.mkdir(path.dirname(manifestPath), { recursive: true });
-	await fs.writeFile(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`, 'utf8');
+	const temp = `${manifestPath}.${process.pid}.${Date.now()}.tmp`;
+	try {
+		await fs.writeFile(temp, contents, 'utf8');
+		await fs.rename(temp, manifestPath);
+	} finally {
+		await fs.rm(temp, { force: true });
+	}
 }
 
 async function addDirectoryToZip(zip: JSZip, rootPath: string, currentPath: string): Promise<void> {
@@ -1687,41 +1973,6 @@ async function storyVaultTranscriptComplete(
 		if ((error as { code?: string }).code === 'ENOENT') return false;
 		throw error;
 	}
-}
-
-async function deleteQdrantCollection(
-	collection: string,
-	config: MtheriosAppConfig,
-): Promise<{ deleted: boolean | null; status: number | null; error: string | null }> {
-	return withQdrantCollectionLock({ url: config.qdrantUrl, collection }, async () => {
-		const controller = new AbortController();
-		const timeout = setTimeout(() => controller.abort(), 2500);
-		try {
-			const response = await fetch(
-				`${config.qdrantUrl.replace(/\/$/, '')}/collections/${encodeURIComponent(collection)}`,
-				{ method: 'DELETE', signal: controller.signal },
-			);
-			const text = await response.text();
-			if (response.status === 404) return { deleted: false, status: 404, error: null };
-			if (!response.ok) {
-				return {
-					deleted: null,
-					status: response.status,
-					error: `Qdrant DELETE ${collection} failed (${response.status}): ${text.slice(0, 500)}`,
-				};
-			}
-			return { deleted: true, status: response.status, error: null };
-		} catch (error) {
-			const reason = (error as { name?: string }).name === 'AbortError'
-				? 'Qdrant delete timed out.'
-				: error instanceof Error
-					? error.message
-					: String(error);
-			return { deleted: null, status: null, error: reason };
-		} finally {
-			clearTimeout(timeout);
-		}
-	});
 }
 
 function tailLines(value: string, count: number): string {

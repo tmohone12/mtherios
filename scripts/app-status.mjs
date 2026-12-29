@@ -47,7 +47,6 @@ function printStatus(status, url) {
 	const services = asRecord(status.services);
 	const jobs = asRecord(status.jobs);
 	const wiki = asRecord(status.wiki);
-	const qdrant = asRecord(services.qdrant);
 	const ollama = asRecord(services.ollama);
 
 	console.log('');
@@ -60,11 +59,9 @@ function printStatus(status, url) {
 	console.log(`  vaults:   ${config.vaultRoot || 'unknown'}`);
 	console.log(`  database: ${config.databaseConfigured ? 'configured' : 'not configured'}`);
 	console.log(`  jobs:     ${config.turnJobsEnabled ? 'run after each turn' : 'off (run by hand with jobs.runDue)'}`);
-	console.log(`  qdrant:   ${serviceLine(qdrant)} ${config.qdrantUrl || ''}`);
-	printQdrantCollections(qdrant);
 	console.log(`  ollama:   ${config.localKevEnabled === false && config.localEmbeddingsEnabled === false ? 'disabled' : serviceLine(ollama)} ${config.ollamaUrl || ''}`);
 	console.log(`  wiki:     ${config.wikiEmbedProvider || 'unknown'} / ${config.wikiEmbedModel || 'unknown'}, auto-index ${config.wikiAutoIndexStoryVaults ? 'on' : 'off'}`);
-	printWikiStatus(wiki, qdrant);
+	printWikiStatus(wiki);
 	console.log(`  memory:   chapters every ${config.chapterThreshold ?? 'unknown'} completed turns, arcs every ${config.chaptersPerArc ?? 'unknown'} chapters`);
 	console.log(`  vectors:  ${config.memoryEmbeddingsConfigured ? `${config.memoryEmbeddingProvider} / ${config.memoryEmbeddingModel} (${config.memoryEmbeddingDimensions}d)` : 'disabled'}`);
 	if (jobs.error || jobs.total == null) {
@@ -85,7 +82,7 @@ function serviceLine(service) {
 	return `down${service.error ? ` (${service.error})` : ''}`;
 }
 
-function printWikiStatus(wiki, qdrant = {}) {
+function printWikiStatus(wiki) {
 	if (wiki.error) {
 		console.log(`  story wiki: unavailable (${wiki.error})`);
 		return;
@@ -94,7 +91,7 @@ function printWikiStatus(wiki, qdrant = {}) {
 	console.log(
 		`  story wiki: stories=${wiki.totalStories ?? 0} ` +
 		`vault fresh=${wiki.vaultFresh ?? 0} stale=${wiki.vaultStale ?? 0} missing=${wiki.vaultMissing ?? 0}; ` +
-		`qdrant fresh=${wiki.indexFresh ?? 0} stale=${wiki.indexStale ?? 0} missing=${wiki.indexMissing ?? 0}`,
+		`index fresh=${wiki.indexFresh ?? 0} stale=${wiki.indexStale ?? 0} missing=${wiki.indexMissing ?? 0}`,
 	);
 	const attention = Array.isArray(wiki.attention) ? wiki.attention.slice(0, 4) : [];
 	if (attention.length === 0) return;
@@ -102,46 +99,17 @@ function printWikiStatus(wiki, qdrant = {}) {
 	for (const row of attention) {
 		const title = row.storyTitle || row.storyId || 'unknown story';
 		const vault = row.vaultFresh ? 'vault fresh' : row.exists ? `vault v${row.manifestVersion ?? '-'} < backend v${row.serverVersion ?? '-'}` : 'vault missing';
-		const index = storyIndexText(row, qdrant);
+		const index = storyIndexText(row);
 		console.log(`    ${title}: ${vault}; ${index}`);
 	}
 }
 
-function storyIndexText(row, qdrant) {
-	if (row.indexFresh) return 'qdrant fresh';
+function storyIndexText(row) {
+	if (row.indexFresh) return 'index fresh';
 	if (row.indexedVersion !== null && row.indexedVersion !== undefined) {
-		return `qdrant v${row.indexedVersion} < backend v${row.serverVersion ?? '-'}`;
+		return `index v${row.indexedVersion} < backend v${row.serverVersion ?? '-'}`;
 	}
-	if (qdrantHasCollection(qdrant, row.collection)) {
-		return 'qdrant collection exists, index marker missing';
-	}
-	return 'qdrant missing';
-}
-
-function qdrantHasCollection(qdrant, collection) {
-	if (!collection) return false;
-	const collections = Array.isArray(qdrant.collections) ? qdrant.collections : [];
-	return collections.some((row) => row && row.name === collection);
-}
-
-function printQdrantCollections(qdrant) {
-	const collections = Array.isArray(qdrant.collections) ? qdrant.collections : [];
-	if (collections.length === 0) return;
-	const total = qdrant.totalCollections ?? collections.length;
-	const points = qdrant.totalPoints ?? collections.reduce((sum, row) => sum + Number(row.pointsCount ?? 0), 0);
-	const orphaned = qdrant.orphanedStoryCollections ?? collections.filter((row) => row.orphaned).length;
-	const legacy = qdrant.legacyStoryCollections ?? collections.filter((row) => row.legacy).length;
-	const orphanText = orphaned > 0 ? `, ${orphaned} orphaned story collection${orphaned === 1 ? '' : 's'}` : '';
-	const legacyText = legacy > 0 ? `, ${legacy} legacy story collection${legacy === 1 ? '' : 's'}` : '';
-	console.log(`  qdrant collections: ${total} collection${total === 1 ? '' : 's'}, ${points} point${points === 1 ? '' : 's'}${orphanText}${legacyText}`);
-	for (const row of collections.slice(0, 8)) {
-		const role = row.legacy ? 'legacy story ' : row.orphaned ? 'orphaned story ' : row.role && row.role !== 'other' ? `${row.role} ` : '';
-		const count = row.pointsCount ?? '?';
-		const vector = row.vectorSize ? `${row.vectorSize}d ${row.distance || ''}`.trim() : 'unknown vectors';
-		const status = row.status || 'unknown';
-		console.log(`    ${role}${row.name}: ${count} points, ${vector}, ${status}`);
-	}
-	if (total > collections.length) console.log(`    ...${total - collections.length} more collection${total - collections.length === 1 ? '' : 's'}`);
+	return 'index missing';
 }
 
 function formatDuration(seconds) {

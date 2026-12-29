@@ -295,6 +295,7 @@ describe('job enqueue conflicts', () => {
 			'update_faction_pressure',
 			'index_canonical_records',
 			'summarize_chapter',
+			'sync_story_vault',
 		]);
 	});
 

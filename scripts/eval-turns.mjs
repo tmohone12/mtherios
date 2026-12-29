@@ -81,7 +81,7 @@ async function runMemoryHealthFault({ db, schema, load }) {
 	]);
 	const { materializeStoryVault, markStoryVaultIndexed, getStoryVaultStatus } = await load('wiki/storyVault');
 	const materialized = await materializeStoryVault({ storyId, clean: true });
-	await markStoryVaultIndexed({ storyId, collection: materialized.collection, provider: 'synthetic', model: 'replay-local-hash' });
+	await markStoryVaultIndexed({ storyId, collection: materialized.collection });
 	await db.execute(sql`update stories set server_version=3 where id=${storyId}`);
 	const { getBackendJobStats } = await load('jobs/processor');
 	const before = await getBackendJobStats(storyId), vault = await getStoryVaultStatus(storyId);
@@ -212,7 +212,7 @@ try {
 		MTHERIOS_VAULT_ROOT: resolve(scratch, 'vaults'), MTHERIOS_DEFAULT_VAULT: resolve(scratch, 'vaults/default'),
 		MTHERIOS_ALLOW_EXTERNAL_VAULTS: 'false', MTHERIOS_TURN_JOBS: 'false', MTHERIOS_WIKI_AUTO_INDEX: 'false', MTHERIOS_WIKI_AUTO_LINT: 'false', MTHERIOS_GENERATION_TIMING: 'off',
 		MEMORY_EMBEDDING_PROVIDER: '', MEMORY_EMBEDDING_MODEL: '', MEMORY_EMBEDDING_BASE_URL: '', MEMORY_EMBEDDING_URL: '', MEMORY_EMBEDDING_API_KEY: '',
-		QDRANT_URL: 'http://replay.invalid/qdrant', OLLAMA_URL: 'http://replay.invalid/ollama', WIKI_EMBED_PROVIDER: 'local-hash', WIKI_EMBED_MODEL: 'replay-local-hash', WIKI_EMBED_API_KEY: '', WIKI_EMBED_URL: '', REPLAY_API_KEY: 'synthetic-only',
+		OLLAMA_URL: 'http://replay.invalid/ollama', WIKI_EMBED_PROVIDER: 'local-hash', WIKI_EMBED_MODEL: 'replay-local-hash', WIKI_EMBED_API_KEY: '', WIKI_EMBED_URL: '', REPLAY_API_KEY: 'synthetic-only',
 	});
 	await writeFile(process.env.MTHERIOS_CONFIG, '{}\n');
 	globalThis.fetch = async () => { throw new Error('Replay network calls are disabled before fixture execution'); };
@@ -303,6 +303,15 @@ try {
 		await db.insert(schema.storyEvents).values(data.events);
 		if (data.beliefs.length) await db.insert(schema.npcBeliefs).values(data.beliefs);
 		if (data.memoryNodes.length) await db.insert(schema.memoryNodes).values(data.memoryNodes);
+		if (clockCheck) {
+			const { materializeStoryVault } = await load('wiki/storyVault');
+			const { vaultPath } = await materializeStoryVault({ storyId, clean: false });
+			await writeFile(resolve(vaultPath,'curated','witness.md'), [
+				'---','type: "synthesis"','visibility: "gm"',`storyId: "${storyId}"`,'revision: 0',
+				'title: "Mara sealed letter Great Hall"', `sourceIds: ${JSON.stringify([data.ids.mara])}`, '---',
+				'Mara recorded the sealed letter under WIKI_WITNESS_729.'
+			].join('\n'));
+		}
 		const requests = [];
 		const costs = [];
 		const forbiddenRequests = [];
@@ -337,6 +346,7 @@ try {
 		};
 		const request = { storyId, clientTurnId: `replay_turn_${index}`, playerText: scenario.playerAction, actionType: 'do', localVersion: 0,
 			clientContext: { deferStateExtraction: false, contextBudget: 12000, chapterThreshold: 200, postChapterBuffer: 100 } };
+		if (clockCheck) request.playerText += ' Recall the customs of the hall.';
 		const start = performance.now();
 		const response = await processTurn(request);
 		const totalLatencyMs = performance.now() - start;
@@ -355,6 +365,16 @@ try {
 		}
 		const narrationRequests = requests.filter((item) => !item.response_format);
 		const summaries = response.contextReceipt?.selection?.requests ?? [];
+		if (clockCheck) {
+			assert(JSON.stringify(narrationRequests[0].messages).includes('WIKI_WITNESS_729'), 'Missing private wiki witness in serialized GM messages');
+			assert(summaries[0].sourceSpans.some(s=>s.kind==='wikiBlocks' && s.end>s.start), 'Wiki span absent from the final request receipt');
+			const budgets = response.contextReceipt.budgets;
+			if (budgets.continuity?.target === 40_000) {
+				assert(budgets.wikiCharsMax >= 8000, '40k GM budget still uses tiny wiki allowance');
+				assert(budgets.memoryTokensMax >= 1200, '40k GM budget ignored ordinary memory settings');
+			}
+			console.log('PASS wiki witness in serialized GM request', budgets.continuity?.target, budgets.wikiCharsMax, budgets.memoryTokensMax);
+		}
 		assert.equal(summaries.length, narrationRequests.length, 'Receipt omitted a narration provider request');
 		if (values.roll) assert.equal(summaries.length, 2, 'Synthetic dice roll did not exercise continuation');
 		if (!modelConfig) for (const [requestIndex, body] of narrationRequests.entries()) {
@@ -390,6 +410,17 @@ try {
 		if (clockCheck) {
 			const [saved] = await db.select({ time: schema.stories.currentWorldTime }).from(schema.stories).where(eq(schema.stories.id, storyId));
 			assert.equal(saved.time, 'Day Second Day, Silver Moon, 300 AC | 00:10', 'Elapsed time must cross midnight exactly once');
+			const { materializeStoryVault } = await load('wiki/storyVault');
+			const { readStoryWikiBrowser } = await load('wiki/wikiBrowser');
+			const { indexCanonicalRecords } = await load('engine/canonicalSearch');
+			await materializeStoryVault({ storyId, clean: false });
+			const graph = await readStoryWikiBrowser(storyId, { page: 'curated/atlas.md' });
+			assert.equal(graph.page?.path, 'curated/atlas.md');
+			assert(graph.edges.length && graph.pages.some(p => p.path.startsWith('raw/transcript/')), 'Missing linked transcript');
+			await indexCanonicalRecords({ storyId, recordTypes: ['entities'], recreate: true });
+			const hits = await db.execute(sql`select record_id from search_index_records where story_id=${storyId} and search_vector @@ plainto_tsquery('english','Mara')`);
+			assert(hits.some(row => row.record_id === data.ids.mara), 'Missing PostgreSQL full-text character hit');
+			console.log(`PASS linked wiki: ${graph.pages.length} pages, ${graph.edges.length} links, PostgreSQL character lookup`);
 		}
 		results.push({ ...score, mutation: values.mutation, observed, idempotencyPassed: true, contextReceiptPassed: true, contextReceipt: response.contextReceipt, providerRequests: requests, narration: response.narration, warnings: response.warnings });
 		console.log(`${score.passed ? 'PASS' : 'FAIL'} ${scenario.id}: ${score.findings.map((finding) => `${finding.passed ? 'ok' : 'FAIL'} ${finding.label}`).join(', ')}`);

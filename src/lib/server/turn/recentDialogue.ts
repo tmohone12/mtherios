@@ -29,7 +29,7 @@ export function selectRecentDialogue(input: DialogueMessage[], requestedBudget =
 }
 
 /** Extra room for complete exchanges must not inflate an oversized excerpt. */
-export type DialogueBudget = number | { whole: number; partial: number };
+export type DialogueBudget = number | { whole: number; partial: number; history?: number };
 
 /** The planner has already applied user settings. Its remaining room can be
  * smaller than the smallest selectable preference on a crowded turn. */
@@ -49,6 +49,8 @@ export function selectDialogueWithinBudget(input: DialogueMessage[], allowance: 
 		const group = eligible[i];
 		const tokens = group.map(message => countTokens(message.content));
 		const total = tokens.reduce((sum, count) => sum + count, 0);
+		// The newest exchange may borrow room; older exchanges must fit the scene budget.
+		if (selected.length && typeof allowance !== 'number' && used + total > (allowance.history ?? whole)) break;
 		if (used + total > whole) {
 			if (!selected.length) {
 				const budget = typeof allowance === 'number' ? allowance : Math.min(whole, allowance.partial);

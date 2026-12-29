@@ -19,7 +19,7 @@ const database = 'mythengine_scene_eval';
 // Preloaded only in the child. Even if a default changes, no provider,
 // embedding client or background task can connect to a non-fixture service.
 if (import.meta.url.endsWith('?loopback')) {
-	const allowed = new Set([new URL(process.env.DATABASE_URL).port, new URL(process.env.QDRANT_URL).port]);
+	const allowed = new Set([new URL(process.env.DATABASE_URL).port]);
 	const connect = Socket.prototype.connect;
 	Socket.prototype.connect = function (...args) {
 		const [first, second] = Array.isArray(args[0]) ? args[0] : args;
@@ -46,11 +46,11 @@ function labEnv(scratch, url, port, stub) {
 		HOST:host, PORT:String(port), DATABASE_URL:url, NODE_ENV:'production',
 		MYTHENGINE_CONFIG:resolve(scratch,'built.json'), MYTHENGINE_DATA_ROOT:resolve(scratch,'built-data'),
 		MYTHENGINE_TURN_JOBS:'false', MYTHENGINE_TEST_LOCAL_ONLY:'true', MYTHENGINE_SCENE_EVIDENCE:'1',
-		QDRANT_URL:stub, OLLAMA_URL:stub, WIKI_EMBED_PROVIDER:'disabled', WIKI_EMBED_BASE_URL:stub,
+		OLLAMA_URL:stub, WIKI_EMBED_PROVIDER:'disabled', WIKI_EMBED_BASE_URL:stub,
 	};
 	const options = resolveRuntimeOptions([], {cwd:scratch,env});
 	assert(options.databaseUrl === url && options.configPath === env.MYTHENGINE_CONFIG && options.dataRoot === env.MYTHENGINE_DATA_ROOT);
-	assert(options.host === host && options.port === port && options.qdrantUrl === stub && options.ollamaUrl === stub);
+	assert(options.host === host && options.port === port && options.ollamaUrl === stub);
 	assert(!options.turnJobs && !options.chapterRunnerEnabled && !options.localKevEnabled && !options.localEmbeddingsEnabled);
 	return env;
 }

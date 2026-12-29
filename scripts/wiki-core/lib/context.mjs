@@ -88,6 +88,9 @@ export function pageRecord(item, citationId, pageChars) {
 		path: page.relPath,
 		title: page.title,
 		layer: page.layer,
+		visibility: page.visibility ?? 'public',
+		gmOnly: Boolean(page.gmOnly),
+		aliases: page.aliases ?? [],
 		distance: item.distance,
 		sourceSeedPaths: [...item.sourceSeedPaths].sort(),
 		links: page.resolvedLinks ?? [],
@@ -113,6 +116,7 @@ export function contextMarkdown(query, pages, maxChars) {
 			`## [${page.citationId}] ${page.title}`,
 			`Path: ${page.path}`,
 			`Layer: ${page.layer}; distance: ${page.distance}`,
+			`Visibility: ${page.visibility ?? 'public'}`,
 			``,
 			page.text || '(No text extracted.)',
 		);

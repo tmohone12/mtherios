@@ -341,6 +341,20 @@ it('cancellation settles ignored aborts and rejects late provider output', async
   await Promise.resolve(); expect(result.messages.some(message => message.content.includes('LATE_ANSWER'))).toBe(false);
 });
 
+it('compacts old tool evidence before reaching a smaller per-request input ceiling', async () => {
+  const requests = script([{content:'Done.'}]);
+  const result = await runAgentRuntime(options({
+    generation:{...options().generation,maxInputTokens:4000},
+    messages:[{role:'user',content:'Research.'},{role:'assistant',content:'',toolCalls:[call('old')]},
+      {role:'tool',toolCallId:'old',toolName:'read',content:JSON.stringify({sourceRef:'source1',content:' copper'.repeat(5000)})},
+      {role:'user',content:'Current question.'},{role:'assistant',content:'',toolCalls:[call('new')]},
+      {role:'tool',toolCallId:'new',toolName:'read',content:'CURRENT_TRUTH'}],
+  }));
+  expect(result.status).toBe('completed');
+  expect(JSON.stringify(requests[0].messages)).toContain('CURRENT_TRUTH');
+  expect(JSON.stringify(requests[0].messages)).not.toContain(' copper'.repeat(1000));
+});
+
 it('compacts only older tool bodies while preserving source identity, applied receipts and raw history', () => {
   const body = JSON.stringify({ sourceRef: 'local:file.md', sha256: 'sha', lineStart: 8, lineEnd: 12,
     appliedReceiptId: 'receipt', afterRevision: 3, content: 'Older source detail. '.repeat(600) });

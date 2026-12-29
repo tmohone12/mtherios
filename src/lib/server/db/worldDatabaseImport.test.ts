@@ -284,15 +284,7 @@ describe('world database import', () => {
 		dbMocks.getDb.mockReturnValue(db);
 		dbMocks.deleteStoryVaultArtifacts.mockImplementation(async () => {
 			expect(committed).toBe(true);
-			return {
-				storyId: 'story_replace',
-				vaultPath: 'vault/story_replace',
-				collection: 'story_replace',
-				vaultDeleted: true,
-				qdrantDeleted: null,
-				qdrantStatus: 503,
-				qdrantError: 'Qdrant cleanup is temporarily unavailable',
-			};
+			throw new Error('Vault cleanup is temporarily unavailable');
 		});
 		const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
 
@@ -307,7 +299,7 @@ describe('world database import', () => {
 
 		expect(result.ok).toBe(true);
 		expect(result.warnings).toEqual([
-			expect.stringContaining('Qdrant cleanup is temporarily unavailable'),
+			expect.stringContaining('Vault cleanup is temporarily unavailable'),
 		]);
 		expect(dbMocks.deleteStoryVaultArtifacts).toHaveBeenCalledWith('story_replace');
 		expect(warn).toHaveBeenCalled();

@@ -151,14 +151,14 @@ describe('turn story vault sync cadence', () => {
 
 describe('story vault sync catch-up', () => {
 	it('preserves dry-run intent across catch-ups without repeating a rebuild', () => {
-		const options = { clean: false, index: true, dryRun: true, provider: 'p', model: 'm' };
-		const { followup, recreate } = storyVaultSyncOptions({ ...options, recreate: true }, 'source');
+		const options = { clean: false, index: true, dryRun: true };
+		const { followup, recreate } = storyVaultSyncOptions({ ...options, provider: 'p', model: 'm', recreate: true }, 'source');
 		expect(recreate).toBe(true);
 		expect(followup).toEqual({ ...options, sourceJobId: 'source' });
 		expect(storyVaultSyncOptions(followup, 'next').followup).toEqual({ ...options, sourceJobId: 'next' });
 		for (const payload of [{}, { index: 'true' }]) {
 			expect(storyVaultSyncOptions(payload, 'legacy')).toMatchObject({
-				recreate: false, followup: { clean: true, index: false, dryRun: false, provider: null, model: null },
+				recreate: false, followup: { clean: true, index: false, dryRun: false },
 			});
 		}
 	});

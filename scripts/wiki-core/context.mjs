@@ -30,9 +30,6 @@ const search = await searchVault(vault, query, {
 	limit,
 	followDepth,
 	exact: Boolean(flags.exact),
-	provider: flags.provider,
-	model: flags.model,
-	collection: flags.collection,
 	layer: flags['seed-layer'] ?? null,
 });
 const context = buildContextPack(vault, search, {
@@ -45,6 +42,5 @@ const context = buildContextPack(vault, search, {
 if (flags.json) {
 	console.log(JSON.stringify(context, null, 2));
 } else {
-	if (context.semanticError) console.log(`Semantic search unavailable; used exact search. ${context.semanticError}\n`);
 	console.log(context.contextMarkdown);
 }

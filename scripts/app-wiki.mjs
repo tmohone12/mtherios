@@ -468,14 +468,14 @@ function printStatus(payload, json) {
 		console.log(`Story wiki: ${payload.storyTitle || payload.storyId}`);
 		console.log(`  story:    ${payload.storyId}`);
 		console.log(`  vault:    ${freshLabel(payload.vaultFresh, payload.exists)}`);
-		console.log(`  qdrant:   ${freshLabel(payload.indexFresh, Boolean(payload.indexedVersion))}`);
+		console.log(`  index:    ${freshLabel(payload.indexFresh, Boolean(payload.indexedVersion))}`);
 		console.log(`  version:  backend v${payload.serverVersion ?? 0}, indexed v${payload.indexedVersion ?? '-'}`);
 		console.log(`  path:     ${payload.vaultPath}`);
 	} else {
 		console.log('MythEngine wiki runtime');
 		console.log(`  vaults:   ${payload.vaultRoot || 'unknown'}`);
 		console.log(`  default:  ${payload.defaultVault || 'unknown'}${payload.defaultVaultExists ? '' : ' (missing)'}`);
-		console.log(`  qdrant:   ${payload.qdrantUrl || 'unknown'} / ${payload.qdrantCollection || 'unknown'}`);
+		if (payload.retrieval) console.log(`  retrieval: ${payload.retrieval}`);
 		console.log(`  embed:    ${payload.embedding?.provider || 'unknown'} / ${payload.embedding?.model || 'unknown'}`);
 	}
 	console.log('');
@@ -491,7 +491,7 @@ function printJob(payload, json) {
 	if (status) {
 		console.log(`  story:    ${status.storyId}`);
 		console.log(`  vault:    ${freshLabel(status.vaultFresh, status.exists)}`);
-		console.log(`  qdrant:   ${freshLabel(status.indexFresh, Boolean(status.indexedVersion))}`);
+		console.log(`  index:    ${freshLabel(status.indexFresh, Boolean(status.indexedVersion))}`);
 		console.log(`  path:     ${status.vaultPath}`);
 	}
 	console.log('');
@@ -735,7 +735,7 @@ Options:
   --url <url>       Running MythEngine terminal app URL. Default: ${DEFAULT_URL}
   --story <id>      Terminal world database/story id.
   --vault <path>    Vault under the configured vault root. Omit story/vault to use the default vault.
-  --collection <n>  Qdrant collection override for non-story vaults.
+  --collection <n>  Logical collection namespace override for non-story vaults.
   --out <path>      Output path for archive/export commands.
   --title <text>    Vault title for init, source title for ingest, or page title for write/page.
   --description <t> Vault description for init.

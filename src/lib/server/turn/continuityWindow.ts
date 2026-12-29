@@ -1,3 +1,4 @@
+import { DEFAULT_TURN_INPUT_TOKEN_CAP, turnInputTokenCap } from './inputCap';
 import type { CampaignStateFact } from '$lib/contracts/campaignState';
 import type { RetrievedMemoryPacket, TurnContextReceipt } from '$lib/contracts/memory';
 import { extractSceneExchanges } from '$lib/server/memory/sceneExchanges';
@@ -15,15 +16,13 @@ import { sliceWellFormedText } from './wellFormedText';
 /** Target for the entire first request, including instructions and tool definitions.
  * Author-pinned text and state needed for adjudication may exceed this soft target.
  * The model capacity check in the transport is always enforced separately. */
-export const ORDINARY_INPUT_TOKENS = 8_000;
+export const ORDINARY_INPUT_TOKENS = DEFAULT_TURN_INPUT_TOKEN_CAP;
 export const DEFAULT_RECALL_TOKENS = 900;
 export const MAX_DIALOGUE_TOKENS = 3_400;
 
 export function continuityTarget(env: Record<string, string | undefined> = process.env, inputRoom = ORDINARY_INPUT_TOKENS): number | undefined {
 	if (env.MYTHENGINE_CONTEXT_MODE === 'classic') return undefined;
-	const configured = Number(env.MTHERIOS_TURN_INPUT_TOKEN_CAP);
-	const cap = Number.isFinite(configured) && configured > 0 ? Math.floor(configured) : ORDINARY_INPUT_TOKENS;
-	return Math.max(1, Math.min(ORDINARY_INPUT_TOKENS, Math.floor(inputRoom), cap));
+	return Math.max(1, Math.min(Math.floor(inputRoom), turnInputTokenCap(env)));
 }
 
 /** A direct question should preserve the exchange the other person heard.
@@ -408,8 +407,8 @@ export function sceneEvidence(ctx: TurnContext, before: number, rank: Rank, play
 /** Decide which optional pages fit as whole units. Never slice a warning away
  * from the information it qualifies, or split an actor from a belief. */
 export function heldPages(parts: { id: DroppableContextBlock; text: string }[], room: number, query: string) {
-	const priority: DroppableContextBlock[] = ['sceneContinuity', 'locationLore',
-		'openCampaignThreads', 'threads', 'timelineBrief', 'factionCanon', 'presentEntities', 'wiki'];
+	const priority: DroppableContextBlock[] = ['sceneContinuity', 'wiki', 'locationLore',
+		'openCampaignThreads', 'threads', 'timelineBrief', 'factionCanon', 'presentEntities'];
 	if (/\b(faction|army|council|ships|treasury|alliance|treaty|house|clan)\b/i.test(query)) priority.unshift('factionCanon');
 	if (/\b(history|lore|research|archive|wiki|lookup)\b/i.test(query)) priority.unshift('wiki');
 	const held: DroppableContextBlock[] = [];

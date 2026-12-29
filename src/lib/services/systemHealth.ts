@@ -20,7 +20,6 @@ export interface SystemFailureClass {
 
 export interface SystemProjection {
 	runtimeOk: boolean;
-	qdrantOk: boolean;
 	ollamaOk: boolean;
 	ollamaRequired: boolean;
 	/** 'optional' when nothing is configured to embed through Ollama. */
@@ -74,8 +73,8 @@ export function projectBackendStatus(appStatus: unknown): SystemProjection | nul
 	const backendStatus = appStatus as Record<string, unknown>;
 	const config = asRecord(backendStatus.config);
 	const services = asRecord(backendStatus.services);
-	const qdrant = asRecord(services.qdrant);
 	const ollama = asRecord(services.ollama);
+	const hasServices = Object.keys(services).length > 0;
 	const jobs = asRecord(backendStatus.jobs);
 	const wiki = asRecord(backendStatus.wiki);
 	const ollamaRequired = config.wikiEmbedProvider === 'ollama' || config.memoryEmbeddingProvider === 'ollama';
@@ -83,8 +82,7 @@ export function projectBackendStatus(appStatus: unknown): SystemProjection | nul
 	// A never-built vector index is expected with automatic indexing off. Stale ones still need attention.
 	const indexAttention = numberField(wiki.indexStale) + (config.wikiAutoIndexStoryVaults === false ? 0 : numberField(wiki.indexMissing));
 	const backendProjection = {
-		runtimeOk: backendStatus.ok === true && qdrant.ok === true && (!ollamaRequired || ollama.ok === true),
-		qdrantOk: qdrant.ok === true,
+		runtimeOk: backendStatus.ok === true && hasServices && (!ollamaRequired || ollama.ok === true),
 		ollamaOk: ollama.ok === true,
 		ollamaRequired,
 		dataRoot: typeof config.dataRoot === 'string' ? config.dataRoot : 'Data root unavailable',

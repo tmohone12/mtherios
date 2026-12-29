@@ -15,6 +15,7 @@ describe('memory settings helpers', () => {
 	it('maps context slider positions to non-linear budget steps', () => {
 		expect(contextBudgetSliderIndexToValue(0)).toBe(0);
 		expect(contextBudgetSliderIndexToValue(1)).toBe(8000);
+		expect(contextBudgetSliderIndexToValue(contextBudgetValueToSliderIndex(40_000))).toBe(40_000);
 		expect(contextBudgetSliderIndexToValue(999)).toBe(CONTEXT_BUDGET_STEPS.at(-1));
 		expect(contextBudgetSliderIndexToValue(Number.NaN)).toBe(0);
 	});
