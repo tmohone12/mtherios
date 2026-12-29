@@ -2,6 +2,7 @@ import { createCipheriv, createDecipheriv, randomBytes } from 'node:crypto';
 import { sql } from 'drizzle-orm';
 import { z } from 'zod';
 import { getDb } from '../db/client';
+import { archiveWikiNotes, restoreWikiNotes, wikiNotes } from '../wiki/standingNotes';
 import { adjudicate, authorize, history, readHistory } from './standing';
 import { archiveCheckpoints, installCheckpoints, translateActs } from './standingCheckpoints';
 
@@ -49,7 +50,8 @@ export async function executeLocalStandingCommand(storyId: string, input: unknow
 		const nonce = randomBytes(12),
 			cipher = createCipheriv('aes-256-gcm', key, nonce);
 		cipher.setAAD(domain);
-		const data = Buffer.concat([cipher.update(JSON.stringify(payload)), cipher.final()]);
+		const notes = await archiveWikiNotes(storyId);
+		const data = Buffer.concat([cipher.update(JSON.stringify({ ...payload, notes })), cipher.final()]);
 		return {
 			format: 'standing-v1',
 			nonce: nonce.toString('hex'),
@@ -61,18 +63,19 @@ export async function executeLocalStandingCommand(storyId: string, input: unknow
 	const cipher = createDecipheriv('aes-256-gcm', key, Buffer.from(backup.nonce, 'hex'));
 	cipher.setAAD(domain);
 	cipher.setAuthTag(Buffer.from(backup.tag, 'hex'));
-	const { bundle, state, checkpoints } = JSON.parse(
+	const { bundle, state, checkpoints, notes = [] } = JSON.parse(
 		Buffer.concat([cipher.update(backup.data, 'base64'), cipher.final()]).toString()
 	);
 	const story = bundle.worldDatabase.story;
 	if (story.id !== sourceId || remap !== (sourceId !== storyId) || !Array.isArray(checkpoints))
 		throw Error('Invalid source or remap');
+	const pages = wikiNotes.parse(notes);
 	const acts = history.parse(state.acts);
 	const ids = new Map<string, string>();
 	const destination = remap ? { storyId, ids } : undefined;
 	const { importWorldDatabaseBundle } = await import('../db/worldDatabaseImport');
 	const exists = !remap && (await getDb().execute(sql`select id from shelves where id=${bundle.shelf.id}`)).length;
-	return importWorldDatabaseBundle(
+	const result = await importWorldDatabaseBundle(
 		{
 			bundle,
 			options: {
@@ -97,4 +100,6 @@ export async function executeLocalStandingCommand(storyId: string, input: unknow
 			},
 		}
 	);
+	if (pages.length) await restoreWikiNotes(storyId, pages, result.warnings);
+	return result;
 }

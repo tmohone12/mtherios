@@ -499,6 +499,32 @@ describe('canonical search indexing', () => {
 		});
 	});
 
+	it('repairs migrated empty text once and finds non-adjacent words without embeddings', async () => {
+		const { inserted, insert } = captureInserts();
+		const event = { id: 'e1', story_id: 'story_1', title: 'Harbor customs ledger', status: 'committed' };
+		const input = { storyId: 'story_1', recordTypes: ['events'] };
+		const execute = vi.fn().mockResolvedValue([event]);
+		const markers: Record<string, unknown>[] = [];
+		mocks.getDb.mockReturnValue({ insert, execute, select: () => noMarkers(markers) });
+		await indexCanonicalRecords(input);
+		markers.push({ ...inserted.pop(), title: '', content: '', hasContent: false });
+		await indexCanonicalRecords(input);
+		expect(inserted).toHaveLength(1);
+		const row = inserted[0];
+		const words = 'harbor ledger';
+		expect(String(row.content).toLowerCase()).not.toContain(words);
+		const matches = words.split(' ').every(word => String(row.content).toLowerCase().includes(word));
+		execute.mockResolvedValueOnce([]).mockResolvedValueOnce(matches ? [{
+			...row, story_id: input.storyId, record_type: row.recordType, record_id: row.recordId, score: 0.5,
+		}] : []);
+		const hits = await searchCanonicalWorld({ storyId: input.storyId, type: 'events', query: words });
+		expect(hits.results).toMatchObject([{ recordId: event.id, source: 'keyword' }]);
+		markers[0] = { ...row, hasContent: true };
+		await expect(indexCanonicalRecords(input)).resolves.toMatchObject({ unchanged: 1 });
+		expect(inserted).toHaveLength(1);
+		expect(mocks.embedMemoryText).not.toHaveBeenCalled();
+	});
+
 	it('leaves an unchanged skipped marker alone when embeddings are off', async () => {
 		const { inserted, insert } = captureInserts();
 		const rows = [{ id: 'entity_keep', story_id: 'story_1', type: 'character', name: 'Keep' }];
@@ -511,7 +537,7 @@ describe('canonical search indexing', () => {
 		mocks.getDb.mockReturnValue(db([]));
 		await indexCanonicalRecords({ storyId: 'story_1', recordTypes: ['entities'] });
 		expect(inserted).toHaveLength(1);
-		const marker = { recordType: 'entities', recordId: 'entity_keep', contentHash: inserted[0].contentHash, status: 'skipped' };
+		const marker = { recordType: 'entities', recordId: 'entity_keep', contentHash: inserted[0].contentHash, status: 'skipped', hasContent: true };
 		inserted.length = 0;
 		mocks.getDb.mockReturnValue(db([marker]));
 		await expect(indexCanonicalRecords({ storyId: 'story_1', recordTypes: ['entities'] })).resolves.toMatchObject({ skipped: 0, unchanged: 1 });

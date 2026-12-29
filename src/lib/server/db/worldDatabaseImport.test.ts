@@ -11,6 +11,7 @@ const dbMocks = vi.hoisted(() => ({
 	enqueueImportProjectionJobs: vi.fn(),
 	enqueueStoryVaultSyncJob: vi.fn(),
 	deleteStoryVaultArtifacts: vi.fn(),
+	invalidateStoryVaultManifest: vi.fn(),
 }));
 
 vi.mock('$lib/server/db/client', () => ({
@@ -24,6 +25,7 @@ vi.mock('$lib/server/jobs/outbox', () => ({
 
 vi.mock('$lib/server/wiki/storyVault', () => ({
 	deleteStoryVaultArtifacts: dbMocks.deleteStoryVaultArtifacts,
+	invalidateStoryVaultManifest: dbMocks.invalidateStoryVaultManifest,
 }));
 
 import { importWorldDatabaseBundle } from './worldDatabaseImport';
@@ -250,7 +252,7 @@ describe('world database import', () => {
 		expect(dbMocks.deleteStoryVaultArtifacts).not.toHaveBeenCalled();
 	});
 
-	it('cleans generated vault artifacts only after commit and reports cleanup failure without losing the import', async () => {
+	it('never deletes notes on replace and invalidates only the manifest after commit', async () => {
 		let committed = false;
 		const tx = {
 			execute: vi.fn().mockResolvedValue([])
@@ -282,7 +284,7 @@ describe('world database import', () => {
 			}),
 		};
 		dbMocks.getDb.mockReturnValue(db);
-		dbMocks.deleteStoryVaultArtifacts.mockImplementation(async () => {
+		dbMocks.invalidateStoryVaultManifest.mockImplementation(async () => {
 			expect(committed).toBe(true);
 			throw new Error('Vault cleanup is temporarily unavailable');
 		});
@@ -298,10 +300,11 @@ describe('world database import', () => {
 		});
 
 		expect(result.ok).toBe(true);
+		expect(dbMocks.deleteStoryVaultArtifacts).not.toHaveBeenCalled();
 		expect(result.warnings).toEqual([
 			expect.stringContaining('Vault cleanup is temporarily unavailable'),
 		]);
-		expect(dbMocks.deleteStoryVaultArtifacts).toHaveBeenCalledWith('story_replace');
+		expect(dbMocks.invalidateStoryVaultManifest).toHaveBeenCalledWith('story_replace');
 		expect(warn).toHaveBeenCalled();
 		warn.mockRestore();
 	});

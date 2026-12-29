@@ -24,6 +24,7 @@ import {
 } from '$lib/server/db/schema';
 import {
 	deleteStoryVaultArtifacts,
+	invalidateStoryVaultManifest,
 	materializeStoryVault,
 	resolveWikiTarget,
 	storyVaultCollection,
@@ -404,6 +405,17 @@ describe('story vault persistent materialization', () => {
 		const accumulated = await readFile(path.join(second.vaultPath, 'synthesis.md'), 'utf8');
 		expect(accumulated).toContain('Mira Vey is a harbor fixer working at dusk.');
 		expect(await readFile(path.join(second.vaultPath, entityPath), 'utf8')).toContain('User note about Mira.');
+	});
+
+	it('invalidates a replacement at the same revision without dropping user pages or conflict copies', async () => {
+		fixture = { stories: [defaultStory] };
+		const { vaultPath } = await materializeStoryVault({ storyId: 'story_test' });
+		const notes = ['mine.md', 'mine.restored-1.md'];
+		for (const name of notes) await writeFile(path.join(vaultPath, name), name);
+		await invalidateStoryVaultManifest('story_test');
+		await expect(stat(path.join(vaultPath, '.mtherios/story-vault.json'))).rejects.toMatchObject({ code: 'ENOENT' });
+		await materializeStoryVault({ storyId: 'story_test' });
+		for (const name of notes) expect(await readFile(path.join(vaultPath, name), 'utf8')).toBe(name);
 	});
 
 	it('keeps the local collection namespace and removes remote Qdrant deletion', async () => {

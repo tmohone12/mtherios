@@ -558,7 +558,9 @@ async function indexCanonicalRecordsUnlocked(
 		// full-text fallback; rewriting thousands of identical markers took about a minute
 		// per run, so unchanged ones are left alone.
 		const markers = new Map((await getDb().select({ recordType: searchIndexRecords.recordType, recordId: searchIndexRecords.recordId,
-			contentHash: searchIndexRecords.contentHash, status: searchIndexRecords.status })
+			contentHash: searchIndexRecords.contentHash, status: searchIndexRecords.status,
+			// Migration 0072 kept pre-Postgres hashes but initialized lexical fields to ''.
+			hasContent: sql<boolean>`${searchIndexRecords.content} <> ''` })
 			.from(searchIndexRecords)
 			.where(and(eq(searchIndexRecords.storyId, input.storyId), eq(searchIndexRecords.collection, collection))))
 			.map(marker => [`${marker.recordType}:${marker.recordId}`, marker]));
@@ -581,7 +583,7 @@ async function indexCanonicalRecordsUnlocked(
 				const text = canonicalSearchRecordText(type, row);
 				const contentHash = hashText(text);
 				const marker = markers.get(`${type}:${recordId}`);
-				if (!input.recreate && marker?.status === 'skipped' && marker.contentHash === contentHash) {
+				if (!input.recreate && marker?.status === 'skipped' && marker.hasContent && marker.contentHash === contentHash) {
 					unchanged += 1;
 					continue;
 				}

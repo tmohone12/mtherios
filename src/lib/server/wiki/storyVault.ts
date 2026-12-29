@@ -667,6 +667,28 @@ export async function markStoryVaultIndexed(input: {
 	return updated;
 }
 
+// A replacement can reuse the same server version. Force the next sync to reconcile
+// in place, retaining page ownership, Human Edits and untracked notes.
+export async function invalidateStoryVaultManifest(storyId: string) {
+	await withStoryVaultLock(storyId, async () => {
+		const manifest = storyVaultManifestPath(storyId);
+		if (!await checkVaultDirectories(storyVaultPath(storyId), ['.mtherios'], false)) return;
+		await fs.rm(manifest, { force: true });
+	});
+}
+
+export async function checkVaultDirectories(root: string, parts: string[], create: boolean) {
+	let dir = path.dirname(path.dirname(root));
+	for (const part of [path.basename(path.dirname(root)), path.basename(root), ...parts]) {
+		dir = path.join(dir, part);
+		if (create) await fs.mkdir(dir).catch(error => { if (error.code !== 'EEXIST') throw error; });
+		const stat = await fs.lstat(dir).catch(error => { if (error.code !== 'ENOENT') throw error; });
+		if (!stat && !create) return false;
+		if (!stat?.isDirectory()) throw Error('Unsafe wiki directory');
+	}
+	return true;
+}
+
 export async function deleteStoryVaultArtifacts(
 	storyId: string,
 	config: MtheriosAppConfig = getMtheriosAppConfig(),
