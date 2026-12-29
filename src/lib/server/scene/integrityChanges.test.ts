@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { worldStateUpdateSchema } from '$lib/services/ai/tools/schemas';
 import { feast } from '../evals/jadeCup';
-import { parseStateExtractionResult } from '../turn/classifierExtraction';
+import { parseStateExtractionResult } from '../turn/worldUpdate';
 import { checkCompactEvidence, readGmWorldUpdateArgs } from '../turn/gmLed';
 import { guardSceneUpdate } from './integrity';
 import { supportsActorEffect, supportsCondition, supportsRecipient } from './integrityMechanics';

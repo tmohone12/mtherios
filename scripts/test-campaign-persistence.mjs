@@ -60,7 +60,7 @@ try {
 	const { parseStoryExportBundle } = await load('contracts/worldDatabase');
 	const { getServerMemoryConfig } = await load('server/env');
 	const { generateServerTextWithMetrics } = await load('server/turn/provider');
-	const { parseStateExtractionResult } = await load('server/turn/orchestrator');
+	const { parseStateExtractionResult } = await load('server/turn/worldUpdate');
 	assert.equal(getServerMemoryConfig().databaseUrl, databaseUrl('source'));
 	const cancellationFetch = globalThis.fetch;
 	let providerAbortObserved = false;

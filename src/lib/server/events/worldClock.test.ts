@@ -73,6 +73,25 @@ describe('world clock proposals', () => {
 		expect(parseWorldDuration('no time')).toEqual({ minutes: 0, exact: true });
 	});
 
+	it('uses elapsed time once when the GM repeats the starting minute, including overnight', () => {
+		const at = clock('Day 3 | 23:50');
+		const propose = (duration: string, header = at.label) => turnTimeProposal(at, { header, duration, sameAuthor: true }).proposal;
+		expect(propose('20 minutes')).toMatchObject({ kind: 'advance', minutes: 20 });
+		expect(propose('20 minutes', 'Day 3 | 00:10')).toMatchObject({ minutes: 20 });
+		expect(propose('20 minutes', 'Day 3 | 17:00')).toBeNull();
+		expect(propose('no time')).toBeNull();
+		expect(propose('about an hour')).toBeNull();
+		expect(propose('2 days')).toMatchObject({ minutes: 2880 });
+	});
+
+	it('advances written ordinal days and rejects earlier days in the same named month', () => {
+		const start = 'Day First Day, Silver Moon, 300 AC | 23:50';
+		expect(formatWorldTime(clock(start, 20))).toBe('Day Second Day, Silver Moon, 300 AC | 00:10');
+		expect(headerTimeProposal(clock(start), 'Day Third Day, Silver Moon, 300 AC | 00:10')).toMatchObject({ minutes: 1460 });
+		expect(headerTimeProposal({ ...clock(start, 20), label: 'Day Second Day, Silver Moon, 300 AC | 00:10' }, start)).toEqual({ rejected: 'header_time_earlier_than_clock' });
+		expect(parseWorldTimeLabel(start, harvest).anchor).toMatchObject({ kind: 'calendar-date', day: 1 });
+	});
+
 	it('does not count a stated duration on top of a header the same author wrote', () => {
 		const at = clock('Day 3 | 06:15');
 		// Another model's exact duration still outranks the header; a vague one does not.

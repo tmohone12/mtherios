@@ -1,8 +1,8 @@
 /**
  * World-state update contract.
  *
- * The server turn classifier and deferred extraction validate model output against
- * worldStateUpdateSchema before patchValidator applies it to canonical state.
+ * The server validates the GameMaster’s update against worldStateUpdateSchema
+ * before patchValidator applies it to canonical state.
  */
 
 import { z } from 'zod';
@@ -48,8 +48,7 @@ export const worldStateCharacterSchema = z.object({
 	rank: z.string().nullable().optional(),
 	background: z.string().nullable().optional(),
 	goals: z.array(z.string()).optional().default([]),
-	// Lasting changes in who the person is. The GameMaster's update writes them (turn/gmLed.ts); the Classifier's
-	// schema leaves the field out and a turn applies it only from the GameMaster (patchValidator.ts).
+	// Lasting changes in who the person is, from the GameMaster’s update.
 	developments: z.array(z.string()).optional(),
 	...npcAgencySchema.shape,
 	independentActionEvidence: z.string().trim().min(12).max(1600).optional(),
@@ -210,7 +209,7 @@ export const worldStateFactionGoalSchema = z.object({
 
 /**
  * What the narration states a faction commands, as whole-faction totals (contracts/factionHoldings). It replaced
- * five 0-100 scores whose defaults of 50 overwrote every faction the classifier touched.
+ * five 0-100 scores whose defaults of 50 overwrote every updated faction.
  */
 export const worldStateFactionStrengthSchema = z.object({
 	soldiers: z.number().min(0).nullable().optional().describe('Total fighting men the narration states the faction now commands. Omit unless a number is stated.'),

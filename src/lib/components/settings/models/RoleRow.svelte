@@ -28,8 +28,7 @@
 
 	const DESCRIPTIONS: Record<ModelRoleId, string> = {
 		gameMaster: 'Narrates turns, plays NPCs, plans the world',
-		classifier: 'Records what each turn established',
-		summaries: 'Writes chapter and arc histories (backup in GM-led stories)',
+		summaries: 'Backs up the GameMaster for chapter and arc histories',
 		decisions: 'NPC and faction choices; who speaks before the GM writes',
 		authoring: 'Assistant authoring',
 		image: 'Scene, portrait and cover images',

@@ -71,7 +71,7 @@ function printStatus(status, url) {
 		console.log('  backlog:  unavailable');
 		return;
 	}
-	console.log(`  backlog:  total=${jobs.total ?? 0} ready=${jobs.ready ?? 0} retry=${jobs.retry ?? 0} running=${jobs.running ?? 0} delayed=${jobs.delayed ?? 0} failed=${jobs.failed ?? 0}`);
+	console.log(`  backlog:  total=${jobs.total} ready=${jobs.ready ?? 0} retry=${jobs.retry ?? 0} running=${jobs.running ?? 0} delayed=${jobs.delayed ?? 0} failed=${jobs.failed ?? 0}`);
 	printRecentFailures(jobs.recentFailures);
 	console.log('');
 }

@@ -1,10 +1,7 @@
 /**
  * A story-level warning when the world state has stopped being saved.
  *
- * Each turn's receipt already says whether its state update failed, but only inside that turn's collapsed
- * details. When the Classifier model is misconfigured every turn fails the same way and nothing on the page
- * says so: in November 2026 a story ran three days and 207 turns with no state recorded. One failed turn can
- * be noise, so the warning starts at two in a row.
+ * Warn after two consecutive failures rather than a single missed update.
  */
 export interface TurnStateStatus {
 	stateExtractionStatus: 'skipped' | 'queued' | 'running' | 'succeeded' | 'failed';
@@ -41,7 +38,7 @@ export function stateTrackingNotice(receipts: Array<TurnStateStatus | null | und
 	return { failedTurns, message: [
 		`World state has not been saved for the last ${failedTurns} turns${failedTurns >= WINDOW ? ' or more' : ''}.`,
 		'The story text is kept, but what happened to characters, places and factions in those turns is not recorded.',
-		error ? `The Classifier model failed: ${error}` : '',
-		'Check the Classifier in Models settings.',
+		error ? `State update failed: ${error}` : '',
+		'Review the affected turns in Turn Details.',
 	].filter(Boolean).join(' ') };
 }

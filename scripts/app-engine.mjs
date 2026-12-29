@@ -191,7 +191,6 @@ function buildCommandArgs(command, flags, positional, clientCommandId) {
 					currentFactionId: optionalString(flags.currentFactionId),
 					memoryTokenBudget: readNumber(flags.memoryTokenBudget),
 					contextBudget: readNumber(flags.contextBudget),
-					deferStateExtraction: flagBoolean(flags.deferStateExtraction),
 				}),
 			});
 		}

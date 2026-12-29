@@ -1,8 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { capture, classic, compact } from '../evals/gmContinuity';
 import { feast, prose, question } from '../evals/jadeCup';
-import { buildStateExtractionResponseSchema } from '../turn/classifierExtraction';
-import { buildStateExtractionPrompt } from '../turn/promptPacket';
 import { sceneActorDecisionView, sceneFloorActors, sceneGmLookup } from './actorTools';
 import { selectClassifierPrior } from './classifier';
 import { compileDocument, projectScene } from './projection';
@@ -18,8 +16,7 @@ async function inspectActor(change: (game: ReturnType<typeof feast>) => void, ac
 	const document = compileDocument(library, ctx.story.id, ctx.story.serverVersion);
 	const frame = projectScene({ ctx, position: 709, document, action });
 	const prior = selectClassifierPrior(frame.registry, action, prose);
-	const prompt = buildStateExtractionPrompt(action, prose, buildStateExtractionResponseSchema(true).schema,
-		prior.characters, prior.agreements, prior.locations, prior.factions, prior.campaignMetadata, [], prior.items, [], prior);
+	const prompt = JSON.stringify(prior);
 	const gm = await capture(frame.ctx, { ...compact, presentNpcIds: [] }, action, memory(action));
 	return {
 		gm: gm.text.includes('SENTINEL'), classifier: prompt.includes('SENTINEL'),

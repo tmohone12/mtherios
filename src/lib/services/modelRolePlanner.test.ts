@@ -75,7 +75,7 @@ function liveProfiles(): ModelSettingsProfileView[] {
 			metadata: { migratedFrom: 'llm_service_settings', firstTaskId: 'narrative' } }),
 		// Misnamed: the stored name says Gemini with high reasoning, the contents say GLM flash with low.
 		profile(FLASH, { name: 'google/gemini-3.8-flash · openrouter · reasoning high', model: 'z-ai/glm-5.3-flash', generation: { temperature: 0.3, maxTokens: 4096, reasoningEffort: 'low' },
-			metadata: { migratedFrom: 'llm_service_settings', firstTaskId: 'classifier' }, revision: 4 }),
+			metadata: { migratedFrom: 'llm_service_settings', firstTaskId: 'memory' }, revision: 4 }),
 		profile(JEV, { name: '~typesafe/jev-latest · openrouter', model: '~typesafe/jev-latest', contextWindowTokens: 32000,
 			generation: { temperature: 0.5, maxTokens: 8192, reasoningEffort: 'off' }, metadata: { source: 'legacy_service_patch', firstTaskId: 'actorDecision' } }),
 		profile(MUSE, { name: 'meta/muse-image · openrouter', model: 'meta/muse-image', metadata: { migratedFrom: 'llm_service_settings', firstTaskId: 'imageGeneration' } }),
@@ -93,7 +93,6 @@ type RoleInput = Partial<Pick<ModelRoleSetting, 'profileId' | 'fallbackProfileId
 function liveRoles(): Partial<Record<ModelRoleId, RoleInput>> {
 	return {
 		gameMaster: { profileId: GM, metadata: { migratedFrom: 'llm_service_settings', seedTaskId: 'narrative' } },
-		classifier: { profileId: FLASH },
 		summaries: { profileId: FLASH },
 		decisions: { profileId: JEV },
 		authoring: { profileId: GM },
@@ -105,7 +104,7 @@ function liveOverrides(): Record<string, ModelTaskOverride> {
 	return {
 		narrative: override('narrative', { parameters: { contextBudget: 12000 }, systemPromptOverride: 'You are the GameMaster of a living world.',
 			metadata: { ...MIGRATED, agentBudget: { maxTokens: 1_000_000, contextTokens: 64000 } }, revision: 43 }),
-		classifier: override('classifier', { parameters: { contextBudget: 12000 }, metadata: { ...MIGRATED } }),
+		memory: override('memory', { parameters: { contextBudget: 12000 }, metadata: { ...MIGRATED } }),
 		characterUpdate: override('characterUpdate', { profileId: FLASH, metadata: { ...MIGRATED } }),
 		actorDecision: override('actorDecision', { enabled: true, parameters: { maxTokens: 8192 }, metadata: { ...MIGRATED, decisionMode: 'psychology_then_action' } }),
 	};
@@ -132,9 +131,8 @@ function buildView(input: FixtureInput = {}): ModelSettingsView {
 	const environment = input.environment ?? true;
 	const environmentDefaults: ModelSettingsView['environmentDefaults'] = environment ? {
 		gameMaster: { providerType: 'openrouter', baseUrl: null, apiKeyRef: 'env:OPENROUTER_API_KEY', model: 'z-ai/glm-5.3' },
-		classifier: { providerType: 'openrouter', baseUrl: null, apiKeyRef: 'env:OPENROUTER_API_KEY', model: 'z-ai/glm-5.3-flash' },
 		summaries: null,
-	} : { gameMaster: null, classifier: null, summaries: null };
+	} : { gameMaster: null, summaries: null };
 	return {
 		revision: 'rev-live',
 		profiles,
@@ -147,7 +145,7 @@ function buildView(input: FixtureInput = {}): ModelSettingsView {
 			const roleProfileId = roles[definition.role]?.profileId ?? null;
 			const resolved = byId.get(own?.profileId ?? roleProfileId ?? '');
 			const fromEnvironment = !resolved && !MODEL_ROLES[definition.role].requiresExplicitProfile
-				? environmentDefaults[definition.role as 'gameMaster' | 'classifier' | 'summaries'] : null;
+				? environmentDefaults[definition.role as 'gameMaster' | 'summaries'] : null;
 			const enabled = own?.enabled ?? definition.defaultEnabled;
 			const status: ModelTaskProvenance['status'] = !enabled ? 'disabled' : resolved || fromEnvironment ? 'ready' : 'needs_configuration';
 			const provenance: ModelTaskProvenance = {
@@ -266,8 +264,8 @@ describe('model role planner: picking a model', () => {
 	});
 
 	it('writes the role without a profile for Server default and refuses it for explicit roles', () => {
-		const result = plan(live, { kind: 'roleServerDefault', role: 'classifier' });
-		expect(result.roles).toEqual([{ role: 'classifier', profileId: null, fallbackProfileIds: [], metadata: {} }]);
+		const result = plan(live, { kind: 'roleServerDefault', role: 'gameMaster' });
+		expect(result.roles).toEqual([{ role: 'gameMaster', profileId: null, fallbackProfileIds: [], metadata: { migratedFrom: 'llm_service_settings', seedTaskId: 'narrative' } }]);
 		expect(() => planIntent(live, { kind: 'roleServerDefault', role: 'decisions' as never })).toThrow(ModelPlanError);
 	});
 
@@ -301,7 +299,6 @@ describe('model role planner: drawer edits', () => {
 
 	it('never edits f7e37 in place for one job while a retired override still uses it', () => {
 		const roles = liveRoles();
-		roles.classifier = { profileId: GM };
 		const overrides = liveOverrides();
 		for (const taskId of ['characterUpdate']) overrides[taskId] = { ...overrides[taskId], profileId: null };
 		const withLeftover = buildView({ roles, overrides });
@@ -383,12 +380,12 @@ describe('model role planner: switches and task edits', () => {
 		const result = plan(live, { kind: 'taskOverride', taskId: 'characterUpdate', patch: { parameters: { temperature: 0.2, maxTokens: 3000 } } });
 		expect(taskRow(result, 'characterUpdate')?.parameters).toEqual({ maxTokens: 3000 });
 		const overrides = liveOverrides();
-		overrides.classifier = override('classifier', { parameters: { temperature: 0.6 } });
-		const back = plan(buildView({ overrides }), { kind: 'taskOverride', taskId: 'classifier', patch: { parameters: { temperature: 0.3 }, maxRequests: 2 } });
+		overrides.memory = override('memory', { parameters: { temperature: 0.6 } });
+		const back = plan(buildView({ overrides }), { kind: 'taskOverride', taskId: 'memory', patch: { parameters: { temperature: 0.3 }, maxRequests: 8 } });
 		// The override became empty, which the server deletes.
-		expect(taskRow(back, 'classifier')).toEqual({ taskId: 'classifier', profileId: null, enabled: null, parameters: {}, systemPromptOverride: null, fallbackProfileIds: [], budget: {}, metadata: {} });
-		expect(planIntent(live, { kind: 'taskOverride', taskId: 'classifier', patch: { parameters: { temperature: 0.3 } } })).toBeNull();
-		expect(taskRow(plan(live, { kind: 'taskOverride', taskId: 'classifier', patch: { maxRequests: 5, metadata: { note: 'x' } } }), 'classifier'))
+		expect(taskRow(back, 'memory')).toEqual({ taskId: 'memory', profileId: null, enabled: null, parameters: {}, systemPromptOverride: null, fallbackProfileIds: [], budget: {}, metadata: {} });
+		expect(planIntent(live, { kind: 'taskOverride', taskId: 'memory', patch: { parameters: { temperature: 0.3 } } })).toBeNull();
+		expect(taskRow(plan(live, { kind: 'taskOverride', taskId: 'memory', patch: { maxRequests: 5, metadata: { note: 'x' } } }), 'memory'))
 			.toMatchObject({ budget: { maxRequests: 5 }, metadata: { note: 'x' } });
 	});
 
@@ -407,13 +404,13 @@ describe('model role planner: switches and task edits', () => {
 		});
 		const result = plan(view, { kind: 'resetTask', taskId: 'assistant' });
 		expect(result.clearTaskIds).toBeUndefined();
-		expect(planIntent(live, { kind: 'resetTask', taskId: 'sceneHeader' })).toBeNull();
+		expect(planIntent(live, { kind: 'resetTask', taskId: 'arcCondensation' })).toBeNull();
 	});
 
 	it('points a task at a configuration, back at its role, or at a new one', () => {
-		expect(taskRow(plan(live, { kind: 'taskProfile', taskId: 'sceneHeader', profileId: GM }), 'sceneHeader')).toMatchObject({ profileId: GM });
+		expect(taskRow(plan(live, { kind: 'taskProfile', taskId: 'arcCondensation', profileId: GM }), 'arcCondensation')).toMatchObject({ profileId: GM });
 		expect(taskRow(plan(live, { kind: 'taskProfile', taskId: 'characterUpdate', profileId: null }), 'characterUpdate')).toMatchObject({ profileId: null, metadata: { ...MIGRATED } });
-		expect(() => planIntent(live, { kind: 'taskProfile', taskId: 'sceneHeader', profileId: 'profile_gone' })).toThrow(ModelPlanError);
+		expect(() => planIntent(live, { kind: 'taskProfile', taskId: 'arcCondensation', profileId: 'profile_gone' })).toThrow(ModelPlanError);
 		const chosen = plan(live, { kind: 'taskModel', taskId: 'assistant', connection: OPENROUTER, model: 'x-ai/grok-4.1-fast' });
 		expect(chosen.profiles).toEqual([expect.objectContaining({ id: 'profile_new1', model: 'x-ai/grok-4.1-fast', generation: { temperature: 0.8, maxTokens: 8192, reasoningEffort: 'low' },
 			metadata: { source: 'settings_ui', createdFor: 'task:assistant' } })]);
@@ -501,7 +498,6 @@ describe('model role planner: fallbacks, connections and saved configurations', 
 		expect(result.deleteProfileIds).toEqual([NANO, LEGACY, UI_ORPHAN]);
 		expect(result.clearTaskIds).toBeUndefined();
 		const roles = liveRoles();
-		roles.classifier = { profileId: GM };
 		roles.summaries = { profileId: GM };
 		const overrides = liveOverrides();
 		for (const taskId of ['characterUpdate']) overrides[taskId] = { ...overrides[taskId], profileId: null };
@@ -537,7 +533,7 @@ describe('model role planner: fallbacks, connections and saved configurations', 
 		const renamed = plan(live, { kind: 'rename', profileIds: [FLASH] });
 		expect(renamed.profiles).toEqual([{
 			id: FLASH, name: 'z-ai/glm-5.3-flash · OpenRouter · reasoning low', ...OPENROUTER, model: 'z-ai/glm-5.3-flash', contextWindowTokens: null, capabilities: {},
-			generation: { temperature: 0.3, maxTokens: 4096, reasoningEffort: 'low' }, metadata: { migratedFrom: 'llm_service_settings', firstTaskId: 'classifier' },
+			generation: { temperature: 0.3, maxTokens: 4096, reasoningEffort: 'low' }, metadata: { migratedFrom: 'llm_service_settings', firstTaskId: 'memory' },
 		}]);
 		const nicknamed = plan(live, { kind: 'nickname', profileId: GM, nickname: '  House GM  ' });
 		expect(nicknamed.profiles?.[0]).toMatchObject({ id: GM, name: 'House GM', metadata: { customName: true } });
@@ -551,22 +547,22 @@ describe('model role planner: fallbacks, connections and saved configurations', 
 	it('assigns recommended models only to roles that are not ready, sharing equal configurations', () => {
 		const empty = buildView({ profiles: [], roles: {}, overrides: {}, retired: [], environment: false });
 		const result = plan(empty, { kind: 'recommendedRoles', connection: { providerType: 'openrouter', baseUrl: null, apiKeyRef: 'env:OPENROUTER_API_KEY' },
-			models: recommendedModels('openrouter') as Record<'gameMaster' | 'classifier' | 'summaries', string> });
+			models: recommendedModels('openrouter') as Record<'gameMaster' | 'summaries', string> });
 		expect(result.profiles?.map(row => [row.model, row.generation])).toEqual([
 			['z-ai/glm-5', { temperature: 1, maxTokens: 8192, reasoningEffort: 'high' }],
 			['x-ai/grok-4.1-fast', { temperature: 0.5, maxTokens: 8192, reasoningEffort: 'high' }],
 		]);
-		expect(result.roles?.map(row => [row.role, row.profileId])).toEqual([['gameMaster', 'profile_new1'], ['classifier', 'profile_new2'], ['summaries', 'profile_new2']]);
-		expect(planIntent(live, { kind: 'recommendedRoles', connection: OPENROUTER, models: { gameMaster: 'z-ai/glm-5', classifier: 'x', summaries: 'y' } })).toBeNull();
+		expect(result.roles?.map(row => [row.role, row.profileId])).toEqual([['gameMaster', 'profile_new1'], ['summaries', 'profile_new2']]);
+		expect(planIntent(live, { kind: 'recommendedRoles', connection: OPENROUTER, models: { gameMaster: 'z-ai/glm-5', summaries: 'y' } })).toBeNull();
 		const first = PROVIDERS.anthropic.fallbackModels[0];
-		expect(recommendedModels('anthropic')).toEqual({ gameMaster: first, classifier: first, summaries: first });
+		expect(recommendedModels('anthropic')).toEqual({ gameMaster: first, summaries: first });
 	});
 
 	it('gives every created or edited configuration a temperature and max tokens, and strips view-only fields', () => {
 		const plans = [
 			plan(live, { kind: 'roleModel', role: 'gameMaster', connection: OPENROUTER, model: 'a/new-model' }),
 			plan(live, { kind: 'roleModel', role: 'image', connection: OPENROUTER, model: 'b/image-model' }),
-			plan(live, { kind: 'taskModel', taskId: 'sceneHeader', connection: { providerType: 'openai', baseUrl: null, apiKeyRef: 'env:OPENAI_API_KEY' }, model: 'example-text-model' }),
+			plan(live, { kind: 'taskModel', taskId: 'arcCondensation', connection: { providerType: 'openai', baseUrl: null, apiKeyRef: 'env:OPENAI_API_KEY' }, model: 'example-text-model' }),
 			plan(live, { kind: 'addFallback', target: { kind: 'task', id: 'memory' }, connection: OPENROUTER, model: 'c/backup' }),
 			plan(live, { kind: 'roleGeneration', role: 'image', patch: { contextWindowTokens: 4096 } }),
 		];
@@ -625,13 +621,13 @@ describe('model role planner: names, labels and derived views', () => {
 		expect(isCustomized(override('memory', { metadata: { ...MIGRATED } }))).toBe(false);
 		expect(isCustomized(null)).toBe(false);
 		expect(isCustomized(override('assistant', { metadata: { ...MIGRATED, note: 'keep' } }))).toBe(true);
-		expect(isCustomized(override('sceneHeader', { enabled: false }))).toBe(true);
-		expect(isCustomized(override('classifier', { parameters: { contextBudget: 12000 } }))).toBe(true);
+		expect(isCustomized(override('arcCondensation', { enabled: false }))).toBe(true);
+		expect(isCustomized(override('memory', { parameters: { contextBudget: 12000 } }))).toBe(true);
 	});
 
 	it('counts every kind of user, matching the server delete guard', () => {
 		expect(usersOf(live, FLASH).map(user => `${user.kind}:${user.id}`)).toEqual([
-			'role:classifier', 'role:summaries', 'task:characterUpdate', 'retiredTask:continuityReview',
+			'role:summaries', 'task:characterUpdate', 'retiredTask:continuityReview',
 		]);
 		const roles = liveRoles();
 		roles.summaries = { profileId: FLASH, fallbackProfileIds: [NANO] };
@@ -646,13 +642,13 @@ describe('model role planner: names, labels and derived views', () => {
 			['Anthropic', false, 'configured', null],
 		]);
 		expect(connections[0].profileIds).toEqual([GM, FLASH, JEV, MUSE, UI_ORPHAN]);
-		expect(connections[0].users.map(user => user.label)).toEqual(expect.arrayContaining(['GameMaster', 'Authoring', 'Classifier', 'Summaries', 'Decisions', 'Legacy image settings']));
+		expect(connections[0].users.map(user => user.label)).toEqual(expect.arrayContaining(['GameMaster', 'Authoring', 'Summaries', 'Decisions', 'Legacy image settings']));
 		expect(connections[1]).toMatchObject({ providerType: 'anthropic', baseUrl: null, keyRef: 'env:ANTHROPIC_API_KEY', profileIds: [LEGACY] });
 		// A role running the server default puts its environment connection in use.
 		const roles = liveRoles();
-		delete roles.classifier;
+		delete roles.gameMaster;
 		const onDefault = deriveConnections(buildView({ roles, profiles: liveProfiles().filter(item => item.id !== LEGACY) }));
-		expect(onDefault[0].users).toContainEqual({ kind: 'role', id: 'classifier', label: 'Classifier', via: 'environment' });
+		expect(onDefault[0].users).toContainEqual({ kind: 'role', id: 'gameMaster', label: 'GameMaster', via: 'environment' });
 	});
 
 	it('reports readiness, warnings and effective values from the view', () => {
@@ -880,20 +876,20 @@ describe('model role planner: service tiers', () => {
 	});
 
 	it('never carries a tier left on another provider\'s configuration onto an OpenRouter model', () => {
-		// A legacy command once left flex on the Anthropic configuration Classifier runs; it never ran there.
+		// A legacy command once left flex on the Anthropic configuration Summaries runs; it never ran there.
 		const profiles = liveProfiles().map(row => row.id === LEGACY ? { ...row, generation: { ...row.generation, serviceTier: 'flex' as const } } : row);
-		const view = buildView({ profiles, roles: { ...liveRoles(), classifier: { profileId: LEGACY } } });
-		const role = plan(view, { kind: 'roleModel', role: 'classifier', connection: OPENROUTER, model: 'z-ai/glm-5.3' });
+		const view = buildView({ profiles, roles: { ...liveRoles(), summaries: { profileId: LEGACY } } });
+		const role = plan(view, { kind: 'roleModel', role: 'summaries', connection: OPENROUTER, model: 'z-ai/glm-5.3' });
 		expect(role.profiles?.[0]).toMatchObject({ model: 'z-ai/glm-5.3', generation: { temperature: 1, maxTokens: 4096 } });
 		expect(role.profiles?.[0].generation).not.toHaveProperty('serviceTier');
-		const task = plan(view, { kind: 'taskModel', taskId: 'sceneHeader', connection: OPENROUTER, model: 'z-ai/glm-5.2' });
+		const task = plan(view, { kind: 'taskModel', taskId: 'arcCondensation', connection: OPENROUTER, model: 'z-ai/glm-5.2' });
 		expect(task.profiles?.[0].generation).not.toHaveProperty('serviceTier');
-		const backup = plan(view, { kind: 'addFallback', target: { kind: 'role', id: 'classifier' }, connection: OPENROUTER, model: 'z-ai/glm-5.2' });
+		const backup = plan(view, { kind: 'addFallback', target: { kind: 'role', id: 'summaries' }, connection: OPENROUTER, model: 'z-ai/glm-5.2' });
 		expect(backup.profiles?.[0].generation).not.toHaveProperty('serviceTier');
 		// Any edit of that row drops the inert tier, and "Standard" alone clears it.
-		const edited = plan(view, { kind: 'roleGeneration', role: 'classifier', patch: { temperature: 0.7 }, applyTo: 'all' });
+		const edited = plan(view, { kind: 'roleGeneration', role: 'summaries', patch: { temperature: 0.7 }, applyTo: 'all' });
 		expect(edited.profiles?.[0].generation).toEqual({ temperature: 0.7, maxTokens: 4096 });
-		const cleared = plan(view, { kind: 'roleGeneration', role: 'classifier', patch: { serviceTier: null }, applyTo: 'all' });
+		const cleared = plan(view, { kind: 'roleGeneration', role: 'summaries', patch: { serviceTier: null }, applyTo: 'all' });
 		expect(cleared.profiles?.[0].generation).toEqual({ temperature: 1, maxTokens: 4096 });
 	});
 
@@ -949,7 +945,7 @@ describe('Sogni, an image-only provider', () => {
 	it('offers no new image task and stays disabled for every text task', () => {
 		const view = withSogni();
 		expect(taskModelOptions(view, 'imageGeneration')).toEqual([]);
-		for (const taskId of ['narrative', 'classifier', 'memory']) {
+		for (const taskId of ['narrative', 'memory']) {
 			expect(taskModelOptions(view, taskId).find(option => option.id === SOGNI)).toMatchObject({ disabled: true, note: 'image only' });
 		}
 	});

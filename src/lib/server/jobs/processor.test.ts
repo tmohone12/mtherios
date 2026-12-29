@@ -2,16 +2,10 @@ import { describe, expect, it, vi } from 'vitest';
 import * as summaryGeneration from './summaryGeneration';
 import type { SQL } from 'drizzle-orm';
 import { PgDialect } from 'drizzle-orm/pg-core';
-import { backendJobManualClaimWhere, backendJobTypes, shouldQueueTurnStoryVaultSync, turnStateExtractionDedupeKey, turnStateSourceFingerprint } from './outbox';
+import { backendJobManualClaimWhere, backendJobTypes, shouldQueueTurnStoryVaultSync } from './outbox';
 import { selectStoryMemory } from '$lib/services/ai/context/storyMemorySelector';
-import { worldStateUpdateSchema } from '$lib/services/ai/tools/schemas';
 import {
 	backendJobStatusEventData,
-	buildDeferredStateExtractionPrompt,
-	deferredExtractionAppliedReceipt,
-	deferredExtractionTerminalReceiptStatus,
-	deferredExtractionSourcePairError,
-	deferredExtractionStoryLockSql,
 	factionIsOperational,
 	buildArcMemoryFields,
 	buildSagaMemoryFields,
@@ -31,7 +25,6 @@ import {
 	refreshChapterCharacterReferenceEvidence,
 	replaceCharacterContextOperationState,
 	isSupersededJobFailure,
-	preserveDurableDeferredState,
 	projectionFingerprint,
 	projectionSourceEntriesMatch,
 	projectionSourceEventsMatch,
@@ -94,16 +87,6 @@ describe('manual background job claims', () => {
 	});
 });
 
-describe('deferred extraction receipt outcomes', () => {
-	it('preserves truthful terminal status for skipped and idempotently completed outcomes', () => {
-		expect(deferredExtractionTerminalReceiptStatus({ status: 'skipped_source_invalid' })).toBe('skipped');
-		expect(deferredExtractionTerminalReceiptStatus({ status: 'classifier_disabled' })).toBe('skipped');
-		expect(deferredExtractionTerminalReceiptStatus({ status: 'no_changes' })).toBe('succeeded');
-		expect(deferredExtractionTerminalReceiptStatus({ status: 'already_applied' })).toBe('succeeded');
-		expect(deferredExtractionTerminalReceiptStatus({ status: 'applied' })).toBe('succeeded');
-	});
-});
-
 describe('faction world ticks', () => {
 	it('keeps passive lore taxonomy out of the background faction simulator', () => {
 		const loreOnly = { goals: [], memberEntityIds: [], territoryIds: [], metadata: { originalState: { type: 'faction' } } } as any;
@@ -129,229 +112,25 @@ describe('faction world ticks', () => {
 	});
 });
 
-describe('turn state extraction jobs', () => {
-	it('short-circuits stale-lock retries from the transactionally stored apply receipt', () => {
-		const receipt = {
-			assistantEntryId: 'entry_assistant',
-			serverVersion: 42,
-			operationCount: 3,
-			suppressedTransientState: true,
-			noChanges: false,
-			eventIds: ['event_offer'],
-			patchIds: ['patch_offer'],
-			memoryNodeIds: [],
-			warnings: ['durable facts preserved'],
-			appliedAt: '2026-08-31T22:00:00.000Z',
-		};
-		const job = {
-			payload: { assistantEntryId: 'entry_assistant' },
-			metadata: { deferredExtractionApplyReceipt: receipt },
-		};
-
-		expect(deferredExtractionAppliedReceipt(job as any)).toEqual(receipt);
-		expect(deferredExtractionAppliedReceipt({
-			...job,
-			payload: { assistantEntryId: 'replacement_entry' },
-		} as any)).toBeNull();
-	});
-
-	it('does not reuse an apply receipt when a repaired source revision has changed', () => {
-		const receipt = {
-			assistantEntryId: 'entry_assistant',
-			serverVersion: 42,
-			operationCount: 1,
-			suppressedTransientState: false,
-			noChanges: false,
-			eventIds: [],
-			patchIds: ['patch_1'],
-			memoryNodeIds: [],
-			warnings: [],
-			appliedAt: '2026-08-31T22:00:00.000Z',
-			sourceFingerprint: turnStateSourceFingerprint('old action', 'old narration'),
-		};
-
-		expect(deferredExtractionAppliedReceipt({
-			payload: { assistantEntryId: 'entry_assistant', sourceFingerprint: turnStateSourceFingerprint('new action', 'new narration') },
-			metadata: { deferredExtractionApplyReceipt: receipt },
-		} as any)).toBeNull();
-		expect(deferredExtractionAppliedReceipt({
-			payload: { assistantEntryId: 'entry_assistant', sourceFingerprint: receipt.sourceFingerprint },
-			metadata: { deferredExtractionApplyReceipt: receipt },
-		} as any)).toEqual(receipt);
-	});
-
-	it('uses the story-entry advisory lock for the final extraction recheck and apply', () => {
-		const lock = compiledSql(deferredExtractionStoryLockSql('story_1'));
-
-		expect(lock.sql).toContain('pg_advisory_xact_lock');
-		expect(lock.sql).toContain('hashtextextended');
-		expect(lock.params).toEqual(['mtherios:story-entry:story_1']);
-	});
-
-	it('exposes a stable background job type and dedupe key', () => {
-		expect(backendJobTypes).toContain('extract_turn_state');
-		expect(turnStateExtractionDedupeKey({ assistantEntryId: 'entry_assistant' })).toBe('turn-state-entry_assistant');
-	});
-
-	it('uses one compact recovery prompt instead of replaying the full schema prompt', () => {
-		const responseSchema = {
-			type: 'object',
-			properties: { update: { type: 'object', properties: { characters: { type: 'array' } } } },
-		};
-		const first = buildDeferredStateExtractionPrompt({
-			playerText: 'I hand Mira the seal.',
-			narration: 'Mira accepts it.',
-			responseSchema,
-			attemptCount: 1,
-		});
-		const retry = buildDeferredStateExtractionPrompt({
-			playerText: 'I hand Mira the seal.',
-			narration: 'Mira accepts it.',
-			responseSchema,
-			attemptCount: 2,
-			lastError: 'Classifier returned an empty state extraction response.',
-		});
-
-		expect(first.compactRecovery).toBe(false);
-		expect(first.prompt).toContain('The server validates the complete schema');
-		expect(retry.compactRecovery).toBe(true);
-		expect(retry.prompt).toContain('Compact recovery attempt 2.');
-		expect(retry.prompt).toContain('empty state extraction response');
-		expect(retry.prompt).not.toContain('exact JSON Schema');
-		// Both carry the gameplay effects instruction (about 2,400 characters) and the exact shapes (about 950,
-		// extractionShape.ts) in addition to identity rules.
-		expect(first.prompt.length).toBeLessThan(12_000);
-		expect(retry.prompt.length).toBeLessThan(12_000);
-		expect(retry.prompt).toContain('Exact shapes');
-		expect(retry.prompt).toContain('GAMEPLAY EFFECTS');
-		for (const result of [first, retry]) {
-			expect(result.prompt).toContain('creation_evidence');
-			expect(result.prompt).toContain('faction_evidence');
+describe('retired job types', () => {
+	it('fails a claimed legacy extraction permanently without completing it', async () => {
+		const outbox = await import('./outbox');
+		const { runBackendJobNow } = await import('./processor');
+		const job = { id: 'legacy', storyId: 'story', type: 'extract_turn_state', payload: {}, attemptCount: 1, maxAttempts: 5 };
+		const claim = vi.spyOn(outbox, 'claimBackendJob').mockResolvedValue(job as any);
+		const fail = vi.spyOn(outbox, 'markBackendJobFailed').mockResolvedValue('failed');
+		const complete = vi.spyOn(outbox, 'markBackendJobComplete').mockResolvedValue(true);
+		try {
+			await expect(runBackendJobNow(job.id)).resolves.toMatchObject({ completed: false, error: expect.stringMatching(/retired/), timings: { status: 'failed' } });
+			expect(fail).toHaveBeenCalledWith(job, expect.objectContaining({ retryable: false }));
+			expect(complete).not.toHaveBeenCalled();
+		} finally {
+			claim.mockRestore();
+			fail.mockRestore();
+			complete.mockRestore();
 		}
 	});
 
-	it('skips deferred extraction when its exact canonical source pair was deleted, changed, or marked non-canon', () => {
-		const input = {
-			playerEntryId: 'entry_player',
-			assistantEntryId: 'entry_assistant',
-			playerText: 'I hand Mira the seal.',
-			narration: 'Mira accepts the seal.',
-		};
-		const entries = [
-			{ id: 'entry_player', type: 'user_action', content: input.playerText, parentId: null, metadata: {} },
-			{ id: 'entry_assistant', type: 'narration', content: input.narration, parentId: 'entry_player', metadata: {} },
-		];
-
-		expect(deferredExtractionSourcePairError({ ...input, entries })).toBeNull();
-		expect(deferredExtractionSourcePairError({ ...input, entries: entries.slice(0, 1) })).toBe('source_entries_missing');
-		expect(deferredExtractionSourcePairError({
-			...input,
-			entries: [entries[0], { ...entries[1], content: 'A replacement narration.' }],
-		})).toBe('source_entry_content_changed');
-		expect(deferredExtractionSourcePairError({
-			...input,
-			entries: [entries[0], { ...entries[1], metadata: { nonCanon: true } }],
-		})).toBe('source_entries_non_canon');
-	});
-
-	it('keeps durable old-turn facts but removes transient state after a later canonical turn', () => {
-		const agency = worldStateUpdateSchema.parse({ characters: [{ name: 'Mira', currentGoal: 'Old goal', currentPlan: 'Old plan', nextOpportunity: 'Tomorrow', constraint: 'Old constraint', lastIndependentAction: 'Mira asked her cousin for a berth.', independentActionEvidence: 'Mira asked her cousin for a berth.' }] });
-		const oldMove = preserveDurableDeferredState(agency).characters[0];
-		expect(oldMove).toMatchObject({ lastIndependentAction: 'Mira asked her cousin for a berth.', independentActionEvidence: 'Mira asked her cousin for a berth.' });
-		for (const field of ['currentGoal', 'currentPlan', 'nextOpportunity', 'constraint']) expect(oldMove).not.toHaveProperty(field);
-		const update = worldStateUpdateSchema.parse({
-			characters: [{
-				name: 'Mira',
-				present: true,
-				relationship: 'wary',
-				currentLocation: 'Old Hall',
-				currentAction: 'Waiting by the old door',
-				emotionalState: 'anxious',
-				background: 'Keeper of the imperial seal.',
-				affinity_delta: 2,
-				affinity_reason: 'The player protected her secret.',
-				eventMemory: { saw: ['The emperor offered his daughter.'] },
-			}],
-			locations: [{ name: 'Old Hall', current: true, region: 'Imperial Keep' }],
-			items: [{ name: 'Imperial Seal', description: 'Black iron and ruby.', equipped: true, location: 'Old Hall' }],
-			time_delta: 'one hour later',
-			mood: 'tense',
-			player_reputation: 'favored',
-			player_ledger: 'owed one audience',
-			story_beats: [{ title: 'Dynastic offer', description: 'The emperor offered his daughter.' }],
-		});
-
-		const protectedUpdate = preserveDurableDeferredState(update);
-
-		expect(protectedUpdate.characters).toEqual([
-			expect.objectContaining({
-				name: 'Mira',
-				background: 'Keeper of the imperial seal.',
-				affinity_delta: 2,
-				eventMemory: expect.objectContaining({ saw: ['The emperor offered his daughter.'] }),
-			}),
-		]);
-		expect(protectedUpdate.characters[0]).not.toHaveProperty('present');
-		expect(protectedUpdate.characters[0]?.relationship).toBeNull();
-		expect(protectedUpdate.characters[0]).not.toHaveProperty('currentLocation');
-		expect(protectedUpdate.characters[0]).not.toHaveProperty('currentAction');
-		expect(protectedUpdate.characters[0]).not.toHaveProperty('emotionalState');
-		expect(protectedUpdate.locations).toEqual([
-			expect.objectContaining({ name: 'Old Hall', region: 'Imperial Keep' }),
-		]);
-		expect(protectedUpdate.locations[0]).not.toHaveProperty('current');
-		expect(protectedUpdate.locations[0]).not.toHaveProperty('connections');
-		expect(protectedUpdate.items).toEqual([
-			expect.objectContaining({ name: 'Imperial Seal', description: 'Black iron and ruby.' }),
-		]);
-		expect(protectedUpdate.items[0]).not.toHaveProperty('equipped');
-		expect(protectedUpdate.items[0]).not.toHaveProperty('location');
-		expect(protectedUpdate.time_delta).toBeNull();
-		expect(protectedUpdate.player_reputation).toBeNull();
-		expect(protectedUpdate.story_beats).toHaveLength(1);
-	});
-
-	it('drops a stale character patch that contains only current-scene state', () => {
-		const update = worldStateUpdateSchema.parse({
-			characters: [{
-				name: 'Mira',
-				present: true,
-				currentAction: 'Waiting in the old scene',
-				emotionalState: 'uneasy',
-			}],
-		});
-
-		expect(preserveDurableDeferredState(update).characters).toEqual([]);
-	});
-
-	it('drops stale absolute relationship and faction state instead of regressing newer canon', () => {
-		const update = worldStateUpdateSchema.parse({
-			relationships: [{
-				sourceName: 'Mira',
-				targetName: 'Valen',
-				type: 'allied-with',
-				label: 'old strained alliance',
-				strength: 20,
-				bidirectional: true,
-			}],
-			lorebook_entries: [{
-				name: 'House Mira',
-				type: 'faction',
-				description: 'An earlier, now obsolete faction snapshot.',
-				faction_goals: [{ description: 'Old campaign goal' }],
-				faction_resources: { military: 10, wealth: 20 },
-				territory: ['Old Hall'],
-			}],
-		});
-
-		const protectedUpdate = preserveDurableDeferredState(update);
-
-		expect(protectedUpdate.relationships).toEqual([]);
-		expect(protectedUpdate.lorebook_entries).toEqual([]);
-	});
-});
-
-describe('retired job types', () => {
 	it('keeps continuity_audit readable for older rows', () => {
 		expect(backendJobTypes).toContain('continuity_audit');
 		expect(backendJobTypes).toContain('plan_plot_brain');
@@ -479,12 +258,13 @@ describe('job status summaries', () => {
 		];
 		const expected = summarizeBackendJobs(individual);
 		expect(summarizeBackendJobs(aggregated)).toEqual(expected);
-		expect(expected).toMatchObject({ total: 5, complete: 3, byStatus: { complete: 3, cancelled: 1, failed: 1 }, memoryProcessing: { complete: 1 } });
+		expect(expected).toMatchObject({ total: 5, complete: 3, byStatus: { complete: 3, cancelled: 1, failed: 1 } });
+		expect(expected).not.toHaveProperty('memoryProcessing');
 		// The 18:00 failure is newer than the last completion (12:00), so it stays active and is the stage's newest job.
 		expect(expected.memoryStageFreshness.consolidation).toMatchObject({ jobCount: 3, completedCount: 2, failedCount: 1, latestSourceVersion: null });
 	});
 
-	it('classifies active failures by story, stage, cause, retryability and source version', () => {
+	it('excludes retired extraction failures while classifying active job failures', () => {
 		const base = {
 			attemptCount: 3,
 			maxAttempts: 3,
@@ -497,18 +277,22 @@ describe('job status summaries', () => {
 		const stats = summarizeBackendJobs([
 			{ ...base, id: 'job_balance', storyId: 'story_1', type: 'extract_turn_state', status: 'failed', lastError: 'Server LLM request failed (402): Insufficient Balance', payload: { serverVersion: 42 } },
 			{ ...base, id: 'job_schema', storyId: 'story_1', type: 'extract_turn_state', status: 'failed', lastError: 'Classifier returned an invalid state extraction response.', payload: { sourceVersion: 43 } },
+			{ ...base, id: 'job_embed', storyId: 'story_1', type: 'embed_memory_nodes', status: 'failed', lastError: 'Invalid embedding response schema.', payload: { sourceVersion: 44 } },
 			{ ...base, id: 'job_stale', storyId: 'story_2', type: 'summarize_chapter', status: 'retry', lastError: 'Projection dependency changed; stale source.', metadata: { serverVersion: 9 } },
 		]);
 
 		expect(classifyBackendJobFailure('Insufficient Balance')).toEqual({ cause: 'provider_account', retryable: false });
 		expect(stats.failureClasses).toEqual(expect.arrayContaining([
-			expect.objectContaining({ storyId: 'story_1', type: 'extract_turn_state', cause: 'provider_account', count: 1, sourceVersions: [42], retryable: false }),
-			expect.objectContaining({ storyId: 'story_1', type: 'extract_turn_state', cause: 'provider_output', count: 1, sourceVersions: [43], retryable: false }),
+			expect.objectContaining({ storyId: 'story_1', type: 'embed_memory_nodes', cause: 'provider_output', count: 1, sourceVersions: [44], retryable: false }),
 			expect.objectContaining({ storyId: 'story_2', type: 'summarize_chapter', cause: 'stale_source', count: 1, sourceVersions: [9], retryable: true }),
 		]));
+		expect(stats.failureClasses.some(item => item.type === 'extract_turn_state')).toBe(false);
 		expect(stats.recentFailures).toEqual(expect.arrayContaining([
-			expect.objectContaining({ id: 'job_schema', failureCause: 'provider_output', sourceVersion: 43 }),
+			expect.objectContaining({ id: 'job_embed', failureCause: 'provider_output', sourceVersion: 44 }),
 		]));
+		expect(stats.recentFailures.some(row => row.type === 'extract_turn_state')).toBe(false);
+		expect(stats.byStatus.failed).toBe(3);
+		expect(stats.failed).toBe(1);
 	});
 
 	it('treats an older failed job as superseded by a newer complete job in the same story/type family', () => {
@@ -539,7 +323,7 @@ describe('job status summaries', () => {
 		}, latestCompletedCreatedAt)).toBe(false);
 	});
 
-	it('does not let a late replay of an older job hide a newer failed job', () => {
+	it('keeps retired extraction rows in historical status totals without active failures', () => {
 		const rows = [
 			{
 				id: 'job_old_replayed',
@@ -571,9 +355,11 @@ describe('job status summaries', () => {
 			},
 		];
 
-		expect(summarizeBackendJobs(rows).failed).toBe(1);
-		expect(summarizeBackendJobs(rows).failedByType).toEqual({ extract_turn_state: 1 });
-		expect(summarizeBackendJobs(rows).memoryProcessing).toEqual({ complete: 1, failed: 1, waiting: 0, running: 0 });
+		expect(summarizeBackendJobs(rows).failed).toBe(0);
+		expect(summarizeBackendJobs(rows).failedByType).toEqual({});
+		expect(summarizeBackendJobs(rows).recentFailures).toEqual([]);
+		expect(summarizeBackendJobs(rows).byStatus).toMatchObject({ complete: 1, failed: 1 });
+		expect(summarizeBackendJobs(rows)).not.toHaveProperty('memoryProcessing');
 	});
 
 	it('keeps failed source-specific memory jobs visible after a later turn succeeds', () => {
@@ -708,17 +494,6 @@ describe('transcript chapter generation', () => {
 		} finally {
 			generate.mockRestore();
 		}
-	});
-
-	it('includes campaign topic versions in extraction and recovery and preserves source-versioned durable deltas', () => {
-		const fact = { key: 'yin_betrothal', kind: 'current' as const, statement: 'The Yin betrothal was annulled.', evidence: 'The Yin betrothal was annulled.', sourceEntryId: 'entry_20', sourcePosition: 20 };
-		for (const attemptCount of [1, 2]) {
-			const result = buildDeferredStateExtractionPrompt({ playerText: 'Continue.', narration: fact.statement, responseSchema: {}, attemptCount, campaignMetadata: { campaignState: [fact] } });
-			expect(result.prompt).toContain('"expected_source_entry_id":"entry_20"');
-		}
-		const delta = { ...fact, expected_source_entry_id: 'entry_20' };
-		const update = worldStateUpdateSchema.parse({ campaign_state: [delta] });
-		expect(preserveDurableDeferredState(update).campaign_state).toEqual(update.campaign_state);
 	});
 });
 

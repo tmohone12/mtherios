@@ -40,16 +40,14 @@ function mount(storyId = 'story_a') {
 describe('MemoryProcessingStatus polling retirement', () => {
 	const source = readFileSync(resolve('src/lib/components/story/MemoryProcessingStatus.svelte'), 'utf8');
 
-	it('keeps memory recovery and an explicit refresh control without Jobs links or timers', () => {
+	it('keeps an explicit refresh control without Jobs links or timers', () => {
 		expect(source).not.toContain('Lore → Advanced → Jobs');
 		expect(source).not.toContain('Review failed items');
 		expect(source).not.toContain('setInterval');
 		expect(source).toContain('label="Refresh memory processing"');
 		expect(source).toContain('onclick={() => void load()}');
-		expect(source).toContain('function recoverMissingSource');
-		expect(source).toContain('Recover 3 recent turns');
-		expect(source).toContain('Queueing recovery');
-		expect(source).toContain('jobs.recoverMemory');
+		expect(source).not.toContain('jobs.recoverMemory');
+		expect(source).not.toContain('memoryProcessing');
 	});
 
 	it('makes no status call on mount or story change and never starts an interval', async () => {
@@ -74,27 +72,82 @@ describe('MemoryProcessingStatus polling retirement', () => {
 		expect(interval).not.toHaveBeenCalled();
 	});
 
-	it('loads status only when explicitly refreshed and recovery does not auto-refresh it', async () => {
+	it('loads status only when explicitly refreshed and derives counts from coverage', async () => {
 		const { context, effects } = mount('story_a');
 		effects[0]();
 		context.sendEngineCommand = vi.fn(async () => ({
 			status: 'succeeded',
 			result: {
 				stats: {
-					memoryProcessing: { complete: 2, failed: 0, waiting: 1, running: 0 },
+					// Old classifier job totals must not drive the current turn-update UI.
+					memoryProcessing: { complete: 99, failed: 7, waiting: 5, running: 4 },
+					memoryCoverage: {
+						status: 'current',
+						eligibleSources: 3,
+						completeSources: 3,
+						missingSources: 0,
+						failedSources: 0,
+						outdatedSources: 0,
+						waitingSources: 0,
+						runningSources: 0,
+						recentUnresolvedSources: 0,
+						lastContiguousPosition: 6,
+						oldestUnresolvedPosition: null,
+						oldestUnresolvedReason: null,
+					},
 				},
 			},
 		}));
 
 		await context.load();
 		expect(context.sendEngineCommand).toHaveBeenCalledExactlyOnceWith({ storyId: 'story_a', command: 'jobs.status', args: { limit: 1 } });
-		expect(context.counts).toEqual({ complete: 2, failed: 0, waiting: 1, running: 0 });
+		expect(context.counts).toEqual({ complete: 3, failed: 0, waiting: 0, running: 0 });
+		expect(context.coverage).toMatchObject({ status: 'current', missingSources: 0, outdatedSources: 0 });
 		expect(context.loading).toBe(false);
+	});
 
-		context.sendEngineCommand.mockClear();
-		context.sendEngineCommand.mockResolvedValue({ status: 'succeeded', result: { queued: ['source_1'] } });
-		await context.recoverMissingSource('recent');
-		expect(context.sendEngineCommand).toHaveBeenCalledExactlyOnceWith({ storyId: 'story_a', command: 'jobs.recoverMemory', args: { limit: 3, order: 'recent' } });
-		expect(context.recoveryMessage).toContain('1 unresolved source');
+	it('keeps unresolved missing, failed and outdated evidence visible in counts', async () => {
+		const { context, effects } = mount('story_a');
+		effects[0]();
+		context.sendEngineCommand = vi.fn(async () => ({
+			status: 'succeeded',
+			result: {
+				stats: {
+					memoryCoverage: {
+						status: 'attention',
+						eligibleSources: 5,
+						completeSources: 1,
+						missingSources: 2,
+						failedSources: 1,
+						outdatedSources: 1,
+						waitingSources: 0,
+						runningSources: 0,
+						recentUnresolvedSources: 3,
+						lastContiguousPosition: 2,
+						oldestUnresolvedPosition: 4,
+						oldestUnresolvedReason: 'missing',
+					},
+				},
+			},
+		}));
+
+		await context.load();
+		expect(context.counts).toEqual({ complete: 1, failed: 4, waiting: 0, running: 0 });
+		expect(context.error).toBe('');
+	});
+
+	it('shows an unavailable error when coverage is missing instead of falling back to retired job counts', async () => {
+		const { context, effects } = mount('story_a');
+		effects[0]();
+		context.sendEngineCommand = vi.fn(async () => ({
+			status: 'succeeded',
+			result: { stats: { memoryProcessing: { complete: 2, failed: 0, waiting: 1, running: 0 } } },
+		}));
+
+		await context.load();
+		expect(context.counts).toBeNull();
+		expect(context.coverage).toBeNull();
+		expect(context.error).toContain('Could not refresh');
+		expect(context.loading).toBe(false);
 	});
 });

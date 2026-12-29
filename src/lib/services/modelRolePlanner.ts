@@ -166,18 +166,17 @@ export class ModelPlanError extends Error {
  */
 export const ROLE_DEFAULT_GENERATION: Record<ModelRoleId, { temperature: number; maxTokens: number; reasoningEffort?: string }> = {
 	gameMaster: { temperature: 0.8, maxTokens: 8192, reasoningEffort: 'low' },
-	classifier: { temperature: 0.3, maxTokens: 4096, reasoningEffort: 'low' },
 	summaries: { temperature: 0.3, maxTokens: 4096, reasoningEffort: 'low' },
 	decisions: { temperature: 0.5, maxTokens: 8192, reasoningEffort: 'off' },
 	authoring: { temperature: 0.8, maxTokens: 8192, reasoningEffort: 'low' },
 	image: { temperature: 0.7, maxTokens: 1024 },
 };
 
-const ENVIRONMENT_ROLES: readonly ModelEnvironmentDefaultRole[] = ['gameMaster', 'classifier', 'summaries'];
+const ENVIRONMENT_ROLES: readonly ModelEnvironmentDefaultRole[] = ['gameMaster', 'summaries'];
 /** Migration bookkeeping, not a player choice. */
 const BOOKKEEPING_METADATA = new Set(['migratedFrom', 'legacyUpdatedAt']);
-const CATALOG_SERVICE_FOR_ROLE: Record<ModelEnvironmentDefaultRole, 'narrative' | 'classification' | 'memory'> = {
-	gameMaster: 'narrative', classifier: 'classification', summaries: 'memory',
+const CATALOG_SERVICE_FOR_ROLE: Record<ModelEnvironmentDefaultRole, 'narrative' | 'memory'> = {
+	gameMaster: 'narrative', summaries: 'memory',
 };
 const NAME_LIMIT = 160;
 
@@ -827,7 +826,7 @@ export function serviceTierChoices(offers: ServiceTierPrice[] | null, saved: Mod
 }
 
 export interface ModelReadiness {
-	/** Every required task (narrative, classifier, memory, arcCondensation) is ready. */
+	/** Every required task (narrative, memory, arcCondensation) is ready. */
 	ready: boolean;
 	failing: ModelSettingsTaskView[];
 	warnings: Array<{ taskId: string; message: string }>;
@@ -949,7 +948,6 @@ export function recommendedModels(providerType: string): Record<ModelEnvironment
 	const fallback = provider?.fallbackModels[0] ?? null;
 	return {
 		gameMaster: provider?.services?.narrative.model ?? fallback,
-		classifier: provider?.services?.classification.model ?? fallback,
 		summaries: provider?.services?.memory.model ?? fallback,
 	};
 }

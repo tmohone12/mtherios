@@ -3,7 +3,6 @@ import { afterAll, describe, expect, it, vi } from 'vitest';
 import { and, asc, eq, sql } from 'drizzle-orm';
 import { closeDb, getDb } from '$lib/server/db/client';
 import { backendJobs, entities, entityAliases, gameplayEffects, shelves, statePatches, stories, storyEntries, storyEvents } from '$lib/server/db/schema';
-import { enqueueTurnStateExtractionJob, releaseEarlierTurnStateExtractions, unsettledTurnStateExtractions } from '$lib/server/jobs/outbox';
 import { worldStateUpdateSchema } from '$lib/services/ai/tools/schemas';
 import { readCampaignMeters, readCharacterConditions } from '$lib/contracts/gameplayEffects';
 import { normalizePlayerSheet } from '$lib/utils/playerSheet';
@@ -14,9 +13,9 @@ vi.mock('$lib/server/turn/provider', async original => ({
 }));
 import { applyValidatedTurnUpdate, type ApplyTurnUpdateOptions } from './patchValidator';
 import { loadTurnContext } from './context';
-import { buildTurnPrompt, buildStateExtractionPrompt } from './promptPacket';
+import { buildTurnPrompt } from './promptPacket';
 import { getCampaignProjection } from '$lib/server/engine/projections';
-import { loadGameplayItems, loadCanonicalCharacters } from './context';
+import { loadCanonicalCharacters } from './context';
 import { unsettledStateNotice } from './orchestrator';
 
 /**
@@ -164,9 +163,6 @@ integration('gameplay effects in disposable PostgreSQL', () => {
 			const prompt = buildTurnPrompt(ctx, { storyId, query: '', packet: '', nodes: [], tokenEstimate: 0, retrievalDebug: [], retrievalTrace: [] } as any,
 				'next', { playerAction: 'I bind the wound.' });
 			expect(JSON.stringify(prompt)).toContain('[Hit Points]: 11/18');
-			// The classifier's state packet for the next turn shows it too.
-			const extraction = buildStateExtractionPrompt('I bind the wound.', 'Mira binds the wound.', undefined, await loadCanonicalCharacters(storyId), [], [], [], undefined, [], await loadGameplayItems(storyId));
-			expect(extraction).toContain(`"entityId":"${mira}","name":"Mira","player":true,"hp":"11/18"`);
 		});
 	}, 30_000);
 
@@ -433,7 +429,6 @@ integration('gameplay effects in disposable PostgreSQL', () => {
 			const middle = 'Somewhere in the long fight a goblin\'s knife catches Mira for 4 damage.';
 			const narration = `${'The battle rolls across the field. '.repeat(250)}${middle} ${'Smoke drifts over the ruined wagons. '.repeat(250)}`;
 			expect(narration.length).toBeGreaterThan(12_000);
-			expect(buildStateExtractionPrompt('I fight.', narration)).toContain(middle);
 			const result = await turn(storyId, narration, { effects: [{ op: 'resource_delta', target: 'Mira', resource: 'hp', delta: -4, source: quote(middle) }] });
 			expect(result.effects[0]).toMatchObject({ status: 'applied', after: { current: 14 } });
 			expect((await hp(mira)).playerSheet.hitPoints.current).toBe(14);
@@ -515,27 +510,9 @@ integration('gameplay effects in disposable PostgreSQL', () => {
 		});
 	}, 30_000);
 
-	it('before a turn, extractions held or backing off for earlier turns become due, and a failed one is reported', async () => {
-		await fixture(async ({ storyId }) => {
-			const earlier = await turn(storyId, 'The bridge holds.', {});
-			const jobId = await enqueueTurnStateExtractionJob({ storyId, playerEntryId: earlier.assistantEntryId.replace('_n_', '_p_'), assistantEntryId: earlier.assistantEntryId,
-				playerText: 'I press on.', narration: 'The bridge holds.', clientTurnId: 'client_held', timelineTurn: 4, serverVersion: 2, retrievedMemoryIds: [], hold: true });
-			const job = async () => (await getDb().select().from(backendJobs).where(eq(backendJobs.id, jobId)))[0];
-			expect(Date.parse((await job()).runAfter)).toBeGreaterThan(Date.now() + 60_000);
-			// The turn ended without releasing it (a stop): the next turn's boundary releases it.
-			expect(await releaseEarlierTurnStateExtractions(storyId)).toBe(1);
-			expect(Date.parse((await job()).runAfter)).toBeLessThanOrEqual(Date.now());
-			expect(await unsettledTurnStateExtractions(storyId)).toEqual([{ assistantEntryId: earlier.assistantEntryId, status: 'queued', lastError: null }]);
-			await getDb().update(backendJobs).set({ status: 'failed', lastError: 'Provider returned 402' }).where(eq(backendJobs.id, jobId));
-			expect(unsettledStateNotice(await unsettledTurnStateExtractions(storyId))).toContain('could not be saved (Provider returned 402)');
-			await getDb().update(backendJobs).set({ status: 'completed' }).where(eq(backendJobs.id, jobId));
-			expect(await unsettledTurnStateExtractions(storyId)).toEqual([]);
-		});
-	}, 30_000);
-
 	it('a misplaced nested HP value is reported, not applied, and the patch needs repair', async () => {
 		await fixture(async ({ storyId, mira }) => {
-			const { parseStateExtractionResult } = await import('./orchestrator');
+			const { parseStateExtractionResult } = await import('./worldUpdate');
 			const parsed = parseStateExtractionResult(JSON.stringify({ update: { characters: [{ name: 'Mira', hp: 11, injuries: ['arrow wound'], presentation: 'bloodied' }] }, dueEventFeedback: [] }));
 			expect(parsed.warnings[0]).toContain('characters[0].hp');
 			const result = await applyValidatedTurnUpdate({ storyId, playerEntryId: 'missing_p', assistantEntryId: 'missing_n', narration: 'Mira is hit.', update: parsed.update,

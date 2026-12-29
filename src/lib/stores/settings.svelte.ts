@@ -39,7 +39,6 @@ export interface ServiceConfig {
 export const SERVICE_DEFINITIONS: Record<string, { label: string; description: string; profile: string; defaultTemp: number; defaultMaxTokens: number; defaultEnabled?: boolean }> = {
 	assistant: { label: 'Authoring Assistant', description: 'Separate model for project and game authoring conversations', profile: 'assistant', defaultTemp: 0.5, defaultMaxTokens: 4096, defaultEnabled: false },
 	narrative: { label: 'GameMaster', description: 'Main story generation and turn authority', profile: 'narrative', defaultTemp: 1.0, defaultMaxTokens: 4096 },
-	classifier: { label: 'Turn Memory Extraction', description: 'Extract world state from completed turns for Memory & Context', profile: 'memoryContext', defaultTemp: 0.3, defaultMaxTokens: 4096 },
 	actorDecision: { label: 'Actor Decisions', description: 'Propose evidence-bound NPC responses for pivotal interactions', profile: 'narrative', defaultTemp: 0.2, defaultMaxTokens: 700, defaultEnabled: false },
 	continuityReview: { label: 'Continuity Review', description: 'Shadow-review completed narration for source-linked continuity risks', profile: 'narrative', defaultTemp: 0.1, defaultMaxTokens: 900, defaultEnabled: false },
 	characterUpdate: { label: 'Character Update', description: 'Refresh known character continuity from completed chapters', profile: 'narrative', defaultTemp: 0.2, defaultMaxTokens: 4096 },
@@ -69,7 +68,7 @@ export interface ServiceProfile {
 
 export const SERVICE_PROFILES: ServiceProfile[] = [
 	{ id: 'narrative', label: 'GameMaster', description: 'Story model; expand services for World State and other tools', icon: '✍️', serviceIds: ['narrative', 'actorDecision', 'characterUpdate', 'strategicWorldBrain'] },
-	{ id: 'memoryContext', label: 'Memory & Context', description: 'Turn memory extraction and chapter/arc history', icon: '🧠', serviceIds: ['classifier', 'memory', 'arcCondensation'] },
+	{ id: 'memoryContext', label: 'Memory & Context', description: 'Chapter and arc history', icon: '🧠', serviceIds: ['memory', 'arcCondensation'] },
 	{ id: 'assistant', label: 'Authoring Assistant', description: 'Authoring model for project and game conversations', icon: 'A', serviceIds: ['assistant'] },
 ];
 
@@ -78,7 +77,7 @@ export function migrateConsolidatedProfiles(configs: Record<string, ServiceConfi
 	const nextConfigs = { ...configs };
 	const nextModels = { ...models };
 	for (const [oldGroup, services] of Object.entries({
-		worldState: ['classifier', 'actorDecision', 'continuityReview', 'characterUpdate'],
+		worldState: ['actorDecision', 'continuityReview', 'characterUpdate'],
 		deepSimulation: ['strategicWorldBrain'],
 		lorebook: ['loreManagement', 'entryRefinement'],
 	})) {
@@ -106,15 +105,7 @@ export interface NarrativeSettings {
 	reasoningEffort: ReasoningEffort;
 }
 
-export interface ClassifierSettings {
-	model: string;
-	temperature: number;
-	maxTokens: number;
-	chatHistoryTruncation: number;
-}
-
 export interface SystemServicesSettings {
-	classifier: ClassifierSettings;
 	loreManagement: { maxIterations: number };
 }
 
@@ -182,7 +173,6 @@ class SettingsStore {
 	}>({});
 
 	systemServicesSettings = $state<SystemServicesSettings>({
-		classifier: { model: '', temperature: 0.5, maxTokens: 8192, chatHistoryTruncation: 100 },
 		loreManagement: { maxIterations: 5 },
 	});
 

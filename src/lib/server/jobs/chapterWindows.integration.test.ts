@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { afterAll, beforeEach, describe, expect, it, vi } from 'vitest';
-import { and, eq, sql } from 'drizzle-orm';
+import { eq, sql } from 'drizzle-orm';
 import { closeDb, getDb } from '$lib/server/db/client';
 import { backendJobs, chapterWindowAttempts, chapters, shelves, stories, storyEntries, storyEvents, summaryGenerationCheckpoints } from '$lib/server/db/schema';
 import { SummaryGenerationError } from './summaryCheckpoints';
@@ -49,8 +49,8 @@ async function fixture(run: (input: { storyId: string; shelfId: string; job: Job
 }
 
 integration('coverage reads', () => {
-	it('uses one latest extraction per narration in status and recovery, even on timestamp ties', async () => {
-		const { getBackendJobStats, recoverMemoryCoverage } = await import('./processor');
+	it('uses one latest extraction per narration in historical status, even on timestamp ties', async () => {
+		const { getBackendJobStats } = await import('./processor');
 		await fixture(async ({ storyId, shelfId }) => {
 			const db = getDb();
 			const [player, assistant] = turnRows(storyId, 0, 1);
@@ -76,8 +76,6 @@ integration('coverage reads', () => {
 			const stats = await getBackendJobStats(storyId);
 			expect(stats.memoryCoverage).toMatchObject({ completeSources: 2, failedSources: 0, missingSources: 18 });
 			expect(stats.total).toBe(7);
-			expect(await recoverMemoryCoverage({ storyId, limit: 1 })).toMatchObject({ inspectedGaps: 18, recoverableSources: 18,
-				manualReview: [], queued: [{ assistantEntryId: `${storyId}_answer_2` }] });
 		});
 	});
 
@@ -158,7 +156,7 @@ integration('chapter window lifecycle in disposable PostgreSQL', () => {
 		});
 	}, 30_000);
 
-	it('waits (bounded) for classifier work on the window, then attaches its events instead of discarding the summary', async () => {
+	it('attaches events without waiting for a legacy extraction', async () => {
 		await fixture(async ({ storyId, shelfId, job }) => {
 			const db = getDb();
 			mocks.generate.mockImplementation(async ({ sources }) => summary(sources));
@@ -166,22 +164,12 @@ integration('chapter window lifecycle in disposable PostgreSQL', () => {
 			const extractionId = `job_extract_${storyId}`;
 			await db.insert(backendJobs).values({ id: extractionId, projectId: shelfId, storyId, type: 'extract_turn_state', status: 'running',
 				payload: { assistantEntryId: answerId, playerText: 'I ask the envoy question 19.', narration: 'The envoy answers question 19.' } });
-			await expect(createChapterCheckpoint(job)).resolves.toMatchObject({ created: false, reason: 'extraction_pending', pendingEntryIds: [answerId] });
-			expect(mocks.generate).not.toHaveBeenCalled();
-			const [waiting] = await attempts(storyId);
-			expect(waiting).toMatchObject({ state: 'waiting', extraction: { waits: 1, pendingEntryIds: [answerId] } });
-			const deferred = await db.select().from(backendJobs).where(and(eq(backendJobs.storyId, storyId), eq(backendJobs.type, 'summarize_chapter')));
-			expect(deferred).toHaveLength(1);
-			expect(Date.parse(deferred[0].runAfter)).toBeGreaterThan(Date.now());
-
-			// The classifier finishes and records an event for the last turn.
-			await db.update(backendJobs).set({ status: 'complete' }).where(eq(backendJobs.id, extractionId));
 			await db.insert(storyEvents).values({ id: `${storyId}_event`, storyId, type: 'discovery', title: 'The envoy reveals a ledger', body: 'Recorded by extraction.', sourceEntryIds: [answerId] });
 			const result = await createChapterCheckpoint(job);
 			expect(result).toMatchObject({ created: true, eventCount: 1 });
 			const [chapter] = await db.select().from(chapters).where(eq(chapters.storyId, storyId));
 			expect(chapter.sourceEventIds).toEqual([`${storyId}_event`]);
-			expect((chapter.metadata.completion as { extraction: Record<string, unknown> }).extraction).toMatchObject({ pendingEntryIds: [], waits: 1 });
+			expect((chapter.metadata.completion as { extraction: Record<string, unknown> }).extraction).toMatchObject({ pendingEntryIds: [answerId], waits: 0, proceededWithPending: true });
 		});
 	}, 30_000);
 

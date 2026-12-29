@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { parseRepairedStateExtraction, parseStateExtractionResult, salvageStateExtractionResult } from './orchestrator';
+import { parseStateExtractionResult, salvageStateExtractionResult } from './worldUpdate';
 
 const mara = { name: 'Mara', present: true };
 const conversation = { npcName: 'Ilan', topicSummary: 'Gate access', npcLearned: ['The gate is closed.'] };
@@ -33,15 +33,7 @@ describe('extraction salvage', () => {
 		expect(salvageStateExtractionResult('not json')).toBeNull();
 	});
 
-	it('prefers a valid repair, then a salvaged repair, then a salvaged first answer', () => {
-		const valid = JSON.stringify({ update: { characters: [mara] } });
-		const repairedBroken = JSON.stringify({ update: { conversations: [{ topicSummary: 'a' }] } });
-		const firstPartlyValid = JSON.stringify({ update: { characters: [mara], conversations: [{ topicSummary: 'a' }] } });
-		expect(parseRepairedStateExtraction(valid).warnings).toEqual([]);
-		expect(parseRepairedStateExtraction(firstPartlyValid).update.characters?.[0]).toMatchObject(mara);
-		expect(parseRepairedStateExtraction(repairedBroken, firstPartlyValid).update.characters?.[0]).toMatchObject(mara);
-		expect(() => parseRepairedStateExtraction(repairedBroken, repairedBroken)).toThrow('invalid state extraction response');
-	});
+
 });
 
 describe('characters named by entityId alone', () => {

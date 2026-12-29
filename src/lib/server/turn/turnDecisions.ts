@@ -344,8 +344,10 @@ export interface ProcessTurnOptions {
 	gmLed?: boolean;
 	/** Read after narration, including tool rounds and separately dispatched prose. */
 	readGmInput?: () => WindowReceipt['wire'];
-	/** What the GameMaster recorded in the update block of a GM-led reply; it replaces the Classifier's extraction. */
+	/** Validated state changes from the GameMaster's final passage. */
 	gmWorldUpdate?: GmWorldUpdate | null;
+	/** The primary GM request includes the update contract and reminder, not just the base prompt. */
+	gmRequest?: { system: string; dynamic: string; action: string };
 	onNarrationChunk?: (chunk: string) => void | Promise<void>;
 	runGmTool?: (call: GmExplorationToolCall & { id: string; round: number; signal?: AbortSignal }) => Promise<unknown>;
 	onGmActivity?: (activity: GmActivity) => void | Promise<void>;

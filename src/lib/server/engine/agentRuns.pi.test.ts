@@ -24,14 +24,14 @@ vi.mock('./localNpcNames', async original => {
 vi.mock('./sourceFiles', () => ({ listSourceFiles: mocks.sources, searchSourceFiles: mocks.sources, readSourceFile: mocks.sources }));
 vi.mock('./command', () => ({ executeEngineCommand: mocks.command }));
 vi.mock('./apiCallLogs', () => ({ recordApiCallLog: mocks.logs }));
-vi.mock('./llmSettings', () => ({ resolveServiceGeneration: mocks.resolveService, requireResolvedServiceProfile: () => { throw new Error('Legacy planner should use its recorded decision.'); } }));
+vi.mock('./llmSettings', () => ({ resolveServiceGeneration: mocks.resolveService }));
 
 import { boundedGmToolResult, cancelAgentRun, getAgentRun, gmCampaignStatus, gmToolDefinitions, gmToolResultForModel, refusesTools, repairGmToolArguments, respondAgentRun, retryFailedAgentRun, startAgentRun } from './agentRuns';
 import { validateToolArguments } from '@earendil-works/pi-ai';
 import { createAgentRuntimeBudget, DEFAULT_AGENT_RUNTIME_LIMITS } from './agentRuntime';
-import { decideNarrationSpecialists, OOC_CONTROL_SYSTEM, narrationGenerationOptions, narratorChangesInstruction, renderNarrationSpecialistContext } from '$lib/server/turn/orchestrator';
+import { decideNarrationSpecialists, OOC_CONTROL_SYSTEM, narrationGenerationOptions, renderNarrationSpecialistContext } from '$lib/server/turn/orchestrator';
 // The turn's final message as processTurn builds it: the action, specialist blocks, then the change-list request.
-const narrationPrompt = (...parts: string[]) => [...parts, narratorChangesInstruction({ oocMode: false })].filter(Boolean).join('\n\n');
+const narrationPrompt = (...parts: string[]) => parts.filter(Boolean).join('\n\n');
 import { chooseJevOption, requestSceneFloorDecision } from '$lib/server/turn/jev';
 import { buildTurnPrompt } from '$lib/server/turn/promptPacket';
 import { coast, recall } from '$lib/server/evals/gmContinuity';
@@ -44,7 +44,7 @@ import { countTokens } from '$lib/utils/tokens';
 import { MutationError } from './mutationSafety';
 
 type Row = Record<string, any>;
-const GM_INSTRUCTION_START = 'You are the GameMaster handling this player action.';
+const GM_INSTRUCTION_START = 'You are the GameMaster. Narrate the scene and record its changes.';
 const dialect = new PgDialect();
 const turn = { storyId: 'game', clientTurnId: 'turn', playerText: 'Find the bridge promise and the current city rule.', localVersion: 0 };
 const profile = { providerType: 'openai' as const, apiKey: 'fixture', contextWindowTokens: 128000, customModels: [], fetchedModels: [], reasoningModels: [], hiddenModels: [], favoriteModels: [] };
@@ -55,6 +55,7 @@ let storyRevision: number;
 const call = (id: string, name: string, args: Record<string, unknown>): NativeToolCall => ({ id, name, arguments: args });
 const response = (text: string, toolCalls?: NativeToolCall[]): ServerGenerationResult => ({ text, toolCalls, model: 'scripted-gm', endpoint: 'fixture', durationMs: 1, finishReason: toolCalls?.length ? 'tool_calls' : 'stop', promptChars: 100, responseChars: text.length,
   usage: { requestTokens: 100, responseTokens: 20, totalTokens: 120, inputTokens: 100, outputTokens: 20, cachedInputTokens: null, cacheWriteTokens: null, reasoningTokens: null, providerCostUsd: null, estimatedCostUsd: null } });
+const gmReply = (text: string) => `${text}\n<update_world>{}</update_world>`;
 const scripted = (...responses: ServerGenerationResult[]) => mocks.provider.mockImplementation(async (options: ServerGenerationOptions) => {
   await options.onBeforeRequest?.({ body: { messages: options.messages }, serializedBody: JSON.stringify({ messages: options.messages }), inputTokens: 100, reservedOutputTokens: 1024, contextWindowTokens: 128000 });
   const result = responses.shift();
@@ -79,14 +80,13 @@ beforeEach(() => {
   storyRevision = 33;
   mocks.logs.mockResolvedValue({ id: 'saved' });
   mocks.resolveService.mockResolvedValue({ profile: null, setting: {}, generation: {} });
-  // The suites below cover the helper-model pipeline; 'GM-led turns' turns the default back on.
   mocks.settings.mockImplementation(async () => ({ effective: { ...shippedAgentSettings, gmLed: false, gmPiRuntime: piEnabled, gmQuestions: true, gmInvestigation: true }, sources: {} }));
   mocks.prepare.mockResolvedValue({ ctxWithTimeline: { story: { id: 'game', currentTurn: 0, currentLocationId: 'bridge', shelfId: 'project', settings: {}, genre: 'Feudal Dark Gritty — ASOIAF alternate history' }, recentEntries: [], scenePov: null, entities: [], factions: [], beliefs: [] }, authoredContext: { fingerprint: 'authored-fixture' },
-    oocMode: false, retrieved: { nodes: [{ id: 'memory-fixture', metadata: {} }] }, gmBrief: { currentTurn: 0 }, wikiContext: { pageCount: 1, sourcePaths: [] }, contextReceipt: { skipped: [] },
+    oocMode: false, retrieved: { nodes: [{ id: 'memory-fixture', metadata: {} }] }, gmBrief: { currentTurn: 0, dueEvents: [] }, wikiContext: { pageCount: 1, sourcePaths: [] }, contextReceipt: { skipped: [] },
     prompt: { messages: [], contextRecords: [], stableContextRecords: [], dialogueSourceIds: [], sceneCast: [] }, narrativeContextRecords: [], narrativeContextSource: '', stableContextSent: '', narrativeService: { setting: { metadata: {} } }, narrativeGeneration: { model: 'scripted-gm', maxTokens: 1024 }, narrativeProfile: profile, narrativePrompt: turn.playerText, narrativeSystem: 'GM fixture', narrativeSystemDynamic: '', narrativePromptCacheKey: 'fixture' });
   mocks.sources.mockImplementation(async (_authority: unknown, args: Row) => ({ sourceRef: args.sourceRef ?? 'content:promise', text: args.sourceRef === 'content:rule' ? 'Current city rule permits the promise.' : 'The promise refers to content:rule.', visibility: 'public', revision: '1:1', sha256: 'a'.repeat(64), startLine: 1, endLine: 1, truncated: false }));
   mocks.process.mockImplementation(async (_request: unknown, options: Row) => {
-    const generated = options.generateNarration ? await options.generateNarration(narration) : response('Legacy completed scene.');
+    const generated = await options.generateNarration(narration);
     options.signal?.throwIfAborted();
     if (run?.status !== 'committing' || options.agentRunId !== run.id) throw new Error('Canonical admission rejected stopped run.');
     canonicalCommits++;
@@ -179,7 +179,7 @@ describe('durable production GM Pi owner with scripted transport', () => {
     prepared.prompt.messages = [{ role: 'user', content: 'Earlier action.' }, { role: 'assistant', content: 'Earlier narration.' }];
     let preparations = 0;
     mocks.prepare.mockImplementation(async () => ({ ...prepared, narrativeSystemCacheBoundaries: preparations++ ? [25, 43] : [24, 42] }));
-    scripted(response('The scene continues.'), response('Final scene.'));
+    scripted(response(gmReply('The scene continues.')));
     const completed = await startAgentRun({ turn }, 'game');
     expect(completed.status, String(completed.error)).toBe('completed');
     const request = mocks.provider.mock.calls[0][0] as ServerGenerationOptions;
@@ -188,8 +188,7 @@ describe('durable production GM Pi owner with scripted transport', () => {
     // Gemini keeps the original shape: the GM instruction ends the system prompt (its implicit cache matched that).
     expect(request.system.startsWith(`${prepared.narrativeSystem}\n${GM_INSTRUCTION_START}`)).toBe(true);
     expect(request.messages!.slice(0, 2)).toEqual(prepared.prompt.messages);
-    expect(request.messages!.at(-1)).toMatchObject({ role: 'user', content: narrationPrompt(turn.playerText) });
-    // One cached preparation serves the first request and the narration pass; nothing re-prepares in between.
+    expect(request.messages!.at(-1)?.content).toContain(turn.playerText);
     expect(mocks.prepare.mock.calls.slice(1).map(([, options]) => options)).toEqual([{ cachePrepared: true, extraReserveTokens: expect.any(Number), extraOutputTokens: expect.any(Number) }]);
     expect(mocks.prepare.mock.calls.at(-1)?.[1]?.extraReserveTokens).toBeGreaterThan(0);
   });
@@ -205,7 +204,7 @@ describe('durable production GM Pi owner with scripted transport', () => {
       await options.onBeforeRequest?.({body: {}, serializedBody: '{}', inputTokens: investigating ? 43267 : 38000,
         reservedOutputTokens: 8192, contextWindowTokens: 1048576});
       admitted.push(investigating ? 'investigation' : 'narration');
-      const result = response(investigating ? '' : 'The saved dice result resolves the crossing.',
+      const result = response(investigating ? '' : gmReply('The saved dice result resolves the crossing.'),
         investigating ? [call('roll-once', 'gmRollDice', {reason: 'Resolve the crossing.', diceExpression: '1d1+2'})] : undefined);
       result.usage.totalTokens = investigating ? 41515 : 39000;
       return result;
@@ -237,7 +236,7 @@ describe('durable production GM Pi owner with scripted transport', () => {
       admitted.push('narration:flex');
       await options.onBeforeRequest?.({ ...request, flexResend: true });
       admitted.push('narration:standard');
-      return response('The dice settle and the crossing holds.');
+      return response(gmReply('The dice settle and the crossing holds.'));
     });
     const completed = await startAgentRun({ turn }, 'game');
     expect(completed.status, String(completed.error)).toBe('completed');
@@ -268,14 +267,14 @@ describe('durable production GM Pi owner with scripted transport', () => {
       record: { id: 'entry-letter', content: 'Exact quote: "Escort leaves at dawn."', serverVersion: 1 } } }));
     scripted(response('', [call('memory-call', 'recall', { command: 'memory.retrieve', args: { query: 'letter' } })]),
       response('', [call('source-call', 'recall', { command: 'world.record.get', args: { type: 'transcript', recordId: 'entry-letter' } })]),
-      response('Evidence ready.'), response('The letter contains the escort report.'));
+      response(gmReply('The letter contains the escort report.')));
     try {
       const completed = await startAgentRun({ turn }, 'game');
       expect(completed.status, String(completed.error)).toBe('completed');
       // The run's preparation serves the first round; each round after tool results refreshes it.
       expect(mocks.prepare.mock.calls.length).toBe(3);
       expect(fetched).toHaveBeenCalledTimes(2);
-      expect(run!.continuation.state.budget).toMatchObject({ modelRequests: 6, toolCalls: 2, reservedTokens: 0 });
+      expect(run!.continuation.state.budget).toMatchObject({ modelRequests: 5, toolCalls: 2, reservedTokens: 0 });
       expect(run!.continuation.limits.maxRequests).toBe(8);
       expect(tools.find(t => t.call_id === 'memory-call')!.result).toEqual(raw);
       expect(run!.continuation.state.messages.find((m: any) => m.toolCallId === 'memory-call').content).toContain('retrievalTrace');
@@ -290,25 +289,17 @@ describe('durable production GM Pi owner with scripted transport', () => {
       expect(canonicalCommits).toBe(1);
     } finally { vi.unstubAllGlobals(); }
   });
-  it.each(['configured', 'missing_profile', 'other_model'])('sends bounded consequential-choice guidance with Jev %s', async configuration => {
+  it.each(['configured', 'missing_profile', 'other_model'])('keeps non-scene GM tools restricted with Jev %s', async configuration => {
     mocks.resolveService.mockResolvedValue({
       profile: configuration === 'missing_profile' ? null : profile,
       setting: {}, generation: { model: configuration === 'other_model' ? 'scripted-gm' : 'typesafe/jev-1.13' },
     });
-    scripted(response('Ready.'), response('The captain considers the offer.'));
+    scripted(response(gmReply('The captain considers the offer.')));
     const completed = await startAgentRun({ turn }, 'game');
     expect(completed.status, String(completed.error)).toBe('completed');
     const request = mocks.provider.mock.calls[0][0] as ServerGenerationOptions;
-    expect(request.tools?.some(tool => tool.name === 'askJev')).toBe(configuration === 'configured');
-    // The scripted fixture is not a Claude model, so the GM instruction keeps its place at the end of the system prompt.
-    expect(request.system.startsWith(`GM fixture\n${GM_INSTRUCTION_START}`)).toBe(true);
-    const action = request.system;
-    expect(action).toContain("When a named NPC's consequential choice is uncertain, use askJev with that actor's ID and two to five concrete plausible actions.");
-    expect(action).toContain("Set purpose to immediate_response when the options answer this player's immediate action");
-    expect(action).toContain('A previous offer accepted by the player is settled evidence');
-    expect(action).toContain("Jev's actor-scoped answer is advice, not canon or a reason to override established behavior.");
-    expect(action).toContain('Do not ask JEV for routine or already-settled reactions.');
-    expect(action).toContain('Do not reveal private evidence as player/NPC knowledge.');
+    expect(request.tools?.some(tool => tool.name === 'askJev')).toBe(false);
+    expect(request.system).toContain(GM_INSTRUCTION_START);
   });
   it('starts a Pi run even when saved settings still select the retired legacy runtime', async () => {
     piEnabled = false;
@@ -325,14 +316,14 @@ describe('durable production GM Pi owner with scripted transport', () => {
     expect(run!.status).toBe('failed');
     expect(mocks.provider).not.toHaveBeenCalled();
   });
-  it.each([true, false])('reuses a tool-free draft only when the final context matches: %s', async matches => {
-    const draft = response('Buffered player-visible scene.'), fresh = response('Regenerated changed scene.');
-    draft.usage.providerCostUsd = 0.02; fresh.usage.providerCostUsd = 0.05;
-    scripted(draft, fresh);
+  it('charges only the original provider request for a reused GM passage', async () => {
+    const draft = response(gmReply('Buffered player-visible scene.'));
+    draft.usage.providerCostUsd = 0.02;
+    scripted(draft);
     mocks.process.mockImplementation(async (_request: unknown, options: Row) => {
-      const generated = await options.generateNarration({ ...narration, system: 'GM fixture', systemDynamic: '', prompt: matches ? narrationPrompt(turn.playerText) : 'The action context changed.' });
-      expect(generated.accounting).toMatchObject({ kind: 'reuse', sourceOperation: matches ? 'turn.pi.investigation' : 'turn.pi.narration' });
-      expect(generated.usage.providerCostUsd).toBe(matches ? 0.02 : 0.05);
+      const generated = await options.generateNarration(narration);
+      expect(generated.accounting).toMatchObject({ kind: 'reuse', sourceOperation: 'turn.pi.investigation' });
+      expect(generated.usage.providerCostUsd).toBe(0.02);
       await recordGenerationApiCalls({ storyId: 'game', serviceId: 'narrative', operation: 'turn.narration', profile, result: generated, status: 'success' });
       options.signal?.throwIfAborted();
       if (run?.status !== 'committing' || options.agentRunId !== run.id) throw new Error('Canonical admission rejected stopped run.');
@@ -341,11 +332,9 @@ describe('durable production GM Pi owner with scripted transport', () => {
     });
     const completed = await startAgentRun({ turn }, 'game');
     expect(completed.status, String(completed.error)).toBe('completed');
-    expect(mocks.provider).toHaveBeenCalledTimes(matches ? 1 : 2);
-    expect(run?.continuation.state.budget.modelRequests).toBe(matches ? 1 : 2);
-    expect(mocks.logs).toHaveBeenCalledTimes(matches ? 1 : 2);
-    expect(mocks.logs.mock.calls.map(([row]) => row.operation)).toEqual(matches ? ['turn.pi.investigation'] : ['turn.pi.investigation', 'turn.pi.narration']);
-    expect(completed.result).toMatchObject({ turn: { narration: matches ? 'Buffered player-visible scene.' : 'Regenerated changed scene.' } });
+    expect(mocks.provider).toHaveBeenCalledTimes(1);
+    expect(mocks.logs.mock.calls.map(([row]) => row.operation)).toEqual(['turn.pi.investigation']);
+    expect(completed.result).toMatchObject({ turn: { narration: 'Buffered player-visible scene.' } });
     expect(canonicalCommits).toBe(1);
   });
   it('decides the narrator specialist context before investigation, so a tool-free draft is not narrated again', async () => {
@@ -354,7 +343,7 @@ describe('durable production GM Pi owner with scripted transport', () => {
     const prepared = await mocks.prepare();
     mocks.prepare.mockResolvedValue({ ...prepared, retrieved: { nodes: [] }, wikiContext: null });
     mocks.command.mockImplementation(async () => ({ status: 'succeeded', result: { nodes: [{ id: 'memory:promise', content: 'The keeper swore the bridge promise.' }] } }));
-    scripted(response('The keeper remembers the promise.'));
+    scripted(response(gmReply('The keeper remembers the promise.')));
     mocks.process.mockImplementation(async (_request: unknown, options: Row) => {
       // processTurn's narration prompt: the prepared prompt, then the specialist blocks.
       const prompt = narrationPrompt(turn.playerText, renderNarrationSpecialistContext(options.narrationSpecialists, options.agentRunObservations));
@@ -418,10 +407,10 @@ describe('durable production GM Pi owner with scripted transport', () => {
     expect(tools).toEqual([]);
   });
 
-  it('sends the GM pass no tools when investigation is off, so the turn is one narration request', async () => {
+  it('offers only dice and questions when investigation is off, so the turn is one narration request', async () => {
     mocks.settings.mockImplementation(async () => ({ effective: { ...shippedAgentSettings, gmLed: false, gmQuestions: true }, sources: {} }));
     expect(shippedAgentSettings.gmInvestigation).toBe(false);
-    scripted(response('The bridge keeper honors the promise.'));
+    scripted(response(gmReply('The bridge keeper honors the promise.')));
     mocks.process.mockImplementation(async (_request: unknown, options: Row) => {
       const prompt = narrationPrompt(turn.playerText, renderNarrationSpecialistContext(options.narrationSpecialists, options.agentRunObservations));
       const generated = await options.generateNarration({ ...narration, system: 'GM fixture', systemDynamic: '', prompt });
@@ -432,14 +421,14 @@ describe('durable production GM Pi owner with scripted transport', () => {
     const completed = await startAgentRun({ turn }, 'game');
     expect(completed.status, String(completed.error)).toBe('completed');
     expect(mocks.provider).toHaveBeenCalledTimes(1);
-    expect((mocks.provider.mock.calls[0][0] as ServerGenerationOptions).tools ?? []).toHaveLength(0);
+    expect((mocks.provider.mock.calls[0][0] as ServerGenerationOptions).tools?.map(tool => tool.name).sort()).toEqual(['askPlayerToRoll', 'askUserQuestion', 'gmRollDice']);
     expect(mocks.logs.mock.calls.map(([row]) => row.operation)).toEqual(['turn.pi.investigation']);
     expect(completed.result).toMatchObject({ turn: { narration: 'The bridge keeper honors the promise.' } });
     expect(canonicalCommits).toBe(1);
   });
   it('tells every device with the story open when the turn is saved', async () => {
     mocks.settings.mockImplementation(async () => ({ effective: { ...shippedAgentSettings, gmLed: false, gmQuestions: true }, sources: {} }));
-    scripted(response('The bridge keeper honors the promise.'));
+    scripted(response(gmReply('The bridge keeper honors the promise.')));
     mocks.process.mockImplementation(async (_request: unknown, options: Row) => {
       const prompt = narrationPrompt(turn.playerText, renderNarrationSpecialistContext(options.narrationSpecialists, options.agentRunObservations));
       const generated = await options.generateNarration({ ...narration, system: 'GM fixture', systemDynamic: '', prompt });
@@ -463,7 +452,7 @@ describe('durable production GM Pi owner with scripted transport', () => {
     scripted(response('', [call('search', 'search', { kind: 'source', query: 'promise' })]),
       response('', [call('promise', 'read', { kind: 'source', sourceRef: 'content:promise' })]),
       response('', [call('rule', 'read', { kind: 'source', sourceRef: 'content:rule' })]),
-      response('', [call('verify', 'read', { kind: 'source', sourceRef: 'content:rule', expectedRevision: '1:1' })]), response('Ready.'), response('The bridge keeper honors the promise.'));
+      response('', [call('verify', 'read', { kind: 'source', sourceRef: 'content:rule', expectedRevision: '1:1' })]), response(gmReply('The bridge keeper honors the promise.')));
     const completed = await startAgentRun({ turn }, 'game');
     expect(completed.status, String(completed.error)).toBe('completed');
     expect(canonicalCommits).toBe(1);
@@ -471,18 +460,15 @@ describe('durable production GM Pi owner with scripted transport', () => {
     const lastResearch = mocks.provider.mock.calls[4][0] as ServerGenerationOptions;
     expect(lastResearch.messages?.filter(message => message.role === 'tool')).toHaveLength(4);
     expect(lastResearch.messages?.find(message => message.role === 'tool' && message.toolCallId === 'promise')?.content).toContain('content:rule');
-    // Narration sends the investigation's tool list, uncallable, so both passes share one prefix.
-    expect(mocks.provider.mock.calls[5][0]).toMatchObject({ toolChoice: 'none', tools: mocks.provider.mock.calls[4][0].tools });
-    expect(mocks.provider.mock.calls[5][0].tools.length).toBeGreaterThan(0);
-    expect(run?.continuation.receipts).toHaveLength(6);
-    expect(run?.continuation.state.budget.modelRequests).toBe(6);
+    expect(run?.continuation.receipts).toHaveLength(5);
+    expect(run?.continuation.state.budget.modelRequests).toBe(5);
     expect(completed.result).toMatchObject({ turn: { narration: 'The bridge keeper honors the promise.' } });
     expect((await startAgentRun({ turn }, 'game')).id).toBe(completed.id);
     expect(canonicalCommits).toBe(1);
   });
   it('rejects a stale mounted source list call in a Pi run without executing a source read', async () => {
     scripted(response('', [call('stale-list', 'list', { kind: 'source', sourceKind: 'mounted', mountId: 'old-mount', path: 'lore' })]),
-      response('Ready.'), response('The scene continues.'));
+      response(gmReply('The scene continues.')));
     const completed = await startAgentRun({ turn }, 'game');
     expect(completed.status, String(completed.error)).toBe('completed');
     expect(mocks.sources).not.toHaveBeenCalled();
@@ -493,7 +479,7 @@ describe('durable production GM Pi owner with scripted transport', () => {
   it('fails closed a stale mounted source read in a Pi run and finishes with a failed receipt', async () => {
     mocks.sources.mockRejectedValueOnce(new MutationError('SOURCE_UNAVAILABLE', 'External source folders are retired. This source is unavailable.'));
     scripted(response('', [call('stale-read', 'read', { kind: 'source', sourceRef: 'mount:old-mount:lore%2Fpromise.md' })]),
-      response('Ready.'), response('The scene continues.'));
+      response(gmReply('The scene continues.')));
     const completed = await startAgentRun({ turn }, 'game');
     expect(completed.status, String(completed.error)).toBe('completed');
     expect(mocks.sources).toHaveBeenCalledTimes(1);
@@ -510,19 +496,19 @@ describe('durable production GM Pi owner with scripted transport', () => {
     prepared.narrativeProfile = { ...profile, providerType };
     prepared.narrativeGeneration.model = model;
     mocks.prepare.mockResolvedValue(prepared);
-    scripted(response('', [call('promise', 'read', { kind: 'source', sourceRef: 'content:promise' })]), response('Ready.'), response('The bridge keeper honors the promise.'));
+    scripted(response('', [call('promise', 'read', { kind: 'source', sourceRef: 'content:promise' })]), response(gmReply('The bridge keeper honors the promise.')));
     const completed = await startAgentRun({ turn }, 'game');
     expect(completed.status, String(completed.error)).toBe('completed');
     const investigationTools = mocks.provider.mock.calls[0][0].tools;
     expect(investigationTools.length).toBeGreaterThan(0);
     // processTurn trims the final scene by these tokens; a provider that drops the tools reserves none.
     expect(mocks.process.mock.calls[0][1].narrationToolTokens).toBe(sent ? countTokens(JSON.stringify(investigationTools)) : 0);
-    expect(mocks.provider.mock.calls.at(-1)![0]).toMatchObject({ toolChoice: 'none', tools: investigationTools });
+    expect(mocks.provider).toHaveBeenCalledTimes(2);
   });
   it('narrates again without tools when a provider ignores tool_choice none', async () => {
-    // The shared-prefix narration finishes on a tool call it never delivered; the retry is the pre-cache tool-free pass.
+    mocks.resolveService.mockResolvedValue({ profile: null, setting: { metadata: { agentBudget: { maxRequests: 2 } } }, generation: {} });
     const ignored = { ...response('The bridge keeper reaches for'), finishReason: 'tool_calls' } as ServerGenerationResult;
-    scripted(response('', [call('promise', 'read', { kind: 'source', sourceRef: 'content:promise' })]), response('Ready.'), ignored, response('The bridge keeper honors the promise.'));
+    scripted(response('', [call('promise', 'read', { kind: 'source', sourceRef: 'content:promise' })]), ignored, response(gmReply('The bridge keeper honors the promise.')));
     const completed = await startAgentRun({ turn }, 'game');
     expect(completed.status, String(completed.error)).toBe('completed');
     expect(completed.result).toMatchObject({ turn: { narration: 'The bridge keeper honors the promise.' } });
@@ -538,11 +524,22 @@ describe('durable production GM Pi owner with scripted transport', () => {
     expect(pending.status, String(pending.error)).toBe('awaiting_input');
     expect(mocks.sources).not.toHaveBeenCalled();
     expect(run?.continuation.state.messages.find((value: Row) => value.toolCallId === 'later')).toMatchObject({ isError: true });
-    scripted(response('Ready after the player answer.'), response('You cross the bridge.'));
+    scripted(response(gmReply('You cross the bridge.')));
     const completed = await respondAgentRun({ runId: pending.id, storyId: 'game', interactionId: interactions[0].id, expectedRevision: 1, response: { optionId: 'yes' } });
     expect(completed.status, String(completed.error)).toBe('completed');
     expect(mocks.provider.mock.calls[1][0].messages.find((value: Row) => value.toolCallId === 'ask').content).toBe('{"optionId":"yes"}');
     expect(canonicalCommits).toBe(1);
+  });
+  it.each([false, true])('rejects a stale pause before rolling (Pi: %s)', async pi => {
+    scripted(response('', [call('roll', 'askPlayerToRoll', { reason: 'Test the crossing.', diceExpression: '1d1+2' })]));
+    const pending = await startAgentRun({ turn }, 'game');
+    if (pi) delete run!.continuation.gmLed;
+    else run!.continuation = [];
+    await expect(respondAgentRun({ runId: pending.id, storyId: 'game', interactionId: interactions[0].id,
+      expectedRevision: 1, response: { roll: true } })).rejects.toThrow('predates GM-led gameplay');
+    expect(interactions[0].status).toBe('pending');
+    expect(mocks.provider).toHaveBeenCalledTimes(1);
+    expect(mocks.process).not.toHaveBeenCalled();
   });
   it('waits for a persisted player roll before later batch tools and accepts the server roll exactly once', async () => {
     scripted(response('', [call('roll', 'askPlayerToRoll', { reason: 'Test the crossing.', diceExpression: '1d1+2' }),
@@ -556,7 +553,7 @@ describe('durable production GM Pi owner with scripted transport', () => {
     const answer = { runId: pending.id, storyId: 'game', interactionId: interactions[0].id, expectedRevision: 1, response: { roll: true } };
     await expect(respondAgentRun({ ...answer, response: { text: 'I rolled 99.' } })).rejects.toThrow('server roll action');
     expect(interactions[0].status).toBe('pending');
-    scripted(response('Ready after the accepted server roll.'), response('The crossing check resolves.'));
+    scripted(response(gmReply('The crossing check resolves.')));
     const completed = await respondAgentRun(answer);
     expect(completed.status, String(completed.error)).toBe('completed');
     expect(interactions[0]).toMatchObject({ status: 'answered', response: { diceExpression: '1d1+2', total: 3 } });
@@ -576,6 +573,7 @@ describe('durable production GM Pi owner with scripted transport', () => {
     const ask = call('ask', 'askUserQuestion', { prompt: 'Cross the bridge?', options: [{ id: 'yes', label: 'Cross' }] });
     const later = call('later', 'read', { kind: 'source', sourceRef: 'content:rule' });
     savedRun([{ role: 'user', content: turn.playerText }, { role: 'assistant', content: '', toolCalls: [ask, later] }]);
+    run!.continuation.gmLed = { baseMessages: 1 };
     run!.status = 'awaiting_input';
     run!.continuation.state.budget.modelRequests = 1;
     run!.continuation.state.budget.toolCalls = 2;
@@ -585,7 +583,7 @@ describe('durable production GM Pi owner with scripted transport', () => {
     run!.continuation.state.budget.toolReservations = Object.fromEntries([ask, later].map(call => [call.id, agentRunHash({ name: call.name, arguments: call.arguments })]));
     tools.push({ run_id: 'saved', call_id: 'ask', tool: 'askUserQuestion', args: ask.arguments, status: 'reserved' });
     interactions.push({ id: 'early-question', run_id: 'saved', call_id: 'ask', kind: 'question', prompt: 'Cross the bridge?', options: [{ id: 'yes', label: 'Cross' }], options_meta: {}, status: 'pending', revision: 1, expires_at: new Date(Date.now() + 86400000).toISOString() });
-    scripted(response('Ready after the accepted answer.'), response('You cross the bridge.'));
+    scripted(response(gmReply('You cross the bridge.')));
     const completed = await respondAgentRun({ runId: 'saved', storyId: 'game', interactionId: 'early-question', expectedRevision: 1, response: { optionId: 'yes' } });
     expect(completed.status, String(completed.error)).toBe('completed');
     const messages = mocks.provider.mock.calls[0][0].messages;
@@ -602,6 +600,7 @@ describe('durable production GM Pi owner with scripted transport', () => {
     const read = call('read', 'read', { kind: 'source', sourceRef: 'content:rule' });
     const storedArgs = { ...read.arguments, startLine: 1, lineCount: 100 };
     savedRun([{ role: 'user', content: turn.playerText }, { role: 'assistant', content: '', toolCalls: [read] }]);
+    run!.continuation.gmLed = { baseMessages: 1 };
     run!.continuation.state.budget.modelRequests = 1;
     if (status !== 'missing') {
       run!.continuation.state.budget.toolCalls = 1;
@@ -609,29 +608,55 @@ describe('durable production GM Pi owner with scripted transport', () => {
       tools.push({ run_id: 'saved', call_id: 'read', tool: 'read', args: storedArgs, args_hash: agentRunHash({ tool: 'read', args: storedArgs }), status,
       ...(status === 'completed' ? { result: { sourceRef: 'content:rule', text: 'Current city rule.', visibility: 'public' } } : {}) });
     }
-    scripted(response('Ready.'), response('The keeper applies the current rule.'));
+    scripted(response(gmReply('The keeper applies the current rule.')));
     const completed = await recovered();
     expect(completed.status, String(completed.error)).toBe('completed');
     expect(mocks.sources).toHaveBeenCalledTimes(status === 'completed' ? 0 : 1);
     expect(tools).toHaveLength(1);
     expect(mocks.provider.mock.calls[0][0].messages.find((value: Row) => value.toolCallId === 'read')).toBeTruthy();
-    // A run checkpointed before the instruction moved to the action message keeps it in its system prompt.
     expect(mocks.provider.mock.calls[0][0].system.startsWith(`GM fixture\n${GM_INSTRUCTION_START}`)).toBe(true);
     expect(canonicalCommits).toBe(1);
-    expect(run!.continuation.state.budget).toMatchObject({ modelRequests: 3, toolCalls: 1 });
+    expect(run!.continuation.state.budget).toMatchObject({ modelRequests: 2, toolCalls: 1 });
   });
-  it('recovers a committing run from a cached narration without another provider call', async () => {
+  it('rejects a cached pre-GM-led gameplay draft without replaying it', async () => {
     savedRun([{ role: 'user', content: turn.playerText }, { role: 'assistant', content: 'Ready.' }]);
     run!.status = 'committing';
     const key = agentRunHash({ system: narration.system, systemDynamic: undefined, messages: undefined, prompt: narration.prompt, model: narration.model, maxTokens: narration.maxTokens, reasoningEffort: undefined });
     run!.continuation.narrations = { [key]: { result: response('Cached completed scene.') } };
+    const stopped = await recovered();
+    expect(stopped.status).toBe('failed');
+    expect(mocks.provider).not.toHaveBeenCalled();
+    expect(mocks.process).not.toHaveBeenCalled();
+    expect(canonicalCommits).toBe(0);
+  });
+  it('refuses to complete a cached GM turn without a recoverable update', async () => {
+    savedRun([{ role: 'user', content: turn.playerText }, { role: 'assistant', content: 'Prose with no update block.' }]);
+    run!.status = 'committing';
+    run!.continuation.gmLed = { baseMessages: 1 };
+    canonicalCommits = 1;
+    mocks.process.mockImplementationOnce(async () => ({ narration: 'Prose with no update block.', serverVersion: 1 }));
+    const stopped = await recovered();
+    expect(stopped.status).toBe('failed');
+    expect(stopped.error).toMatch(/update_world|update|incomplete/i);
+    expect(mocks.process).not.toHaveBeenCalled();
+    mocks.process.mockReset();
+  });
+  it('recovers a verified committed GM turn from its handoff narration without a provider call', async () => {
+    savedRun([]);
+    run!.status = 'committing';
+    run!.continuation.gmLed = { baseMessages: 1 };
+    const key = agentRunHash({ system: narration.system, systemDynamic: undefined, messages: undefined, prompt: narration.prompt, model: narration.model, maxTokens: narration.maxTokens, reasoningEffort: undefined });
+    run!.continuation.narrations = { [key]: { result: response(gmReply('The bridge holds.').replace('{}', '{"time_delta":"5 minutes"}')) } };
+    canonicalCommits = 1;
+    let recoveredUpdate: Row | undefined;
+    mocks.process.mockImplementationOnce(async (_request: unknown, options: Row) => {
+      recoveredUpdate = options.gmWorldUpdate;
+      return { narration: 'The bridge holds.', serverVersion: 1 };
+    });
     const completed = await recovered();
     expect(completed.status, String(completed.error)).toBe('completed');
+    expect(recoveredUpdate?.update.time_delta).toBe('5 minutes');
     expect(mocks.provider).not.toHaveBeenCalled();
-    expect(mocks.logs).not.toHaveBeenCalled();
-    expect(events.some(event => event.event_type === 'provider.reused')).toBe(true);
-    expect(canonicalCommits).toBe(1);
-    expect(completed.result).toMatchObject({ turn: { narration: 'Cached completed scene.' } });
   });
   it('cancels an active request before canonical admission and rejects a late provider completion', async () => {
     let started!: () => void, finish!: (value: ServerGenerationResult) => void;
@@ -645,22 +670,17 @@ describe('durable production GM Pi owner with scripted transport', () => {
     expect(mocks.process).not.toHaveBeenCalled();
     expect(canonicalCommits).toBe(0);
   });
-  it('honors an existing legacy marker even after Pi is enabled for new runs', async () => {
+  it('rejects a retired planner checkpoint before dispatching pending tools', async () => {
     savedRun(); run!.continuation = []; run!.pending_decision = { kind: 'final', text: 'Legacy ready.' };
-    const completed = await recovered();
-    expect(completed.status, String(completed.error)).toBe('completed');
-    expect(completed.continuation).toEqual({ runtime: 'legacy', budget: null, receipts: [] });
-    expect(Array.isArray(run!.continuation)).toBe(true);
+    const stopped = await recovered();
+    expect(stopped.status).toBe('failed');
+    expect(stopped.continuation).toEqual({ runtime: 'legacy', budget: null, receipts: [] });
     expect(mocks.provider).not.toHaveBeenCalled();
-    expect(mocks.process.mock.calls[0][1].generateNarration).toBeUndefined();
-    // A new run never re-enters the retired legacy runtime, whatever the saved setting says.
-    run = null; piEnabled = false;
-    const pending = await startAgentRun({ turn: { ...turn, clientTurnId: 'rollback' }, wait: false }, 'game');
-    expect(pending.continuation).toMatchObject({ runtime: 'pi-v1' });
+    expect(mocks.process).not.toHaveBeenCalled();
   });
-  it('does not offer or execute the retired name helper on the helper-model path', async () => {
+  it('does not offer or execute the retired name helper during GM investigation', async () => {
     mocks.settings.mockImplementation(async () => ({ effective: { ...shippedAgentSettings, gmLed: false, gmInvestigation: true, gmNames: true }, sources: {} }));
-    scripted(response('', [call('search-1', 'search', { kind: 'source', query: 'promise' })]), response('Ready.'), response('The bridge keeper honors the promise.'));
+    scripted(response('', [call('search-1', 'search', { kind: 'source', query: 'promise' })]), response(gmReply('The bridge keeper honors the promise.')));
     const completed = await startAgentRun({ turn }, 'game');
     expect(completed.status, String(completed.error)).toBe('completed');
     const first = mocks.provider.mock.calls[0][0] as ServerGenerationOptions;
@@ -671,86 +691,9 @@ describe('durable production GM Pi owner with scripted transport', () => {
     expect(String(first.system)).not.toContain('Generated names are candidates only.');
     expect(String(first.system)).not.toMatch(/name generator/i);
     expect(mocks.sources).toHaveBeenCalledTimes(1);
-    expect(mocks.provider.mock.calls.length).toBe(3);
+    expect(mocks.provider.mock.calls.length).toBe(2);
     expect(mocks.resolveService.mock.calls.flat()).not.toContain('nameGeneration');
     expect(mocks.logs.mock.calls.map(([row]) => row.serviceId)).not.toContain('nameGeneration');
-  });
-  it('rejects a stale saved name-helper planner decision without a provider call or mutation and keeps the legacy run moving', async () => {
-    savedRun(); run!.continuation = [];
-    const ask = { tool: 'askUserQuestion', callId: 'ask-after-names', args: { prompt: 'Cross the bridge?', options: [{ id: 'yes', label: 'Cross' }] } };
-    run!.pending_decision = { kind: 'tools', calls: [{ tool: 'generateNames', callId: 'names-stale', args: { count: 3, intent: 'character' } }, ask] };
-    const result = await recovered();
-    expect(result.status, String(result.error)).toBe('awaiting_input');
-    expect(tools.find(tool => tool.call_id === 'names-stale')).toMatchObject({ tool: 'generateNames', status: 'completed', result: { status: 'unavailable', reason: expect.stringMatching(/retired/i) } });
-    // The next surviving tool in the saved batch still runs and pauses for the player.
-    expect(interactions).toHaveLength(1);
-    expect(interactions[0]).toMatchObject({ kind: 'question', call_id: 'ask-after-names', status: 'pending' });
-    expect(mocks.provider).not.toHaveBeenCalled();
-    expect(mocks.resolveService.mock.calls.flat()).not.toContain('nameGeneration');
-    expect(mocks.logs).not.toHaveBeenCalled();
-    expect(canonicalCommits).toBe(0);
-  });
-  it('rejects stale saved mounted-source planner decisions without file access and keeps the legacy run moving', async () => {
-    savedRun(); run!.continuation = [];
-    const ask = { tool: 'askUserQuestion', callId: 'ask-after-mount', args: { prompt: 'Continue?', options: [{ id: 'yes', label: 'Yes' }] } };
-    run!.pending_decision = { kind: 'tools', calls: [
-      { tool: 'list', callId: 'mount-list', args: { kind: 'source', sourceKind: 'mounted', mountId: 'old-mount', path: 'lore' } },
-      { tool: 'search', callId: 'mount-search', args: { kind: 'source', sourceKind: 'mounts', query: 'promise' } },
-      { tool: 'read', callId: 'mount-read', args: { kind: 'source', sourceRef: 'mount:old-mount:lore%2Fpromise.md' } },
-      ask,
-    ] };
-    const result = await recovered();
-    expect(result.status, String(result.error)).toBe('awaiting_input');
-    for (const callId of ['mount-list', 'mount-search', 'mount-read']) {
-      expect(tools.find(tool => tool.call_id === callId), callId).toMatchObject({ status: 'completed', result: { status: 'unavailable', reason: expect.stringMatching(/source folders are retired/i) } });
-    }
-    expect(mocks.sources).not.toHaveBeenCalled();
-    expect(interactions).toHaveLength(1);
-    expect(interactions[0]).toMatchObject({ kind: 'question', call_id: 'ask-after-mount', status: 'pending' });
-    expect(mocks.provider).not.toHaveBeenCalled();
-    expect(canonicalCommits).toBe(0);
-  });
-  it('rejects a malformed saved non-mount tool call at decision parse before earlier calls run', async () => {
-    savedRun(); run!.continuation = [];
-    const valid = { tool: 'read', callId: 'read-before-malformed', args: { kind: 'source', sourceRef: 'content:promise' } };
-    const malformed = { tool: 'read', callId: 'malformed-read', args: { kind: 'source', sourceKind: 'content' } };
-    run!.pending_decision = { kind: 'tools', calls: [valid, malformed] };
-    const result = await recovered();
-    expect(result.status).toBe('failed');
-    expect(tools).toHaveLength(0);
-    expect(mocks.sources).not.toHaveBeenCalled();
-    expect(interactions).toHaveLength(0);
-    expect(mocks.provider).not.toHaveBeenCalled();
-    expect(canonicalCommits).toBe(0);
-  });
-  it('rejects a stale reserved mounted-source ledger row without file access or blocking the saved batch', async () => {
-    savedRun(); run!.continuation = [];
-    const stale = { tool: 'search', callId: 'mount-reserved', args: { kind: 'source', sourceKind: 'mounted', mountId: 'old-mount', query: 'promise' } };
-    tools.push({ run_id: 'saved', call_id: stale.callId, tool: stale.tool, args: stale.args, args_hash: 'stale-hash', status: 'reserved' });
-    run!.pending_decision = { kind: 'tools', calls: [{ tool: 'askUserQuestion', callId: 'ask-after-reserved-mount', args: { prompt: 'Enter?', options: [{ id: 'yes', label: 'Enter' }] } }] };
-    const result = await recovered();
-    expect(result.status, String(result.error)).toBe('awaiting_input');
-    expect(tools.find(tool => tool.call_id === 'mount-reserved')).toMatchObject({ status: 'completed', result: { status: 'unavailable', reason: expect.stringMatching(/source folders are retired/i) } });
-    expect(mocks.sources).not.toHaveBeenCalled();
-    expect(interactions).toHaveLength(1);
-    expect(interactions[0]).toMatchObject({ kind: 'question', call_id: 'ask-after-reserved-mount', status: 'pending' });
-    expect(mocks.provider).not.toHaveBeenCalled();
-    expect(canonicalCommits).toBe(0);
-  });
-  it('rejects a stale reserved name-helper ledger row without executing it or blocking the saved batch', async () => {
-    savedRun(); run!.continuation = [];
-    const stale = { tool: 'generateNames', callId: 'names-reserved', args: { count: 2, intent: 'place' } };
-    tools.push({ run_id: 'saved', call_id: stale.callId, tool: stale.tool, args: stale.args, args_hash: 'stale-hash', status: 'reserved' });
-    run!.pending_decision = { kind: 'tools', calls: [{ tool: 'askUserQuestion', callId: 'ask-after-reserved', args: { prompt: 'Enter?', options: [{ id: 'yes', label: 'Enter' }] } }] };
-    const result = await recovered();
-    expect(result.status, String(result.error)).toBe('awaiting_input');
-    expect(tools.find(tool => tool.call_id === 'names-reserved')).toMatchObject({ status: 'completed', result: { status: 'unavailable', reason: expect.stringMatching(/retired/i) } });
-    expect(interactions).toHaveLength(1);
-    expect(interactions[0]).toMatchObject({ kind: 'question', call_id: 'ask-after-reserved', status: 'pending' });
-    expect(mocks.provider).not.toHaveBeenCalled();
-    expect(mocks.resolveService.mock.calls.flat()).not.toContain('nameGeneration');
-    expect(mocks.logs).not.toHaveBeenCalled();
-    expect(canonicalCommits).toBe(0);
   });
   it('keeps saved name-helper receipts and observations readable in run history', async () => {
     savedRun(); run!.status = 'completed'; run!.result = { turn: { narration: 'Done.' } };
@@ -766,7 +709,7 @@ describe('durable production GM Pi owner with scripted transport', () => {
   });
 });
 
-describe('narrator prompt cache across the investigation and narration passes', () => {
+describe('narrator prompt cache across GM tool rounds', () => {
   it.each([
     ['anthropic', 'claude-opus-5-5', '1h', true],
     ['openrouter', 'anthropic/claude-opus-5.5', '1h', true],
@@ -778,7 +721,7 @@ describe('narrator prompt cache across the investigation and narration passes', 
     const anthropic = providerType === 'anthropic';
     const replies: Array<{ text?: string; tool?: NativeToolCall }> = [
       { tool: call('read-promise', 'read', { kind: 'source', sourceRef: 'content:promise' }) },
-      { text: 'Evidence ready.' }, { text: 'The bridge keeper honors the promise.' }];
+      { text: gmReply('The bridge keeper honors the promise.') }];
     const bodies: Row[] = [];
     vi.stubGlobal('fetch', vi.fn(async (_url: string, init: RequestInit) => {
       bodies.push(JSON.parse(String(init.body)));
@@ -811,8 +754,8 @@ describe('narrator prompt cache across the investigation and narration passes', 
       const completed = await startAgentRun({ turn }, 'game');
       expect(completed.status, String(completed.error)).toBe('completed');
     } finally { vi.unstubAllGlobals(); }
-    expect(run!.continuation.receipts.map((receipt: Row) => receipt.stage)).toEqual(['investigation', 'investigation', 'narration']);
-    const [investigation, followUp, narration] = bodies;
+    expect(run!.continuation.receipts.map((receipt: Row) => receipt.stage)).toEqual(['investigation', 'investigation']);
+    const [investigation, followUp] = bodies;
     // Provider cache order: tools, then system, then messages through the transcript's cache marker.
     const prefix = (body: Row) => {
       const conversation: Row[] = anthropic ? body.messages : body.messages.slice(1);
@@ -820,25 +763,12 @@ describe('narrator prompt cache across the investigation and narration passes', 
       expect(marker).toBe(prepared.prompt.messages.length - 1);
       return JSON.stringify({ tools: sharedTools ? body.tools : undefined, system: anthropic ? body.system : body.messages[0], transcript: conversation.slice(0, marker + 1) });
     };
-    if (sharedTools) {
-      expect(prefix(narration)).toBe(prefix(investigation));
-      expect(prefix(narration)).toBe(prefix(followUp));
-      expect(narration.tools.length).toBeGreaterThan(0);
-      // Only the tail differs: the investigation carries the GM instruction, the narration its observations.
-      expect(narration.tool_choice).toEqual(anthropic ? { type: 'none' } : 'none');
-      expect(JSON.stringify(investigation.messages.at(-1))).toContain(GM_INSTRUCTION_START);
-    } else {
-      // The original shape: a tool-free narration, and the GM instruction ending the investigation's system prompt.
-      expect(narration).not.toHaveProperty('tools');
-      expect(narration).not.toHaveProperty('tool_choice');
-      expect(JSON.stringify(investigation.messages[0])).toContain(GM_INSTRUCTION_START);
-      expect(JSON.stringify(investigation.messages.at(-1))).not.toContain(GM_INSTRUCTION_START);
-    }
+    if (sharedTools) expect(prefix(followUp)).toBe(prefix(investigation));
+    expect(JSON.stringify(anthropic ? investigation.system : investigation.messages[0])).toContain(GM_INSTRUCTION_START);
+    expect(JSON.stringify(investigation.messages.at(-1))).not.toContain(GM_INSTRUCTION_START);
     expect(investigation).not.toHaveProperty('tool_choice');
-    expect(JSON.stringify(narration)).not.toContain(GM_INSTRUCTION_START);
-    expect(JSON.stringify(narration.messages.at(-1))).toContain('agent_tool_observations');
-    for (const key of ['thinking', 'output_config', 'reasoning', 'session_id']) expect(narration[key]).toEqual(investigation[key]);
-    const markers = JSON.stringify(narration).match(/"cache_control":\{[^}]*\}/g) ?? [];
+    for (const key of ['thinking', 'output_config', 'reasoning', 'session_id']) expect(followUp[key]).toEqual(investigation[key]);
+    const markers = JSON.stringify(investigation).match(/"cache_control":\{[^}]*\}/g) ?? [];
     expect(markers).toEqual(Array(4).fill(`"cache_control":${JSON.stringify({ type: 'ephemeral', ...(ttl ? { ttl } : {}) })}`));
     expect(canonicalCommits).toBe(1);
   });
@@ -939,7 +869,7 @@ describe('GM reads of large results', () => {
   it('completes a turn whose GM reads campaign.status on a very large story', async () => {
     const projection = { story: { title: 'Big', currentTurn: 1, metadata: {} }, arcs: [{ id: 'arc', number: 1, title: 'Arc', summary: 'A'.repeat(3_000_000) }], counts: {} };
     mocks.command.mockImplementation(async () => ({ status: 'succeeded', result: projection }));
-    scripted(response('', [call('status-call', 'read', { command: 'campaign.status', args: {} })]), response('Ready.'), response('The court waits.'));
+    scripted(response('', [call('status-call', 'read', { command: 'campaign.status', args: {} })]), response(gmReply('The court waits.')));
     const completed = await startAgentRun({ turn }, 'game');
     expect(completed.status, String(completed.error)).toBe('completed');
     expect(mocks.command.mock.calls[0][0]).toMatchObject({ command: 'campaign.status', args: { entryLimit: 1, entityLimit: 0 } });
@@ -959,7 +889,6 @@ describe('GM-led turns', () => {
   const npcUpdate = { name: npc, description: 'A Ghiscari envoy from the river guild.', present: true, npc_name: { culture: 'ghiscari', surname: 'zo Khar-Ghet' } };
   const npcReply = (narration: string, update: Row) => `${narration}\n<update_world>\n${JSON.stringify(update)}\n</update_world>`;
   beforeEach(async () => {
-    expect(shippedAgentSettings.gmLed).toBe(true);
     mocks.settings.mockImplementation(async () => ({ effective: { ...shippedAgentSettings }, sources: {} }));
     const prepared = await mocks.prepare();
     mocks.prepare.mockResolvedValue({ ...prepared, gmBrief: { currentTurn: 0, dueEvents: [{ id: 'event_sails', title: 'Grey sails reach the bridge', body: 'The fleet arrives.' }] } });
@@ -1230,7 +1159,6 @@ describe('GM-led turns', () => {
     const fetcher = vi.fn(async (_url: string, _init: RequestInit) => Response.json({ choices: [{
       message: { content: parallel ? passage : withUpdate({}) }, finish_reason: 'stop',
     }] }));
-    vi.stubEnv('MTHERIOS_NARRATOR_CHANGES', '1');
     vi.stubGlobal('fetch', fetcher);
     mocks.process.mockImplementation(async (_request: unknown, options: Row) => {
       const prompt = parallel ? narrationPrompt(prepared.narrativePrompt, renderNarrationSpecialistContext(options.narrationSpecialists)) : prepared.narrativePrompt;
@@ -1247,7 +1175,7 @@ describe('GM-led turns', () => {
       expect(messages).toContain('Authored fixture: Keep Odo terse.');
       if (parallel) {
         expect(messages).toContain('Write the scene as prose');
-        expect(messages).toContain('<state_changes>');
+        expect(messages).not.toContain('<state_changes>');
         expect(messages).toContain('Requested POV character: Keeper Odo.');
         expect(messages).not.toMatch(/update_world|gmRollDice|askPlayerToRoll|askJev|askUserQuestion|Ask JEV|enabled tools|\{\{check/i);
         expect(body.tools).toBeUndefined();
@@ -1352,10 +1280,11 @@ describe('GM-led turns', () => {
     } finally { load.mockRestore(); vi.unstubAllGlobals(); }
   });
 
-  it('takes the passage and its update from one reply: one request, no helper pass, no narration request', async () => {
+  it('ignores stale gmLed false and takes the passage and its update from one reply', async () => {
+    mocks.settings.mockResolvedValue({ effective: { ...shippedAgentSettings, gmLed: false }, sources: {} });
     scripted(response(withUpdate({ time_delta: '10 minutes', characters: [{ name: 'Keeper Odo', present: true, developments: ['Odo chose the strangers over his orders.'] }],
       dueEventFeedback: [{ id: 'event_sails', outcome: 'signal', evidenceSpan: 'the grey sails gathering there' }] })));
-    const completed = await startAgentRun({ turn }, 'game');
+    const completed = await startAgentRun({ turn }, 'game', { gmLed: false });
     expect(completed.status, String(completed.error)).toBe('completed');
     expect(mocks.provider).toHaveBeenCalledTimes(1);
     const sent = mocks.provider.mock.calls[0][0] as ServerGenerationOptions;
@@ -1538,7 +1467,7 @@ describe('GM-led turns', () => {
     expect(String((mocks.provider.mock.calls[0][0] as ServerGenerationOptions).system)).not.toMatch(/name generator/i);
     expect(mocks.command).toHaveBeenCalledWith(expect.objectContaining({ command: 'world.search' }));
     expect(completed.result).toMatchObject({ turn: { narration: passage } });
-    // An empty block is a turn that changed nothing: it is the update, and no extraction net runs for it.
+    // An explicit empty block declares that nothing changed.
     expect(seen.options.gmWorldUpdate).toMatchObject({ operationCount: 0, summaries: [], warnings: [] });
   });
 
@@ -1590,12 +1519,12 @@ describe('GM-led turns', () => {
     expect(update.warnings).toContain('GameMaster update: effects[0] (condition_add): source.quote is not a verbatim span of the passage.');
   });
 
-  it.each(['{"bad":', 'not JSON', 'null', '[]', '{"x":1],"y":2],"z":3}'])('keeps the extraction fallback for a closed unreadable block %s', async body => {
+  it.each(['{"bad":', 'not JSON', 'null', '[]', '{"x":1],"y":2],"z":3}'])('rejects a closed unreadable block %s', async body => {
     scripted(response(`${passage}\n<update_world>${body}</update_world>`));
     const completed = await startAgentRun({ turn }, 'game');
-    expect(completed.status, String(completed.error)).toBe('completed');
-    expect(seen.options.gmWorldUpdate).toBeNull();
-    expect(completed.result).toMatchObject({ turn: { narration: passage } });
+    expect(completed.status).toBe('failed');
+    expect(completed.error).toContain('update_world');
+    expect(mocks.process).not.toHaveBeenCalled();
   });
 
   it('validates a whole compact update after removing a single stray bracket', async () => {
@@ -1612,28 +1541,21 @@ describe('GM-led turns', () => {
     expect(mocks.provider).toHaveBeenCalledTimes(1);
   });
 
-  it('leaves a turn with no block, or an unreadable one, to the extraction net and still strips it', async () => {
-    scripted(response(passage));
-    let completed = await startAgentRun({ turn }, 'game');
-    expect(completed.status, String(completed.error)).toBe('completed');
-    expect(seen.options).toMatchObject({ gmLed: true, gmWorldUpdate: null });
-    expect(completed.result).toMatchObject({ turn: { narration: passage } });
-    run = null; tools = []; canonicalCommits = 0;
-    scripted(response(`${passage}\n\n<update_world>\n{"summary": "The keeper let them cr`));
-    completed = await startAgentRun({ turn }, 'game');
-    expect(completed.status, String(completed.error)).toBe('completed');
-    expect(seen.options.gmWorldUpdate).toBeNull();
-    expect(completed.result).toMatchObject({ turn: { narration: passage } });
-    expect(mocks.provider).toHaveBeenCalledTimes(2);
+  it.each(['', '<update_world>{'])('rejects missing or incomplete updates before committing: %s', async suffix => {
+    scripted(response(passage + suffix));
+    const failed = await startAgentRun({ turn }, 'game', { gmLed: false });
+    expect(failed.status).toBe('failed');
+    expect(failed.error).toContain('update_world');
+    expect(mocks.process).not.toHaveBeenCalled();
   });
 
-  it('keeps out-of-character requests on the older path', async () => {
+  it('keeps out-of-character requests read-only', async () => {
     scripted(response('It is the third day.'));
     const asked = { ...turn, playerText: 'OOC: what day is it?', actionType: 'ooc' };
     const prepared = await mocks.prepare();
     mocks.prepare.mockResolvedValue({ ...prepared, oocMode: true, narrativePrompt: asked.playerText });
     mocks.process.mockImplementation(async (_request: unknown, options: Row) => {
-      // The older path reuses its tool-free draft only for the prompt the turn itself builds.
+      // OOC reuses its tool-free draft only for the prompt the turn itself builds.
       const prompt = [asked.playerText, renderNarrationSpecialistContext(options.narrationSpecialists, options.agentRunObservations)].filter(Boolean).join('\n\n');
       const generated = await options.generateNarration({ ...narration, system: 'GM fixture', systemDynamic: '', prompt });
       Object.assign(seen, { options, generated });
@@ -1728,11 +1650,12 @@ describe('GM-led turns', () => {
     run!.observations = path === 'answered roll' ? [{ tool: 'askPlayerToRoll', callId: 'crossing', result: {
       diceExpression: '1d1', groups: [{ kind: 'dice', notation: '1d1', label: null, sign: 1, rolls: [1], kept: [true], subtotal: 1 }], total: 1,
     } }] : path === 'answered question' ? [{ tool: 'askUserQuestion', callId: 'route', result: { optionId: 'crossing' } }] : [];
-    scripted(response(passage));
+    scripted(response(withUpdate({ time_delta: '5 minutes' })));
     const completed = await recovered();
     expect(completed.status, String(completed.error)).toBe('completed');
     expect(mocks.provider).toHaveBeenCalledTimes(1);
-    expect(seen.options.gmWorldUpdate).toBeNull();
+    expect(seen.options.gmWorldUpdate.update.time_delta).toBe('5 minutes');
+    expect(mocks.provider.mock.calls[0][0].system).toContain(GM_INSTRUCTION_START);
     expect(seen.options.settledPlayerCheck).toEqual(path === 'answered roll' ? { source: 'player_roll' } : undefined);
     expect(completed.result).toMatchObject({ turn: { narration: passage } });
   });

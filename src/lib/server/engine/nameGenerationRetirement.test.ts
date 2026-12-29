@@ -26,16 +26,16 @@ describe('retired model-driven GM name helper', () => {
 		expect(modelTaskDefinition('nameGeneration')).toMatchObject({
 			id: 'nameGeneration',
 			label: 'Name candidates (retired)',
-			role: 'classifier',
+			role: 'gameMaster',
 			owner: 'retired',
 			trigger: 'explicit_tool',
 			defaultEnabled: false,
 			status: 'retired',
 		});
 		expect(activeModelTasks().map(task => task.id)).not.toContain('nameGeneration');
-		// The surviving GM narration and classifier tasks remain active as controls.
+		// The surviving GM narration and memory tasks remain active as controls.
 		expect(activeModelTasks().map(task => task.id)).toContain('narrative');
-		expect(activeModelTasks().map(task => task.id)).toContain('classifier');
+		expect(activeModelTasks().map(task => task.id)).toContain('memory');
 		// The model-driven tool is no longer a registered agent tool.
 		expect(agentToolSchema.options).not.toContain('generateNames');
 	});

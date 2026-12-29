@@ -4,6 +4,7 @@ import {
 	type LlmServiceSetting,
 	type LlmServiceSettingPatch,
 } from '$lib/contracts/engine';
+import { modelTaskDefinition } from '$lib/contracts/modelTasks';
 import { narrativePromptPreviewSchema, type NarrativePromptPreview } from '$lib/contracts/prompts';
 
 function asRecord(value: unknown): Record<string, unknown> {
@@ -57,7 +58,7 @@ export function buildPromptOverridePatch(
 	const patch: LlmServiceSettingPatch[] = [];
 	for (const [serviceId, draft] of Object.entries(drafts)) {
 		const row = rowsByService.get(serviceId);
-		if (!row) continue;
+		if (!row || modelTaskDefinition(serviceId)?.status !== 'active') continue;
 		const nextPrompt = normalizePromptOverride(draft);
 		if (nextPrompt === normalizePromptOverride(row.systemPromptOverride)) continue;
 		patch.push({ serviceId, systemPromptOverride: nextPrompt });
@@ -67,7 +68,8 @@ export function buildPromptOverridePatch(
 
 export async function loadTerminalPromptSettings(fetchImpl: typeof fetch = fetch): Promise<LlmServiceSetting[]> {
 	const response = await fetchImpl('/api/settings/llm', { method: 'GET' });
-	return parseEngineResponse(response, 'Failed to load terminal prompt settings');
+	const rows = await parseEngineResponse(response, 'Failed to load terminal prompt settings');
+	return rows.filter(row => modelTaskDefinition(row.serviceId)?.status === 'active');
 }
 
 export async function loadNarrativePromptPreview(

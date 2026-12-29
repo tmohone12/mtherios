@@ -73,7 +73,7 @@ describe('persisted agent settings', () => {
 		mocks.modelSettings.mockResolvedValue(emptyModelSettings());
 		const cleared = await saveAgentSettings({ projectId: 'p', expectedRevision: 2, changes: { assistantSubagents: null } });
 		expect(cleared.project.overrides).toEqual({ gmLed: false });
-		expect(cleared.effective).toMatchObject({ gmLed: false, assistantSubagents: true });
+		expect(cleared.effective).toMatchObject({ gmLed: true, assistantSubagents: true });
 	});
 
 	it('round-trips a saved gmAdaptiveResearch key through saveAgentSettings while rejecting unknown keys', async () => {

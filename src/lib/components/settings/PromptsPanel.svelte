@@ -20,12 +20,10 @@
 
 	const SERVICE_ORDER = [
 		'narrative',
-		'classifier',
 		'characterUpdate',
 		'memory',
 		'arcCondensation',
 	];
-	const RETIRED_SERVICES = new Set(['imageGeneration', 'sceneImagePrompt', 'styleReviewer', 'wikiLint', 'actionChoices', 'activeRecall', 'worldSimulation', 'sagaCondensation', 'loreManagement', 'entryRefinement', 'continuityReview', 'suggestions', 'storySetupAssist', 'dialogue']);
 
 	let rows = $state<LlmServiceSetting[]>([]);
 	let drafts = $state<Record<string, string>>({});
@@ -79,7 +77,7 @@
 	const orderedRows = $derived.by(() => {
 		const order = new Map(SERVICE_ORDER.map((serviceId, index) => [serviceId, index]));
 		const q = query.trim().toLowerCase();
-		return rows.filter((row) => !RETIRED_SERVICES.has(row.serviceId))
+		return [...rows]
 			.sort((a, b) => (order.get(a.serviceId) ?? 999) - (order.get(b.serviceId) ?? 999) || a.serviceId.localeCompare(b.serviceId))
 			.filter((row) => {
 				if (!q) return true;

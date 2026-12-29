@@ -11,15 +11,14 @@ export const agentSettingLabels = {
 	// gmAdaptiveResearch is retired (no separate adaptive research planner); the key stays readable for saved documents and ignored.
 	// assistantSubagents is retired with batch authoring; the key stays readable and clearable for saved documents and ignored.
 	gmPiRuntime: 'Recoverable GM runtime for new turns (retired; always on)', assistantPiRuntime: 'Recoverable Assistant runtime for new messages',
-	gmLed: 'GM-led turns: the GameMaster looks things up, rolls and records changes itself',
+	gmLed: 'GM-led turns (retired setting; always on)',
 	gmInvestigation: 'GM investigation before narration', gmResearch: 'GM Research', gmAdaptiveResearch: 'Adaptive GM research for CLI and script turns (retired)', gmNames: 'GM Names', gmPlayerRolls: 'Player roll requests', gmQuestions: 'GM questions',
 	gmImages: 'GM chat images', assistantQuestions: 'Assistant questions', assistantSubagents: 'Assistant batch helpers (retired)', assistantImages: 'Assistant chat images', automaticCovers: 'Automatic project covers',
 } as const;
 export type AgentSettingKey = keyof typeof agentSettingLabels;
 export const shippedAgentSettings: Record<AgentSettingKey, boolean> = {
 	gmPiRuntime: true, assistantPiRuntime: true,
-	// GM-led turns (turn/gmLed.ts): one model runs the turn with lookup tools, dice and its own update block.
-	// A project or game override of false returns that story to the helper-model pipeline.
+	// Retained for old project and game documents. The runtime ignores this preference.
 	gmLed: true,
 	// Off by default: investigation rounds re-send the whole turn prompt per tool call (2026-11-02, token cost).
 	gmInvestigation: false, gmResearch: true, gmAdaptiveResearch: false, gmNames: true, gmPlayerRolls: true, gmQuestions: false,
@@ -50,5 +49,7 @@ export function resolveAgentSettings(project: AgentSettingsDocument, game?: Agen
 		sources[key] = key !== 'automaticCovers' && game?.overrides[key] !== undefined ? 'game' : project.overrides[key] !== undefined ? 'project' : 'default';
 		if (disabled.includes(key)) { effective[key] = false; sources[key] = 'engine'; }
 	}
+	effective.gmLed = true;
+	sources.gmLed = 'engine';
 	return { effective, sources };
 }

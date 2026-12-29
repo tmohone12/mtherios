@@ -1,14 +1,12 @@
 import { expect, it } from 'vitest';
 import { minimal, prose, repeatClaim, voyage } from '../evals/jadeCup';
-import { buildStateExtractionResponseSchema, parseStateExtractionResult } from '../turn/classifierExtraction';
+import { parseStateExtractionResult } from '../turn/worldUpdate';
 import { checkSceneEnvelope, sceneFieldGuide, sceneResponseSchema } from './contract';
 import { asRecord } from '../values';
 
 const parse = (data:unknown) => parseStateExtractionResult(JSON.stringify(data),{dueEventCandidates:[voyage],narration:prose});
 
 it('derives its allowed fields and usable example from the same wire schema',()=>{
-	const wire=buildStateExtractionResponseSchema(true);
-	expect(wire.schema).toBe(sceneResponseSchema());
 	const fields=asRecord(sceneResponseSchema().properties.update.properties);
 	const guide=sceneFieldGuide();
 	expect(guide).toContain('Allowed update fields: '+Object.keys(fields).join(', '));

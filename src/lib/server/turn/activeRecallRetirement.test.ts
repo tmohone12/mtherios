@@ -36,7 +36,7 @@ function snapshot(withOldOverride = true): ModelSettingsSnapshot {
 	const profiles = [profile('gm', 'gm-model'), profile('cls', 'cls-model'), profile('flash', 'flash-model')];
 	return {
 		profiles: new Map(profiles.map(row => [row.id, row])),
-		roles: new Map(Object.entries({ gameMaster: 'gm', classifier: 'cls', summaries: 'cls' })
+		roles: new Map(Object.entries({ gameMaster: 'gm', summaries: 'cls' })
 			.map(([role, profileId]) => [role as ModelRoleId, modelRoleSettingSchema.parse({ role, profileId })])),
 		overrides: new Map(withOldOverride ? [['activeRecall', modelTaskOverrideSchema.parse({
 			taskId: 'activeRecall', profileId: 'flash', enabled: true, parameters: { temperature: 0.1, maxTokens: 900 },
@@ -58,7 +58,7 @@ describe('retired adaptive GM research planner (activeRecall)', () => {
 			status: 'retired',
 		});
 		expect(activeModelTasks().map(task => task.id)).not.toContain('activeRecall');
-		for (const control of ['narrative', 'classifier', 'actorDecision', 'strategicWorldBrain', 'characterUpdate']) {
+		for (const control of ['narrative', 'memory', 'actorDecision', 'strategicWorldBrain', 'characterUpdate']) {
 			expect(activeModelTasks().map(task => task.id)).toContain(control);
 		}
 	});
@@ -75,7 +75,7 @@ describe('retired adaptive GM research planner (activeRecall)', () => {
 		expect(resolved.systemPromptOverride).toBe('OLD_ACTIVE_RECALL_PROMPT');
 		// Surviving controls still resolve normally.
 		expect(resolveModelTaskFromSnapshot('narrative', settings).profile?.id).toBe('gm');
-		expect(resolveModelTaskFromSnapshot('classifier', settings).profile?.id).toBe('cls');
+		expect(resolveModelTaskFromSnapshot('memory', settings).profile?.id).toBe('cls');
 		const view = await describeModelSettings(settings);
 		expect(view.tasks.some(task => task.definition.id === 'activeRecall')).toBe(false);
 		expect(view.retiredOverrides).toEqual(expect.arrayContaining([

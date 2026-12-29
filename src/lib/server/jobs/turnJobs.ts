@@ -1,13 +1,13 @@
 import { outsideRequestScopes } from '$lib/server/requestScopes';
-import { backgroundJobTypes, historyJobTypes, listBackendJobScopesQueued, memoryJobTypes, nextBackendJobDueAt, projectJobTypes, releaseEarlierTurnStateExtractions, requeueJobsOfDeadLanes, worldJobTypes, type BackendJobType } from './outbox';
+import { backgroundJobTypes, cancelRetiredExtractionJobs, historyJobTypes, listBackendJobScopesQueued, memoryJobTypes, nextBackendJobDueAt, projectJobTypes, requeueJobsOfDeadLanes, worldJobTypes, type BackendJobType } from './outbox';
 
 /** Story jobs that run after memory and never hold up a turn. */
 const afterMemoryJobTypes: readonly BackendJobType[] = [...historyJobTypes, ...worldJobTypes, ...backgroundJobTypes];
 
 /**
  * Queued jobs run in this process as soon as the work that queued them is saved; nothing polls.
- * Each story has a memory lane (what a turn's context reads: extraction, scene checkpoint, memory
- * nodes, chapters) and a lane that runs after it: world jobs (faction pressure, world simulation,
+ * Each story has a memory lane (what a turn's context reads: scene checkpoint, memory
+ * nodes) and a lane that runs after it: world jobs (faction pressure, world simulation,
  * Director forecasts) and the canonical search index, which no turn prompt reads. A turn waits for its story's memory lane before reading context
  * (`settleStoryMemory`), so memory never falls behind the story; world jobs never hold a turn up.
  * Project jobs (images, settings checks, assistant batches) have their own lane. Lanes start
@@ -191,6 +191,7 @@ export async function catchUpQueuedJobs(): Promise<number> {
 	try {
 		const requeued = await requeueJobsOfDeadLanes();
 		if (requeued) console.log(`[jobs] startup requeued ${requeued} job${requeued === 1 ? '' : 's'} left running by a stopped process`);
+		await cancelRetiredExtractionJobs();
 		const scopes = await listBackendJobScopesQueued();
 		const kicked = turnJobs.catchUp(scopes.map(scope => scope.storyId ? { storyId: scope.storyId } : { projectId: scope.projectId }));
 		if (kicked) console.log(`[jobs] startup catch-up kicked ${kicked} lane${kicked === 1 ? '' : 's'} with queued work`);
@@ -201,14 +202,4 @@ export async function catchUpQueuedJobs(): Promise<number> {
 	}
 }
 
-/**
- * What a turn waits for before it reads context: the story's due memory jobs, then any extraction
- * still held or backing off for an earlier turn (a turn that stopped before releasing its own, or a
- * retry), so HP, conditions and items include every earlier turn. Agent runs and direct turns both
- * call this before their first model request.
- */
-export async function settleStoryForTurn(storyId: string, signal?: AbortSignal): Promise<void> {
-	if (!turnJobsEnabled()) return;
-	await settleStoryMemory(storyId, signal);
-	if (await releaseEarlierTurnStateExtractions(storyId)) await settleStoryMemory(storyId, signal);
-}
+export const settleStoryForTurn = settleStoryMemory;

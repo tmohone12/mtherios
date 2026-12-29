@@ -115,7 +115,7 @@
 	function roleProfileLabel(role: ModelRoleId): string {
 		const profileId = view.roles.find(item => item.id === role)?.setting?.profileId;
 		if (profileId) return labels.get(profileId) ?? profileId;
-		const environment = role === 'gameMaster' || role === 'classifier' || role === 'summaries' ? view.environmentDefaults?.[role] : null;
+		const environment = role === 'gameMaster' || role === 'summaries' ? view.environmentDefaults?.[role] : null;
 		return environment ? `server default · ${environment.model}` : 'no model';
 	}
 
@@ -311,7 +311,7 @@
 		</span>
 		{#if provenance.status === 'needs_configuration' && provenance.reason}<span class="task-meta is-warn">{provenance.reason}</span>{/if}
 		{#if TASK_NOTES[id]}<span class="task-meta">{TASK_NOTES[id]}</span>{/if}
-		{#if id === 'narrative' || id === 'classifier'}<span class="task-meta">Scene budget: <button type="button" class="ui-link" onclick={() => onNavigate('memory')}>set in Memory</button>.</span>{/if}
+		{#if id === 'narrative'}<span class="task-meta">Scene budget: <button type="button" class="ui-link" onclick={() => onNavigate('memory')}>set in Memory</button>.</span>{/if}
 
 		<button type="button" class="task-more" aria-expanded={more} onclick={() => moreTasks = toggle(moreTasks, id)}>
 			{#if more}<ChevronDown class="h-3.5 w-3.5" />{:else}<ChevronRight class="h-3.5 w-3.5" />{/if} More

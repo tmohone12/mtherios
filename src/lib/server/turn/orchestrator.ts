@@ -1,15 +1,13 @@
 import { narrateTurn } from './turnNarration';
-import { mergeTurnMemoryUpdates, TURN_MEMORY_INSTRUCTION } from './turnMemoryEnvelope';
 import { persistTurnEntries } from './turnPersistence';
 import { selectClassifierPrior } from '../scene/classifier';
 import { explainScene } from '../scene/projection';
 import { guardDueFeedback } from '../scene/due';
 import { and, desc, eq, inArray, sql } from 'drizzle-orm';
-import { z } from 'zod';
 import { applyDueEventFeedback, applyFactionCueFeedback, factionCueCandidate, dueEventFeedbackSchema, type DueEventCandidate } from '$lib/server/events/dueEventFeedback';
 import { getDb } from '$lib/server/db/client';
 import { storyEntries, storyEvents } from '$lib/server/db/schema';
-import type { GmTurnReceipt, TurnResponse } from '$lib/contracts/memory';
+import type { TurnResponse } from '$lib/contracts/memory';
 import { getSyncChanges } from '$lib/server/memory/canonical';
 import { worldStateUpdateSchema } from '$lib/services/ai/tools/schemas';
 import { summarizeGameplayEffect } from '$lib/contracts/gameplayEffects';
@@ -20,36 +18,30 @@ import { buildConversationCandidates, conversationChoiceMetadata } from '$lib/se
 import { checkCompactEvidence } from './gmLed';
 import { parseParallelPovCommand } from '$lib/services/ai/context/parallelPov';
 import { promoteDueTimelineEvents } from '$lib/server/events/timeline';
-import { runImmediateClassifierExtraction, type ClassifierExtractionLedger } from './turnClassifier';
 import { saveContextCarry } from './contextCarryStore';
 import { preparedNarratorRules, selectProtagonistEntity } from './promptPacket';
-import { generateServerTextWithMetrics, getProviderCapabilities } from './provider';
+import { getProviderCapabilities } from './provider';
 import { applyValidatedTurnUpdate, turnUpdateOperationCount, type ApplyTurnUpdateInput } from './patchValidator';
-import { ensureSceneHeader, narrationHasSceneHeader } from './sceneHeader';
-import { loadWorldClock, WORLD_CLOCK_MAX_POV_HEADER_ADVANCE_MINUTES } from '$lib/server/events/worldClock';
+import { narrationHasSceneHeader } from './sceneHeader';
 import { playerRequestsPlotRetirement } from '$lib/server/plotBrain/lifecycle';
 import { retirePlotBrainFrame } from '$lib/server/plotBrain/reconciler';
-import { resolveServiceGeneration } from '$lib/server/engine/llmSettings';
-import { generationAttemptResult } from '$lib/server/engine/generationAccounting';
 import { appendTurnEvidence } from '$lib/server/engine/campaignVault';
 import { getCampaignProjection } from '$lib/server/engine/projections';
-import { enqueueChapterSummaryJob, enqueuePlotBrainJob, enqueueTurnStateExtractionJob, recordCompletedInlineTurnMemory, releaseTurnStateExtractionJob, turnStateSourceFingerprint } from '$lib/server/jobs/outbox';
+import { enqueueChapterSummaryJob, enqueuePlotBrainJob, enqueueTurnProjectionJobs, turnStateSourceFingerprint } from '$lib/server/jobs/outbox';
 import { kickStoryJobs } from '$lib/server/jobs/turnJobs';
-import { buildTurnDebugSnapshot } from './debugSnapshot';
 import { createTimingRecorder } from '$lib/server/performance/timing';
 import { countTokens } from '$lib/utils/tokens';
 import { settledDecisionsCheck, withActionCheckMarker } from './actionCheck';
 import { buildContextSelection, promptRequestSummary, requestSourceSpansFromMappings, type RetainedRange } from './promptReceipt';
-import { serviceTierOption, type ModelTaskProvenance } from '$lib/contracts/modelTasks';
+import { type ModelTaskProvenance } from '$lib/contracts/modelTasks';
 import { nowIso, monotonicNow, hashText, type GenerationTiming, throwIfAborted } from './turnValues';
 import { type ProcessTurnOptions, decideNarrationSpecialists, renderFloorPortrayalContext, renderNarrationSpecialistContext } from './turnDecisions';
-import { shouldQueueChapterSummaryWithoutState, narratorChangesInstruction, summarizePreparedTurnContext, effectiveTurnRequest, prepareTurnContext } from './turnContext';
+import { shouldQueueChapterSummaryWithoutState, gmLedEligible, summarizePreparedTurnContext, effectiveTurnRequest, prepareTurnContext } from './turnContext';
 import { narrationContextBudget, applyPromptContextBudget } from './turnPromptCache';
-import { classifierGenerationMaxTokens, shouldExtractDurableState } from './classifierExtraction';
 import { isStoryDirectionTurn } from './turnSignals';
-import { buildGmTurnReceipt, publishDeferredGmReceipt, formatGmToolObservations } from './gmExploration';
-import { buildTurnPerformanceSummary, logSlowTurn, generationErrorResult, timingFromResult, logGenerationCall } from './turnDiagnostics';
-import { existingTurn, reserveTurnCommand, markTurnCommandApplied, markTurnCommandFailed } from './turnRecovery';
+import { buildGmTurnReceipt, formatGmToolObservations } from './gmExploration';
+import { buildTurnPerformanceSummary, logSlowTurn } from './turnDiagnostics';
+import { existingTurn, reserveTurnCommand, markTurnCommandApplied, markTurnCommandFailed, assertPersistedGmTurnComplete } from './turnRecovery';
 
 export { chaptersForPromptContinuity } from './promptPacket';
 export { playerRequestsPlotRetirement } from '$lib/server/plotBrain/lifecycle';
@@ -75,8 +67,23 @@ export async function processTurn(input: unknown, options: ProcessTurnOptions = 
 	});
 	const existing = await recorder.time('turn.idempotency_check', {}, () => existingTurn(request.storyId, request.clientTurnId, request.localVersion));
 	if (existing) {
+		// A cached primary turn is only success when its GM state update committed.
+		if (gmLedEligible(request)) assertPersistedGmTurnComplete(existing.entries);
 		recorder.record('turn.response_cached', 0, { serverVersion: existing.serverVersion });
 		return existing;
+	}
+	// Replays above are read-only. A new primary passage and its update must come from the same GM run.
+	let gmWorldUpdate: ProcessTurnOptions['gmWorldUpdate'] = null;
+	if (gmLedEligible(request)) {
+		if (options.gmLed !== true || !options.generateNarration) {
+			throw new Error('Route gameplay through the GM-led agent run with its final narration and update_world block.');
+		}
+		if (!options.gmWorldUpdate) {
+			throw new Error('Missing or invalid GameMaster update_world block. Use {} for no changes.');
+		}
+		const update = worldStateUpdateSchema.strict().parse(options.gmWorldUpdate.update);
+		const dueEventFeedback = dueEventFeedbackSchema.array().parse(options.gmWorldUpdate.dueEventFeedback);
+		gmWorldUpdate = { ...options.gmWorldUpdate, update, dueEventFeedback, operationCount: turnUpdateOperationCount(update) };
 	}
 
 	const reservedAt = nowIso();
@@ -84,6 +91,7 @@ export async function processTurn(input: unknown, options: ProcessTurnOptions = 
 	if (!reserved) {
 		const existingAfterReserve = await recorder.time('turn.idempotency_check_after_reserve_conflict', {}, () => existingTurn(request.storyId, request.clientTurnId, request.localVersion));
 		if (existingAfterReserve) {
+			if (gmLedEligible(request)) assertPersistedGmTurnComplete(existingAfterReserve.entries);
 			recorder.record('turn.response_cached_after_reserve_conflict', 0, { serverVersion: existingAfterReserve.serverVersion });
 			return existingAfterReserve;
 		}
@@ -129,22 +137,7 @@ export async function processTurn(input: unknown, options: ProcessTurnOptions = 
 	let finalRetainedMappings = preparedRetainedMappings;
 	let narrativeDebugPrompt = preparedNarrativeDebugPrompt;
 	const warnings: string[] = [...prepared.warnings];
-	const gmLed = options.gmLed === true && !oocMode && !parallelPov;
-	const classifierService = await recorder.time('turn.service_config.classifier', {}, () => resolveServiceGeneration('classifier'));
-	// The Classifier role never borrows the GameMaster model implicitly; an unconfigured
-	// classifier leaves extraction pending with an explicit reason.
-	const classifierExplicitlyDisabled = classifierService.setting?.enabled === false;
-	const classifierProfile = classifierService.profile;
-	const effectiveClassifierServiceId = classifierService.profile ? 'classifier' : null;
-	const classifierGeneration = {
-		...classifierService.generation,
-		temperature: classifierService.generation.temperature ?? 0.2,
-		maxTokens: classifierGenerationMaxTokens(classifierService.generation),
-	};
-	if (classifierService.missingReason) {
-		warnings.push(`${classifierExplicitlyDisabled ? 'Classifier disabled' : 'Classifier unavailable'}: ${classifierService.missingReason}`);
-	}
-	const deferStateExtraction = request.clientContext?.deferStateExtraction !== false;
+	const gmLed = Boolean(gmWorldUpdate);
 	const generationTimings: GenerationTiming[] = [];
 	// A Pi run decided these before its investigation; reusing them keeps its draft's prompt and this one identical.
 	const priorSpecialists = options.narrationSpecialists && !options.suppressAutomaticActorDecisions
@@ -153,7 +146,7 @@ export async function processTurn(input: unknown, options: ProcessTurnOptions = 
 	const specialists = await decideNarrationSpecialists({ request, prepared, options, recorder, prior: priorSpecialists });
 	warnings.push(...specialists.warnings);
 	generationTimings.push(...specialists.generationTimings);
-	const { gmToolObservations, activeRecall, actorDecisions, actorCandidates, secretLeaks } = specialists;
+	const { gmToolObservations, activeRecall, actorDecisions, secretLeaks } = specialists;
 	actorDecisionProvenance = specialists.actorDecisionProvenance;
 	const sceneFloor = specialists.floor;
 	const floorGuides = sceneFloor?.mode === 'on' && sceneFloor.status === 'decided';
@@ -166,12 +159,7 @@ export async function processTurn(input: unknown, options: ProcessTurnOptions = 
 	}
 	const { narrativeSystem } = prepared;
 	const narrativeSpecialistContext = renderNarrationSpecialistContext(specialists, options.agentRunObservations, { settledPlayerCheck });
-	// Keep the experimental footer off until every streamed and persisted path can
-	// reliably separate machine metadata from player-visible narration.
-	const inlineTurnMemoryEnabled = !oocMode && !parallelPov && !classifierExplicitlyDisabled && process.env.MTHERIOS_INLINE_TURN_MEMORY === '1';
-	const narratorChangesAsked = Boolean(narratorChangesInstruction(prepared, gmLed));
-	const effectiveNarrativePrompt = [narrativePrompt, narrativeSpecialistContext, narratorChangesInstruction(prepared, gmLed),
-		inlineTurnMemoryEnabled ? TURN_MEMORY_INSTRUCTION : ''].filter(Boolean).join('\n\n');
+	const effectiveNarrativePrompt = [narrativePrompt, narrativeSpecialistContext].filter(Boolean).join('\n\n');
 	const requiredDueRecords = narrativeContextRecords.filter(record => record.kind === 'timelineEvents' && prompt.requiredDueEventIds.includes(record.id));
 	// A Pi narration repeats the investigation's tool list for its cached prefix; trim the scene to fit it.
 	const narrationToolTokens = options.generateNarration ? Math.max(0, options.narrationToolTokens ?? 0) : 0;
@@ -204,7 +192,8 @@ export async function processTurn(input: unknown, options: ProcessTurnOptions = 
 		: null;
 	const factionCueSent = Boolean(factionCueRecord && finalRetainedMappings.some(mapping =>
 		mapping.sourceStart <= factionCueRecord.start && mapping.sourceEnd >= factionCueRecord.end));
-	const stableOffset = stableContextSent ? narrativeSystem.lastIndexOf(stableContextSent) : -1;
+	const primarySystem = options.gmRequest?.system ?? narrativeSystem;
+	const stableOffset = stableContextSent ? primarySystem.lastIndexOf(stableContextSent) : -1;
 	const stableSourceSpans = stableOffset < 0 ? [] : prompt.stableContextRecords.map(record => ({
 		kind: record.kind, id: record.id, section: 'system' as const,
 		start: stableOffset + record.start, end: stableOffset + record.end,
@@ -221,18 +210,16 @@ export async function processTurn(input: unknown, options: ProcessTurnOptions = 
 			['wikiBlocks', 'wikiChunks'], ['timelineEvents', 'timelineEvents'], ['chapters', 'chapters'], ['arcs', 'arcs']] as const) {
 			contextReceipt.included[key] = finalSelection.groups.find(group => group.kind === kind)?.sent ?? 0;
 		}
-		const primaryRequest = promptRequestSummary('primary', narrativeSystem, narrativeSystemDynamic, prompt.messages, effectiveNarrativePrompt, requestSourceSpans, contextAfterDialogue);
+		const primaryRequest = promptRequestSummary('primary', primarySystem, options.gmRequest?.dynamic ?? narrativeSystemDynamic,
+			prompt.messages, options.gmRequest?.action ?? effectiveNarrativePrompt, requestSourceSpans, contextAfterDialogue);
 		contextReceipt.selection.sections = primaryRequest.sections;
 		contextReceipt.selection.requests = [primaryRequest];
 		contextReceipt.included.totalChars = primaryRequest.totalChars;
 		contextReceipt.included.totalTokens = primaryRequest.totalTokens;
 	}
-	let { narration, secretWireHash, rollContinued, narratorChanges, inlineMemoryEnvelope,
-		inlineMemoryAccepted, inlineMemoryError } = await narrateTurn({
-		prepared, request, options, specialists, settledPlayerCheck, assistantEntryId, narrativeSystemDynamic,
-		effectiveNarrativePrompt, narrativeDebugPrompt, gmObservationText, inlineTurnMemoryEnabled,
-		narratorChangesAsked, gmLed, narrationToolTokens, requiredDueRecords, stableSourceSpans,
-		requestSourceSpans, contextAfterDialogue, warnings, generationTimings, recorder,
+	let { narration, secretWireHash } = await narrateTurn({
+		prepared, request, options, specialists, settledPlayerCheck, narrativeSystemDynamic,
+		effectiveNarrativePrompt, narrativeDebugPrompt, gmObservationText, gmLed, warnings, generationTimings, recorder,
 	});
 
 	if (!narration.trim()) {
@@ -241,55 +228,10 @@ export async function processTurn(input: unknown, options: ProcessTurnOptions = 
 	// A disconnected stream must not turn a completed provider response into a
 	// new canonical turn after the caller has explicitly cancelled the request.
 	throwIfAborted(options.signal);
-	// The world clock and scene location are proposed from the turn's header line. When the
-	// narrator leaves it out of a time-tracked story, the Classifier role writes it from the
-	// passage; the clock validates it like any narrated header.
-	const sceneHeader = await ensureSceneHeader({
-		narration,
-		eligible: !oocMode && !parallelPov && request.actionType !== 'think' && !gmLed,
-		storyLabel: ctxWithTimeline.story.currentWorldTime,
-		previousEntries: ctxWithTimeline.recentEntries,
-		location: ctxWithTimeline.entities.find(entity => entity.id === ctxWithTimeline.story.currentLocationId)?.name ?? null,
-		playerText: request.playerText,
-		...(isStoryDirectionTurn(request) ? { maxAdvanceMinutes: WORLD_CLOCK_MAX_POV_HEADER_ADVANCE_MINUTES } : {}),
-		signal: options.signal,
-	}, {
-		resolve: () => resolveServiceGeneration('sceneHeader'),
-		loadClock: () => loadWorldClock(request.storyId, db, ctxWithTimeline.story.currentWorldTime),
-		generate: async (headerRequest, headerService) => {
-			const headerProfile = headerService.profile!;
-			try {
-				const headerResult = await generateServerTextWithMetrics({
-					profile: headerProfile,
-					onAttempt: attempt => logGenerationCall({ storyId: request.storyId, clientTurnId: request.clientTurnId, serviceId: 'sceneHeader',
-						operation: 'turn.scene_header', profile: headerProfile, result: generationAttemptResult(attempt), status: attempt.status, error: attempt.error ?? undefined }),
-					model: headerService.generation.model,
-					temperature: headerService.generation.temperature ?? 0.1,
-					maxTokens: headerService.generation.maxTokens ?? 1500,
-					// Some models require reasoning; the profile's setting applies, as for other Classifier tasks.
-					reasoningEffort: headerService.generation.reasoningEffort,
-					...serviceTierOption(headerService.generation),
-					system: headerRequest.system,
-					prompt: headerRequest.prompt,
-					maxRetries: 0,
-					signal: options.signal,
-				});
-				generationTimings.push(timingFromResult('turn.scene_header', 'sceneHeader', headerResult, 'success'));
-				return headerResult;
-			} catch (error) {
-				const failed = generationErrorResult(error);
-				if (failed) generationTimings.push(timingFromResult('turn.scene_header', 'sceneHeader', failed, 'error'));
-				throw error;
-			}
-		},
-	});
-	narration = sceneHeader.narration;
-	const sceneHeaderReceipt = sceneHeader.receipt;
 	const gmInput = options.readGmInput?.();
 	if (gmInput && contextReceipt.budgets.continuity) {
 		contextReceipt.budgets.continuity = { ...contextReceipt.budgets.continuity, wire: gmInput };
 	}
-	if (sceneHeader.warning) warnings.push(sceneHeader.warning);
 	const dueIds = !oocMode && !parallelPov ? gmBrief.dueEvents.slice(0, 16).map(event => event.id) : [];
 	const dueRows = prepared.sceneRegistry ? prepared.sceneRegistry.due ?? [] : dueIds.length ? await db.select({
 		id: storyEvents.id, title: storyEvents.title, body: storyEvents.body,
@@ -304,14 +246,6 @@ export async function processTurn(input: unknown, options: ProcessTurnOptions = 
 	const cueCandidate = factionCueSent && prompt.factionCueSelection && realDueEventCandidates.length < 16
 		? factionCueCandidate(prompt.factionCueSelection) : null;
 	const dueEventCandidates = cueCandidate ? [...realDueEventCandidates, cueCandidate] : realDueEventCandidates;
-	if (dueEventCandidates.length) inlineMemoryAccepted = false;
-	if (inlineMemoryAccepted && inlineMemoryEnvelope?.changes.some(change => !narration.includes(change.quote))) {
-		inlineMemoryAccepted = false;
-		inlineMemoryError = 'final_source_quote_missing';
-	}
-	// A GM-led turn's own update is the state change. A turn the GameMaster recorded nothing for, or one whose
-	// passage ran on past a check after the update was written, keeps the Classifier's extraction as its net.
-	let gmWorldUpdate = gmLed && !rollContinued ? options.gmWorldUpdate ?? null : null;
 	if (gmWorldUpdate && prompt.continuity) {
 		const checked = checkCompactEvidence(gmWorldUpdate.update, narration);
 		if (checked.warnings.length) gmWorldUpdate = {
@@ -319,11 +253,8 @@ export async function processTurn(input: unknown, options: ProcessTurnOptions = 
 			warnings: [...gmWorldUpdate.warnings, ...checked.warnings],
 		};
 	}
-	if (gmLed && !gmWorldUpdate && options.gmWorldUpdate) warnings.push('The GameMaster wrote its update before a check continued the passage; state extraction covers the whole turn instead.');
-	if (gmWorldUpdate?.summaries.length) narratorChanges = { status: 'declared', changes: gmWorldUpdate.summaries.slice(0, 12) };
 	const effectiveActionType = oocMode ? 'ooc' : (request.actionType ?? 'do');
-	// Verify the final prose before adding the mechanical action marker. A discarded
-	// pre-roll update never joins this request and still needs normal extraction.
+	// Verify the final prose before adding the mechanical action marker.
 	const verificationEligible = !oocMode && !parallelPov && request.actionType !== 'think';
 	const world = verificationEligible ? buildWorldVerificationCandidates(gmWorldUpdate, narration) : [];
 	const secrets = verificationEligible && secretLeaks && specialists.secretSurfacingNote
@@ -344,10 +275,7 @@ export async function processTurn(input: unknown, options: ProcessTurnOptions = 
 	const checkedWorld = world.length && verification.choices.size
 		? applyWorldVerification(gmWorldUpdate, narration, verification.choices, mode) : null;
 	if (checkedWorld) gmWorldUpdate = checkedWorld.gmWorldUpdate;
-	let stateExtractionMode: 'deferred' | 'sync' | 'none' = gmWorldUpdate ? 'sync' : !oocMode && !classifierExplicitlyDisabled
-		&& (dueEventCandidates.length > 0 || inlineMemoryAccepted || shouldExtractDurableState(request.playerText, narration))
-		? inlineMemoryAccepted ? 'sync' : deferStateExtraction ? 'deferred' : 'sync'
-		: 'none';
+	const stateExtractionMode = gmWorldUpdate ? 'sync' : 'none';
 
 	const floorReceipt = sceneFloor ? { ...sceneFloor, adherence: floorAdherence(sceneFloor, narration, request.playerText) } : null;
 	if (settledPlayerCheck?.source === 'decisions') narration = withActionCheckMarker(narration, settledPlayerCheck.check, narrationHasSceneHeader(narration));
@@ -356,11 +284,6 @@ export async function processTurn(input: unknown, options: ProcessTurnOptions = 
 		verified: verification.revealedFactIds.length,
 	} : null;
 	const retrievedMemoryIds = retrieved.nodes.map(node => node.id);
-	const deferredJob = {
-		...(prepared.sceneRegistry ? {scenePriorRevision:prepared.sceneRegistry.focus.revision} : {}),
-		timelineTurn: gmBrief.currentTurn, memorySettings, retrievedMemoryIds, dueEventCandidates,
-		...(cueCandidate && prompt.factionCueSelection ? { factionCue: prompt.factionCueSelection } : {}),
-	};
 	const sourceFingerprint = prompt.factionCueSelection || dueEventCandidates.length
 		? turnStateSourceFingerprint(request.playerText, narration) : null;
 	const factionCueReceipt = prompt.factionCueSelection ? {
@@ -382,17 +305,15 @@ export async function processTurn(input: unknown, options: ProcessTurnOptions = 
 		wikiContextPageCount: wikiContext?.pageCount ?? 0,
 		wikiContextSeedCount: wikiContext?.seedCount ?? 0,
 		generationTimings,
-		...(sceneHeaderReceipt ? { sceneHeader: sceneHeaderReceipt } : {}),
-		stateExtraction: { mode: stateExtractionMode, ...(gmLed ? { source: gmWorldUpdate ? 'gm_update' : 'classifier' } : {}) },
+		stateExtraction: { mode: stateExtractionMode, ...(gmWorldUpdate ? { source: 'gm_update' } : {}) },
 		...conversationChoiceMetadata(conversation, verification.choices),
-		...(gmLed ? { gmLed: { updateDeclared: Boolean(options.gmWorldUpdate), operations: gmWorldUpdate?.operationCount ?? 0,
+		...(gmWorldUpdate ? { gmLed: { updateDeclared: true, operations: gmWorldUpdate.operationCount,
 			...(checkedWorld?.disagreements.length ? { verification: { mode, disagreements: checkedWorld.disagreements } } : {}),
-			used: Boolean(gmWorldUpdate), lost: (gmWorldUpdate ?? options.gmWorldUpdate)?.warnings.slice(0, 12) ?? [] } } : {}),
-		...(narratorChanges ? { narratorChanges } : {}),
+			// The GM update commits in the same transaction as this entry; a failed apply rolls both back.
+			used: true, lost: gmWorldUpdate.warnings.slice(0, 12) } } : {}),
+		...(gmWorldUpdate?.summaries.length ? { narratorChanges: { status: 'declared', changes: gmWorldUpdate.summaries.slice(0, 12) } } : {}),
 		...(factionCueReceipt ? { factionCueReceipt } : {}),
 		...(dueEventCandidates.length ? { dueEventCandidates, dueEventSourceFingerprint: sourceFingerprint } : {}),
-		...(inlineTurnMemoryEnabled ? { turnMemory: { version: 1, envelope: inlineMemoryEnvelope,
-			accepted: inlineMemoryAccepted, error: inlineMemoryError } } : {}),
 		memoryTokenBudget,
 		engineCache: engineCacheDebug ?? null,
 		...(parallelPov ? { narrativeMode: 'parallel_pov', parallelPov } : {}),
@@ -404,83 +325,10 @@ export async function processTurn(input: unknown, options: ProcessTurnOptions = 
 			attemptedCardId: factionCueReceipt.cardId, attemptEntryId: assistantEntryId, attemptStatus: 'selected',
 		} : {}),
 	} : null;
-	const persistedTurn = await persistTurnEntries({
-		...(prior && view ? {scenePacket:{prior,selection:view.cards.map(c => explainScene(view,c.id))}} : {}),
-		db, recorder, request, effectiveActionType, oocMode, parallelPov, playerEntryId, assistantEntryId,
-		createdAt, narration, assistantEntryMetadata, factionPresentationUpdate,
-		assertCanCommit: tx => assertAgentRunCanCommit(tx, request.storyId, options.agentRunId, options.signal, options.agentRunLeaseOwner),
-		secrets: secretsReceipt && secretLeaks ? {
-			receipt: secretsReceipt, evaluation: secretLeaks, currentTurn: ctxWithTimeline.story.currentTurn,
-			verifiedFactIds: verification.revealedFactIds,
-		} : null,
-		deferredExtraction: stateExtractionMode === 'deferred' ? deferredJob : null,
-	});
-	const { position, turnVersion, playerEntryValue, assistantEntryValue } = persistedTurn;
-	entriesCommitted = true;
-	if (persistedTurn.secretUpdateFailed) warnings.push('Some secret updates could not be recorded.');
-	// What this turn's request sent of the reference pages, kept so later requests replay it with this message.
-	saveContextCarry(request.storyId, playerEntryId, prepared.prompt.contextCarry);
-
-	let parsedUpdate = {
-		update: worldStateUpdateSchema.parse({}),
-		dueEventFeedback: [] as z.infer<typeof dueEventFeedbackSchema>[],
-		warnings: [] as string[],
-		operationCount: 0,
-	};
-	let classifierLedger: ClassifierExtractionLedger | null = null;
-	let stateExtractionJobId: string | null = null;
+	const parsedUpdate = gmWorldUpdate ?? { update: worldStateUpdateSchema.parse({}), warnings: [] };
 	let stateExtractionError: string | null = null;
-	let publishedDeferredGmReceipt: GmTurnReceipt | null = null;
-	let stateExtractionStatus: 'skipped' | 'queued' | 'running' | 'succeeded' | 'failed' = stateExtractionMode === 'none'
-		? 'skipped'
-		: stateExtractionMode === 'deferred'
-			? 'queued'
-			: 'running';
-	const classifierResponseFormat = classifierProfile
-		? getProviderCapabilities(classifierProfile, classifierGeneration.model).structuredOutputs
-			? 'json_schema'
-			: 'json_object'
-		: 'unavailable';
-	const classifierLogMetadata = {
-		configuredServiceId: 'classifier',
-		effectiveServiceId: effectiveClassifierServiceId,
-		legacyNarrativeFallback: false,
-		maxOutputTokens: classifierGeneration.maxTokens,
-		responseFormat: classifierResponseFormat,
-		responseSchemaName: 'mtherios_state_patch',
-	} as const;
-	if (gmWorldUpdate) {
-		parsedUpdate = { update: gmWorldUpdate.update, dueEventFeedback: gmWorldUpdate.dueEventFeedback, warnings: gmWorldUpdate.warnings, operationCount: gmWorldUpdate.operationCount };
-		stateExtractionStatus = 'succeeded';
-	}
-	if (inlineMemoryAccepted && inlineMemoryEnvelope && stateExtractionMode === 'sync') {
-		try {
-			const update = mergeTurnMemoryUpdates(inlineMemoryEnvelope);
-			parsedUpdate = { update, dueEventFeedback: [], warnings: [], operationCount: turnUpdateOperationCount(update) };
-			stateExtractionStatus = 'succeeded';
-		} catch (error) {
-			inlineMemoryAccepted = false;
-			inlineMemoryError = error instanceof Error ? error.message : String(error);
-		}
-	}
-	if (classifierProfile && stateExtractionMode === 'sync' && !inlineMemoryAccepted && !gmWorldUpdate) {
-		const outcome = await runImmediateClassifierExtraction({
-			scenePrior: prior,
-			request, narration, campaignMetadata: prepared.ctxWithTimeline.story.metadata, dueEventCandidates,
-			narratorChanges: narratorChanges?.changes, profile: classifierProfile, generation: classifierGeneration,
-			systemPromptOverride: classifierService.systemPromptOverride, logMetadata: classifierLogMetadata,
-			signal: options.signal, recorder, generationTimings, warnings,
-		});
-		stateExtractionStatus = outcome.status;
-		if (outcome.status === 'succeeded') {
-			parsedUpdate = outcome.parsed;
-			classifierLedger = outcome.ledger;
-		} else {
-			stateExtractionError = outcome.error;
-		}
-	}
-
-	warnings.push(...parsedUpdate.warnings);
+	let stateExtractionStatus: 'skipped' | 'succeeded' | 'failed' = gmWorldUpdate ? 'succeeded' : 'skipped';
+	let stateApplySucceeded = true;
 	let applied: Awaited<ReturnType<typeof applyValidatedTurnUpdate>> = {
 		eventIds: [],
 		patchIds: [],
@@ -488,91 +336,90 @@ export async function processTurn(input: unknown, options: ProcessTurnOptions = 
 		warnings: [],
 		effects: [],
 	};
-	const applySource = {
+	const applySourceBase = {
 		...(prior ? {sceneEvidence:true} : {}),
 		storyId: request.storyId, playerEntryId, assistantEntryId, narration,
-		retrievedMemoryIds, serverVersion: turnVersion, memorySettings,
+		retrievedMemoryIds, memorySettings,
 	};
-	const logClassifierApply = async (status: 'success' | 'error', error?: unknown) => {
-		if (!classifierProfile || !classifierLedger) return;
-		const { operation, result, system, prompt } = classifierLedger;
-		await logGenerationCall({
-			storyId: request.storyId, clientTurnId: request.clientTurnId, serviceId: 'classifier',
-			operation, profile: classifierProfile, result, status, ...(status === 'error' ? { error } : {}),
-			metadata: {
-				...classifierLogMetadata, parseOutcome: 'valid',
-				applyOutcome: status === 'error' ? 'error' : parsedUpdate.operationCount > 0 ? 'applied' : 'no_changes',
-				operationCount: parsedUpdate.operationCount,
-				...(status === 'success' ? {
-					appliedEventCount: applied.eventIds.length, appliedPatchCount: applied.patchIds.length,
-					appliedMemoryNodeCount: applied.memoryNodeIds.length, applyWarningCount: applied.warnings.length,
-				} : {}),
-				finishReason: result.finishReason ?? null, reasoningTokens: result.usage.reasoningTokens ?? null,
-				debugSnapshot: buildTurnDebugSnapshot({ kind: 'state_extraction', playerText: request.playerText,
-					system, prompt, output: result.text }),
-			},
-		});
-	};
-	let stateApplySucceeded = true;
-	if (prior) parsedUpdate.dueEventFeedback = guardDueFeedback(dueEventCandidates,parsedUpdate.dueEventFeedback,narration);
-	const syncFeedback = stateExtractionMode === 'sync' && (classifierLedger || gmWorldUpdate) && sourceFingerprint
-		? { storyId: request.storyId, assistantEntryId, playerText: request.playerText, narration, sourceFingerprint, feedback: parsedUpdate.dueEventFeedback }
+	const syncFeedback = gmWorldUpdate && sourceFingerprint
+		? { storyId: request.storyId, assistantEntryId, playerText: request.playerText, narration, sourceFingerprint,
+			feedback: prior ? guardDueFeedback(dueEventCandidates, gmWorldUpdate.dueEventFeedback, narration) : gmWorldUpdate.dueEventFeedback }
 		: null;
-	try {
-		if (!oocMode) {
-			const source:ApplyTurnUpdateInput = {
-				...applySource, update: parsedUpdate.update, parseWarnings: parsedUpdate.warnings,
-				...(prior && stateExtractionMode === 'deferred' ? {sceneDeferred:true} : {}),
-				...(gmWorldUpdate ? { authoredByGm: true, locallyNamedCharacters: gmWorldUpdate.locallyNamedCharacters,
-					sceneHints: [...(request.clientContext?.presentNpcIds ?? []), ...floorSpeakerIds, sceneFloor?.addresseeId ?? ''] } : {}),
-			};
+	const persistedTurn = await persistTurnEntries({
+		...(prior && view ? {scenePacket:{prior,selection:view.cards.map(c => explainScene(view,c.id))}} : {}),
+		db, recorder, request, effectiveActionType, oocMode, parallelPov, playerEntryId, assistantEntryId,
+		createdAt, narration, assistantEntryMetadata, factionPresentationUpdate,
+		assertCanCommit: tx => assertAgentRunCanCommit(tx, request.storyId, options.agentRunId, options.signal, options.agentRunLeaseOwner),
+		...(gmWorldUpdate ? {
+			insideTransaction: (tx, info) => applyGmTurnInTransaction(tx, info.turnVersion),
+		} : {}),
+		secrets: secretsReceipt && secretLeaks ? {
+			receipt: secretsReceipt, evaluation: secretLeaks, currentTurn: ctxWithTimeline.story.currentTurn,
+			verifiedFactIds: verification.revealedFactIds,
+		} : null,
+	});
+	/**
+	 * GM-led state changes commit in the narration transaction. A failure rolls back the
+	 * narration entries too; a cached turn therefore never exists without its update.
+	 */
+	async function applyGmTurnInTransaction(transaction: NonNullable<NonNullable<Parameters<typeof applyValidatedTurnUpdate>[1]>['transaction']>, turnVersion: number) {
+		const source: ApplyTurnUpdateInput = {
+			...applySourceBase, serverVersion: turnVersion, update: parsedUpdate.update, parseWarnings: parsedUpdate.warnings,
+			authoredByGm: true, locallyNamedCharacters: gmWorldUpdate?.locallyNamedCharacters,
+			sceneHints: [...(request.clientContext?.presentNpcIds ?? []), ...floorSpeakerIds, sceneFloor?.addresseeId ?? ''],
+		};
+		applied = await recorder.time('turn.validation.apply_update', {
+			parseWarnings: parsedUpdate.warnings.length,
+		}, () => applyValidatedTurnUpdate(source, {
+			transaction,
+			enqueueProjectionJobs: false,
+			...(syncFeedback ? { finalize: async transaction => {
+				if (realDueEventCandidates.length) await applyDueEventFeedback({
+					...syncFeedback, transaction, currentTurn: gmBrief.currentTurn, candidates: realDueEventCandidates,
+				});
+				if (cueCandidate && prompt.factionCueSelection) await applyFactionCueFeedback({
+					...syncFeedback, transaction, cue: prompt.factionCueSelection,
+				});
+			} } : {}),
+		}));
+	}
+	const { position, turnVersion, playerEntryValue, assistantEntryValue } = persistedTurn;
+	entriesCommitted = true;
+	if (persistedTurn.secretUpdateFailed) warnings.push('Some secret updates could not be recorded.');
+	// What this turn's request sent of the reference pages, kept so later requests replay it with this message.
+	saveContextCarry(request.storyId, playerEntryId, prepared.prompt.contextCarry);
+
+	warnings.push(...parsedUpdate.warnings);
+	if (!gmWorldUpdate && !oocMode) {
+		const source:ApplyTurnUpdateInput = {
+			...applySourceBase, serverVersion: turnVersion, update: parsedUpdate.update, parseWarnings: parsedUpdate.warnings,
+		};
+		try {
 			applied = await recorder.time('turn.validation.apply_update', {
 				parseWarnings: parsedUpdate.warnings.length,
-			}, () => {
-				if (!prior || !syncFeedback) return applyValidatedTurnUpdate(source);
-				// The clock, feedback and operation receipt share the same
-				// transaction. A failed reducer must not complete a due event.
-				return applyValidatedTurnUpdate(source, {finalize:async transaction => {
-					if (realDueEventCandidates.length) await applyDueEventFeedback({
-						...syncFeedback, transaction, currentTurn: gmBrief.currentTurn, candidates: realDueEventCandidates,
-					});
-					if (cueCandidate && prompt.factionCueSelection) await applyFactionCueFeedback({
-						...syncFeedback, transaction, cue: prompt.factionCueSelection,
-					});
-				}});
-			});
-		}
-	} catch (error) {
-		if (classifierLedger) await logClassifierApply('error', error);
-		stateApplySucceeded = false;
-		stateExtractionStatus = 'failed';
-		stateExtractionError = error instanceof Error ? error.message : String(error);
-		warnings.push(`Post-generation state update failed; narration was saved: ${stateExtractionError}`);
-	}
-	if (gmWorldUpdate && !stateApplySucceeded && !oocMode) {
-		// The GameMaster's update could not be applied (the apply is one transaction, so none of it was). The turn is
-		// still resolved, with no changes of its own, and the Classifier's extraction reads the saved narration instead.
-		try {
-			applied = await applyValidatedTurnUpdate({ ...applySource, ...(prior ? {sceneDeferred:true} : {}),
-				update: worldStateUpdateSchema.parse({}), parseWarnings: [] });
-			stateApplySucceeded = true;
-			stateExtractionMode = 'deferred';
-			warnings.push('State extraction was queued in place of the GameMaster\'s update.');
+			}, () => applyValidatedTurnUpdate(source));
 		} catch (error) {
-			warnings.push(`The turn could not be resolved after the failed update: ${error instanceof Error ? error.message : String(error)}`);
+			stateApplySucceeded = false;
+			stateExtractionStatus = 'failed';
+			stateExtractionError = error instanceof Error ? error.message : String(error);
+			warnings.push(`Post-generation state update failed; narration was saved: ${stateExtractionError}`);
+		}
+	}
+	if (gmWorldUpdate && (applied.eventIds.length || applied.memoryNodeIds.length || applied.patchIds.length)) {
+		try {
+			await enqueueTurnProjectionJobs({
+				storyId: request.storyId, eventIds: applied.eventIds, memoryNodeIds: applied.memoryNodeIds,
+				patchIds: applied.patchIds, serverVersion: turnVersion,
+				chapterDedupeKey: `chapter-summary-${assistantEntryId}`, memorySettings,
+			});
+		} catch (error) {
+			warnings.push(`Queued projection jobs failed: ${error instanceof Error ? error.message : String(error)}`);
 		}
 	}
 
-	if (classifierLedger && stateApplySucceeded) {
-		try {
-			await logClassifierApply('success');
-		} catch (logError) {
-			warnings.push(`State extraction logging was unavailable; narration remains saved: ${logError instanceof Error ? logError.message : String(logError)}`);
-		}
-	}
 	// The apply returns the update's own parse warnings again; each is listed once.
 	warnings.push(...applied.warnings.filter(warning => !warnings.includes(warning)));
-	const feedbackSource = !prior && stateApplySucceeded ? syncFeedback : null;
+	const feedbackSource = !gmWorldUpdate && !prior && stateApplySucceeded ? syncFeedback : null;
 	if (feedbackSource && realDueEventCandidates.length) {
 		try {
 			await applyDueEventFeedback({ ...feedbackSource, currentTurn: gmBrief.currentTurn, candidates: realDueEventCandidates });
@@ -586,20 +433,6 @@ export async function processTurn(input: unknown, options: ProcessTurnOptions = 
 		} catch (error) {
 			warnings.push(`Faction cue feedback failed: ${error instanceof Error ? error.message : String(error)}`);
 		}
-	}
-	if (inlineMemoryAccepted && inlineMemoryEnvelope && stateApplySucceeded) {
-		try {
-			stateExtractionJobId = await recordCompletedInlineTurnMemory({
-				...applySource, playerText: request.playerText, clientTurnId: request.clientTurnId,
-				timelineTurn: gmBrief.currentTurn,
-				changeCount: inlineMemoryEnvelope.changes.length, patchIds: applied.patchIds, eventIds: applied.eventIds,
-			});
-		} catch (error) {
-			stateExtractionMode = 'deferred';
-			warnings.push(`Inline memory receipt could not be saved; recovery extraction queued: ${error instanceof Error ? error.message : String(error)}`);
-		}
-	} else if (inlineMemoryAccepted && !stateApplySucceeded) {
-		stateExtractionMode = 'deferred';
 	}
 	if (retireCurrentPlot) {
 		try {
@@ -617,50 +450,7 @@ export async function processTurn(input: unknown, options: ProcessTurnOptions = 
 			warnings.push(`Plot Director retirement failed: ${error instanceof Error ? error.message : String(error)}`);
 		}
 	}
-	// Read counts at publication time: later maintenance can add warnings.
-	const receiptFields = () => ({
-		observations: gmToolObservations, activeRecall, actorDecisions,
-		situationSourceCount: prompt.contextRecords.filter(record => record.kind === 'requiredScene').length,
-		locationAnchored: Boolean(ctxWithTimeline.sceneLocationId ?? ctxWithTimeline.story.currentLocationId),
-		plotSourceCount: prompt.contextRecords.filter(record => ['threads', 'factionSheets', 'timelineEvents'].includes(record.kind)).length,
-		contextReceipt, statePatchCount: applied.patchIds.length, eventCount: Math.max(0, applied.eventIds.length - 1),
-		memoryNodeCount: applied.memoryNodeIds.length, stateExtractionMode, warningCount: warnings.length,
-		floor: floorReceipt, situationalRules: specialists.situationalRulesReceipt ?? null,
-	});
-	// For deferred work the publish transaction decides the status.
-	if (stateExtractionMode === 'deferred') {
-		try {
-			const published = await recorder.time('turn.state_extraction.enqueue', {
-				timelineTurn: gmBrief.currentTurn,
-				retrievedMemoryIds: retrieved.nodes.length,
-			}, () => publishDeferredGmReceipt({
-				transaction: (work) => db.transaction((tx) => work({
-					// Release the held job; never requeue one that already ran (that would erase its apply receipt).
-					enqueue: async () => await releaseTurnStateExtractionJob(request.storyId, assistantEntryId, tx) ?? enqueueTurnStateExtractionJob({
-						keepExisting: true, storyId: request.storyId, playerEntryId, assistantEntryId,
-						playerText: request.playerText, narration, clientTurnId: request.clientTurnId,
-						serverVersion: turnVersion, ...deferredJob,
-					}, tx),
-					persist: async (receipt) => (await tx.update(storyEntries).set({
-						metadata: { ...assistantEntryMetadata, generationTimings, gmTurnReceipt: receipt },
-						updatedAt: nowIso(),
-					}).where(and(
-						eq(storyEntries.storyId, request.storyId),
-						eq(storyEntries.id, assistantEntryId),
-					)).returning({ id: storyEntries.id })).length === 1,
-				})),
-				buildReceipt: (jobId) => buildGmTurnReceipt({
-					...receiptFields(), stateExtractionStatus: 'queued', stateExtractionJobId: jobId, stateExtractionError: null,
-				}),
-			}));
-			publishedDeferredGmReceipt = published.receipt;
-		} catch (error) {
-			stateExtractionStatus = 'failed';
-			stateExtractionError = error instanceof Error ? error.message : String(error);
-			warnings.push(`State extraction enqueue failed: ${stateExtractionError}`);
-		}
-	}
-	if (!oocMode && shouldQueueChapterSummaryWithoutState(stateExtractionMode, {
+	if (!oocMode && shouldQueueChapterSummaryWithoutState({
 		eventIds: applied.eventIds.length,
 		memoryNodeIds: applied.memoryNodeIds.length,
 		patchIds: applied.patchIds.length,
@@ -748,9 +538,16 @@ export async function processTurn(input: unknown, options: ProcessTurnOptions = 
 			warnings.push(`Plot Director refresh enqueue failed: ${error instanceof Error ? error.message : String(error)}`);
 		}
 	}
-	const gmTurnReceipt = publishedDeferredGmReceipt ?? buildGmTurnReceipt({
-		...receiptFields(), stateExtractionStatus, stateExtractionJobId, stateExtractionError,
-		modelTasks: [narrativeService.provenance, gmWorldUpdate && stateExtractionMode === 'sync' ? null : classifierService.provenance, actorDecisionProvenance],
+	const gmTurnReceipt = buildGmTurnReceipt({
+		observations: gmToolObservations, activeRecall, actorDecisions,
+		situationSourceCount: prompt.contextRecords.filter(record => record.kind === 'requiredScene').length,
+		locationAnchored: Boolean(ctxWithTimeline.sceneLocationId ?? ctxWithTimeline.story.currentLocationId),
+		plotSourceCount: prompt.contextRecords.filter(record => ['threads', 'factionSheets', 'timelineEvents'].includes(record.kind)).length,
+		contextReceipt, statePatchCount: applied.patchIds.length, eventCount: Math.max(0, applied.eventIds.length - 1),
+		memoryNodeCount: applied.memoryNodeIds.length, stateExtractionMode, warningCount: warnings.length,
+		floor: floorReceipt, situationalRules: specialists.situationalRulesReceipt ?? null,
+		stateExtractionStatus, stateExtractionError,
+		modelTasks: [narrativeService.provenance, actorDecisionProvenance],
 		promptPreset: prepared.narrativePresetUse,
 		effects: applied.effects.map(summarizeGameplayEffect),
 	});
@@ -762,10 +559,9 @@ export async function processTurn(input: unknown, options: ProcessTurnOptions = 
 			toolCount: gmTurnReceipt.tools.length,
 			changeCount: gmTurnReceipt.changes.statePatches + gmTurnReceipt.changes.events + gmTurnReceipt.changes.memoryNodes,
 		}, () => db.update(storyEntries).set({
-			metadata: sql`${storyEntries.metadata} || ${JSON.stringify({ ...assistantMetadataAfterCueFeedback, generationTimings,
-				...(inlineTurnMemoryEnabled ? { turnMemory: { version: 1, envelope: inlineMemoryEnvelope,
-					accepted: inlineMemoryAccepted, error: inlineMemoryError } } : {}),
-				...(!publishedDeferredGmReceipt ? { gmTurnReceipt } : {}) })}::jsonb`,
+			metadata: sql`${storyEntries.metadata} || ${JSON.stringify({ ...assistantMetadataAfterCueFeedback,
+				...(assistantEntryMetadata.gmLed ? { gmLed: { ...assistantEntryMetadata.gmLed, used: stateApplySucceeded } } : {}),
+				generationTimings, gmTurnReceipt })}::jsonb`,
 			updatedAt: nowIso(),
 		}).where(and(eq(storyEntries.storyId, request.storyId), eq(storyEntries.id, assistantEntryId))));
 	} catch (error) {
@@ -893,7 +689,7 @@ export async function processTurn(input: unknown, options: ProcessTurnOptions = 
 }
 export { withBudget } from './turnValues';
 
-export { buildMemoryRetrievalQuery, shouldQueueChapterSummaryWithoutState, OOC_CONTROL_SYSTEM, STORY_DIRECTION_DIRECTIVE, narratorChangesInstruction, gmLedEligible, gmLedDueEventCandidates, rewriteFeedbackNote, playerInputLabel, type PreparedTurnPromptSummary, type PreparedTurnSummary, type PreparedTurnPreview, emptyGmTimelineBrief, effectiveTurnRequest, viewpointRecallScope, prepareTurnContext, prepareTurnRequest, previewTurnContext } from './turnContext';
+export { buildMemoryRetrievalQuery, shouldQueueChapterSummaryWithoutState, OOC_CONTROL_SYSTEM, STORY_DIRECTION_DIRECTIVE, gmLedEligible, gmLedDueEventCandidates, rewriteFeedbackNote, playerInputLabel, type PreparedTurnPromptSummary, type PreparedTurnSummary, type PreparedTurnPreview, emptyGmTimelineBrief, effectiveTurnRequest, viewpointRecallScope, prepareTurnContext, prepareTurnRequest, previewTurnContext } from './turnContext';
 
 export { resolveNarrationRoll, checkActorForTurn, resolveTurnCheck, buildResolvedRollNarration, playerSheetForTurn, actionCheckPlayerForTurn, ACTION_CHECK_UNAVAILABLE_NOTE, jevActionCheckActive, gmLedReactionsActive, gmLedFloorCast, decideTurnSceneFloor, actorDecisionCandidates, type ProcessTurnOptions, type GmWorldUpdate, decideTurnActorResponses, type NarrationSpecialists, decideNarrationSpecialists, renderNarrationSpecialistContext } from './turnDecisions';
 
@@ -901,12 +697,10 @@ export { unsettledStateNotice, isCompletePersistedTurnPair } from './turnRecover
 
 export { buildCampaignContinuityCachePayload, buildProviderPromptCacheKey, NARRATOR_CACHE_TTL, narratorGenerationOptions, narrationGenerationOptions, narrationContextBudget, calculateDynamicContextBudget, applyPromptContextBudget } from './turnPromptCache';
 
-export { buildStateExtractionResponseSchema, DEFAULT_STATE_EXTRACTION_SYSTEM, classifierGenerationMaxTokens, classifierRepairGeneration, type ParsedStateExtraction, parseStateExtractionResult, normalizeStateExtractionText, parseRepairedStateExtraction, salvageStateExtractionResult, buildStateExtractionRepairPrompt, shouldExtractDurableState } from './classifierExtraction';
-
 export { isOutOfCharacterTurn, isStoryDirectionTurn } from './turnSignals';
 
 export { type WikiPrefetchSignals, shouldPrefetchWikiContext, wikiContextMaxChars, buildSceneLoreQuery, buildAutomaticWikiQuery, loadServerWikiContextWithCache } from './wikiContext';
 
-export { shouldRunGmExploration, shouldRunActiveRecallInvestigation, GM_EXPLORATION_COMMANDS, type GmExplorationCommand, type GmExplorationToolCall, type GmActivity, type GmToolObservation, type DeterministicGmToolPlanInput, buildDeterministicGmToolCalls, type GmExplorationPlan, parseGmExplorationPlan, chooseDeterministicEvidenceFollowUp, GM_RECALL_COMMANDS, agentJevEvidenceHash, reusableAgentJevDecision, hasMatchingAgentJevAttempt, parseActorDecisionProposal, boundedRecallArgs, normalizeGmToolArgs, gmToolActivityLabel, buildGmTurnReceipt, publishDeferredGmReceipt, compactWorldRecordsResult, compactWorldSearchResult, compactAffinityResult, runGmExplorationLoop, compactSceneCheck } from './gmExploration';
+export { shouldRunGmExploration, shouldRunActiveRecallInvestigation, GM_EXPLORATION_COMMANDS, type GmExplorationCommand, type GmExplorationToolCall, type GmActivity, type GmToolObservation, type DeterministicGmToolPlanInput, buildDeterministicGmToolCalls, type GmExplorationPlan, parseGmExplorationPlan, chooseDeterministicEvidenceFollowUp, GM_RECALL_COMMANDS, agentJevEvidenceHash, reusableAgentJevDecision, hasMatchingAgentJevAttempt, parseActorDecisionProposal, boundedRecallArgs, normalizeGmToolArgs, gmToolActivityLabel, buildGmTurnReceipt, compactWorldRecordsResult, compactWorldSearchResult, compactAffinityResult, runGmExplorationLoop, compactSceneCheck } from './gmExploration';
 
 export { type TurnPerformanceSummary, type TurnContextReceipt, buildTurnContextReceipt, buildTurnPerformanceSummary, logSlowTurn, timingFromResult } from './turnDiagnostics';

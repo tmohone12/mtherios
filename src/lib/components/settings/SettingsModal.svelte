@@ -178,7 +178,7 @@
 
 	/**
 	 * The scene budget is sent with turns from this device (IndexedDB) and saved on the server
-	 * for narrative and classifier through the legacy facade, which merges only contextBudget.
+	 * for narrative through the legacy facade, which merges only contextBudget.
 	 * A rejected save shows its error and restores the server's value on screen and here.
 	 */
 	async function saveContextBudgetValue(value: number) {
@@ -187,7 +187,7 @@
 		settings.contextBudget = clampDial(value, 0, 200000);
 		await settings.saveContextBudget();
 		try {
-			await patchTerminalLlmSettings(['narrative', 'classifier'].map(serviceId => ({ serviceId, contextBudget: settings.contextBudget || null })));
+			await patchTerminalLlmSettings([{ serviceId: 'narrative', contextBudget: settings.contextBudget || null }]);
 		} catch (error) {
 			if (request !== budgetRequest) return;
 			budgetError = `The scene budget was not saved on the server: ${error instanceof Error ? error.message : String(error)}`;

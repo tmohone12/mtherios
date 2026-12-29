@@ -1,6 +1,8 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
-const mocks = vi.hoisted(() => ({ resolve: vi.fn(), view: vi.fn(), fetch: vi.fn() }));
+const mocks = vi.hoisted(() => ({ reserve: vi.fn(), resolve: vi.fn(), view: vi.fn(), fetch: vi.fn() }));
+vi.mock('$lib/server/engine/agentRunGuard', () => ({ assertNoPendingAgentRun: vi.fn(), assertAgentRunCanCommit: vi.fn() }));
+vi.mock('./turnRecovery', async original => ({ ...await original<typeof import('./turnRecovery')>(), existingTurn: vi.fn().mockResolvedValue(null), reserveTurnCommand: mocks.reserve }));
 vi.mock('$env/dynamic/private', () => ({ env: process.env }));
 vi.mock('$lib/server/engine/llmSettings', async original => ({ ...await original<typeof import('$lib/server/engine/llmSettings')>(), resolveServiceGeneration: mocks.resolve }));
 vi.mock('$lib/server/engine/gmTools', async original => ({ ...await original<typeof import('$lib/server/engine/gmTools')>(), getActorDecisionView: mocks.view }));
@@ -16,7 +18,8 @@ import { cardedFloorActorIds, resolveTurnCheck } from './turnDecisions';
 import type { SceneFloor, SceneFloorActor } from './sceneFloor';
 import type { TurnContext } from './context';
 import { createHash } from 'node:crypto';
-import { agentJevEvidenceHash, decideTurnActorResponses, renderNarrationSpecialistContext, type NarrationSpecialists } from './orchestrator';
+import { processTurn, agentJevEvidenceHash, decideTurnActorResponses, renderNarrationSpecialistContext, type NarrationSpecialists } from './orchestrator';
+import { existingTurn } from './turnRecovery';
 import { createTimingRecorder } from '$lib/server/performance/timing';
 
 const profile = { id: 'decisions', name: 'Decisions', providerType: 'openrouter', apiKey: 'test-key', customModels: [], fetchedModels: [], reasoningModels: [], hiddenModels: [], favoriteModels: [] };
@@ -37,8 +40,95 @@ beforeEach(() => {
 	mocks.view.mockImplementation(async (_storyId: string, args: { actorId: string }) => view(args.actorId));
 });
 
+describe('GM commit contract', () => {
+	it('rejects direct gameplay and missing or malformed updates before reserving the turn', async () => {
+		const generateNarration = vi.fn();
+		await expect(processTurn(request)).rejects.toThrow(/GM-led agent run/);
+		await expect(processTurn(request, { gmLed: true, generateNarration, gmWorldUpdate: null })).rejects.toThrow(/invalid GameMaster update/);
+		await expect(processTurn(request, { gmLed: true, generateNarration, gmWorldUpdate: {
+			update: { unknown: true } as never, dueEventFeedback: [], warnings: [], summaries: [], operationCount: 0,
+		} })).rejects.toThrow(/unknown/);
+		expect(mocks.reserve).not.toHaveBeenCalled();
+		expect(generateNarration).not.toHaveBeenCalled();
+	});
+
+	it('rejects a cached GM-led turn whose state update was not applied', async () => {
+		vi.mocked(existingTurn).mockResolvedValueOnce({
+			narration: 'The gate opens.',
+			entries: [
+				{ id: 'entry_turn_1', type: 'user_action', content: 'Open the gate.' },
+				{ id: 'narration_turn_1', type: 'narration', content: 'The gate opens.', metadata: {
+					stateExtraction: { mode: 'sync', source: 'gm_update' },
+					gmLed: { used: false },
+				} },
+			],
+			playerEntryId: 'entry_turn_1', assistantEntryId: 'narration_turn_1', serverVersion: 1,
+			statePatchIds: [], eventIds: [], retrievedMemoryIds: [], memoryNodeIds: [], syncChanges: [], warnings: [],
+			generationTimings: [], performance: null, contextReceipt: null, gmTurnReceipt: null,
+		} as never);
+		await expect(processTurn(request)).rejects.toThrow(/incomplete|state update was not applied/i);
+		expect(mocks.reserve).not.toHaveBeenCalled();
+	});
+
+	it('rejects a cached GM-led turn whose receipt reports a failed or deferred extraction', async () => {
+		vi.mocked(existingTurn).mockResolvedValueOnce({
+			narration: 'The gate opens.',
+			entries: [
+				{ id: 'entry_turn_1', type: 'user_action', content: 'Open the gate.' },
+				{ id: 'narration_turn_1', type: 'narration', content: 'The gate opens.', metadata: {
+					stateExtraction: { mode: 'sync', source: 'gm_update' },
+					gmLed: { used: true },
+					gmTurnReceipt: { stateExtractionMode: 'sync', stateExtractionStatus: 'failed' },
+				} },
+			],
+			playerEntryId: 'entry_turn_1', assistantEntryId: 'narration_turn_1', serverVersion: 1,
+			statePatchIds: [], eventIds: [], retrievedMemoryIds: [], memoryNodeIds: [], syncChanges: [], warnings: [],
+			generationTimings: [], performance: null, contextReceipt: null, gmTurnReceipt: { stateExtractionStatus: 'failed' },
+		} as never);
+		await expect(processTurn(request)).rejects.toThrow(/incomplete|state update was not applied/i);
+		expect(mocks.reserve).not.toHaveBeenCalled();
+	});
+
+	it('returns a verified cached GM-led turn without reserving or generating', async () => {
+		const cached = {
+			narration: 'The gate opens.',
+			entries: [
+				{ id: 'entry_turn_1', type: 'user_action', content: 'Open the gate.' },
+				{ id: 'narration_turn_1', type: 'narration', content: 'The gate opens.', metadata: {
+					stateExtraction: { mode: 'sync', source: 'gm_update' },
+					gmLed: { used: true },
+				} },
+			],
+			playerEntryId: 'entry_turn_1', assistantEntryId: 'narration_turn_1', serverVersion: 1,
+			statePatchIds: [], eventIds: [], retrievedMemoryIds: [], memoryNodeIds: [], syncChanges: [], warnings: [],
+			generationTimings: [], performance: null, contextReceipt: null, gmTurnReceipt: null,
+		};
+		vi.mocked(existingTurn).mockResolvedValueOnce(cached as never);
+		await expect(processTurn(request)).resolves.toBe(cached);
+		expect(mocks.reserve).not.toHaveBeenCalled();
+	});
+
+	it('keeps historical and OOC/POV cached turns readable', async () => {
+		const historical = {
+			narration: 'Old narration.', entries: [
+				{ id: 'entry_turn_1', type: 'user_action', content: 'Act.' },
+				{ id: 'narration_turn_1', type: 'narration', content: 'Old narration.', metadata: { stateExtraction: { mode: 'sync' } } },
+			],
+			playerEntryId: 'entry_turn_1', assistantEntryId: 'narration_turn_1', serverVersion: 1,
+			statePatchIds: [], eventIds: [], retrievedMemoryIds: [], memoryNodeIds: [], syncChanges: [], warnings: [],
+			generationTimings: [], performance: null, contextReceipt: null, gmTurnReceipt: null,
+		};
+		vi.mocked(existingTurn).mockResolvedValueOnce(historical as never);
+		await expect(processTurn(request)).resolves.toBe(historical);
+		const oocRequest = { storyId: 'story_d', clientTurnId: 'turn_1', playerText: 'Mira, open the gate for me.', actionType: 'ooc' } as never;
+		const ooc = { ...historical, narration: 'OOC answer.' };
+		vi.mocked(existingTurn).mockResolvedValueOnce(ooc as never);
+		await expect(processTurn(oocRequest)).resolves.toBe(ooc);
+	});
+});
+
 describe('turn Decisions', () => {
-	it('makes no request when Decisions is disabled, so narration and classification proceed unchanged', async () => {
+	it('makes no request when Decisions is disabled, so narration and world updates proceed unchanged', async () => {
 		mocks.resolve.mockResolvedValue(service(false));
 		const result = await decide([{ id: 'npc_mira', name: 'Mira' }]);
 		expect(result.actorDecisions).toEqual([expect.objectContaining({ actorId: 'npc_mira', status: 'disabled' })]);
@@ -120,7 +210,6 @@ describe('GM-led check consumption', () => {
 
 	it.each(['settled check', 'settled legacy roll', 'accepted player roll', 'routine', 'ordinary', 'unavailable'] as const)('%s uses only the applicable resolution path', async mode => {
 		const decisions = mode.startsWith('settled');
-		const skipsContinuation = mode !== 'ordinary';
 		const marker = mode === 'settled legacy roll' ? '{{roll:1d20:DC16:Stealth:cross the bridge unseen}}' : check;
 		const passage = `${prose} ${marker}${mode === 'routine' ? ' {{odds:invented}} {{dice:invented}}' : ''}`;
 		const response = (text: string) => ({ text, usage: emptyServerGenerationUsage(), model: 'test', endpoint: 'fixture', durationMs: 1, promptChars: 4, responseChars: text.length });
@@ -130,8 +219,8 @@ describe('GM-led check consumption', () => {
 				await options.onTextDelta?.(passage.slice(0, prose.length + 5));
 				await options.onTextDelta?.(passage.slice(prose.length + 5));
 				return response(passage);
-			}).mockResolvedValueOnce(response('The sentry turns away.'));
-		const outcome = await narrateTurn({
+			});
+		const result = narrateTurn({
 			prepared: { narrativeProfile: profile, narrativeGeneration: { model: 'test' }, narrativeSystem: 'GM rules', narrativePromptCacheKey: 'test',
 				prompt: { messages: [] }, retrieved: { packet: '', nodes: [] }, ctxWithTimeline: { entities: [] }, contextReceipt: {} } as unknown as Parameters<typeof narrateTurn>[0]['prepared'],
 			request: { storyId: 'story_d', clientTurnId: 'turn_1', playerText: 'I cross the bridge unseen.', actionType: 'do', localVersion: 0 },
@@ -139,26 +228,22 @@ describe('GM-led check consumption', () => {
 			specialists: { gmToolObservations: [], actionCheckUnavailable: mode === 'unavailable' },
 			settledPlayerCheck: decisions ? { source: 'decisions', check: recorded }
 				: mode === 'accepted player roll' ? { source: 'player_roll' } : mode === 'routine' ? { source: 'routine' } : null,
-			assistantEntryId: 'narration', narrativeSystemDynamic: '', effectiveNarrativePrompt: 'Act', narrativeDebugPrompt: 'Act', gmObservationText: '',
-			inlineTurnMemoryEnabled: false, narratorChangesAsked: false, gmLed: true, narrationToolTokens: 0, requiredDueRecords: [],
-			stableSourceSpans: [], requestSourceSpans: [], contextAfterDialogue: false, warnings: [], generationTimings: [],
+			narrativeSystemDynamic: '', effectiveNarrativePrompt: 'Act', narrativeDebugPrompt: 'Act', gmObservationText: '', gmLed: true, warnings: [], generationTimings: [],
 			recorder: createTimingRecorder({ pipeline: 'test' }),
 		});
-		// A continuation invalidates the GM update; a redundant marker must not start one.
-		expect(outcome.rollContinued).toBe(!skipsContinuation);
-		expect(generateNarration).toHaveBeenCalledTimes(skipsContinuation ? 1 : 2);
-		if (skipsContinuation) {
-			expect(outcome.narration).toBe(prose);
-			expect(chunks.join('').trim()).toBe(prose);
-			if (decisions) {
-				const published = withActionCheckMarker(outcome.narration, recorded, false);
-				expect(published.match(/\{\{(?:odds|dice|check|roll):/g)?.length).toBe(1);
-				expect(published).toContain('|decisions}}');
-			}
-		} else {
-			expect(outcome.narration).toMatch(/\{\{odds:.*d20/);
-			expect(outcome.narration).toContain('The sentry turns away.');
-			expect(outcome.narration).not.toContain(check);
+		if (mode === 'ordinary') {
+			await expect(result).rejects.toThrow(/unresolved check/i);
+			expect(generateNarration).toHaveBeenCalledTimes(1);
+			return;
+		}
+		const outcome = await result;
+		expect(generateNarration).toHaveBeenCalledTimes(1);
+		expect(outcome.narration).toBe(prose);
+		expect(chunks.join('').trim()).toBe(prose);
+		if (decisions) {
+			const published = withActionCheckMarker(outcome.narration, recorded, false);
+			expect(published.match(/\{\{(?:odds|dice|check|roll):/g)?.length).toBe(1);
+			expect(published).toContain('|decisions}}');
 		}
 	});
 });

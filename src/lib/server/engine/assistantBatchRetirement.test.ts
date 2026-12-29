@@ -41,7 +41,7 @@ describe('retired batch authoring contract (U1/U3/U4/U5)', () => {
       defaultEnabled: false, optional: true,
     });
     expect(activeModelTasks().map(task => task.id)).not.toContain('batchAuthoring');
-    expect(activeModelTasks().map(task => task.id)).toEqual(expect.arrayContaining(['narrative', 'classifier', 'assistant']));
+    expect(activeModelTasks().map(task => task.id)).toEqual(expect.arrayContaining(['narrative', 'memory', 'assistant']));
   });
 
   it('U5: keeps assistant_batch_child claimable for phase 1 while blocking new enqueue and removing planning/apply', async () => {

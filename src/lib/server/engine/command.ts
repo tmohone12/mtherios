@@ -35,7 +35,6 @@ import {
 	engineEntriesAroundArgsSchema,
 	engineEntityDeleteArgsSchema,
 	engineJobStatusArgsSchema,
-	engineMemoryRecoveryArgsSchema,
 	engineRebuildSummariesArgsSchema,
 	engineRetryJobArgsSchema,
 	enginePlotBrainPlanArgsSchema,
@@ -163,7 +162,6 @@ import {
 	runMemoryRetrieveCommand,
 	listBackendJobsCommand,
 	retryBackendJobCommand,
-	recoverMemoryCoverageCommand,
 	rebuildSummariesCommand,
 	runDueBackendJobsCommand,
 	runReindexStoryJobCommand,
@@ -355,7 +353,6 @@ export interface EngineCommandHandlers {
 	runReindexStoryJob?: (input: unknown) => Promise<JsonRecord>;
 	listJobs?: (input: JobStatusCommandInput) => Promise<JsonRecord>;
 	retryJob?: (input: JsonRecord) => Promise<JsonRecord>;
-	recoverMemory?: (input: JsonRecord) => Promise<JsonRecord>;
 	rebuildSummaries?: (input: JsonRecord) => Promise<JsonRecord>;
 	runDueJobs?: (input: RunDueJobsCommandInput) => Promise<JsonRecord>;
 	runRollupArcJob?: (input: RollupArcJobCommandInput) => Promise<JsonRecord>;
@@ -559,7 +556,6 @@ export async function executeEngineCommand(
 	const runReindexStoryJob = handlers.runReindexStoryJob ?? runReindexStoryJobCommand;
 	const listJobs = handlers.listJobs ?? listBackendJobsCommand;
 	const retryJob = handlers.retryJob ?? retryBackendJobCommand;
-	const recoverMemory = handlers.recoverMemory ?? recoverMemoryCoverageCommand;
 	const rebuildSummaries = handlers.rebuildSummaries ?? rebuildSummariesCommand;
 	const runDueJobs = handlers.runDueJobs ?? runDueBackendJobsCommand;
 	const runRollupArcJob = handlers.runRollupArcJob ?? runRollupArcJobCommand;
@@ -2551,20 +2547,6 @@ export async function executeEngineCommand(
 					status: 'succeeded',
 					result,
 					projectionChanges: { jobs: { retry: result } },
-					updatedAt: nowIso(),
-				} satisfies EngineCommandResponse;
-				publishEngineEvent({ storyId: request.storyId, type: 'state.changed', data: response.projectionChanges });
-				publishSucceededEvent(response);
-				return response;
-			}
-			case 'jobs.recoverMemory': {
-				const args = engineMemoryRecoveryArgsSchema.parse(request.args ?? {});
-				const result = await recoverMemory({ storyId: request.storyId, ...args });
-				const response = {
-					...base,
-					status: 'succeeded',
-					result,
-					projectionChanges: { jobs: { recoverMemory: result } },
 					updatedAt: nowIso(),
 				} satisfies EngineCommandResponse;
 				publishEngineEvent({ storyId: request.storyId, type: 'state.changed', data: response.projectionChanges });

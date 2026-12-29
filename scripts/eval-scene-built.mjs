@@ -192,7 +192,7 @@ async function verifyTurn(origin, stub, sql, calls) {
 		if (command.startsWith('lore.')) assert.match(reply.headers.get('cache-control') ?? '',/no-store/i);
 		return result.result;
 	}
-	const roles = ['gameMaster','classifier'];
+	const roles = ['gameMaster'];
 	await command('settings.models.save', {
 		profiles:roles.map(id => ({id,name:'Built lab '+id,providerType:'openai-compatible',model:'test-'+id,
 			contextWindowTokens:128000,capabilities:{tools:true},baseUrl:stub+'/v1'})),

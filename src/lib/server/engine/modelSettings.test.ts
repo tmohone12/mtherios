@@ -33,7 +33,7 @@ function snapshot(input: { profiles?: ReturnType<typeof profile>[]; roles?: Part
 	const profiles = input.profiles ?? [profile('gm', 'gm-model'), profile('cls', 'cls-model', { generation: { temperature: 0.3, maxTokens: 4096, reasoningEffort: 'high' } })];
 	return {
 		profiles: new Map(profiles.map(row => [row.id, row])),
-		roles: new Map(Object.entries(input.roles ?? { gameMaster: 'gm', classifier: 'cls', summaries: 'cls' })
+		roles: new Map(Object.entries(input.roles ?? { gameMaster: 'gm', summaries: 'cls' })
 			.map(([role, profileId]) => [role as ModelRoleId, modelRoleSettingSchema.parse({ role, profileId })])),
 		overrides: new Map((input.overrides ?? []).map(row => [String(row.taskId), modelTaskOverrideSchema.parse(row)])),
 		revision: 'test',
@@ -51,7 +51,7 @@ describe('model task resolution', () => {
 		const resolved = resolveModelTaskFromSnapshot('characterUpdate', snapshot());
 		expect(resolved.profile?.id).toBe('cls');
 		expect(resolved.generation).toEqual({ model: 'cls-model', temperature: 0.2, maxTokens: 4096, reasoningEffort: 'high' });
-		expect(resolved.provenance).toMatchObject({ source: 'role', role: 'classifier', profileId: 'cls', status: 'ready', enabledSource: 'task_default', overriddenParameters: [] });
+		expect(resolved.provenance).toMatchObject({ source: 'role', role: 'summaries', profileId: 'cls', status: 'ready', enabledSource: 'task_default', overriddenParameters: [] });
 	});
 
 	it('keeps an explicit override when the role profile changes', () => {
@@ -120,7 +120,7 @@ describe('model task resolution', () => {
 		expect(resolved.systemPromptOverride).toBe('Old voice guidance.');
 		// Active tasks and the shared GameMaster/auxiliary path still resolve normally.
 		expect(resolveModelTaskFromSnapshot('narrative', settings).profile?.id).toBe('gm');
-		expect(resolveModelTaskFromSnapshot('classifier', settings).profile?.id).toBe('cls');
+		expect(resolveModelTaskFromSnapshot('memory', settings).profile?.id).toBe('cls');
 		const view = await describeModelSettings(settings);
 		expect(view.tasks.some(task => task.definition.id === 'dialogue')).toBe(false);
 		expect(view.retiredOverrides).toEqual(expect.arrayContaining([
@@ -180,11 +180,11 @@ describe('model task resolution', () => {
 		expect(resolved.profile).toBeNull();
 		expect(resolved.generation).toEqual({});
 		expect(resolved.fallbacks).toEqual([]);
-		expect(resolved.provenance).toMatchObject({ taskId: 'nameGeneration', role: 'classifier', status: 'retired', enabled: false });
+		expect(resolved.provenance).toMatchObject({ taskId: 'nameGeneration', role: 'gameMaster', status: 'retired', enabled: false });
 		expect(resolved.missingReason).toMatch(/retired/i);
 		// Active tasks and the shared GameMaster/auxiliary path still resolve normally.
 		expect(resolveModelTaskFromSnapshot('narrative', settings).profile?.id).toBe('gm');
-		expect(resolveModelTaskFromSnapshot('classifier', settings).profile?.id).toBe('cls');
+		expect(resolveModelTaskFromSnapshot('memory', settings).profile?.id).toBe('cls');
 		const view = await describeModelSettings(settings);
 		expect(view.tasks.some(task => task.definition.id === 'nameGeneration')).toBe(false);
 		expect(view.retiredOverrides).toEqual(expect.arrayContaining([
@@ -264,7 +264,7 @@ describe('model task resolution', () => {
 		vi.stubEnv('MTHERIOS_LLM_MODEL', 'env-model');
 		vi.stubEnv('MTHERIOS_LLM_BASE_URL', 'http://127.0.0.1:9/v1');
 		const empty = snapshot({ profiles: [], roles: {} });
-		expect(resolveModelTaskFromSnapshot('classifier', empty).provenance).toMatchObject({ source: 'environment', model: 'env-model', status: 'ready', profileId: null });
+		expect(resolveModelTaskFromSnapshot('memory', empty).provenance).toMatchObject({ source: 'environment', model: 'env-model', status: 'ready', profileId: null });
 		expect(resolveModelTaskFromSnapshot('assistant', { ...empty, overrides: new Map([['assistant', modelTaskOverrideSchema.parse({ taskId: 'assistant', enabled: true })]]) }).provenance)
 			.toMatchObject({ source: 'none', status: 'needs_configuration' });
 	});
@@ -274,15 +274,15 @@ describe('model task resolution', () => {
 		vi.stubEnv('MTHERIOS_LLM_MODEL', 'env-model');
 		vi.stubEnv('MTHERIOS_LLM_BASE_URL', 'http://127.0.0.1:9/v1');
 		vi.stubEnv('MTHERIOS_LLM_MAX_TOKENS', '100000');
-		const provenance = resolveModelTaskFromSnapshot('classifier', snapshot({ profiles: [], roles: {} })).provenance;
+		const provenance = resolveModelTaskFromSnapshot('memory', snapshot({ profiles: [], roles: {} })).provenance;
 		expect(provenance).toMatchObject({ source: 'none', status: 'needs_configuration' });
-		expect(provenance.reason).toMatch(/server default for Classifier has an invalid environment or config-file value \(maxTokens: /);
+		expect(provenance.reason).toMatch(/server default for Summaries has an invalid environment or config-file value \(maxTokens: /);
 	});
 
 	it('names a profile that needs a key by what it runs, never by its stored name', () => {
 		const stale = profile('stale', 'z-ai/glm-5.3-flash', { name: 'google/gemini-3.8-flash · openrouter · reasoning high', providerType: 'openrouter',
 			baseUrl: 'https://openrouter.ai/api/v1', apiKeyRef: 'env:OPENROUTER_API_KEY' });
-		const reason = resolveModelTaskFromSnapshot('classifier', snapshot({ profiles: [profile('gm', 'gm-model'), stale], roles: { gameMaster: 'gm', classifier: 'stale' } })).provenance.reason;
+		const reason = resolveModelTaskFromSnapshot('memory', snapshot({ profiles: [profile('gm', 'gm-model'), stale], roles: { gameMaster: 'gm', summaries: 'stale' } })).provenance.reason;
 		expect(reason).toMatch(/^Model configuration needed: z-ai\/glm-5\.3-flash on OpenRouter needs an API key \(env:OPENROUTER_API_KEY is not set on the server\)\./);
 		expect(reason).not.toContain('gemini');
 	});
@@ -296,6 +296,21 @@ describe('settings revision', () => {
 			}),
 		} as unknown as Parameters<typeof loadModelSettings>[0];
 	}
+
+	it('ignores old classifier roles and keeps retired overrides clearable but inert', async () => {
+		const settings = await loadModelSettings(fakeDb({
+			profiles: [profile('old', 'old-model')], roles: [{ role: 'classifier', profileId: 'old' }],
+			overrides: [{ taskId: 'classifier', profileId: 'old', enabled: true }],
+		}));
+		expect(settings.roles.size).toBe(0);
+		expect(activeModelTasks().map(task => task.id)).not.toContain('classifier');
+		expect(modelTaskDefinition('sceneHeader')?.status).toBe('retired');
+		expect(modelTaskDefinition('gmToolPlanner')?.status).toBe('retired');
+		expect(resolveModelTaskFromSnapshot('classifier', settings)).toMatchObject({ profile: null, provenance: { status: 'retired', enabled: false } });
+		expect(() => planLegacyServicePatches([{ serviceId: 'classifier', enabled: true }], settings)).toThrow(/retired/);
+		expect(() => validateModelSettingsSave(modelSettingsSaveSchema.parse({ tasks: [{ taskId: 'classifier' }] }), settings.profiles)).toThrow(/retired/);
+		validateModelSettingsSave(modelSettingsSaveSchema.parse({ clearTaskIds: ['classifier'] }), settings.profiles);
+	});
 
 	it('changes when a deleted row comes back at revision 1 with other contents', async () => {
 		const budget = (contextBudget: number, updatedAt: string) => ({ taskId: 'classifier', parameters: { contextBudget }, revision: 1, updatedAt });
@@ -316,10 +331,10 @@ describe('legacy per-service saves', () => {
 	});
 
 	it('reassigns a role rather than editing a profile another role shares', () => {
-		const plan = planLegacyServicePatches([{ serviceId: 'classifier', model: 'cls-model-2' }], snapshot());
+		const plan = planLegacyServicePatches([{ serviceId: 'memory', model: 'cls-model-2' }], snapshot());
 		expect(plan.profiles).toHaveLength(1);
 		expect(plan.profiles[0]).toMatchObject({ model: 'cls-model-2', generation: { temperature: 0.3, maxTokens: 4096, reasoningEffort: 'high' } });
-		expect(plan.roles).toEqual([expect.objectContaining({ role: 'classifier', profileId: plan.profiles[0].id })]);
+		expect(plan.roles).toEqual([expect.objectContaining({ role: 'summaries', profileId: plan.profiles[0].id })]);
 		expect(plan.profiles.some(row => row.id === 'cls')).toBe(false);
 	});
 
@@ -330,7 +345,7 @@ describe('legacy per-service saves', () => {
 		expect(created.metadata).toMatchObject({ source: 'legacy_service_patch' });
 		// GameMaster then uses it alone, and the Models tab edits it in place to another model.
 		const edited = modelProfileSchema.parse({ ...created, model: 'z-ai/glm-5.3-pro', name: 'Narrator' });
-		const later = snapshot({ profiles: [edited, profile('cls', 'cls-model')], roles: { gameMaster: created.id, classifier: 'cls', summaries: 'cls' } });
+		const later = snapshot({ profiles: [edited, profile('cls', 'cls-model')], roles: { gameMaster: created.id, summaries: 'cls' } });
 		// The same legacy patch again must create a new profile, not rewrite the one GameMaster points at.
 		const plan = planLegacyServicePatches([patch], later);
 		expect(plan.profiles).toHaveLength(1);
@@ -363,7 +378,7 @@ describe('settings view', () => {
 		vi.stubEnv('MTHERIOS_LLM_MODEL', 'env-model');
 		vi.stubEnv('MTHERIOS_LLM_BASE_URL', 'http://127.0.0.1:9/v1');
 		const view = await describeModelSettings(viewSnapshot());
-		expect(Object.keys(view.environmentDefaults).sort()).toEqual(['classifier', 'gameMaster', 'summaries']);
+		expect(Object.keys(view.environmentDefaults).sort()).toEqual(['gameMaster', 'summaries']);
 		expect(view.environmentDefaults.gameMaster).toEqual({ providerType: 'openai-compatible', baseUrl: 'http://127.0.0.1:9/v1', apiKeyRef: null, model: 'env-model' });
 		expect(view.environmentDefaults.summaries).toMatchObject({ model: 'env-model' });
 		// The role still runs its own profile.
@@ -376,7 +391,7 @@ describe('settings view', () => {
 		vi.stubEnv('MTHERIOS_LLM_BASE_URL', 'http://127.0.0.1:9/v1');
 		vi.stubEnv('MTHERIOS_LLM_MAX_TOKENS', '100000');
 		const view = await describeModelSettings(viewSnapshot());
-		expect(view.environmentDefaults).toEqual({ gameMaster: null, classifier: null, summaries: null });
+		expect(view.environmentDefaults).toEqual({ gameMaster: null, summaries: null });
 		expect(view.environmentDefaultProblems?.gameMaster).toMatch(/server default for GameMaster has an invalid environment or config-file value \(maxTokens: /);
 		// Roles with their own profile are unaffected.
 		expect(view.tasks.find(task => task.definition.id === 'narrative')?.provenance).toMatchObject({ source: 'role', profileId: 'gm' });
@@ -439,7 +454,7 @@ describe('OpenRouter service tiers', () => {
 		expect(standard.generation).not.toHaveProperty('serviceTier');
 		expect(standard.setting).not.toHaveProperty('serviceTier');
 		// A tier saved on another provider's profile never reaches its requests.
-		expect(resolveModelTaskFromSnapshot('classifier', tiered('flex')).generation).not.toHaveProperty('serviceTier');
+		expect(resolveModelTaskFromSnapshot('memory', tiered('flex')).generation).not.toHaveProperty('serviceTier');
 	});
 
 	it('lets a task override its role tier, including back to standard', () => {
@@ -470,8 +485,8 @@ describe('OpenRouter service tiers', () => {
 		expect(anthropic.profiles).toEqual([expect.objectContaining({ providerType: 'anthropic', model: 'claude-opus-5.5' })]);
 		expect(anthropic.profiles[0].generation).not.toHaveProperty('serviceTier');
 		expect(anthropic.roles).toEqual([expect.objectContaining({ role: 'gameMaster', profileId: anthropic.profiles[0].id })]);
-		// The classifier's profile is not on OpenRouter: its saved tier never runs, so the legacy list does not report it.
-		expect(resolveModelTaskFromSnapshot('classifier', tiered('flex')).setting).not.toHaveProperty('serviceTier');
+		// The summary profile is not on OpenRouter: its saved tier never runs, so the legacy list does not report it.
+		expect(resolveModelTaskFromSnapshot('memory', tiered('flex')).setting).not.toHaveProperty('serviceTier');
 	});
 
 	it('refuses a tier for a task that does not run on OpenRouter, and drops one when the task moves off it', () => {
@@ -492,7 +507,7 @@ describe('OpenRouter service tiers', () => {
 		// The tier stays where it was chosen: on Narration's own override.
 		expect(plan.tasks).toEqual([expect.objectContaining({ taskId: 'narrative', parameters: { serviceTier: 'flex' } })]);
 		const after = snapshot({ profiles: [...settings.profiles.values(), ...plan.profiles.map(row => modelProfileSchema.parse(row))],
-			roles: { gameMaster: plan.profiles[0].id, classifier: 'cls', summaries: 'cls' }, overrides: plan.tasks });
+			roles: { gameMaster: plan.profiles[0].id, summaries: 'cls' }, overrides: plan.tasks });
 		expect(resolveModelTaskFromSnapshot('narrative', after).generation.serviceTier).toBe('flex');
 		expect(resolveModelTaskFromSnapshot('strategicWorldBrain', after).generation).not.toHaveProperty('serviceTier');
 	});

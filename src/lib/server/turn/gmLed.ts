@@ -36,8 +36,10 @@ const record = (value: unknown): Record<string, unknown> => value && typeof valu
  * history is written per chapter, arc and saga (by the GameMaster's model too, gmLedModels.ts), so a line
  * of recap on every turn was output nobody read. A `summary` a model still sends is accepted and kept.
  */
+const GM_TIME_RULE = 'Advance the header from the current world clock by the time actually spent in the scene. Roll the date forward at midnight. For travel, sleep or waiting, include the full elapsed time in time_delta (e.g. "8 hours"). No advance for an instant or a recap.';
+
 export const GM_WORLD_UPDATE_FIELDS: ReadonlyArray<readonly [string, string]> = [
-	['time_delta', 'world time the passage covered, such as "20 minutes" or "3 days". Leave out when none passed.'],
+	['time_delta', GM_TIME_RULE],
 	['characters', '[{name, entityId?, description, status, present, currentLocation, currentAction, emotionalState, presentation, appearance, relationship, affinity_delta, affinity_reason, goals, developments, aliases}] for characters whose lasting record changed and for significant named characters the passage introduced. Send only the fields that changed. name is the exact existing name (the player character goes by their own name, never "player"), or the full name of a new character; a new character needs description (who they are) and must be named in full in the passage. status is only "deceased" or "departed" (left the story for good). present says whether they are in the scene as the passage ends. currentAction and emotionalState are a few words each. presentation is current clothing, sent only when it changed; appearance is stable looks; relationship is their standing with the player character. affinity_delta (-20 to 20, usually 1-3) needs affinity_reason. developments is how a person grows over the story: one or two short sentences, each a lasting change in who they are that this passage established (a belief or loyalty that turned, a bond made or broken, a lasting mark on body or mind, a skill gained, a rank or name won or lost, an aim achieved or given up). It applies to the player character as well. Send it only on the turn the change happens: most turns change nobody, and a mood, a single act or something their record already says is not a development. Record lasting changes as developments, not as rewrites of personality or voice. Never register crowds, hypothetical people or passing name-drops.'],
 	['locations', '[{name, description, region, current}] only when the scene moved to another place (its exact name with current: true) or the passage established a new place (with a description). A known place is not described again.'],
 	['items', '[{name, description, location}] for a notable object the passage introduced. Who holds an item, and how many, changes only through effects.'],
@@ -363,7 +365,7 @@ function compactUpdateContract(scene: string) {
 	// requires an event in this passage and a quote, even for a player request.
 	const handoff = /\b(?:hand(?:ed|ing)?|hands over|pass(?:es|ing|ed)?|giv(?:e|es|ing)|gave|deliver\w*|transfer\w*|offer\w*|entrust\w*|surrender\w*|sell\w*|buy\w*|trade\w*)\b/i.test(scene);
 	const guide: Record<string, string> = {
-		time_delta: 'Elapsed time string, e.g. "20 minutes".',
+		time_delta: GM_TIME_RULE,
 		characters: 'Use exact names. New significant people require full name in prose and description. status only deceased or departed (permanent). present at end. affinity_delta -20..20 needs affinity_reason. Only lasting developments; never rewrite personality or voice.',
 		locations: 'New places need description. Mark current only after moving.',
 		items: 'New objects only. Ownership or quantity requires effects.',

@@ -6,7 +6,7 @@ import { z } from 'zod';
  * model. Task IDs are the persisted service IDs, so saved settings, receipts and API
  * call logs written before roles existed stay readable.
  */
-export const modelRoleIds = ['gameMaster', 'classifier', 'summaries', 'decisions', 'authoring', 'image'] as const;
+export const modelRoleIds = ['gameMaster', 'summaries', 'decisions', 'authoring', 'image'] as const;
 export type ModelRoleId = typeof modelRoleIds[number];
 
 export interface ModelRoleDefinition {
@@ -24,9 +24,8 @@ export interface ModelRoleDefinition {
 }
 
 export const MODEL_ROLES: Record<ModelRoleId, ModelRoleDefinition> = {
-	gameMaster: { id: 'gameMaster', label: 'GameMaster', description: 'Narrates turns, runs NPCs and the world, and answers on-demand research.', primary: true, primaryTaskId: 'narrative', requiresExplicitProfile: false },
-	classifier: { id: 'classifier', label: 'Classifier', description: 'Extracts established changes from accepted narration and maintains continuity records.', primary: true, primaryTaskId: 'classifier', requiresExplicitProfile: false },
-	summaries: { id: 'summaries', label: 'Summaries', description: 'Writes chapter and arc histories from source transcript; never establishes new events. In GM-led stories the GameMaster model writes them and this model is the backup.', primary: true, primaryTaskId: 'memory', requiresExplicitProfile: false },
+	gameMaster: { id: 'gameMaster', label: 'GameMaster', description: 'Narrates turns, records world changes, runs NPCs, and answers on-demand research.', primary: true, primaryTaskId: 'narrative', requiresExplicitProfile: false },
+	summaries: { id: 'summaries', label: 'Summaries', description: 'Writes chapter and arc histories from source transcript; never establishes new events. The GameMaster model writes them and this model is the backup.', primary: true, primaryTaskId: 'memory', requiresExplicitProfile: false },
 	decisions: { id: 'decisions', label: 'Decisions', description: 'Optional bounded NPC and faction choices and the per-turn scene floor, through a supported decision model.', primary: true, primaryTaskId: 'actorDecision', requiresExplicitProfile: true, capability: 'decisions' },
 	authoring: { id: 'authoring', label: 'Authoring', description: 'Optional authoring Assistant.', primary: false, primaryTaskId: 'assistant', requiresExplicitProfile: true },
 	image: { id: 'image', label: 'Legacy image settings', description: 'Kept for imported profiles. Manage artwork in Image generation.', primary: false, primaryTaskId: 'imageGeneration', requiresExplicitProfile: true, capability: 'image' },
@@ -44,7 +43,7 @@ export interface ModelTaskDefinition {
 	trigger: ModelTaskTrigger;
 	contract: { input: string; output: string };
 	defaultEnabled: boolean;
-	/** Narration and classification continue when this task is disabled or unavailable. */
+	/** GM-led turns continue when this task is disabled or unavailable. */
 	optional: boolean;
 	/** Task-specific generation bounds layered over the profile; omitted values come from the profile. */
 	parameterDefaults: { temperature?: number; maxTokens?: number };
@@ -57,28 +56,28 @@ const task = (definition: ModelTaskDefinition) => definition;
 
 export const MODEL_TASKS: Record<string, ModelTaskDefinition> = Object.fromEntries([
 	task({ id: 'narrative', label: 'GameMaster narration', description: 'Main story generation and turn authority.', role: 'gameMaster', owner: 'server/turn/orchestrator', trigger: 'every_turn',
-		contract: { input: 'server turn prompt packet', output: 'narration' }, defaultEnabled: true, optional: false, parameterDefaults: {}, budget: { maxRequests: 3 }, status: 'active' }),
-	task({ id: 'classifier', label: 'Turn extraction', description: 'Extracts world-state changes established by accepted narration.', role: 'classifier', owner: 'server/jobs/processor extract_turn_state', trigger: 'every_turn',
-		contract: { input: 'player action + accepted narration', output: 'WorldStateUpdate' }, defaultEnabled: true, optional: false, parameterDefaults: {}, budget: { maxRequests: 2 }, status: 'active' }),
-	task({ id: 'sceneHeader', label: 'Scene header', description: 'Writes the time and place header a saved turn left out, so the world clock and scene location keep moving.', role: 'classifier', owner: 'server/turn/sceneHeader', trigger: 'turn_when_warranted',
-		contract: { input: 'previous header + player action + narration', output: 'one header line' }, defaultEnabled: true, optional: true, parameterDefaults: { temperature: 0.1, maxTokens: 1500 }, budget: { maxRequests: 1 }, status: 'active' }),
-	task({ id: 'gmToolPlanner', label: 'GameMaster tool planner', description: 'Plans bounded GM tool reads before narration when the turn needs them.', role: 'classifier', owner: 'server/engine/agentRuns', trigger: 'turn_when_warranted',
-		contract: { input: 'turn context + tool catalog', output: 'tool calls' }, defaultEnabled: true, optional: true, parameterDefaults: {}, budget: { maxRequests: 6 }, status: 'active' }),
-	task({ id: 'nameGeneration', label: 'Name candidates (retired)', description: 'Retired GM name-candidate helper; no longer runs. Deterministic local NPC naming is separate.', role: 'classifier', owner: 'retired', trigger: 'explicit_tool',
+		contract: { input: 'server turn prompt packet', output: 'narration and world update' }, defaultEnabled: true, optional: false, parameterDefaults: {}, budget: { maxRequests: 3 }, status: 'active' }),
+	task({ id: 'classifier', label: 'Turn extraction (retired)', description: 'The GameMaster handles this during narration.', role: 'gameMaster', owner: 'retired', trigger: 'explicit_tool',
 		contract: { input: 'none', output: 'none' }, defaultEnabled: false, optional: true, parameterDefaults: {}, budget: { maxRequests: 0 }, status: 'retired' }),
-	task({ id: 'sceneImagePrompt', label: 'Scene image prompt (retired)', description: 'Choose an image provider when illustrating the journal.', role: 'classifier', owner: 'retired', trigger: 'explicit_tool',
+	task({ id: 'sceneHeader', label: 'Scene header (retired)', description: 'The GameMaster handles this during narration.', role: 'gameMaster', owner: 'retired', trigger: 'explicit_tool',
 		contract: { input: 'none', output: 'none' }, defaultEnabled: false, optional: true, parameterDefaults: {}, budget: { maxRequests: 0 }, status: 'retired' }),
-	task({ id: 'memory', label: 'Chapter summaries', description: 'Chronological chapter history from a frozen source window. A GM-led story asks the GameMaster model first.', role: 'summaries', owner: 'server/jobs/summaryGeneration', trigger: 'background_job',
+	task({ id: 'gmToolPlanner', label: 'GameMaster tool planner (retired)', description: 'The GameMaster handles this during narration.', role: 'gameMaster', owner: 'retired', trigger: 'explicit_tool',
+		contract: { input: 'none', output: 'none' }, defaultEnabled: false, optional: true, parameterDefaults: {}, budget: { maxRequests: 0 }, status: 'retired' }),
+	task({ id: 'nameGeneration', label: 'Name candidates (retired)', description: 'Retired GM name-candidate helper; no longer runs. Deterministic local NPC naming is separate.', role: 'gameMaster', owner: 'retired', trigger: 'explicit_tool',
+		contract: { input: 'none', output: 'none' }, defaultEnabled: false, optional: true, parameterDefaults: {}, budget: { maxRequests: 0 }, status: 'retired' }),
+	task({ id: 'sceneImagePrompt', label: 'Scene image prompt (retired)', description: 'Choose an image provider when illustrating the journal.', role: 'gameMaster', owner: 'retired', trigger: 'explicit_tool',
+		contract: { input: 'none', output: 'none' }, defaultEnabled: false, optional: true, parameterDefaults: {}, budget: { maxRequests: 0 }, status: 'retired' }),
+	task({ id: 'memory', label: 'Chapter summaries', description: 'Chronological chapter history from a frozen source window. The GameMaster model is tried first.', role: 'summaries', owner: 'server/jobs/summaryGeneration', trigger: 'background_job',
 		contract: { input: 'source accounts window', output: 'chronological memory' }, defaultEnabled: true, optional: false, parameterDefaults: {}, budget: { maxRequests: 8 }, status: 'active' }),
-	task({ id: 'arcCondensation', label: 'Arc summaries', description: 'Condenses ten validated chapters into an arc history, and arcs into sagas. A GM-led story asks the GameMaster model first.', role: 'summaries', owner: 'server/jobs/summaryGeneration', trigger: 'background_job',
+	task({ id: 'arcCondensation', label: 'Arc summaries', description: 'Condenses ten validated chapters into an arc history, and arcs into sagas. The GameMaster model is tried first.', role: 'summaries', owner: 'server/jobs/summaryGeneration', trigger: 'background_job',
 		contract: { input: 'chapter accounts', output: 'chronological memory' }, defaultEnabled: true, optional: false, parameterDefaults: { temperature: 0.3, maxTokens: 4096 }, budget: { maxRequests: 8 }, status: 'active' }),
 	task({ id: 'sagaCondensation', label: 'Saga summaries (retired)', description: 'Retired browser condensation; server saga rollups are deterministic.', role: 'summaries', owner: 'retired', trigger: 'background_job',
 		contract: { input: 'none', output: 'none' }, defaultEnabled: false, optional: true, parameterDefaults: {}, budget: { maxRequests: 0 }, status: 'retired' }),
-	task({ id: 'characterUpdate', label: 'Character continuity', description: 'Each chapter, records how its characters changed: developments, goals, what they now know. A GM-led story asks the GameMaster model first.', role: 'classifier', owner: 'server/engine/characterDrafts', trigger: 'background_job',
+	task({ id: 'characterUpdate', label: 'Character continuity', description: 'Each chapter, records how its characters changed: developments, goals, what they now know. The GameMaster model is tried first.', role: 'summaries', owner: 'server/engine/characterDrafts', trigger: 'background_job',
 		contract: { input: 'chapter evidence + current character', output: 'character continuity proposals' }, defaultEnabled: true, optional: true, parameterDefaults: { temperature: 0.2, maxTokens: 4096 }, budget: { maxRequests: 2 }, status: 'active' }),
-	task({ id: 'loreManagement', label: 'Lore management (retired)', description: 'Retired browser lorebook curation.', role: 'classifier', owner: 'retired', trigger: 'explicit_tool',
+	task({ id: 'loreManagement', label: 'Lore management (retired)', description: 'Retired browser lorebook curation.', role: 'gameMaster', owner: 'retired', trigger: 'explicit_tool',
 		contract: { input: 'none', output: 'none' }, defaultEnabled: false, optional: true, parameterDefaults: {}, budget: { maxRequests: 0 }, status: 'retired' }),
-	task({ id: 'entryRefinement', label: 'Entry refinement (retired)', description: 'Retired browser entry refinement.', role: 'classifier', owner: 'retired', trigger: 'explicit_tool',
+	task({ id: 'entryRefinement', label: 'Entry refinement (retired)', description: 'Retired browser entry refinement.', role: 'gameMaster', owner: 'retired', trigger: 'explicit_tool',
 		contract: { input: 'none', output: 'none' }, defaultEnabled: false, optional: true, parameterDefaults: {}, budget: { maxRequests: 0 }, status: 'retired' }),
 	task({ id: 'smallBrain', label: 'Lore Master research (retired)', description: 'Retired standalone cited synthesis and canon review; no longer runs.', role: 'gameMaster', owner: 'retired', trigger: 'explicit_tool',
 		contract: { input: 'none', output: 'none' }, defaultEnabled: false, optional: true, parameterDefaults: {}, budget: { maxRequests: 0 }, status: 'retired' }),
@@ -251,7 +250,7 @@ export interface ModelTaskProvenance {
 /** Receipt form of ModelTaskProvenance; old receipts without it remain valid. */
 export const modelTaskProvenanceSchema = z.object({
 	taskId: z.string(),
-	role: z.enum(modelRoleIds),
+	role: z.enum([...modelRoleIds, 'classifier']),
 	source: z.enum(['task_override', 'role', 'environment', 'none']),
 	profileId: z.string().nullable(),
 	profileRevision: z.number().int().nullable(),
@@ -296,7 +295,7 @@ export interface ModelKeyStatus {
 }
 
 /** Roles that fall back to the server environment when they have no profile. */
-export type ModelEnvironmentDefaultRole = 'gameMaster' | 'classifier' | 'summaries';
+export type ModelEnvironmentDefaultRole = 'gameMaster' | 'summaries';
 
 /** What "Server default" resolves to for a core role, computed even while the role has a profile. */
 export interface ModelEnvironmentDefault {

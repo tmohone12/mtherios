@@ -37,7 +37,7 @@ try {
 		const { resolveServiceGeneration } = await load('engine/llmSettings');
 		const { closeDb } = await load('db/client');
 		// Read a single already assigned profile. The comparison never opens a campaign.
-		const service = await resolveServiceGeneration('classifier').finally(closeDb);
+		const service = await resolveServiceGeneration('narrative').finally(closeDb);
 		const {profile,generation} = service;
 		assert(profile?.providerType==='nanogpt' && generation.model===sceneModel && profile.apiKey,
 			'The existing NanoGPT GLM 5.3 Flash profile is unavailable. No fallback.');

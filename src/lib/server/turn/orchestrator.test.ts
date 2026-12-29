@@ -1,3 +1,4 @@
+import { parseStateExtractionResult } from './worldUpdate';
 import { reuseGenerationResult } from '$lib/server/engine/generationAccounting';
 import { emptyServerGenerationUsage } from './provider';
 import { describe, expect, it, vi } from 'vitest';
@@ -19,15 +20,11 @@ import {
 	GM_RECALL_COMMANDS,
 	buildGmTurnReceipt,
 	buildResolvedRollNarration,
-	buildStateExtractionRepairPrompt,
-	buildStateExtractionResponseSchema,
 	buildTurnContextReceipt,
 	buildTurnPerformanceSummary,
 	timingFromResult,
 	calculateDynamicContextBudget,
 	chaptersForPromptContinuity,
-	classifierGenerationMaxTokens,
-	classifierRepairGeneration,
 	chooseDeterministicEvidenceFollowUp,
 	emptyGmTimelineBrief,
 	gmToolActivityLabel,
@@ -44,12 +41,9 @@ import {
 	parseGmExplorationPlan,
 	parseActorDecisionProposal,
 	reusableAgentJevDecision,
-	parseStateExtractionResult,
-	publishDeferredGmReceipt,
 	resolveNarrationRoll,
 	playerSheetForTurn,
 	runGmExplorationLoop,
-	shouldExtractDurableState,
 	shouldPrefetchWikiContext,
 	wikiContextMaxChars,
 	shouldQueueChapterSummaryWithoutState,
@@ -712,43 +706,6 @@ describe('GM exploration harness', () => {
 		expect(reactions[0]).toMatchObject(guidance);
 	});
 
-	it('publishes the deferred receipt in the same transaction that makes its job visible', async () => {
-		let visibleJob = false;
-		let visibleReceipt: ReturnType<typeof buildGmTurnReceipt> | null = null;
-		const contextReceipt = buildTurnContextReceipt({ turnId: 'turn_1', storyId: 'story_1' });
-
-		const published = await publishDeferredGmReceipt({
-			transaction: async (work) => {
-				let stagedJob = false;
-				let stagedReceipt: ReturnType<typeof buildGmTurnReceipt> | null = null;
-				const result = await work({
-					enqueue: async () => {
-						stagedJob = true;
-						return 'job_extract_1';
-					},
-					persist: async (receipt) => {
-						stagedReceipt = receipt;
-						return true;
-					},
-				});
-				expect(visibleJob).toBe(false);
-				expect(visibleReceipt).toBeNull();
-				visibleJob = stagedJob;
-				visibleReceipt = stagedReceipt;
-				return result;
-			},
-			buildReceipt: (jobId) => buildGmTurnReceipt({
-				observations: [], contextReceipt, statePatchCount: 0, eventCount: 0, memoryNodeCount: 0,
-				stateExtractionMode: 'deferred', stateExtractionStatus: 'queued', stateExtractionJobId: jobId,
-				warningCount: 0,
-			}),
-		});
-
-		expect(visibleJob).toBe(true);
-		expect(visibleReceipt).toMatchObject({ stateExtractionStatus: 'queued', stateExtractionJobId: 'job_extract_1' });
-		expect(published.receipt).toBe(visibleReceipt);
-	});
-
 	it('persists degraded context sources in the GM receipt', () => {
 		const contextReceipt = buildTurnContextReceipt({
 			turnId: 'turn_1',
@@ -895,10 +852,8 @@ describe('turn orchestrator prompt budgeting', () => {
 	});
 
 	it('keeps chapter cadence alive when a committed turn has no state patch', () => {
-		expect(shouldQueueChapterSummaryWithoutState('none', { eventIds: 0, memoryNodeIds: 0, patchIds: 0 })).toBe(true);
-		expect(shouldQueueChapterSummaryWithoutState('sync', { eventIds: 0, memoryNodeIds: 0, patchIds: 0 })).toBe(true);
-		expect(shouldQueueChapterSummaryWithoutState('deferred', { eventIds: 0, memoryNodeIds: 0, patchIds: 0 })).toBe(false);
-		expect(shouldQueueChapterSummaryWithoutState('sync', { eventIds: 1, memoryNodeIds: 0, patchIds: 0 })).toBe(false);
+		expect(shouldQueueChapterSummaryWithoutState({ eventIds: 0, memoryNodeIds: 0, patchIds: 0 })).toBe(true);
+		expect(shouldQueueChapterSummaryWithoutState({ eventIds: 1, memoryNodeIds: 0, patchIds: 0 })).toBe(false);
 	});
 
 	it('keeps only chapters not represented by an arc for prompt continuity', () => {
@@ -1143,31 +1098,7 @@ describe('turn orchestrator prompt budgeting', () => {
 		}
 	});
 
-	it('builds a strict state extraction response schema', () => {
-		const responseSchema = buildStateExtractionResponseSchema();
-
-		expect(responseSchema).toMatchObject({
-			name: 'mtherios_state_patch',
-			strict: true,
-			schema: {
-				type: 'object',
-				additionalProperties: false,
-				required: ['update', 'dueEventFeedback'],
-				properties: {
-					dueEventFeedback: { type: 'array' },
-					update: {
-						type: 'object',
-						properties: {
-							characters: { type: 'array' },
-							timeline_events: { type: 'array' },
-						},
-					},
-				},
-			},
-		});
-		expect(responseSchema.schema).not.toHaveProperty('$schema');
-	});
-	it('keeps a feedback-only classifier response even when there is no state patch', () => {
+	it('keeps a feedback-only GM response even when there is no state patch', () => {
 		const parsed = parseStateExtractionResult(JSON.stringify({ update: {}, dueEventFeedback: [
 			{ id: 'event_harbor', outcome: 'realized', evidenceSpan: 'The harbor guard closes the gate.' },
 		] }));
@@ -1219,11 +1150,11 @@ describe('turn orchestrator prompt budgeting', () => {
 		} }))).toThrow(/evidenceSpan/);
 	});
 
-	it('rejects empty or malformed classifier output before it can be logged as success', () => {
-		expect(() => parseStateExtractionResult('')).toThrow(/empty state extraction response/i);
+	it('rejects empty or malformed GM output before it can be logged as success', () => {
+		expect(() => parseStateExtractionResult('')).toThrow(/empty/i);
 		expect(() => parseStateExtractionResult('{')).toThrow();
 		expect(() => parseStateExtractionResult('{"update":{"characters":"not-an-array"}}'))
-			.toThrow(/invalid state extraction response/i);
+			.toThrow(/invalid/i);
 
 		expect(parseStateExtractionResult('{"update":{"characters":[]}}')).toMatchObject({
 			operationCount: 0,
@@ -1231,21 +1162,7 @@ describe('turn orchestrator prompt budgeting', () => {
 		});
 	});
 
-	it('uses one lower-reasoning repair when extraction exhausts its output limit', () => {
-		expect(classifierRepairGeneration({ maxTokens: 4096, reasoningEffort: 'high' }, { finishReason: 'length' }))
-			.toEqual({ maxTokens: 8192, reasoningEffort: 'low' });
-	});
-
-	it('builds a compact classifier repair and accepts common safe provider variants', () => {
-		const prompt = buildStateExtractionRepairPrompt({
-			playerText: 'I hand Mira the seal.',
-			narration: 'Mira accepts it.',
-			attemptedOutput: '',
-			validationError: 'empty response',
-		});
-		expect(prompt).toContain('Prior output:\n(empty)');
-		expect(prompt).toContain('Validation error: empty response');
-		expect(prompt).not.toContain('exact JSON Schema');
+	it('accepts common safe provider variants', () => {
 		expect(parseStateExtractionResult('{"update":{"update":{"characters":[{"name":"Mira","status":"dead"}]}}}').update.characters)
 			.toEqual([expect.objectContaining({ name: 'Mira', status: 'deceased' })]);
 	});
@@ -1269,7 +1186,7 @@ describe('turn orchestrator prompt budgeting', () => {
 			]);
 		expect(parseStateExtractionResult('{"update":{"characters":{}}}')).toMatchObject({ operationCount: 0 });
 		expect(() => parseStateExtractionResult('{"update":{"characters":{"Amaterasu":"present"}}}'))
-			.toThrow(/invalid state extraction response/i);
+			.toThrow(/invalid/i);
 		expect(parseStateExtractionResult('{"update":{"locations":{"name":"Inner Residence","current":true},"relationships":{"from":"Vael","to":"Amaterasu","type":"intimate"}}}').update)
 			.toMatchObject({
 				locations: [expect.objectContaining({ name: 'Inner Residence', current: true })],
@@ -1277,11 +1194,6 @@ describe('turn orchestrator prompt budgeting', () => {
 			});
 		expect(parseStateExtractionResult('{"update":{"location":{"name":"Inner Residence","current":true}}}').update.locations)
 			.toEqual([expect.objectContaining({ name: 'Inner Residence', current: true })]);
-	});
-
-	it('uses configured classifier tokens', () => {
-		expect(classifierGenerationMaxTokens({ maxTokens: 4096 })).toBe(4096);
-		expect(classifierGenerationMaxTokens({})).toBe(2048);
 	});
 
 	it('reserves provider output and framing before allocating dynamic context', () => {
@@ -1298,17 +1210,6 @@ describe('turn orchestrator prompt budgeting', () => {
 		})).toEqual({ maxDynamicContextTokens: 3_680, availableTokens: 3_680, clamped: true });
 	});
 
-	it('skips extraction only for explicit durable no-op turns', () => {
-		expect(shouldExtractDurableState(
-			'I wait and watch.',
-			'Nothing lasting changes; the hall remains as it was.',
-		)).toBe(false);
-		expect(shouldExtractDurableState(
-			'I hand Mara the sealed letter.',
-			'Mara accepts the letter and promises to carry it to the harbor.',
-		)).toBe(true);
-	});
-
 	it('builds turn waterfall diagnostics for generation speed debugging', () => {
 		const summary = buildTurnPerformanceSummary({
 			turnId: 'turn-1',
@@ -1316,7 +1217,7 @@ describe('turn orchestrator prompt budgeting', () => {
 			totalMs: 1962,
 			model: 'gpt-test',
 			profile: 'openai',
-			stateExtractionMode: 'deferred',
+			stateExtractionMode: 'sync',
 			stablePromptHash: 'stable-hash',
 			dynamicContextHash: 'dynamic-hash',
 			recentMessageCount: 8,
@@ -1339,7 +1240,7 @@ describe('turn orchestrator prompt budgeting', () => {
 			},
 			generationTimings: [
 				{ operation: 'turn.narration', serviceId: 'narrative', model: 'gpt-test', status: 'success', durationMs: 900, timeToFirstTokenMs: 123, retryCount: 2, requestTokens: 1000, responseTokens: 150, totalTokens: 1150, providerCostUsd: 0.012 },
-				{ operation: 'turn.state_extraction', serviceId: 'classifier', model: 'gpt-test-mini', status: 'success', durationMs: 320, timeToFirstTokenMs: null, retryCount: 0, requestTokens: 300, responseTokens: 40, totalTokens: 340, providerCostUsd: 0.003 },
+				{ operation: 'turn.decisions', serviceId: 'decisions', model: 'gpt-test-mini', status: 'success', durationMs: 320, timeToFirstTokenMs: null, retryCount: 0, requestTokens: 300, responseTokens: 40, totalTokens: 340, providerCostUsd: 0.003 },
 			],
 			timings: [
 				{ phase: 'turn.service_config.narrative', durationMs: 40 },
@@ -1351,7 +1252,6 @@ describe('turn orchestrator prompt budgeting', () => {
 				{ phase: 'turn.prompt_assembly', durationMs: 12 },
 				{ phase: 'turn.persistence.allocate_position_version', durationMs: 20 },
 				{ phase: 'turn.persistence.entries', durationMs: 60 },
-				{ phase: 'turn.state_extraction.enqueue', durationMs: 15 },
 				{ phase: 'turn.campaign_vault.append_evidence', durationMs: 180 },
 				{ phase: 'turn.final_response.readback', durationMs: 275 },
 			],
@@ -1406,8 +1306,8 @@ describe('turn orchestrator prompt budgeting', () => {
 				providerRetries: 2,
 				providerTimeoutHit: false,
 				persistMs: 80,
-				stateExtractionMode: 'deferred',
-				stateExtractionMs: 15,
+				stateExtractionMode: 'sync',
+				stateExtractionMs: 0,
 				vaultAppendMs: 180,
 				projectionBuildMs: 275,
 				cacheHit: true,

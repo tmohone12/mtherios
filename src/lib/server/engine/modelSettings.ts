@@ -161,7 +161,7 @@ function environmentDefault(role: ModelRoleId): { profile: ModelProfile | null; 
 	}
 }
 
-const ENVIRONMENT_DEFAULT_ROLES: readonly ModelEnvironmentDefaultRole[] = ['gameMaster', 'classifier', 'summaries'];
+const ENVIRONMENT_DEFAULT_ROLES: readonly ModelEnvironmentDefaultRole[] = ['gameMaster', 'summaries'];
 
 /** Provider, endpoint and key name of each core role's server default, for the probe's key guard. */
 export function environmentDefaultConnections(): Array<{ providerType: string; baseUrl: string | null; apiKeyRef: string | null }> {
@@ -427,6 +427,7 @@ export function validateModelSettingsSave(input: ModelSettingsSave, profiles: Ma
 	for (const task of input.tasks) {
 		const definition = modelTaskDefinition(task.taskId);
 		if (!definition) throw new Error(`Unknown model task "${task.taskId}".`);
+		if (['classifier', 'sceneHeader', 'gmToolPlanner'].includes(definition.id)) throw new Error(`${definition.label} is retired.`);
 		for (const id of [task.profileId, ...task.fallbackProfileIds]) if (id && !profiles.has(id)) throw new Error(`Unknown profile "${id}" for ${definition.label}.`);
 		const profile = task.profileId ? profiles.get(task.profileId) : null;
 		if (profile && MODEL_ROLES[definition.role].capability === 'decisions' && !supportsDecisionModel(profile.providerType, profile.model)) {
@@ -470,10 +471,16 @@ async function writeModelSettings(tx: Tx, input: ModelSettingsSave): Promise<voi
 	}
 	if (input.clearTaskIds.length) await tx.delete(modelTaskOverrides).where(inArray(modelTaskOverrides.taskId, input.clearTaskIds));
 	if (input.deleteProfileIds.length) {
-		const [roles, overrides] = await Promise.all([
+		const [savedRoles, overrides] = await Promise.all([
 			tx.select({ role: modelRoles.role, profileId: modelRoles.profileId, fallbacks: modelRoles.fallbackProfileIds }).from(modelRoles),
 			tx.select({ taskId: modelTaskOverrides.taskId, profileId: modelTaskOverrides.profileId, fallbacks: modelTaskOverrides.fallbackProfileIds }).from(modelTaskOverrides),
 		]);
+		// Release the hidden role's references only on explicit deletion of a profile it used.
+		const roles = savedRoles.filter(row => row.role !== 'classifier');
+		const retired = savedRoles.find(row => row.role === 'classifier');
+		if (retired && input.deleteProfileIds.some(id => retired.profileId === id || retired.fallbacks.includes(id))) {
+			await tx.delete(modelRoles).where(eq(modelRoles.role, 'classifier'));
+		}
 		for (const id of input.deleteProfileIds) {
 			const users = [...roles.filter(row => row.profileId === id || row.fallbacks.includes(id)).map(row => MODEL_ROLES[row.role as ModelRoleId]?.label ?? row.role),
 				...overrides.filter(row => row.profileId === id || row.fallbacks.includes(id)).map(row => modelTaskDefinition(row.taskId)?.label ?? row.taskId)];

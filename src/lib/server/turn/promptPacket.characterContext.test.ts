@@ -959,6 +959,38 @@ describe('server turn prompt character context', () => {
 		expect(prompt.prompt).not.toContain('The distant scout knows the watch password.');
 	});
 
+	it('keeps a returning actor and their learned belief in compact mode despite a stale absent flag', () => {
+		const ctx = context();
+		ctx.entities.find((entity) => entity.id === 'npc_maera')!.state = { present: false };
+		ctx.recentEntries[1].content = '[ Maera Belaerys\'s Study ]\nMaera Belaerys returns to the study and stands beside Aurion.';
+		ctx.beliefs = [row({ id: 'belief_return', believerEntityId: 'npc_maera', subjectEntityId: null,
+			belief: `${'Conversation recap: they discussed the harbor. '.repeat(20)}\nNPC learned: The delivery password is silver cranes cross at dawn.`,
+			confidence: 1 }) as unknown as TurnContext['beliefs'][number]];
+
+		const prompt = buildTurnPrompt(ctx, packet('I ask Maera to recall the delivery password.'), 'entry_current', compact);
+
+		expect(prompt.prompt).toContain('Maera Belaerys: NPC learned: The delivery password is silver cranes cross at dawn.');
+		expect(prompt.prompt).toContain('[Key History]: present in the current scene');
+		expect(prompt.prompt).not.toContain('not currently visible');
+		expect(prompt.contextRecords.some((record) => record.kind === 'beliefs' && record.id === 'belief_return')).toBe(true);
+	});
+
+	it.each([
+		'“Listen. Maera Belaerys stands beside Aurion. That is the rumor.”',
+		'If Maera Belaerys stands beside Aurion, the guards will be relieved.',
+		'Maera Belaerys turns down the invitation by letter.',
+		'Maera Belaerys stands beside Aurion. Maera Belaerys leaves the room.',
+	])('does not restore an absent actor from indirect or outdated evidence: %s', (text) => {
+		const ctx = context();
+		ctx.entities.find(entity => entity.id === 'npc_maera')!.state = { present: false };
+		ctx.recentEntries[1].content = `[ Study ]\n${text}`;
+		ctx.beliefs = [row({ id: 'belief_absent', believerEntityId: 'npc_maera', subjectEntityId: null,
+			belief: 'NPC learned: The key is in the garden.', confidence: 1 }) as unknown as TurnContext['beliefs'][number]];
+		const prompt = buildTurnPrompt(ctx, packet('I ask Maera about the key.'), 'entry_current', compact);
+		expect(prompt.contextRecords.some(record => record.id === 'belief_absent')).toBe(false);
+		expect(prompt.prompt).not.toContain('The key is in the garden.');
+	});
+
 	it('keeps OOC exchanges out of narrator history and labels private thoughts', () => {
 		const ctx = context();
 		ctx.recentEntries.push(

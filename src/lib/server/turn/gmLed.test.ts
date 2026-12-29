@@ -4,7 +4,7 @@ import {
 	createGmWorldUpdateStream, GM_LED_PASSAGE_INSTRUCTION, GM_LED_TURN_REMINDER, GM_WORLD_UPDATE_FIELDS, gmLedTurnContext, NARRATION_ONLY_INSTRUCTION, gmLedInstruction, gmLedReply, gmWorldUpdateQuoteProblems, guessAddressee, readGmWorldUpdateArgs,
 	renderGmLedDueEvents, splitGmWorldUpdate,
 } from './gmLed';
-import { parseStateExtractionResult } from './orchestrator';
+import { parseStateExtractionResult } from './worldUpdate';
 import { parseJsonFromGeneratedText, type ServerGenerationMessage } from './provider';
 
 const passage = '[ 09:50 | Day 3 | Volantis - the Red Temple ]\nKinvara presses the sealed letter into his hand. "From Malaquo," she says, and the brazier behind her gutters as if the name itself had weight. Ser Dalton Hollard, the temple\'s new captain of guards, watches from the door with one hand on his sword. The blade nicks Aurion\'s palm as he breaks the seal.';

@@ -30,15 +30,15 @@ afterEach(() => { keys.environment = {}; });
 describe('Legacy Sogni profiles have no runnable tasks', () => {
 	it('cannot re-enable retired tasks through a saved profile or key', () => {
 		keys.environment = { SOGNI_API_KEY: 'k' };
-		const resolved = resolveModelTaskFromSnapshot('imageGeneration', snapshot({ gameMaster: 'text', classifier: 'text', summaries: 'text', image: 'sogni-img' }));
+		const resolved = resolveModelTaskFromSnapshot('imageGeneration', snapshot({ gameMaster: 'text', summaries: 'text', image: 'sogni-img' }));
 		expect(resolved.provenance).toMatchObject({ status: 'retired', enabled: false });
 		expect(resolved.profile).toBeNull();
-		expect(resolveModelTaskFromSnapshot('sceneImagePrompt', snapshot({ classifier: 'text' })).provenance.status).toBe('retired');
+		expect(resolveModelTaskFromSnapshot('sceneImagePrompt', snapshot({ gameMaster: 'text' })).provenance.status).toBe('retired');
 	});
 
 	it('never resolves for narration, even when a saved row points a text role at it', () => {
 		keys.environment = { SOGNI_API_KEY: 'k' };
-		const resolved = resolveModelTaskFromSnapshot('narrative', snapshot({ gameMaster: 'sogni-img', classifier: 'text', summaries: 'text' }));
+		const resolved = resolveModelTaskFromSnapshot('narrative', snapshot({ gameMaster: 'sogni-img', summaries: 'text' }));
 		expect(resolved.missingReason).toBe('Model configuration needed: Sogni makes images only and cannot run GameMaster. Choose a text model in Settings → Models.');
 	});
 

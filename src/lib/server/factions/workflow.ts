@@ -45,7 +45,7 @@ export async function withFactionLane<T>(work: () => Promise<T>, storyId?: strin
   // held until turn completion or backing off after a failure is not runnable.
   if (storyId) {
    const [interactive] = await tx.select({ id: backendJobs.id }).from(backendJobs).where(and(
-    eq(backendJobs.storyId, storyId), inArray(backendJobs.type, ['extract_turn_state', 'refresh_scene_checkpoint']),
+    eq(backendJobs.storyId, storyId), eq(backendJobs.type, 'refresh_scene_checkpoint'),
     or(eq(backendJobs.status, 'running'), and(inArray(backendJobs.status, ['queued', 'retry']),
      lte(backendJobs.runAfter, new Date().toISOString()), lt(backendJobs.attemptCount, backendJobs.maxAttempts),
      sql`coalesce(${backendJobs.payload}->>'execution','') <> 'api'`)),

@@ -138,7 +138,7 @@ export async function lookupServiceTiers(model: string): Promise<ModelServiceTie
 }
 
 /** Tasks that write api_call_logs rows, one per role row that shows a recent-calls line. */
-export const RECENT_CALL_TASK_IDS = ['narrative', 'classifier', 'memory', 'actorDecision'] as const;
+export const RECENT_CALL_TASK_IDS = ['narrative', 'memory', 'actorDecision'] as const;
 export type RecentCallTaskId = typeof RECENT_CALL_TASK_IDS[number];
 const RECENT_CALL_LIMIT = 20;
 

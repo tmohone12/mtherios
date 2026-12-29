@@ -29,7 +29,7 @@ function view(revision: string, characterUpdateEnabled: boolean | null = null): 
 				limits: { maxTokens: null, contextWindowTokens: null, maxRequests: definition.budget.maxRequests }, settingsRevision: revision, status: 'disabled', reason: null,
 			},
 		})),
-		environmentDefaults: { gameMaster: null, classifier: null, summaries: null },
+		environmentDefaults: { gameMaster: null, summaries: null },
 		keys: [],
 		retiredOverrides: [],
 	};
@@ -166,19 +166,17 @@ describe('model settings client', () => {
 				{ status: 'error', model: 'z-ai/glm-5.2', createdAt: '2026-10-21T12:50:00.000Z' },
 			] } },
 			{ status: 'failed', error: 'Database unavailable.' },
-			{ status: 'succeeded', result: { logs: [] } },
 			{ status: 'succeeded', result: { logs: [{ status: 'success', model: 'old-model', createdAt: '2026-10-19T12:00:00.000Z' }] } },
 		]);
 		const calls = await loadRecentCalls();
 		expect(requests.map(request => request.args)).toEqual([
-			{ serviceId: 'narrative', limit: 20 }, { serviceId: 'classifier', limit: 20 }, { serviceId: 'memory', limit: 20 }, { serviceId: 'actorDecision', limit: 20 },
+			{ serviceId: 'narrative', limit: 20 }, { serviceId: 'memory', limit: 20 }, { serviceId: 'actorDecision', limit: 20 },
 		]);
 		expect(calls.narrative).toEqual({ count: 2, failed: 1, latestAt: '2026-10-21T12:57:00.000Z', latestModel: 'z-ai/glm-5.3' });
-		expect(calls.classifier).toBeNull();
+		expect(calls.memory).toBeNull();
 		const now = Date.parse('2026-10-21T13:00:00.000Z');
 		expect(recentCallsLine(calls.narrative, 'z-ai/glm-5.3', now)).toBe('Last 2 calls: 1 failed · latest 3 min ago');
-		expect(recentCallsLine(calls.memory, 'z-ai/glm-5.3-flash', now)).toBe('No calls recorded yet');
 		expect(recentCallsLine(calls.actorDecision, '~typesafe/jev-latest', now)).toBe('Last call: none failed · latest 2 d ago · earlier calls used old-model');
-		expect(recentCallsLine(calls.classifier, null, now)).toBeNull();
+		expect(recentCallsLine(calls.memory, null, now)).toBeNull();
 	});
 });
