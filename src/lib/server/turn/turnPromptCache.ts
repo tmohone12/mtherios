@@ -1,3 +1,4 @@
+import { turnInputTokenCap } from './inputCap';
 import { eq } from 'drizzle-orm';
 import { getDb } from '$lib/server/db/client';
 import { stories } from '$lib/server/db/schema';
@@ -107,6 +108,7 @@ type NarratorPrefixSource = Pick<PreparedTurnContext, 'oocMode' | 'narrativeProf
 export function narratorGenerationOptions(prepared: NarratorPrefixSource) {
 	return {
 		profile: prepared.narrativeProfile,
+		...(!prepared.oocMode ? { maxInputTokens: turnInputTokenCap() } : {}),
 		model: prepared.narrativeGeneration.model,
 		temperature: prepared.narrativeGeneration.temperature,
 		reasoningEffort: prepared.narrativeGeneration.reasoningEffort,

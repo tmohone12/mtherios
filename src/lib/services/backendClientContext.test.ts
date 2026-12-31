@@ -12,6 +12,25 @@ it('sends the fixed 20-turn and 10-chapter cadence on the legacy wire keys', () 
 		.toMatchObject({ chapterThreshold: 20, postChapterBuffer: 0, chaptersPerArc: 10 });
 });
 
+it('ignores legacy economy mode input and preserves custom limits', () => {
+	const input = {
+		characters: [],
+		locations: [],
+		economyMode: true,
+		backendMemoryTokenBudget: 1800,
+		contextBudget: 32000,
+		recentDialogueTurns: 20,
+	} as Parameters<typeof buildBackendClientContext>[0];
+	const context = buildBackendClientContext(input);
+
+	expect(context).toMatchObject({
+		memoryTokenBudget: 1800,
+		contextBudget: 32000,
+		recentDialogueTurns: 20,
+	});
+	expect(context).not.toHaveProperty('economyMode');
+});
+
 describe('backend client context', () => {
 	it('sends only scene-relevant NPCs instead of every active character', () => {
 		const context = buildBackendClientContext({

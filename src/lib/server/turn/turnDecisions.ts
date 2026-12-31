@@ -347,7 +347,7 @@ export interface ProcessTurnOptions {
 	/** Validated state changes from the GameMaster's final passage. */
 	gmWorldUpdate?: GmWorldUpdate | null;
 	/** The primary GM request includes the update contract and reminder, not just the base prompt. */
-	gmRequest?: { system: string; dynamic: string; action: string };
+	gmRequest?: { system: string; dynamic: string; action: string; closing?: { messages: Array<{ content: string }>; prompt: string } };
 	onNarrationChunk?: (chunk: string) => void | Promise<void>;
 	runGmTool?: (call: GmExplorationToolCall & { id: string; round: number; signal?: AbortSignal }) => Promise<unknown>;
 	onGmActivity?: (activity: GmActivity) => void | Promise<void>;

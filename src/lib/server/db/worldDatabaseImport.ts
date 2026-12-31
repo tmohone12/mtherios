@@ -37,7 +37,7 @@ import {
 	storyThreads,
 } from '$lib/server/db/schema';
 import { enqueueImportProjectionJobs, enqueueStoryVaultSyncJob } from '$lib/server/jobs/outbox';
-import { deleteStoryVaultArtifacts } from '$lib/server/wiki/storyVault';
+import { invalidateStoryVaultManifest } from '$lib/server/wiki/storyVault';
 import { memoryImportanceSchema, memoryNodeTypeSchema, storyEventTypeSchema } from '$lib/contracts/memory';
 import { locationMapAssetExportSchema, TERMINAL_WORLD_DATABASE_SCHEMA_VERSION, worldDatabaseImportRequestSchema } from '$lib/contracts/worldDatabase';
 import { locationMapBodySchema, type LocationMapBody } from '$lib/contracts/locationMap';
@@ -1189,14 +1189,9 @@ export async function importWorldDatabaseBundle(input: unknown, recovery?: impor
 		warnings.push(`Source history for ${skippedContentTypeHistory.length} content type(s) was not merged into compatible existing destination types: ${skippedContentTypeHistory.join(', ')}.`);
 	if (existing && request.options.replaceExisting) {
 		try {
-			const cleanup = await deleteStoryVaultArtifacts(storyId);
-			if (cleanup.qdrantError) {
-				const warning = `Imported replacement committed, but old generated wiki artifacts could not be fully deleted: ${cleanup.qdrantError}`;
-				warnings.push(warning);
-				console.warn(`[WorldDatabaseImport] ${warning}`);
-			}
+			await invalidateStoryVaultManifest(storyId);
 		} catch (error) {
-			const warning = `Imported replacement committed, but old generated wiki artifacts could not be deleted: ${error instanceof Error ? error.message : String(error)}`;
+			const warning = `Imported replacement committed, but the wiki manifest could not be invalidated: ${error instanceof Error ? error.message : String(error)}`;
 			warnings.push(warning);
 			console.warn(`[WorldDatabaseImport] ${warning}`);
 		}

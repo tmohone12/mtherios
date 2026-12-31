@@ -14,7 +14,7 @@ const SYSTEM_BRIEF = `MythEngine terminal agent
 Authority model:
   - The terminal Node/SvelteKit process owns runtime and API orchestration.
   - Postgres is canon; transcript and source refs are evidence.
-  - Qdrant and story vault/wiki files are rebuildable projections.
+  - Story vault/wiki files and search indexes are rebuildable projections.
   - Browser IndexedDB is cache and queued UI intent, never canon.
 
 Safe repair rule:
@@ -104,14 +104,14 @@ class Agent {
 	help() {
 		console.log(`Commands
   system                         Print terminal/canon architecture brief
-  status [storyId]               Backend, db, qdrant, wiki, and job health
+  status [storyId]               Backend, db, wiki, and job health
   stories                        List terminal stories
   schema [file]                  Show database schema, or write JSON to file
   jobs [storyId]                 Show job backlog and failures
   drain [storyId]                Run due backend jobs until empty
   record <type> <id>             Fetch a canonical record
   patch <type> <id>              Patch a record with validated manual-edit metadata
-  reindex <storyId>              Rebuild Qdrant/search projection from canon
+  reindex <storyId>              Rebuild the search projection from canon
   wiki <storyId> [--index]       Manually sync story vault/wiki projection
   fix <storyId>                  Drain jobs and reindex canon without wiki regen
   export <storyId> <file>        Export world database bundle
@@ -132,13 +132,11 @@ class Agent {
 		const query = storyId ? `?storyId=${encodeURIComponent(storyId)}` : '';
 		const payload = await this.request(`/api/app/status${query}`, { timeoutMs: 15_000 });
 		const jobs = asRecord(payload.jobs);
-		const services = asRecord(payload.services);
 		const config = asRecord(payload.config);
 		console.log('');
 		console.log(`mode:     ${payload.mode ?? 'unknown'}`);
 		console.log(`data:     ${config.dataRoot ?? 'unknown'}`);
 		console.log(`database: ${config.databaseConfigured ? 'configured' : 'not configured'}`);
-		console.log(`qdrant:   ${serviceText(services.qdrant)}`);
 		console.log(`jobs:     total=${jobs.total ?? 0} ready=${jobs.ready ?? 0} failed=${jobs.failed ?? 0}`);
 		console.log('');
 	}
@@ -363,12 +361,6 @@ function splitCommand(line) {
 	}
 	if (current) args.push(current);
 	return args;
-}
-
-function serviceText(value) {
-	const service = asRecord(value);
-	if (service.ok) return `ok${service.status ? ` (${service.status})` : ''}`;
-	return `down${service.error ? ` (${service.error})` : ''}`;
 }
 
 function asRecord(value) {

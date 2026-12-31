@@ -52,12 +52,12 @@ try {
 	assert(files.includes(last));
 	for (const file of files.filter(f=>f<last)) copyFileSync(resolve('drizzle',file),resolve(dir,file));
 	for (const key of Object.keys(process.env)) {
-		if (/^(MTHERIOS_|MYTHENGINE_|DATABASE_URL|QDRANT_|MEMORY_EMBEDDING_|WIKI_EMBED_|.*(_KEY|_TOKEN|_SECRET)$)/i.test(key)) delete process.env[key];
+		if (/^(MTHERIOS_|MYTHENGINE_|DATABASE_URL|MEMORY_EMBEDDING_|WIKI_EMBED_|.*(_KEY|_TOKEN|_SECRET)$)/i.test(key)) delete process.env[key];
 	}
 	for (const prefix of ['MYTHENGINE_', 'MTHERIOS_']) Object.assign(process.env,{
 		[prefix+'DATABASE_URL']:url,[prefix+'CONFIG']:config,[prefix+'DATA_ROOT']:scratch,
 		[prefix+'TURN_JOBS']:'false',[prefix+'WIKI_AUTO_INDEX']:'false',[prefix+'TEST_LOCAL_ONLY']:'true',
-		[prefix+'QDRANT_URL']:'http://127.0.0.1:1',[prefix+'OLLAMA_URL']:'http://127.0.0.1:1',
+		[prefix+'OLLAMA_URL']:'http://127.0.0.1:1',
 	});
 	Object.assign(process.env,{DATABASE_URL:url,MYTHENGINE_SCENE_EVIDENCE:'0',NODE_ENV:'test'});
 	for (let attempt=1; ; attempt++) {

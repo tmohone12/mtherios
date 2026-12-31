@@ -32,13 +32,8 @@ const sampleInput = {
 	],
 	relatedFactions: ['- Linked to [[Harbor Compact]]'],
 	relationships: ['- Mira trusts [[Korrin Vale]]'],
-	beliefsHeld: ['- The coast guard is underfunded.'],
-	beliefsAbout: ['- Rivals usually overpay first and pay less later.'],
 	relatedEvents: ['- [[Event: Dockside Accord|Dockside Accord]] (agreement, public)'],
 	relatedMemory: ['- [[Memory: Harbor Nightfall|Harbor Nightfall]] (incident, importance 7)'],
-	sourceEntryIds: ['entry_01JZ'],
-	sourceEventIds: ['event_01JZ'],
-	canonState: { knownFor: 'smuggling', risk: 'high' },
 };
 
 afterEach(async () => {

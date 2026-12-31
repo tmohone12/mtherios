@@ -35,5 +35,6 @@ describe('System page background jobs retirement', () => {
 		expect(panel).toContain('Knowledge index');
 		expect(panel).toContain('Prompt cache');
 		expect(panel).toContain('Data location');
+		expect(panel).not.toMatch(/qdrant/i);
 	});
 });

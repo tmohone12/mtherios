@@ -464,7 +464,6 @@ function printDeleted(payload, json) {
 	console.log(`Deleted backend story ${payload.storyId}`);
 	if (payload.artifactCleanup) {
 		console.log(`  vault deleted:  ${payload.artifactCleanup.vaultDeleted ? 'yes' : 'no'}`);
-		console.log(`  qdrant deleted: ${payload.artifactCleanup.qdrantDeleted === null ? 'unknown' : payload.artifactCleanup.qdrantDeleted ? 'yes' : 'no'}`);
 	}
 	console.log('');
 }
@@ -636,7 +635,7 @@ function printTurn(payload, json) {
 	if (payload.wikiJob) {
 		const status = payload.wikiJob.job?.result?.status ?? payload.wikiJob.status ?? {};
 		console.log(`  wiki:            ${payload.wikiJob.ok ? 'refreshed' : 'failed'}${status.vaultPath ? ` at ${status.vaultPath}` : ''}`);
-		if (status.indexFresh !== undefined) console.log(`  qdrant:          ${status.indexFresh ? 'fresh' : 'stale or skipped'}`);
+		if (status.indexFresh !== undefined) console.log(`  index:           ${status.indexFresh ? 'fresh' : 'stale or skipped'}`);
 	}
 	console.log('');
 }
@@ -742,8 +741,8 @@ Turn provider options:
 Turn wiki options:
   --wiki                     Materialize the story vault after the turn.
   --sync-wiki                Alias for --wiki.
-  --index-wiki               Materialize and index the story vault into Qdrant after the turn.
-  --recreate-wiki            Reconcile vault chunks while preserving canonical vectors.
+  --index-wiki               Materialize and rebuild the story vault index after the turn.
+  --recreate-wiki            Reconcile vault chunks while preserving existing index data.
   --no-clean-wiki            Preserve existing vault files instead of rewriting the vault cleanly.
 
 General options:

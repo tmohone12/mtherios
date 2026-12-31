@@ -1,8 +1,15 @@
 import { describe, expect, it } from 'vitest';
 import { countTokens } from '$lib/utils/tokens';
-import { selectRecentDialogue, type DialogueMessage } from './recentDialogue';
+import { selectDialogueWithinBudget, selectRecentDialogue, type DialogueMessage } from './recentDialogue';
 
 describe('recent dialogue allowance', () => {
+	it('spends borrowed space on the latest turn only when reserving grounded memory', () => {
+		const recent = exchange('recent', 30), old = exchange('old');
+		const budget = {whole: 1200, partial: 100, history: 100};
+		const result = selectDialogueWithinBudget([...old,...recent], budget);
+		expect(result.map(m => m.sourceId)).toEqual(['recent-user','recent-reply']);
+		expect(result[1].content).toBe(recent[1].content.trim());
+	});
 	const exchange = (id: string, repeat = 1): DialogueMessage[] => [
 		{ role: 'user', content: `I ask about ${id}. `, sourceId: `${id}-user` },
 		{ role: 'assistant', content: `The witness answers about ${id}. `.repeat(repeat), sourceId: `${id}-reply` },

@@ -20,7 +20,7 @@ import { ACCEPTED_PLAYER_ROLL_CONTEXT, createSettledCheckStream, settledDecision
 import { renderSituationalRulesBlock } from '$lib/server/turn/situationalRules';
 import { FEUDAL_PROMPT_PACK_ID, resolveServerStoryPromptPack } from '$lib/server/turn/narrativePreset';
 import { parseStateExtractionResult, salvageStateExtractionResult } from '../turn/worldUpdate';
-import { compactGmTurnReminder, createGmWorldUpdateStream, GM_LED_TURN_REMINDER, GM_LED_UPDATE_TOKEN_RESERVE, gmLedInstruction, gmLedTurnContext, gmLedReply, gmWorldUpdateQuoteProblems, readGmWorldUpdateArgs, recoverGmUpdateObject, renderGmLedDueEvents, splitGmWorldUpdate, type GmWorldUpdateBlock } from '$lib/server/turn/gmLed';
+import { compactGmTurnReminder, createGmWorldUpdateStream, GM_LED_TURN_REMINDER, GM_LED_UPDATE_TOKEN_RESERVE, GM_UPDATE_RECOVERY_CAP, gmLedInstruction, gmLedTurnContext, gmLedReply, gmWorldUpdateQuoteProblems, readGmWorldUpdateArgs, recoverGmUpdateObject, renderGmLedDueEvents, splitGmWorldUpdate, type GmWorldUpdateBlock } from '$lib/server/turn/gmLed';
 import { hasGmNpcNameMarker, resolveGmNpcNames } from '$lib/server/turn/gmNpcNames';
 import { settleStoryForTurn } from '$lib/server/jobs/turnJobs';
 import { countTokens } from '$lib/utils/tokens';
@@ -1273,6 +1273,8 @@ async function advancePiWithQueryReuse(runId: string, storyId: string, options: 
       });
     };
     const { system: _narratorSystem, ...narrator } = narratorGenerationOptions(requestPrepared(prepared));
+    // Reasoning and visible output share the same cap, including on a standalone update pass.
+    const gmOutputTokens = (prepared.narrativeGeneration.maxTokens ?? 4096) + turnRoom.extraOutputTokens;
     // A keep-alive sends this turn's own first request again, word for word, and asks for almost no output. The
     // first design sent what the next turn would open with (this request's dialogue, the player message, the
     // passage and a one-word question); its first send after a turn read only the instructions from the cache,
@@ -1321,13 +1323,13 @@ async function advancePiWithQueryReuse(runId: string, storyId: string, options: 
     const result = run.status === 'committing' ? { status: 'completed', reason: null } : await runAgentRuntime({ system: investigationSystem(), messages,
       completionReserve: () => ({ requests: 1, tokens: countTokens(JSON.stringify({ system: gmLed ? investigationSystem() : prepared.narrativeSystem,
         systemDynamic: turnSystemDynamic, messages: prepared.prompt.messages, prompt: investigationPrompt, tools: narrationTools }))
-        + (prepared.narrativeGeneration.maxTokens ?? 4096) + turnRoom.extraOutputTokens + 8192,
+        + gmOutputTokens + 8192,
         // Narration keeps time of its own: a slow investigation round is cut off, not the turn (2026-10 runs failed with
         // deadline_exceeded after one 55-116 s investigation call left narration under a minute).
         timeMs: Math.min(NARRATION_TIME_RESERVE_MS, Math.floor(limits.timeoutMs / 2)) }),
       budget: prior?.budget, limits, signal: controller.signal,
       ...(gmLedStream ? { streamWithTools: true, onToolCallReset: () => { gmLedStream.reset(); settledCheckStream?.reset(); resetNarrationStream(); } } : {}),
-      generation: { ...narrator, maxTokens: (prepared.narrativeGeneration.maxTokens ?? 4096) + (gmLed ? GM_LED_UPDATE_TOKEN_RESERVE : 0), systemDynamic: turnSystemDynamic,
+      generation: { ...narrator, maxTokens: gmOutputTokens, systemDynamic: turnSystemDynamic,
         ...(gmLedStream ? { onTextDelta: (chunk: string) => gmLedStream.push(chunk) } : {}),
         onAttempt: attempt => recordGenerationApiCalls({ storyId, serviceId: 'narrative', operation: 'turn.pi.investigation',
           profile: prepared.narrativeProfile, result: generationAttemptResult(attempt), status: attempt.status, error: attempt.error ?? undefined,
@@ -1430,7 +1432,7 @@ async function advancePiWithQueryReuse(runId: string, storyId: string, options: 
       await event(tx, runId, 'run.committing', { runtime: AGENT_RUNTIME_VERSION });
     });
     let completedRun = await scopedRun(runId, storyId);
-    const generatePass = async (generation: ServerGenerationOptions) => {
+    const generatePass = async (generation: ServerGenerationOptions, updateOnly = false) => {
       const current = await scopedRun(runId, storyId);
       const saved = object(current.continuation);
       const direct = object(saved.directDraft);
@@ -1484,8 +1486,8 @@ async function advancePiWithQueryReuse(runId: string, storyId: string, options: 
           },
           executeTool: async () => { throw new Error('Final narration cannot execute tools.'); } });
       };
-      let final = await narrate(key, true);
-      if (final.status !== 'completed' && ['tool_call_with_tool_choice_none', 'unknown_tool'].includes(final.reason ?? '')) {
+      let final = await narrate(key, !updateOnly);
+      if (!updateOnly && final.status !== 'completed' && ['tool_call_with_tool_choice_none', 'unknown_tool'].includes(final.reason ?? '')) {
         // The provider ignored tool_choice 'none': narrate once more the pre-cache way, with no tools, from a fresh
         // conversation (the failed attempt's tool call has no result to pair with).
         completed = undefined;
@@ -1507,9 +1509,27 @@ async function advancePiWithQueryReuse(runId: string, storyId: string, options: 
       if (sceneMode) await assertSceneRevision(storyId, sceneRevision);
       const observations = formatPiNarratorObservations(currentJevObservations(completedRun.observations as unknown[]).rows);
       handoff = await generatePass({ ...narrator, system: investigationSystem(), systemDynamic: turnSystemDynamic,
-        maxTokens: (prepared.narrativeGeneration.maxTokens ?? 4096) + GM_LED_UPDATE_TOKEN_RESERVE,
+        maxTokens: gmOutputTokens,
         messages: prepared.prompt.messages, prompt: [observations && `<agent_tool_observations>\n${observations}\n</agent_tool_observations>`, investigationPrompt].filter(Boolean).join('\n\n') });
       block = splitGmWorldUpdate(handoff.text);
+      completedRun = await scopedRun(runId, storyId);
+    }
+    // A clean stop can leave just the prose. Continue that same conversation once,
+    // under the run budget and narration checkpoint, without tools or a second passage.
+    let closingRequest: NonNullable<ProcessTurnOptions['gmRequest']>['closing'];
+    const checkpoint = object(completedRun.continuation);
+    if (gmLed && !handoff && !checkpoint.gmLedOutput && block?.status === 'missing' && block.narration
+      && object(checkpoint.gmLedResult).finishReason === 'stop') {
+      if (sceneMode) await assertSceneRevision(storyId, sceneRevision);
+      const messages = (checkpoint.state as AgentRuntimeState).messages;
+      const prompt = 'Your previous passage is final. Supply only its missing <update_world> JSON object followed by </update_world>. Record only changes established in that passage. If nothing changed, return <update_world>{}</update_world>. Do not repeat or continue the passage.';
+      closingRequest = { messages: messages.map(m => ({ content: m.content ?? '' })), prompt };
+      const closing = await generatePass({ ...narrator, system: investigationSystem(), systemDynamic: turnSystemDynamic,
+        messages, maxTokens: Math.min(gmOutputTokens, GM_UPDATE_RECOVERY_CAP), prompt }, true);
+      const suffix = splitGmWorldUpdate(closing.text);
+      if (suffix.status === 'declared' && !suffix.narration && closing.finishReason !== 'length') {
+        block = { ...suffix, narration: block.narration };
+      }
       completedRun = await scopedRun(runId, storyId);
     }
     const output = gmLed ? await prepareGmLedOutput(completedRun, block, leaseOwner, controller.signal) : null;
@@ -1538,7 +1558,7 @@ async function advancePiWithQueryReuse(runId: string, storyId: string, options: 
     }, () => completeTurn(completedRun, { ...options, onNarrationChunk: emitNarrationChunk, signal: controller.signal, generateNarration, narrationToolTokens, settledPlayerCheck, gmJudgesPlayerCheck: gmJudgesCheck, readGmInput: () => gmInput,
       ...(prepared.ctxWithTimeline.sceneEvidence ? { expectedSceneRevision: sceneRevision } : {}),
       ...(gmLed ? { gmWorldUpdate: output?.update ?? null,
-        gmRequest: { system: investigationSystem(), dynamic: turnSystemDynamic, action: investigationPrompt } } : {}) }, viewpoint ?? undefined));
+        gmRequest: { system: investigationSystem(), dynamic: turnSystemDynamic, action: investigationPrompt, closing: closingRequest } } : {}) }, viewpoint ?? undefined));
   } finally {
     clearInterval(heartbeat);
     activeGmRuns.delete(runId);

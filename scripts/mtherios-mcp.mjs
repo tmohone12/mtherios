@@ -622,7 +622,7 @@ const legacyTools = [
 	},
 	{
 		name: 'mtherios_reindex_story',
-		description: 'Queue or run Qdrant/canonical search reindexing for one terminal world database.',
+		description: 'Queue or run canonical search reindexing for one terminal world database.',
 		inputSchema: {
 			type: 'object',
 			required: ['storyId'],
@@ -639,7 +639,7 @@ const legacyTools = [
 	},
 	{
 		name: 'mtherios_sync_wiki',
-		description: 'Regenerate the generated wiki projection, and optionally Qdrant/lint projections, from the terminal world database.',
+		description: 'Regenerate the generated wiki projection, and optionally its index/lint projections, from the terminal world database.',
 		inputSchema: {
 			type: 'object',
 			required: ['storyId'],

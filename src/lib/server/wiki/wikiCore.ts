@@ -1,7 +1,6 @@
 import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import fs from 'node:fs/promises';
-import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import {
@@ -10,8 +9,6 @@ import {
 	type MtheriosAppConfig,
 } from '$lib/server/app/config';
 import { markStoryVaultIndexed, readStoryVaultManifest, resolveWikiTarget, withFreshStoryVault, withStoryVaultLock } from './storyVault';
-import { withWikiQueryEmbedding, wikiQueryEmbeddingConfig } from './wikiQueryEmbedding';
-import { runLocalWikiChild } from '../../../../scripts/wiki-core/lib/wikiEmbeddingChild.mjs';
 import { currentServerProviderHooks } from '$lib/server/turn/provider';
 
 const execFileAsync = promisify(execFile);
@@ -25,6 +22,7 @@ export interface WikiSearchInput {
 	limit?: number;
 	followDepth?: number;
 	exact?: boolean;
+	/** Deprecated compatibility fields; local Markdown search ignores them. */
 	provider?: string | null;
 	model?: string | null;
 }
@@ -122,6 +120,7 @@ export interface WikiIndexInput {
 	collection?: string | null;
 	recreate?: boolean;
 	dryRun?: boolean;
+	/** Deprecated compatibility fields; the local Markdown index uses no embedding provider. */
 	provider?: string | null;
 	model?: string | null;
 	maxChars?: number;
@@ -149,12 +148,8 @@ export async function searchWiki(input: WikiSearchInput): Promise<unknown> {
 		String(clampInt(input.limit, 1, 30, 8)),
 		'--follow-depth',
 		String(clampInt(input.followDepth, 0, 4, 1)),
-		'--collection',
-		target.collection,
 	];
 	if (input.exact) args.push('--exact');
-	if (input.provider) args.push('--provider', input.provider);
-	if (input.model) args.push('--model', input.model);
 
 	return runWithFreshStoryVault(target.storyId, config, () => runJsonScript('search.mjs', args, config));
 }
@@ -177,13 +172,9 @@ export async function contextWiki(input: WikiContextInput, existingVersion?: num
 		String(clampInt(input.pageChars, 300, 8000, 1800)),
 		'--max-chars',
 		String(clampInt(input.maxChars, 2000, 120000, 24000)),
-		'--collection',
-		target.collection,
 	];
 	if (input.seedLayer === 'wiki') args.push('--seed-layer', 'wiki');
 	if (input.exact) args.push('--exact');
-	if (input.provider) args.push('--provider', input.provider);
-	if (input.model) args.push('--model', input.model);
 
 	const read = () => runJsonScript('context.mjs', args, config);
 	const storyId = target.storyId;
@@ -222,13 +213,9 @@ export async function briefWiki(input: WikiBriefInput): Promise<unknown> {
 		String(clampInt(input.thinChars, 40, 4000, 240)),
 		'--orphan-layer',
 		input.orphanLayer === 'all' ? 'all' : 'derived',
-		'--collection',
-		target.collection,
 	];
 	if (input.mode) args.push('--mode', input.mode);
 	if (input.exact) args.push('--exact');
-	if (input.provider) args.push('--provider', input.provider);
-	if (input.model) args.push('--model', input.model);
 
 	return runWithFreshStoryVault(target.storyId, config, () => runJsonScript('brief.mjs', args, config));
 }
@@ -392,26 +379,16 @@ export async function indexWiki(input: WikiIndexInput): Promise<{ ok: boolean; o
 		target.vaultPath,
 		'--collection',
 		target.collection,
-		'--max-chars',
-		String(clampInt(input.maxChars, 400, 8000, 2400)),
-		'--overlap-chars',
-		String(clampInt(input.overlapChars, 0, 1200, 280)),
 	];
 	if (input.recreate) args.push('--recreate');
 	if (input.dryRun) args.push('--dry-run');
-	if (input.provider) args.push('--provider', input.provider);
-	if (input.model) args.push('--model', input.model);
 
 	return runWithFreshStoryVault(target.storyId, config, async () => {
-		// A large vault (tens of thousands of chunks) embedded in-process on CPU can take most of an hour,
-		// and each child loads its own model, so vault indexing runs one child at a time per process.
-		const output = await withIndexChildSlot(() => runScript('index.mjs', args, config, 90 * 60_000, { background: true }));
+		const output = await runScript('index.mjs', args, config, 120_000);
 		if (target.storyId && !input.dryRun) {
 			await markStoryVaultIndexed({
 				storyId: target.storyId,
 				collection: target.collection,
-				provider: input.provider,
-				model: input.model,
 				recreate: input.recreate,
 				output,
 			}, config);
@@ -429,38 +406,16 @@ async function runJsonScript(scriptName: string, args: string[], config: Mtherio
 	}
 }
 
-/** Vault-index children run one at a time in this process; waiting callers queue in arrival order. */
-let indexChildSlot: Promise<void> = Promise.resolve();
-function withIndexChildSlot<T>(work: () => Promise<T>): Promise<T> {
-	const turn = indexChildSlot.then(work);
-	indexChildSlot = turn.then(() => undefined, () => undefined);
-	return turn;
-}
-
-/** Background children (vault indexing) run below normal priority, so the app and the rest of the machine stay responsive. */
-function lowerChildPriority(pid: number | undefined): void {
-	if (!pid) return;
-	try { os.setPriority(pid, os.constants.priority.PRIORITY_BELOW_NORMAL); } catch { /* not permitted here: keep the default priority */ }
-}
-
-async function runScript(scriptName: string, args: string[], config: MtheriosAppConfig, timeout: number, options: { background?: boolean } = {}): Promise<string> {
+async function runScript(scriptName: string, args: string[], config: MtheriosAppConfig, timeout: number): Promise<string> {
 	const scriptPath = path.resolve(process.cwd(), 'scripts', 'wiki-core', scriptName);
 	try {
-		const { stdout, stderr } = await withWikiQueryEmbedding(scriptName, args, wikiRuntimeEnv(config), env => {
-			const embedding = wikiQueryEmbeddingConfig(args, env);
-			const run = embedding.provider === 'transformers' && !embedding.customUrl
-				? runLocalWikiChild(scriptPath, args, embedding, { env, signal: currentServerProviderHooks()?.signal,
-					timeout, maxBuffer: MAX_BUFFER, background: options.background })
-				: execFileAsync(process.execPath, [scriptPath, ...args], {
-				cwd: process.cwd(),
-				env,
-				signal: currentServerProviderHooks()?.signal,
-				maxBuffer: MAX_BUFFER,
-				timeout,
-				windowsHide: true,
-			});
-			if (options.background) lowerChildPriority(run.child.pid);
-			return run;
+		const { stdout, stderr } = await execFileAsync(process.execPath, [scriptPath, ...args], {
+			cwd: process.cwd(),
+			env: wikiRuntimeEnv(config),
+			signal: currentServerProviderHooks()?.signal,
+			maxBuffer: MAX_BUFFER,
+			timeout,
+			windowsHide: true,
 		});
 		if (stderr.trim()) console.warn(`[wiki-core:${scriptName}] ${stderr.trim()}`);
 		return stdout.trim();

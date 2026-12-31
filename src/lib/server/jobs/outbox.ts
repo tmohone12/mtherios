@@ -218,7 +218,7 @@ type OutboxDb = ReturnType<typeof getDb>;
 type OutboxTx = Parameters<Parameters<OutboxDb['transaction']>[0]>[0];
 
 const DEFAULT_STALE_LOCK_MS = 30 * 60_000;
-const DEFAULT_TURN_STORY_VAULT_SYNC_EVERY = 5;
+const DEFAULT_TURN_STORY_VAULT_SYNC_EVERY = 1;
 
 function staleLockMs(): number {
 	const parsed = Number(process.env.MTHERIOS_JOB_STALE_LOCK_MS ?? DEFAULT_STALE_LOCK_MS);

@@ -4,9 +4,7 @@
 	import { storyUi } from '$lib/stores/storyUi.svelte';
 	import { normalizeBackendContextBudget, recordedDynamicContextBudget } from '$lib/services/backendTurnContext';
 	import { formatTokenBudgetCompact } from '$lib/services/memorySettings';
-	import { ECONOMY } from '$lib/contracts/economy';
-	const dialogueTurns = $derived(settings.uiSettings.economyMode
-		? Math.min(settings.uiSettings.recentDialogueTurns, ECONOMY.recentTurns) : settings.uiSettings.recentDialogueTurns);
+	const dialogueTurns = $derived(settings.uiSettings.recentDialogueTurns);
 	import { gmTurnReceiptSchema } from '$lib/contracts/memory';
 	import { Meter, Pill } from '$lib/components/ui';
 
@@ -16,7 +14,7 @@
 	 * GameMaster model's capacity. What reached the narrator is shown once, in the passage's
 	 * Turn details, which the link below opens.
 	 */
-	const nextBudget = $derived(settings.uiSettings.economyMode ? Math.min(settings.contextBudget || ECONOMY.sceneTokens, ECONOMY.sceneTokens) : normalizeBackendContextBudget(settings.contextBudget));
+	const nextBudget = $derived(normalizeBackendContextBudget(settings.contextBudget));
 
 	function formatBudget(val: number): string {
 		return formatTokenBudgetCompact(val);
@@ -117,9 +115,9 @@
 			{/if}
 		{:else}
 			{#if backendReceipt?.budgets.recentDialogueTurnsMax !== undefined}
-				<p class="cw-text">Recorded recent dialogue: ~{stats.history.toLocaleString()} tokens, up to {backendReceipt.budgets.recentDialogueTurnsMax} turns. Next turn allows {dialogueTurns} turns{settings.uiSettings.economyMode ? ' in Economy mode' : ''}.</p>
+				<p class="cw-text">Recorded recent dialogue: ~{stats.history.toLocaleString()} tokens, up to {backendReceipt.budgets.recentDialogueTurnsMax} turns. Next turn allows {dialogueTurns} turns.</p>
 			{:else if backendReceipt?.budgets.recentDialogueTokensMax !== undefined}
-				<p class="cw-text">Recorded recent dialogue: ~{stats.history.toLocaleString()} / {backendReceipt.budgets.recentDialogueTokensMax.toLocaleString()} tokens. Next turn allows {dialogueTurns} turns{settings.uiSettings.economyMode ? ' in Economy mode' : ''}.</p>
+				<p class="cw-text">Recorded recent dialogue: ~{stats.history.toLocaleString()} / {backendReceipt.budgets.recentDialogueTokensMax.toLocaleString()} tokens. Next turn allows {dialogueTurns} turns.</p>
 			{/if}
 			<p class="ui-hint">{backendReceipt?.selection ? 'Last recorded narration request · token counts estimated by the server' : 'Older receipt · the final request selection was not recorded'}</p>
 

@@ -32,9 +32,6 @@ const options = {
 	thinChars: readIntFlag(flags, 'thin-chars', 240),
 	orphanLayer: flags['orphan-layer'] === 'all' ? 'all' : 'derived',
 	exact: Boolean(flags.exact),
-	provider: flags.provider,
-	model: flags.model,
-	collection: flags.collection,
 };
 
 const vault = await loadVault(vaultPath);
@@ -43,9 +40,6 @@ const [search, lint] = await Promise.all([
 		limit: options.limit,
 		followDepth: options.followDepth,
 		exact: options.exact,
-		provider: options.provider,
-		model: options.model,
-		collection: options.collection,
 	}),
 	lintVault(vault, {
 		thinChars: options.thinChars,
@@ -73,6 +67,7 @@ const brief = {
 		summary: lint.summary,
 		missingCoreFiles: lint.missingCoreFiles.filter((item) => !item.exists),
 		brokenLinks: lint.brokenLinks.slice(0, 20),
+		ambiguousLinks: lint.ambiguousLinks.slice(0, 20),
 		orphanPages: lint.orphanPages.slice(0, 20),
 		thinPages: lint.thinPages.slice(0, 20),
 		emptyPages: lint.emptyPages.slice(0, 20),
@@ -193,7 +188,7 @@ function nextCommands(root, task, options, context) {
 	const commands = [
 		`npm run wiki:pages -- ${quotedRoot} --sort backlinks --json`,
 		`npm run wiki:context -- ${quotedRoot} ${quotedTask} --follow-depth ${options.followDepth} --json`,
-		`npm run wiki:lint -- ${quotedRoot} --json`,
+		`node scripts/wiki-core/lint.mjs ${quotedRoot} --json`,
 	];
 	if (firstPage) {
 		commands.push(`npm run wiki:page -- ${quotedRoot} ${quote(firstPage)} --json`);
@@ -216,6 +211,7 @@ function briefMarkdown({ task, mode, vault, lint, corePages, inventory, context,
 		`- Pages: ${inventory.pageCount}`,
 		`- Missing core files: ${lint.summary.missingCoreFiles}`,
 		`- Broken links: ${lint.summary.brokenLinks}`,
+		`- Ambiguous links: ${lint.summary.ambiguousLinks ?? 0}`,
 		`- Orphans: ${lint.summary.orphanPages}`,
 		`- Thin pages: ${lint.summary.thinPages}`,
 		'',

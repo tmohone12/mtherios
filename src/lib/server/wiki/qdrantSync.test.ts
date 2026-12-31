@@ -1,443 +1,381 @@
-import { mkdtemp, readdir, rm, utimes } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
+import { dirname, join } from 'node:path';
 import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { getMtheriosAppConfig, type MtheriosAppConfig } from '$lib/server/app/config';
-import { canonicalSearchCollection, ensureCanonicalSearchCollection } from '$lib/server/engine/canonicalSearch';
-import { deleteStoryVaultArtifacts, storyVaultCollection } from '$lib/server/wiki/storyVault';
 
-type QdrantConfig = { url: string; collection: string; lockDir?: string; lockTimeoutMs?: number; lockStaleMs?: number; lockPollMs?: number };
-type WikiPoint = { id: string; vector: number[]; payload: Record<string, unknown> };
-
-async function importScriptModule(filePath: string): Promise<unknown> {
-	return import(pathToFileURL(resolve(process.cwd(), filePath)).href);
+async function importScriptModule<T>(filePath: string): Promise<T> {
+	return import(pathToFileURL(resolve(process.cwd(), filePath)).href) as Promise<T>;
 }
 
-const { ensureCollection, prepareAndSyncWikiIndex, syncWikiPoints, withQdrantCollectionLock } = await importScriptModule('scripts/wiki-core/lib/qdrant.mjs') as {
-	ensureCollection: (vectorSize: number, config: QdrantConfig, options?: { recreate?: boolean }) => Promise<void>;
-	prepareAndSyncWikiIndex: (
-		prepare: () => Promise<{ vectorSize: number | null; points: WikiPoint[] }>,
-		config: QdrantConfig,
-		batchSize?: number,
-	) => Promise<{ upserted: number; removed: number }>;
-	syncWikiPoints: (
-		points: WikiPoint[],
-		config: QdrantConfig,
-		batchSize?: number,
-	) => Promise<{ upserted: number; removed: number }>;
-	withQdrantCollectionLock: <T>(config: QdrantConfig, run: () => Promise<T>) => Promise<T>;
+type WikiPage = {
+	relPath: string;
+	path?: string;
+	title: string;
+	titleKey: string;
+	layer: string;
+	visibility: string;
+	gmOnly: boolean;
+	curated?: boolean;
+	aliases: string[];
+	headings: string[];
+	links: string[];
+	resolvedLinks: string[];
+	brokenLinks: string[];
+	ambiguousLinks: Array<{ target: string; candidates: string[] }>;
+	backlinks: string[];
+	body?: string;
+	text?: string;
 };
 
-const { chunkMarkdown } = await importScriptModule('scripts/wiki-core/lib/vault.mjs') as {
-	chunkMarkdown: (page: {
-		relPath: string;
+type WikiVault = {
+	root: string;
+	pages: WikiPage[];
+	byPath: Map<string, WikiPage>;
+	fromLocalIndex?: boolean;
+	indexMetadata?: { collection?: string | null; [key: string]: unknown };
+};
+
+type LocalIndexSummary = {
+	pages: number;
+	links: number;
+	resolvedLinks: number;
+	brokenLinks: number;
+	ambiguousLinks: number;
+	aliases: number;
+	gmOnly: number;
+	byLayer: Record<string, number>;
+};
+
+type LocalIndex = {
+	schemaVersion: number;
+	collection: string | null;
+	fingerprint: string;
+	summary: LocalIndexSummary;
+	pages: WikiPage[];
+};
+
+type SearchResult = {
+	query: string;
+	semanticError: string | null;
+	searchMode: string;
+	results: Array<{
+		path: string;
 		title: string;
+		score: number;
 		layer: string;
-		frontmatter: Record<string, unknown>;
-		headings: string[];
+		visibility: string;
+		gmOnly: boolean;
+		aliases: string[];
 		links: string[];
 		backlinks: string[];
-		body: string;
-		updatedAt: string;
-	}) => WikiPoint[];
+		text: string;
+		neighbors: Array<{ path: string; title: string; distance: number }>;
+	}>;
 };
 
-const config = { url: 'http://qdrant.test', collection: 'story_test' };
-const tempRoots: string[] = [];
+const { loadVault, resolveLink, resolvePage, followGraph } = await importScriptModule<{
+	loadVault: (root: string) => Promise<WikiVault>;
+	resolveLink: (vault: WikiVault, target: string) => { target: string; status: string; path?: string; candidates: string[] };
+	resolvePage: (vault: WikiVault, query: string) => WikiPage | null;
+	followGraph: (vault: WikiVault, seed: string, depth?: number) => { start: WikiPage | null; nodes: Array<{ page: WikiPage; distance: number }>; edges: Array<{ from: string; to: string }> };
+}>('scripts/wiki-core/lib/vault.mjs');
 
-function jsonResponse(body: unknown, status = 200): Response {
-	return new Response(JSON.stringify(body), {
-		status,
-		headers: { 'Content-Type': 'application/json' },
-	});
-}
+const {
+	writeLocalIndex,
+	loadLocalIndex,
+	readLocalIndex,
+	loadVaultForSearch,
+	localIndexPath,
+} = await importScriptModule<{
+	writeLocalIndex: (vaultPath: string, options?: { collection?: string | null; recreate?: boolean }) => Promise<{ ok: boolean; root: string; path: string; relativePath: string; collection: string | null; index: LocalIndex; summary: LocalIndexSummary }>;
+	loadLocalIndex: (vaultPath: string, options?: { requireFresh?: boolean }) => Promise<WikiVault | null>;
+	readLocalIndex: (vaultPath: string, options?: { requireFresh?: boolean }) => Promise<LocalIndex | null>;
+	loadVaultForSearch: (vaultPath: string) => Promise<WikiVault>;
+	localIndexPath: (vaultPath: string) => string;
+}>('scripts/wiki-core/lib/local-index.mjs');
+
+const { searchVault } = await importScriptModule<{
+	searchVault: (vault: WikiVault, query: string, options?: { limit?: number; followDepth?: number; exact?: boolean; layer?: string | null }) => Promise<SearchResult>;
+}>('scripts/wiki-core/lib/search.mjs');
+
+const { lintVault } = await importScriptModule<{
+	lintVault: (vault: WikiVault, options?: { thinChars?: number; orphanLayer?: 'derived' | 'all' }) => Promise<{
+		ok: boolean;
+		summary: { issueCount: number; brokenLinks: number; ambiguousLinks: number; duplicateTitles: number; [key: string]: unknown };
+		brokenLinks: Array<{ pagePath: string; target: string }>;
+		ambiguousLinks: Array<{ pagePath: string; target: string; candidates: string[] }>;
+		duplicateTitles: Array<{ titleKey: string; pages: Array<{ path: string }> }>;
+	}>;
+}>('scripts/wiki-core/lib/lint.mjs');
+
+const { buildContextPack } = await importScriptModule<{
+	buildContextPack: (vault: WikiVault, search: unknown, options: Record<string, unknown>) => {
+		pages: Array<{ path: string; title: string; visibility: string; gmOnly: boolean }>;
+		contextMarkdown: string;
+	};
+}>('scripts/wiki-core/lib/context.mjs');
+
+const tempRoots: string[] = [];
 
 afterEach(async () => {
 	vi.unstubAllGlobals();
-	vi.unstubAllEnvs();
 	await Promise.all(tempRoots.splice(0).map((root) => rm(root, { recursive: true, force: true })));
 });
 
-const { reusableWikiVectors } = await importScriptModule('scripts/wiki-core/lib/qdrant.mjs') as {
-	reusableWikiVectors: (chunks: Array<{ id: string; payload: { embedKey?: string; title?: string; text?: string } }>, config: QdrantConfig) => Promise<Map<string, number[]>>;
-};
+async function createVault(files: Record<string, string>): Promise<string> {
+	const root = await mkdtemp(join(os.tmpdir(), 'mtherios-local-wiki-'));
+	tempRoots.push(root);
+	for (const [relPath, content] of Object.entries(files)) {
+		const abs = join(root, relPath);
+		await mkdir(dirname(abs), { recursive: true });
+		await writeFile(abs, content, 'utf8');
+	}
+	return root;
+}
 
-describe('wiki vector reuse', () => {
-	it('reuses stored vectors only for chunks whose embedded text is unchanged', async () => {
-		const fetched: unknown[] = [];
-		vi.stubGlobal('fetch', vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
-			const url = String(input);
-			const body = typeof init?.body === 'string' ? JSON.parse(init.body) as Record<string, unknown> : {};
-			if (url.endsWith('/points/scroll')) {
-				expect(body.with_payload).toEqual(['embedKey', 'title', 'text']);
-				return jsonResponse({ result: { next_page_offset: null, points: [
-					{ id: 'same', payload: { embedKey: 'k1' } },
-					{ id: 'edited', payload: { embedKey: 'old' } },
-					{ id: 'legacy', payload: {} },
-					{ id: 'legacyMatch', payload: { title: 'T', text: 'body' } },
-					{ id: 'legacyEdited', payload: { title: 'T', text: 'old body' } },
-				] } });
-			}
-			if (url.endsWith('/points')) {
-				fetched.push(body.ids);
-				return jsonResponse({ result: (body.ids as string[]).map((id) => ({ id, vector: [0.1, 0.2] })) });
-			}
-			throw new Error(`unexpected ${url}`);
-		}));
+function fixtureFiles(): Record<string, string> {
+	return {
+		'wiki/characters/mara--abcd1234.md': [
+			'---',
+			'title: "Mara Vance"',
+			'type: "character"',
+			'aliases: ["Mara", "The Ember"]',
+			'---',
+			'# Mara Vance',
+			'',
+			'Mara keeps [[events/bell|the bell]] and [[wiki/concepts/oath|the oath]] in mind.',
+		].join('\n'),
+		'events/bell--0000be11.md': [
+			'---',
+			'title: "The Bell"',
+			'type: "event"',
+			'---',
+			'# The Bell',
+			'',
+			'The bell rings twice when [[Mara]] calls.',
+		].join('\n'),
+		'wiki/concepts/oath.md': [
+			'---',
+			'title: "Oath"',
+			'aliases: "Promise, Vow"',
+			'type: "concept"',
+			'---',
+			'# Oath',
+			'',
+			'The oath binds itself to [[events/bell]].',
+		].join('\n'),
+		'curated/notes/secret.md': [
+			'---',
+			'title: "Curated Note"',
+			'---',
+			'# Curated Note',
+			'',
+			'GM note links [[wiki/characters/mara|Mara]] and [[curated/missing|Gone]].',
+		].join('\n'),
+		'curated/.history/old.md': '# Old revision\n\n[[wiki/characters/mara]]',
+		'.hidden/secret.md': '# Hidden folder\n\nShould never be indexed.',
+	};
+}
 
-		const reused = await reusableWikiVectors([
-			{ id: 'same', payload: { embedKey: 'k1' } },
-			{ id: 'edited', payload: { embedKey: 'k2' } },
-			{ id: 'legacy', payload: { embedKey: 'k3' } },
-			{ id: 'new', payload: { embedKey: 'k4' } },
-			{ id: 'legacyMatch', payload: { embedKey: 'k5', title: 'T', text: 'body' } },
-			{ id: 'legacyEdited', payload: { embedKey: 'k6', title: 'T', text: 'new body' } },
-		], config);
+describe('local Markdown wiki index', () => {
+	it('indexes curated pages as gm-only wiki markdown, excludes hidden folders, and resolves path links and aliases', async () => {
+		const root = await createVault(fixtureFiles());
+		const vault = await loadVault(root);
 
-		// A point indexed before keys existed is reused only when its stored text still matches.
-		expect([...reused.keys()]).toEqual(['same', 'legacyMatch']);
-		expect(fetched).toEqual([['same', 'legacyMatch']]);
-	});
-
-	it('reuses nothing when the collection does not exist yet', async () => {
-		vi.stubGlobal('fetch', vi.fn(async () => jsonResponse({ status: { error: 'Not found' } }, 404)));
-		await expect(reusableWikiVectors([{ id: 'a', payload: { embedKey: 'k' } }], config)).resolves.toEqual(new Map());
-	});
-});
-
-describe('wiki Qdrant synchronization', () => {
-	it('never deletes the shared collection when legacy recreate is requested', async () => {
-		const fetchMock = vi.fn(async (_input: string | URL | Request, _init?: RequestInit) => jsonResponse({
-			result: { config: { params: { vectors: { size: 768 } } } },
-		}));
-		vi.stubGlobal('fetch', fetchMock);
-
-		await ensureCollection(768, config, { recreate: true });
-
-		expect(fetchMock).toHaveBeenCalledTimes(1);
-		expect(fetchMock.mock.calls[0]?.[1]).toMatchObject({ method: 'GET' });
-	});
-
-	it('removes an obsolete vault vector while preserving canonical and current vectors', async () => {
-		const requests: Array<{ url: string; method: string; body: Record<string, unknown> | null }> = [];
-		const fetchMock = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
-			const url = String(input);
-			const body = typeof init?.body === 'string'
-				? JSON.parse(init.body) as Record<string, unknown>
-				: null;
-			requests.push({ url, method: init?.method ?? 'GET', body });
-
-			if (url.endsWith('/points/scroll')) {
-				return jsonResponse({
-					result: {
-						points: [
-							{ id: 'wiki-current', payload: { kind: 'wiki_chunk' } },
-							{ id: 'wiki-stale', payload: { path: 'events/deleted-event.md' } },
-							{ id: 'canonical-live', payload: { kind: 'canonical_record' } },
-						],
-						next_page_offset: null,
-					},
-				});
-			}
-			return jsonResponse({ result: { status: 'completed' } });
-		});
-		vi.stubGlobal('fetch', fetchMock);
-
-		const result = await syncWikiPoints([{
-			id: 'wiki-current',
-			vector: [0.1, 0.2],
-			payload: { kind: 'wiki_chunk', path: 'events/current-event.md' },
-		}], config);
-
-		expect(result).toEqual({ upserted: 1, removed: 1 });
-		expect(requests.map((request) => request.url)).toEqual([
-			'http://qdrant.test/collections/story_test/points?wait=true',
-			'http://qdrant.test/collections/story_test/points/scroll',
-			'http://qdrant.test/collections/story_test/points/delete?wait=true',
+		const paths = vault.pages.map((page) => page.relPath).sort();
+		expect(paths).toEqual([
+			'curated/notes/secret.md',
+			'events/bell--0000be11.md',
+			'wiki/characters/mara--abcd1234.md',
+			'wiki/concepts/oath.md',
 		]);
-		expect(requests[1]?.body).toMatchObject({
-			filter: { must_not: [{ key: 'kind', match: { value: 'canonical_record' } }] },
-		});
-		expect(requests[2]?.body).toEqual({ points: ['wiki-stale'] });
+		expect(paths).not.toContain('curated/.history/old.md');
+		expect(paths).not.toContain('.hidden/secret.md');
+
+		const curated = vault.byPath.get('curated/notes/secret.md')!;
+		expect(curated.layer).toBe('wiki');
+		expect(curated.visibility).toBe('gm_only');
+		expect(curated.gmOnly).toBe(true);
+		expect(curated.curated).toBe(true);
+
+		const mara = vault.byPath.get('wiki/characters/mara--abcd1234.md')!;
+		expect(mara.aliases).toEqual(expect.arrayContaining(['Mara', 'The Ember']));
+		expect(mara.resolvedLinks).toEqual(expect.arrayContaining([
+			'events/bell--0000be11.md',
+			'wiki/concepts/oath.md',
+		]));
+		// Stable path links work with or without the hash suffix and .md extension.
+		expect(resolveLink(vault, 'wiki/characters/mara').path).toBe('wiki/characters/mara--abcd1234.md');
+		expect(resolveLink(vault, 'events/bell').path).toBe('events/bell--0000be11.md');
+		expect(resolveLink(vault, 'The Ember').path).toBe('wiki/characters/mara--abcd1234.md');
+		expect(resolveLink(vault, 'wiki/characters/mara--abcd1234.md').status).toBe('resolved');
+		expect(resolveLink(vault, 'curated/missing')).toMatchObject({ status: 'broken' });
+
+		const bell = vault.byPath.get('events/bell--0000be11.md')!;
+		expect(bell.backlinks).toEqual(expect.arrayContaining([
+			'wiki/characters/mara--abcd1234.md',
+			'wiki/concepts/oath.md',
+		]));
+		expect(curated.backlinks).toEqual([]);
 	});
 
-	it('serializes overlapping exact-set syncs for the same collection', async () => {
-		const lockDir = await mkdtemp(resolve(os.tmpdir(), 'mtherios-qdrant-lock-'));
-		tempRoots.push(lockDir);
-		const lockedConfig = { ...config, lockDir, lockPollMs: 5, lockTimeoutMs: 2_000, lockStaleMs: 5_000 };
-		const livePoints = new Map<string, { id: string; payload: Record<string, unknown> }>();
-		const operations: string[] = [];
-		let releaseFirstScroll!: () => void;
-		let firstScrollStarted!: () => void;
-		const firstScrollGate = new Promise<void>((resolveGate) => { releaseFirstScroll = resolveGate; });
-		const firstScrollSeen = new Promise<void>((resolveSeen) => { firstScrollStarted = resolveSeen; });
-		let scrollCount = 0;
-		const fetchMock = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
-			const url = String(input);
-			const body = typeof init?.body === 'string' ? JSON.parse(init.body) as Record<string, any> : {};
-			if (url.endsWith('/points?wait=true')) {
-				const ids = (body.points ?? []).map((point: WikiPoint) => point.id);
-				operations.push(`upsert:${ids.join(',')}`);
-				for (const point of body.points ?? []) livePoints.set(point.id, point);
-				return jsonResponse({ result: { status: 'completed' } });
-			}
-			if (url.endsWith('/points/scroll')) {
-				scrollCount += 1;
-				operations.push(`scroll:${scrollCount}`);
-				if (scrollCount === 1) {
-					firstScrollStarted();
-					await firstScrollGate;
-				}
-				return jsonResponse({ result: { points: [...livePoints.values()], next_page_offset: null } });
-			}
-			if (url.endsWith('/points/delete?wait=true')) {
-				const ids = body.points as string[];
-				operations.push(`delete:${ids.join(',')}`);
-				for (const id of ids) livePoints.delete(id);
-				return jsonResponse({ result: { status: 'completed' } });
-			}
-			throw new Error(`Unexpected Qdrant request: ${url}`);
-		});
+	it('writes and reads a fresh local index with search, links and aliases and no network access', async () => {
+		const root = await createVault(fixtureFiles());
+		const fetchMock = vi.fn(async () => { throw new Error('network must not be used'); });
 		vi.stubGlobal('fetch', fetchMock);
 
-		const first = syncWikiPoints([{ id: 'wiki-a', vector: [0.1], payload: { kind: 'wiki_chunk' } }], lockedConfig);
-		await firstScrollSeen;
-		const second = syncWikiPoints([{ id: 'wiki-b', vector: [0.2], payload: { kind: 'wiki_chunk' } }], lockedConfig);
-		await new Promise((resolveWait) => setTimeout(resolveWait, 40));
-		expect(operations).toEqual(['upsert:wiki-a', 'scroll:1']);
+		const written = await writeLocalIndex(root, { collection: 'story_local_ns' });
+		expect(written.ok).toBe(true);
+		expect(written.path).toBe(localIndexPath(root));
+		expect(written.summary.pages).toBe(4);
+		expect(written.summary.gmOnly).toBe(1);
+		expect(written.summary.brokenLinks).toBe(1);
+		expect(written.collection).toBe('story_local_ns');
 
-		releaseFirstScroll();
-		await Promise.all([first, second]);
+		const stored = JSON.parse(await readFile(written.path, 'utf8')) as LocalIndex;
+		expect(stored.schemaVersion).toBe(1);
+		expect(stored.collection).toBe('story_local_ns');
+		expect(stored.pages.map((page) => page.path)).not.toContain('curated/.history/old.md');
+		expect(stored.pages.find((page) => page.path === 'curated/notes/secret.md')?.visibility).toBe('gm_only');
 
-		expect(operations).toEqual([
-			'upsert:wiki-a',
-			'scroll:1',
-			'upsert:wiki-b',
-			'scroll:2',
-			'delete:wiki-a',
+		const indexed = await loadVaultForSearch(root);
+		expect(indexed.fromLocalIndex).toBe(true);
+		expect(indexed.indexMetadata?.collection).toBe('story_local_ns');
+
+		const byAlias = await searchVault(indexed, 'The Ember', { followDepth: 1 });
+		expect(byAlias.semanticError).toBeNull();
+		expect(byAlias.searchMode).toBe('local-lexical');
+		expect(byAlias.results[0]?.path).toBe('wiki/characters/mara--abcd1234.md');
+		expect(byAlias.results[0]?.aliases).toEqual(expect.arrayContaining(['The Ember']));
+		expect(byAlias.results[0]?.backlinks).toEqual(expect.arrayContaining(['curated/notes/secret.md', 'events/bell--0000be11.md']));
+		expect(byAlias.results[0]?.neighbors.length).toBeGreaterThan(0);
+
+		const curatedSearch = await searchVault(indexed, 'GM note', { layer: 'wiki', followDepth: 0 });
+		expect(curatedSearch.results[0]).toMatchObject({
+			path: 'curated/notes/secret.md',
+			visibility: 'gm_only',
+			gmOnly: true,
+		});
+		expect(fetchMock).not.toHaveBeenCalled();
+	});
+
+	it('detects stale local indexes and falls back to fresh Markdown', async () => {
+		const root = await createVault(fixtureFiles());
+		await writeLocalIndex(root);
+		expect(await loadLocalIndex(root)).not.toBeNull();
+
+		await writeFile(
+			join(root, 'wiki/characters/mara--abcd1234.md'),
+			'---\ntitle: "Mara Storm"\naliases: ["Mara"]\n---\n\n# Mara Storm\n\nA brand new storm description.',
+			'utf8',
+		);
+		expect(await loadLocalIndex(root)).toBeNull();
+		expect(await readLocalIndex(root)).toBeNull();
+
+		const fresh = await loadVaultForSearch(root);
+		expect(fresh.fromLocalIndex).toBeUndefined();
+		const result = await searchVault(fresh, 'brand new storm', { followDepth: 0 });
+		expect(result.results[0]?.title).toBe('Mara Storm');
+	});
+
+	it('keeps local indexes isolated per vault and namespace', async () => {
+		const rootA = await createVault({
+			'wiki/shared.md': '---\ntitle: "Shared"\n---\n\nAlpha token lives only in vault A.',
+		});
+		const rootB = await createVault({
+			'wiki/shared.md': '---\ntitle: "Shared"\n---\n\nBeta token lives only in vault B.',
+		});
+		await writeLocalIndex(rootA, { collection: 'story_a_namespace' });
+		await writeLocalIndex(rootB, { collection: 'story_b_namespace' });
+
+		const indexA = await loadLocalIndex(rootA);
+		const indexB = await loadLocalIndex(rootB);
+		expect(indexA?.indexMetadata?.collection).toBe('story_a_namespace');
+		expect(indexB?.indexMetadata?.collection).toBe('story_b_namespace');
+		expect((await searchVault(indexA!, 'Alpha', { followDepth: 0 })).results[0]?.path).toBe('wiki/shared.md');
+		expect((await searchVault(indexB!, 'Alpha', { followDepth: 0 })).results).toEqual([]);
+		expect((await searchVault(indexB!, 'Beta', { followDepth: 0 })).results[0]?.path).toBe('wiki/shared.md');
+		expect(localIndexPath(rootA)).not.toBe(localIndexPath(rootB));
+	});
+
+	it('reports broken and ambiguous links while keeping stable path links unambiguous', async () => {
+		const root = await createVault({
+			'wiki/alpha--11111111.md': [
+				'---',
+				'title: "Twin"',
+				'aliases: ["Shared"]',
+				'---',
+				'Links: [[Shared]] [[Twin]] [[wiki/beta|Beta]] [[wiki/missing|Missing]]',
+			].join('\n'),
+			'wiki/beta--22222222.md': [
+				'---',
+				'title: "Twin"',
+				'aliases: ["Shared"]',
+				'---',
+				'A stable path link [[wiki/alpha|Alpha]] and alias [[Shared]].',
+			].join('\n'),
+		});
+		const vault = await loadVault(root);
+		const alpha = vault.byPath.get('wiki/alpha--11111111.md')!;
+		expect(alpha.resolvedLinks).toContain('wiki/beta--22222222.md');
+		expect(alpha.brokenLinks).toEqual(expect.arrayContaining(['wiki/missing']));
+		expect(alpha.ambiguousLinks.map((item) => item.target)).toEqual(expect.arrayContaining(['Shared', 'Twin']));
+		expect(alpha.ambiguousLinks.find((item) => item.target === 'Shared')?.candidates).toEqual([
+			'wiki/alpha--11111111.md',
+			'wiki/beta--22222222.md',
 		]);
-		expect([...livePoints.keys()]).toEqual(['wiki-b']);
-	});
 
-	it('releases the collection lock when Qdrant synchronization fails', async () => {
-		const lockDir = await mkdtemp(resolve(os.tmpdir(), 'mtherios-qdrant-lock-'));
-		tempRoots.push(lockDir);
-		const lockedConfig = { ...config, lockDir, lockPollMs: 5, lockTimeoutMs: 1_000, lockStaleMs: 5_000 };
-		let fail = true;
-		const fetchMock = vi.fn(async (input: string | URL | Request) => {
-			if (fail) throw new Error('simulated Qdrant outage');
-			if (String(input).endsWith('/points/scroll')) {
-				return jsonResponse({ result: { points: [], next_page_offset: null } });
-			}
-			return jsonResponse({ result: { status: 'completed' } });
-		});
-		vi.stubGlobal('fetch', fetchMock);
-		const point = { id: 'wiki-current', vector: [0.1], payload: { kind: 'wiki_chunk' } };
-
-		await expect(syncWikiPoints([point], lockedConfig)).rejects.toThrow('simulated Qdrant outage');
-		fail = false;
-		await expect(syncWikiPoints([point], lockedConfig)).resolves.toEqual({ upserted: 1, removed: 0 });
-	});
-
-	it('does not steal a live owner lock, including the Windows kernel-mutex path', async () => {
-		const lockDir = await mkdtemp(resolve(os.tmpdir(), 'mtherios-qdrant-lock-'));
-		tempRoots.push(lockDir);
-		const lockedConfig = { ...config, lockDir, lockPollMs: 5, lockTimeoutMs: 1_000, lockStaleMs: 5_000 };
-		let releaseFirst!: () => void;
-		let firstStarted!: () => void;
-		const firstGate = new Promise<void>((resolveGate) => { releaseFirst = resolveGate; });
-		const firstSeen = new Promise<void>((resolveSeen) => { firstStarted = resolveSeen; });
-		const first = withQdrantCollectionLock(lockedConfig, async () => {
-			firstStarted();
-			await firstGate;
-		});
-		await firstSeen;
-		const lockName = (await readdir(lockDir)).find((name) => name.endsWith('.lock'));
-		if (lockName) {
-			const old = new Date(Date.now() - 10_000);
-			await utimes(resolve(lockDir, lockName), old, old);
-		} else {
-			expect(process.platform).toBe('win32');
-		}
-		let secondEntered = false;
-		const second = withQdrantCollectionLock(lockedConfig, async () => {
-			secondEntered = true;
-		});
-
-		try {
-			await new Promise((resolveWait) => setTimeout(resolveWait, 40));
-			expect(secondEntered).toBe(false);
-		} finally {
-			releaseFirst();
-		}
-		await Promise.all([first, second]);
-		expect(secondEntered).toBe(true);
-	});
-
-	it('prepares outside the collection lock and never recreates a collection that replacement cleanup removed meanwhile', async () => {
-		const lockDir = await mkdtemp(resolve(os.tmpdir(), 'mtherios-qdrant-lock-'));
-		tempRoots.push(lockDir);
-		vi.stubEnv('MTHERIOS_QDRANT_LOCK_DIR', lockDir);
-		const appConfig: MtheriosAppConfig = {
-			...getMtheriosAppConfig(),
-			dataRoot: resolve(lockDir, 'data'),
-			vaultRoot: resolve(lockDir, 'vaults'),
-			defaultVault: resolve(lockDir, 'vaults', 'default'),
-			qdrantUrl: 'http://qdrant.cleanup.test',
-			qdrantCollection: 'mtherios_cleanup',
-		};
-		const storyId = 'story_cleanup';
-		const collection = storyVaultCollection(storyId, appConfig);
-		const lockedConfig = { ...config, url: appConfig.qdrantUrl, collection, lockDir, lockPollMs: 5, lockTimeoutMs: 2_000 };
-		const operations: string[] = [];
-		let releasePreparation!: () => void;
-		let preparationStarted!: () => void;
-		const preparationGate = new Promise<void>((resolveGate) => { releasePreparation = resolveGate; });
-		const preparationSeen = new Promise<void>((resolveSeen) => { preparationStarted = resolveSeen; });
-		let collectionDeleted = false;
-		const fetchMock = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
-			const url = String(input);
-			const method = init?.method ?? 'GET';
-			if (method === 'GET' && url.endsWith(`/collections/${collection}`)) {
-				operations.push('sync:exists');
-				return collectionDeleted ? new Response('', { status: 404 }) : jsonResponse({ result: { config: { params: { vectors: { size: 2 } } } } });
-			}
-			if (url.endsWith('/points?wait=true')) {
-				operations.push('sync:upsert');
-				return jsonResponse({ result: { status: 'completed' } });
-			}
-			if (url.endsWith('/points/scroll')) {
-				operations.push('sync:scroll');
-				return jsonResponse({ result: { points: [], next_page_offset: null } });
-			}
-			if (method === 'DELETE' && url.endsWith(`/collections/${collection}`)) {
-				operations.push('cleanup:delete');
-				collectionDeleted = true;
-				return jsonResponse({ result: true });
-			}
-			throw new Error(`Unexpected Qdrant request: ${method} ${url}`);
-		});
-		vi.stubGlobal('fetch', fetchMock);
-
-		const sync = prepareAndSyncWikiIndex(async () => {
-			preparationStarted();
-			await preparationGate;
-			return {
-				vectorSize: 2,
-				points: [{ id: 'wiki-current', vector: [0.1, 0.2], payload: { kind: 'wiki_chunk' } }],
-			};
-		}, lockedConfig);
-		await preparationSeen;
-		// The lock is free while the vault is being embedded, so the replacement cleanup proceeds at once.
-		const cleanup = deleteStoryVaultArtifacts(storyId, appConfig);
-		await cleanup;
-		expect(operations).toEqual(['sync:exists', 'cleanup:delete']);
-
-		releasePreparation();
-		const result = await sync;
-		// The sync sees the collection gone and writes nothing rather than resurrecting it.
-		expect(result).toEqual({ upserted: 0, removed: 0, skipped: 'collection_removed' });
-		expect(operations).toEqual(['sync:exists', 'cleanup:delete', 'sync:exists']);
-	});
-
-	it('retries a dropped or timed-out Qdrant request before failing the sync', async () => {
-		let upsertAttempts = 0;
-		const fetchMock = vi.fn(async (input: string | URL | Request) => {
-			const url = String(input);
-			if (url.endsWith('/points?wait=true')) {
-				upsertAttempts += 1;
-				if (upsertAttempts === 1) throw new TypeError('fetch failed');
-				if (upsertAttempts === 2) return new Response('', { status: 408 });
-				return jsonResponse({ result: { status: 'completed' } });
-			}
-			if (url.endsWith('/points/scroll')) return jsonResponse({ result: { points: [], next_page_offset: null } });
-			throw new Error(`Unexpected Qdrant request: ${url}`);
-		});
-		vi.stubGlobal('fetch', fetchMock);
-		const lockDir = await mkdtemp(resolve(os.tmpdir(), 'mtherios-qdrant-lock-'));
-		tempRoots.push(lockDir);
-		const result = await syncWikiPoints([{ id: 'wiki-current', vector: [0.1], payload: { kind: 'wiki_chunk' } }], { ...config, lockDir, lockPollMs: 5, lockTimeoutMs: 2_000 });
-		expect(result).toEqual({ upserted: 1, removed: 0 });
-		expect(upsertAttempts).toBe(3);
-	});
-
-	it('does not retry a Qdrant client error', async () => {
-		let attempts = 0;
-		vi.stubGlobal('fetch', vi.fn(async () => { attempts += 1; return new Response('bad vector', { status: 400 }); }));
-		const lockDir = await mkdtemp(resolve(os.tmpdir(), 'mtherios-qdrant-lock-'));
-		tempRoots.push(lockDir);
-		await expect(syncWikiPoints([{ id: 'wiki-current', vector: [0.1], payload: { kind: 'wiki_chunk' } }], { ...config, lockDir, lockPollMs: 5, lockTimeoutMs: 2_000 }))
-			.rejects.toThrow('failed (400)');
-		expect(attempts).toBe(1);
-	});
-
-	it('serializes canonical collection creation behind an active wiki sync', async () => {
-		const lockDir = await mkdtemp(resolve(os.tmpdir(), 'mtherios-qdrant-lock-'));
-		tempRoots.push(lockDir);
-		vi.stubEnv('MTHERIOS_QDRANT_LOCK_DIR', lockDir);
-		const appConfig = getMtheriosAppConfig();
-		const collection = canonicalSearchCollection('story_recreate_lock');
-		const lockedConfig = { url: appConfig.qdrantUrl, collection, lockDir, lockPollMs: 5, lockTimeoutMs: 2_000 };
-		const operations: string[] = [];
-		let releaseScroll!: () => void;
-		let scrollStarted!: () => void;
-		const scrollGate = new Promise<void>((resolveGate) => { releaseScroll = resolveGate; });
-		const scrollSeen = new Promise<void>((resolveSeen) => { scrollStarted = resolveSeen; });
-		const fetchMock = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
-			const url = String(input);
-			const method = init?.method ?? 'GET';
-			if (url.endsWith('/points?wait=true')) {
-				operations.push('sync:upsert');
-				return jsonResponse({ result: { status: 'completed' } });
-			}
-			if (url.endsWith('/points/scroll')) {
-				operations.push('sync:scroll');
-				scrollStarted();
-				await scrollGate;
-				return jsonResponse({ result: { points: [], next_page_offset: null } });
-			}
-			if (method === 'GET' && url.endsWith(`/collections/${collection}`)) {
-				operations.push('ensure:get');
-				return new Response('', { status: 404 });
-			}
-			if (method === 'PUT' && url.endsWith(`/collections/${collection}`)) {
-				operations.push('ensure:create');
-				return jsonResponse({ result: true });
-			}
-			throw new Error(`Unexpected Qdrant request: ${method} ${url}`);
-		});
-		vi.stubGlobal('fetch', fetchMock);
-
-		const sync = syncWikiPoints([{ id: 'wiki-current', vector: [0.1], payload: { kind: 'wiki_chunk' } }], lockedConfig);
-		await scrollSeen;
-		const ensure = ensureCanonicalSearchCollection(collection, 1);
-		await new Promise((resolveWait) => setTimeout(resolveWait, 40));
-		expect(operations).toEqual(['sync:upsert', 'sync:scroll']);
-
-		releaseScroll();
-		await Promise.all([sync, ensure]);
-		expect(operations).toEqual([
-			'sync:upsert',
-			'sync:scroll',
-			'ensure:get',
-			'ensure:create',
+		const report = await lintVault(vault, { orphanLayer: 'all' });
+		expect(report.ok).toBe(false);
+		expect(report.summary.brokenLinks).toBe(1);
+		expect(report.summary.ambiguousLinks).toBe(3);
+		expect(report.summary.duplicateTitles).toBe(1);
+		expect(report.brokenLinks).toEqual([
+			{ pagePath: 'wiki/alpha--11111111.md', pageTitle: 'Twin', target: 'wiki/missing' },
 		]);
+		expect(report.duplicateTitles[0]?.titleKey).toBe('twin');
+		expect(report.ambiguousLinks.map((item) => item.target)).toEqual(expect.arrayContaining(['Shared', 'Twin']));
 	});
 
-	it('marks new vault chunks with explicit wiki ownership', () => {
-		const [chunk] = chunkMarkdown({
-			relPath: 'events/current-event.md',
-			title: 'Current Event',
-			layer: 'root',
-			frontmatter: { type: 'event' },
-			headings: [],
-			links: [],
-			backlinks: [],
-			body: '# Current Event\n\nThe current event remains true.',
-			updatedAt: '2026-08-31T00:00:00.000Z',
-		});
+	it('includes gm-only visibility in context packs and serializes concurrent index writes atomically', async () => {
+		const root = await createVault(fixtureFiles());
+		const [first, second] = await Promise.all([writeLocalIndex(root), writeLocalIndex(root)]);
+		expect(first.ok).toBe(true);
+		expect(second.ok).toBe(true);
+		const entries = await readdir(join(root, '.mtherios'));
+		expect(entries).toContain('wiki-index.json');
+		expect(entries.some((name) => name.endsWith('.tmp'))).toBe(false);
+		expect(entries).not.toContain('wiki-index.lock');
 
-		expect(chunk?.payload.kind).toBe('wiki_chunk');
+		const indexed = await loadLocalIndex(root);
+		const search = await searchVault(indexed!, 'GM note', { followDepth: 0 });
+		const context = buildContextPack(indexed!, search, {
+			followDepth: 0,
+			pageLimit: 4,
+			pageChars: 800,
+			maxChars: 4000,
+		});
+		expect(context.pages[0]).toMatchObject({
+			path: 'curated/notes/secret.md',
+			visibility: 'gm_only',
+			gmOnly: true,
+		});
+		expect(context.contextMarkdown).toContain('Visibility: gm_only');
+	});
+
+	it('navigates links and backlinks through curated pages with path links', async () => {
+		const root = await createVault(fixtureFiles());
+		const vault = await loadVault(root);
+		const graph = followGraph(vault, 'wiki/characters/mara', 1);
+		expect(graph.start?.relPath).toBe('wiki/characters/mara--abcd1234.md');
+		const neighborPaths = graph.nodes.map((node) => node.page.relPath);
+		expect(neighborPaths).toEqual(expect.arrayContaining([
+			'events/bell--0000be11.md',
+			'wiki/concepts/oath.md',
+			'curated/notes/secret.md',
+		]));
+		expect(resolvePage(vault, 'events/bell')?.relPath).toBe('events/bell--0000be11.md');
 	});
 });

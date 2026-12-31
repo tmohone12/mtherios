@@ -17,7 +17,6 @@ services:
     environment:
       ORIGIN: ${ORIGIN:?Set this library's public HTTPS origin}
       DATABASE_URL: postgres://mythengine:${DB_PASSWORD:?Set a unique URL-safe database password}@db:5432/mythengine
-      QDRANT_URL: http://vectors:6333
       MYTHENGINE_WIKI_AUTO_INDEX: "false"
       MYTHENGINE_LOCAL_EMBEDDINGS: "false"
       MYTHENGINE_CONTEXT_MODE: ${MYTHENGINE_CONTEXT_MODE:-compact}
@@ -28,7 +27,6 @@ services:
     volumes: ["library:/app/data", "account:/home/node"]
     depends_on:
       db: { condition: service_healthy }
-      vectors: { condition: service_started }
     healthcheck:
       test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:5174/_session/alive').then(r=>process.exit(r.status===204?0:1)).catch(()=>process.exit(1))"]
       interval: 15s
@@ -47,16 +45,7 @@ services:
       test: ["CMD", "pg_isready", "-U", "mythengine", "-d", "mythengine"]
       interval: 5s
       retries: 30
-  vectors:
-    image: qdrant/qdrant@sha256:0425e3e03e7fd9b3dc95c4214546afe19de2eb2e28ca621441a56663ac6e1f46
-    restart: unless-stopped
-    environment:
-      QDRANT__TELEMETRY_DISABLED: "true"
-      QDRANT__STORAGE__PERFORMANCE__MAX_SEARCH_THREADS: "2"
-      QDRANT__STORAGE__OPTIMIZERS__MAX_OPTIMIZATION_THREADS: "1"
-    volumes: ["vectors:/qdrant/storage"]
 volumes:
   library:
   account:
   postgres:
-  vectors:

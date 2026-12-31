@@ -88,7 +88,7 @@ async function removeOwnedDirectory(target, ownerToken, label) {
 
 /** @param {string} lockKey @param {string} collection @param {number} timeoutMs @param {number} pollMs */
 async function acquireWindowsPipeLock(lockKey, collection, timeoutMs, pollMs) {
-	const pipeName = `\\\\.\\pipe\\mtherios-qdrant-${lockKey}`;
+	const pipeName = `\\\\.\\pipe\\mtherios-collection-${lockKey}`;
 	const deadline = Date.now() + timeoutMs;
 	while (true) {
 		const server = await new Promise((resolve, reject) => {
@@ -105,7 +105,7 @@ async function acquireWindowsPipeLock(lockKey, collection, timeoutMs, pollMs) {
 			});
 		}
 		if (Date.now() >= deadline) {
-			throw new Error(`Timed out waiting for Qdrant collection lock for "${collection}".`);
+			throw new Error(`Timed out waiting for collection lock for "${collection}".`);
 		}
 		await delay(Math.min(pollMs, Math.max(1, deadline - Date.now())));
 	}
@@ -119,12 +119,12 @@ async function acquireWindowsPipeLock(lockKey, collection, timeoutMs, pollMs) {
  *   lockTimeoutMs?: number;
  *   lockStaleMs?: number;
  *   lockPollMs?: number;
- * }} QdrantCollectionLockConfig
+ * }} CollectionLockConfig
  */
 
-/** @param {QdrantCollectionLockConfig} config */
-async function acquireQdrantCollectionLock(config) {
-	const lockRoot = config.lockDir ?? process.env.MTHERIOS_QDRANT_LOCK_DIR ?? path.join(os.tmpdir(), 'mtherios-qdrant-sync-locks');
+/** @param {CollectionLockConfig} config */
+async function acquireCollectionLock(config) {
+	const lockRoot = config.lockDir ?? process.env.MTHERIOS_COLLECTION_LOCK_DIR ?? path.join(os.tmpdir(), 'mtherios-collection-locks');
 	const lockKey = createHash('sha256').update(`${config.url.replace(/\/+$/, '')}|${config.collection}`).digest('hex').slice(0, 24);
 	const lockPath = path.join(lockRoot, `${lockKey}.lock`);
 	const timeoutMs = lockNumber(config.lockTimeoutMs, 5 * 60_000, 1_000);
@@ -205,7 +205,7 @@ export async function acquireDirectoryCollectionLock({ lockPath, collection, tim
 		await reclaimAbandonedLock(lockPath).catch(() => undefined);
 		if (Date.now() >= deadline) {
 			throw new Error(
-				`Timed out waiting for Qdrant collection lock for "${collection}". ` +
+				`Timed out waiting for collection lock for "${collection}". ` +
 				`If its owner crashed, remove the abandoned lock directory at ${lockPath}.`,
 			);
 		}
@@ -214,14 +214,14 @@ export async function acquireDirectoryCollectionLock({ lockPath, collection, tim
 }
 
 /**
- * Serialize a complete Qdrant collection lifecycle operation across local processes.
+ * Serialize a collection lifecycle operation across local processes.
  * @template T
- * @param {QdrantCollectionLockConfig} config
+ * @param {CollectionLockConfig} config
  * @param {() => Promise<T>} run
  * @returns {Promise<T>}
  */
-export async function withQdrantCollectionLock(config, run) {
-	const release = await acquireQdrantCollectionLock(config);
+export async function withCollectionLock(config, run) {
+	const release = await acquireCollectionLock(config);
 	try {
 		return await run();
 	} finally {

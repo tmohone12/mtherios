@@ -743,14 +743,12 @@ export async function executeEngineCommand(
 				const storyId = request.storyId === '__app__' ? null : request.storyId;
 				const status = await loadAppStatus({ storyId });
 				const services = asRecord(status.services);
-				const qdrant = asRecord(services.qdrant);
 				const ollama = asRecord(services.ollama);
 				return succeed(status, {
 					appStatus: {
 						ok: status.ok !== false,
 						mode: typeof status.mode === 'string' ? status.mode : 'terminal-process',
 						storyId,
-						qdrantOk: qdrant.ok === true,
 						ollamaOk: ollama.ok === true,
 					},
 				});

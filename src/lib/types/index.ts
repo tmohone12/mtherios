@@ -1367,7 +1367,6 @@ export interface UISettings {
   retrievedLoreEntryLimit: number
   conversationMemoryLimit: number
   backendMemoryTokenBudget: number
-  economyMode?: boolean
   recentDialogueTokens: number
   recentDialogueTurns: number
   snapshotTokenCap: number // 0 = unlimited (context window is the limit)

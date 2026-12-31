@@ -32,7 +32,6 @@
 		&& person.id !== story.protagonist?.id).sort((a, b) => a.name.localeCompare(b.name)));
 	const portrait = $derived(new Map(story.characters.filter(person => isPlayerVisible(person, visibility) && person.portrait)
 		.map(person => [person.id, person.portrait as string])));
-	const mode = $derived(settings.uiSettings.economyMode === true);
 	const memoryBudget = $derived(settings.uiSettings.backendMemoryTokenBudget);
 	const changed = $derived(query.trim() !== submitted);
 
@@ -55,7 +54,6 @@
 		const actor = actorId;
 		const history = historyOpen;
 		const search = history ? '' : submitted;
-		const economyMode = mode;
 		const budget = memoryBudget;
 		const waiting = story.hydratingWorld;
 		// Re-read after a committed turn, lore edit or explicit refresh. Typing is local.
@@ -68,7 +66,7 @@
 		if (!target || waiting) return () => { requests.invalidate(); };
 		const context = untrack(() => buildBackendClientContext({
 			characters: story.characters, locations: story.locations, entries: story.entries,
-			promptEntries: story.promptEntries, currentActionText: search, economyMode, backendMemoryTokenBudget: budget,
+			promptEntries: story.promptEntries, currentActionText: search, backendMemoryTokenBudget: budget,
 		}));
 		const request = memoryEvidenceRequest({
 			history, actorId: actor, submitted,
@@ -151,7 +149,7 @@
 				<p>{historyOpen ? 'Visible records behind the latest narrated turn, shown with their current text.' : 'Preview what the engine recalls for this scene. Select a memory to see its sources.'}</p>
 			</div>
 			<button type="button" class="mode-link" onclick={() => app.openSettings('memory')} title="Change the recall budget">
-				<Feather size={15} aria-hidden="true" /> {mode ? 'Economy' : 'Custom limits'}
+				<Feather size={15} aria-hidden="true" /> Custom limits
 				<ArrowUpRight size={13} aria-hidden="true" />
 			</button>
 		</div>

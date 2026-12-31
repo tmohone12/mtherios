@@ -784,7 +784,6 @@ export const turnRequestSchema = z.object({
 		presentNpcIds: z.array(z.string()).default([]),
 		threadIds: z.array(z.string()).default([]),
 		currentFactionId: z.string().nullable().optional(),
-		economyMode: z.boolean().optional(),
 		memoryTokenBudget: z.number().int().min(160).max(2400).optional(),
 		contextBudget: z.number().int().min(0).max(200000).optional(),
 		recentDialogueTokens: z.number().int().min(512).max(64000).optional(),
@@ -888,7 +887,7 @@ export const contextSelectionSchema = z.object({
 	sections: z.array(contextPayloadSectionSchema),
 	retrievals: z.array(z.object({ kind: z.string(), query: z.string(), reason: z.string(), sourceIds: z.array(z.string()), sent: z.boolean() })).optional(),
 	requests: z.array(z.object({
-		id: z.enum(['primary', 'roll_continuation']), label: z.string(),
+		id: z.enum(['primary', 'roll_continuation', 'update_continuation']), label: z.string(),
 		sections: z.array(contextPayloadSectionSchema),
 		totalTokens: z.number().int().nonnegative(), totalChars: z.number().int().nonnegative(),
 		sourceSpans: z.array(z.object({ kind: z.string(), id: z.string(), section: z.enum(['system', 'context']), start: z.number().int().nonnegative(), end: z.number().int().nonnegative() })).optional(),

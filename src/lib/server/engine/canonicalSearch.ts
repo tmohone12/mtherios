@@ -1,9 +1,8 @@
 import { createHash } from 'node:crypto';
 import { and, eq, inArray, sql } from 'drizzle-orm';
-import { withQdrantCollectionLock } from '../../../../scripts/wiki-core/lib/collection-lock.mjs';
 import { getDb } from '$lib/server/db/client';
 import { searchIndexRecords } from '$lib/server/db/schema';
-import { getMtheriosAppConfig } from '$lib/server/app/config';
+import { englishTsQuery } from '$lib/server/db/textSearch';
 import { isNarrativeCommandInput, isNarrativeControlInput } from '$lib/services/ai/context/controlInput';
 import {
 	embedMemoryText,
@@ -11,7 +10,6 @@ import {
 	validateMemoryEmbeddingVector,
 } from '$lib/server/memory/embeddings';
 import { WORLD_RECORD_TYPES, listWorldRecords } from './worldRecords';
-import { storyScopedCollection } from '$lib/server/wiki/storyIdentity';
 import { nowIso, asRecord, asStringArray } from '$lib/server/values';
 
 type JsonRecord = Record<string, unknown>;
@@ -57,26 +55,20 @@ function q(identifier: string): string {
 	return `"${identifier.replace(/"/g, '""')}"`;
 }
 
-type QdrantTarget = { url: string; collection: string };
-
-// Read settings once per operation. Each point must go to the same endpoint
-// and collection as the lock, even if settings change during a long rebuild.
-function canonicalTarget(storyId: string): QdrantTarget {
-	const config = getMtheriosAppConfig();
-	return { url: config.qdrantUrl, collection: storyScopedCollection(config.qdrantCollection, storyId) };
+function storyScopedSegment(storyId: string): string {
+	const rawStoryId = storyId.trim();
+	const readable = rawStoryId.toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '') || 'story';
+	const hash = createHash('sha256').update(rawStoryId).digest('hex').slice(0, 16);
+	return `${readable.slice(0, 90)}_${hash}`;
 }
 
+/** Stable index namespace per story; kept as the bookkeeping collection key. */
 export function canonicalSearchCollection(storyId: string): string {
-	return canonicalTarget(storyId).collection;
+	return `canonical_${storyScopedSegment(storyId)}`;
 }
 
 function hashText(value: string): string {
 	return createHash('sha256').update(value).digest('hex');
-}
-
-function uuidFromHash(hash: string): string {
-	const clean = hash.padEnd(32, '0').slice(0, 32);
-	return `${clean.slice(0, 8)}-${clean.slice(8, 12)}-4${clean.slice(13, 16)}-a${clean.slice(17, 20)}-${clean.slice(20, 32)}`;
 }
 
 function firstString(row: JsonRecord, keys: string[]): string {
@@ -94,6 +86,34 @@ function recordTitle(type: string, row: JsonRecord): string {
 
 function indexTypeFor(type: string): string {
 	return ENTITY_SECTION_TYPES[type] ? 'entities' : type;
+}
+
+function indexEntityType(type: string, row: JsonRecord): string | null {
+	if (type !== 'entities') return null;
+	const entityType = firstString(row, ['type']);
+	return entityType || null;
+}
+
+function normalizeSearchVisibility(value: unknown): 'public' | 'player_known' | 'secret' {
+	const raw = typeof value === 'string' ? value.trim().toLowerCase() : '';
+	if (!raw) return 'player_known';
+	if (['secret', 'private', 'hidden', 'gm', 'gm_only', 'gm-only', 'confidential'].includes(raw)) return 'secret';
+	if (raw === 'public') return 'public';
+	return 'player_known';
+}
+
+export function canonicalSearchRecordVisibility(row: JsonRecord): 'public' | 'player_known' | 'secret' {
+	const metadata = asRecord(row.metadata);
+	const value = firstString(row, ['visibility', 'secrecy']) || firstString(metadata, ['visibility', 'secrecy']);
+	return normalizeSearchVisibility(value || 'player_known');
+}
+
+function payloadIsSecret(payload: JsonRecord): boolean {
+	if (typeof payload.visibility === 'string' || typeof payload.secrecy === 'string') {
+		return canonicalSearchRecordVisibility(payload) === 'secret';
+	}
+	const metadata = asRecord(payload.metadata);
+	return canonicalSearchRecordVisibility(metadata) === 'secret';
 }
 
 export function canonicalSearchRecordIsUsable(type: string, row: JsonRecord): boolean {
@@ -300,144 +320,27 @@ function legacySearchIndexRecordId(storyId: string, type: string, recordId: stri
 	return normalizedSearchIndexRecordId(storyId, type, recordId, collection).slice(0, SEARCH_INDEX_ID_LIMIT);
 }
 
-const QDRANT_RETRY_DELAYS_MS = [500, 1000, 2000, 4000];
-
-class QdrantRequestError extends Error {
-	constructor(message: string, readonly status: number) {
-		super(message);
-		this.name = 'QdrantRequestError';
-	}
-}
-
-/** A dropped connection, a request timeout (408), overload (429) or a server error (5xx); every request here is idempotent. */
-function isTransientQdrantFailure(error: unknown): boolean {
-	if (error instanceof TypeError) return true; // fetch failed: connection reset or refused
-	if (!(error instanceof QdrantRequestError)) return false;
-	return error.status === 408 || error.status === 429 || error.status >= 500;
-}
-
-async function qdrantRequest(target: QdrantTarget, path: string, init: RequestInit & { allow404?: boolean } = {}) {
-	const endpoint = `${target.url.replace(/\/$/, '')}/collections/${encodeURIComponent(target.collection)}${path}`;
-	for (let attempt = 0; ; attempt += 1) {
-		try {
-			const response = await fetch(endpoint, {
-				...init,
-				headers: {
-					...(init.body ? { 'Content-Type': 'application/json' } : {}),
-					...(init.headers ?? {}),
-				},
-			});
-			const text = await response.text();
-			if (response.status === 404 && init.allow404) return null;
-			if (!response.ok) throw new QdrantRequestError(`Qdrant request failed (${response.status}): ${text.slice(0, 500)}`, response.status);
-			return text ? JSON.parse(text) as JsonRecord : null;
-		} catch (error) {
-			if (attempt >= QDRANT_RETRY_DELAYS_MS.length || !isTransientQdrantFailure(error)) throw error;
-			await new Promise((resolve) => setTimeout(resolve, QDRANT_RETRY_DELAYS_MS[attempt]));
-		}
-	}
-}
-
-async function ensureCanonicalSearchCollectionUnlocked(
-	target: QdrantTarget,
-	dimensions: number,
-): Promise<boolean> {
-	const current = await qdrantRequest(target, '', { allow404: true });
-	if (current) return false;
-	await qdrantRequest(target, '', {
-		method: 'PUT',
-		body: JSON.stringify({
-			vectors: {
-				size: dimensions,
-				distance: 'Cosine',
-			},
-		}),
-	});
-	return true;
-}
-
-export async function ensureCanonicalSearchCollection(collection: string, dimensions: number): Promise<boolean> {
-	const target = { url: getMtheriosAppConfig().qdrantUrl, collection };
-	return withQdrantCollectionLock(target, () => ensureCanonicalSearchCollectionUnlocked(target, dimensions));
-}
-
-async function upsertPoint(target: QdrantTarget, point: JsonRecord): Promise<void> {
-	await qdrantRequest(target, '/points?wait=true', {
-		method: 'PUT',
-		body: JSON.stringify({ points: [point] }),
-	});
-}
-
-async function searchPoints(
-	target: QdrantTarget,
-	vector: number[],
-	limit: number,
-	storyId: string,
-	type?: string | null,
-): Promise<JsonRecord[]> {
-	const must: JsonRecord[] = [
-		{ key: 'kind', match: { value: 'canonical_record' } },
-		{ key: 'storyId', match: { value: storyId } },
-	];
-	if (type) {
-		must.push({ key: 'recordType', match: { value: indexTypeFor(type) } });
-		if (ENTITY_SECTION_TYPES[type]) must.push({ key: 'entityType', match: { value: ENTITY_SECTION_TYPES[type] } });
-	}
-	const data = await qdrantRequest(target, '/points/search', {
-		method: 'POST',
-		body: JSON.stringify({
-			vector,
-				limit,
-				with_payload: true,
-				with_vector: false,
-				filter: { must },
-		}),
-		allow404: true,
-	});
-	if (!data) throw new Error(`Canonical semantic index is missing: ${target.collection}`);
-	return Array.isArray(data?.result) ? data.result as JsonRecord[] : [];
-}
-
-async function deleteCanonicalPoints(
-	target: QdrantTarget,
-	storyId: string,
-	recordTypes: string[],
-	recordId?: string | null,
-): Promise<void> {
-	for (const recordType of recordTypes) {
-		const must: JsonRecord[] = [
-			{ key: 'kind', match: { value: 'canonical_record' } },
-			{ key: 'storyId', match: { value: storyId } },
-			{ key: 'recordType', match: { value: recordType } },
-		];
-		if (recordId) must.push({ key: 'recordId', match: { value: recordId } });
-		await qdrantRequest(target, '/points/delete?wait=true', {
-			method: 'POST',
-			body: JSON.stringify({ filter: { must } }),
-			allow404: true,
-		});
-	}
+export async function ensureCanonicalSearchCollection(_collection: string, _dimensions: number): Promise<boolean> {
+	// Index storage is created by the additive SQL migration; there is no
+	// per-story remote collection lifecycle to ensure anymore.
+	return false;
 }
 
 async function retireCanonicalRecord(input: {
 	storyId: string;
 	type: string;
 	recordId: string;
-	target: QdrantTarget;
-	deletePoint: boolean;
+	collection: string;
 }): Promise<void> {
 	await getDb().delete(searchIndexRecords).where(and(
 		eq(searchIndexRecords.storyId, input.storyId),
 		eq(searchIndexRecords.recordType, input.type),
 		eq(searchIndexRecords.recordId, input.recordId),
-		eq(searchIndexRecords.collection, input.target.collection),
+		eq(searchIndexRecords.collection, input.collection),
 	));
-	if (input.deletePoint) {
-		await deleteCanonicalPoints(input.target, input.storyId, [indexTypeFor(input.type)], input.recordId);
-	}
 }
 
-type Freshness = { collection: string; model: string; hashes: Map<string, string> };
+type Freshness = { collection: string; model: string; dimensions: number; hashes: Map<string, string> };
 async function* loadRows(storyId: string, type: string, recordId?: string | null, freshness?: Freshness): AsyncGenerator<JsonRecord> {
 	const spec = WORLD_RECORD_TYPES[type];
 	if (!spec) return;
@@ -519,16 +422,29 @@ async function liveCanonicalRecordIsUsable(storyId: string, type: string, record
 	return Boolean(row && canonicalSearchRecordIsUsable(type, row));
 }
 
+function indexMetadata(row: JsonRecord): JsonRecord {
+	return {
+		status: row.status ?? null,
+		position: row.position ?? null,
+		updatedAt: row.updated_at ?? row.updatedAt ?? null,
+	};
+}
+
 async function upsertIndexRow(input: {
 	storyId: string;
 	type: string;
 	recordId: string;
 	collection: string;
 	contentHash: string;
-	pointId: string | null;
 	model: string | null;
 	status: string;
 	error?: string | null;
+	title?: string;
+	content?: string;
+	entityType?: string | null;
+	visibility?: string;
+	embedding?: number[] | null;
+	dimensions?: number;
 	sourceEntryIds?: string[];
 	sourceEventIds?: string[];
 	sourcePatchIds?: string[];
@@ -540,37 +456,40 @@ async function upsertIndexRow(input: {
 	if (legacyId !== recordId) {
 		await getDb().delete(searchIndexRecords).where(eq(searchIndexRecords.id, legacyId));
 	}
-	await getDb().insert(searchIndexRecords).values({
-		id: recordId,
-		storyId: input.storyId,
-		recordType: input.type,
-		recordId: input.recordId,
-		qdrantPointId: input.pointId,
-		collection: input.collection,
+	const metadata = {
+		payloadVersion: SEARCH_PAYLOAD_VERSION,
+		...(input.dimensions != null ? { dimensions: input.dimensions } : {}),
+		...(input.metadata ?? {}),
+	};
+	const common = {
 		contentHash: input.contentHash,
 		model: input.model,
+		title: input.title ?? '',
+		content: input.content ?? '',
+		entityType: input.entityType ?? null,
+		visibility: input.visibility ?? 'player_known',
+		embedding: input.embedding ?? null,
 		status: input.status,
 		error: input.error ?? null,
 		indexedAt: input.status === 'indexed' ? now : null,
 		sourceEntryIds: input.sourceEntryIds ?? [],
 		sourceEventIds: input.sourceEventIds ?? [],
 		sourcePatchIds: input.sourcePatchIds ?? [],
-		metadata: { payloadVersion: SEARCH_PAYLOAD_VERSION, ...(input.metadata ?? {}) },
+		metadata,
+	};
+	await getDb().insert(searchIndexRecords).values({
+		id: recordId,
+		storyId: input.storyId,
+		recordType: input.type,
+		recordId: input.recordId,
+		collection: input.collection,
+		...common,
 		createdAt: now,
 		updatedAt: now,
 	}).onConflictDoUpdate({
 		target: searchIndexRecords.id,
 		set: {
-			qdrantPointId: input.pointId,
-			contentHash: input.contentHash,
-			model: input.model,
-			status: input.status,
-			error: input.error ?? null,
-			indexedAt: input.status === 'indexed' ? now : null,
-			sourceEntryIds: input.sourceEntryIds ?? [],
-			sourceEventIds: input.sourceEventIds ?? [],
-			sourcePatchIds: input.sourcePatchIds ?? [],
-			metadata: { payloadVersion: SEARCH_PAYLOAD_VERSION, ...(input.metadata ?? {}) },
+			...common,
 			updatedAt: now,
 		},
 	});
@@ -583,14 +502,17 @@ async function loadFreshHashes(ids: string[], freshness: Freshness) {
 			contentHash: searchIndexRecords.contentHash,
 			model: searchIndexRecords.model,
 			status: searchIndexRecords.status,
-			qdrantPointId: searchIndexRecords.qdrantPointId,
 			metadata: searchIndexRecords.metadata,
+			hasEmbedding: sql<boolean>`${searchIndexRecords.embedding} is not null`,
 		})
 		.from(searchIndexRecords)
 		.where(inArray(searchIndexRecords.id, ids)).limit(ids.length);
 	for (const marker of markers) {
-		if (marker.status === 'indexed' && marker.model === freshness.model && marker.qdrantPointId
-			&& asRecord(marker.metadata).payloadVersion === SEARCH_PAYLOAD_VERSION) {
+		const metadata = asRecord(marker.metadata);
+		const dimensions = metadata.dimensions;
+		if (marker.status === 'indexed' && marker.model === freshness.model && marker.hasEmbedding === true
+			&& metadata.payloadVersion === SEARCH_PAYLOAD_VERSION
+			&& (dimensions == null || Number(dimensions) === freshness.dimensions)) {
 			freshness.hashes.set(marker.id, marker.contentHash);
 		}
 	}
@@ -606,43 +528,39 @@ type IndexCanonicalRecordsInput = {
 
 export async function indexCanonicalRecords(input: IndexCanonicalRecordsInput) {
 	const config = memoryEmbeddingConfig();
-	const target = canonicalTarget(input.storyId);
+	const collection = canonicalSearchCollection(input.storyId);
 	const selectedTypes = [...new Set((input.recordTypes?.length ? input.recordTypes : INDEXABLE_TYPES)
 		.filter((type) => INDEXABLE_TYPES.includes(type)))];
 	const recreateWholeCollection = input.recreate === true
 		&& !input.recordId
 		&& selectedTypes.length === INDEXABLE_TYPES.length;
-	const collectionLockRequired = Boolean(config || input.recordId);
-	const run = () => indexCanonicalRecordsUnlocked(
+	return indexCanonicalRecordsUnlocked(
 		input,
 		config,
-		target,
+		collection,
 		selectedTypes,
 		recreateWholeCollection,
-		collectionLockRequired,
 	);
-	if (!collectionLockRequired) return run();
-
-	return withQdrantCollectionLock(target, run);
 }
 
 async function indexCanonicalRecordsUnlocked(
 	input: IndexCanonicalRecordsInput,
 	config: ReturnType<typeof memoryEmbeddingConfig>,
-	target: QdrantTarget,
+	collection: string,
 	selectedTypes: string[],
 	recreateWholeCollection: boolean,
-	collectionLockHeld: boolean,
 ) {
-	const { collection } = target;
 	if (!config) {
 		let skipped = 0;
 		let unchanged = 0;
 		let retired = 0;
-		// Without embeddings each record only gets a "skipped" marker; rewriting thousands of
-		// identical markers took about a minute per run, so unchanged ones are left alone.
+		// Without embeddings each record only gets a "skipped" marker with its text for the
+		// full-text fallback; rewriting thousands of identical markers took about a minute
+		// per run, so unchanged ones are left alone.
 		const markers = new Map((await getDb().select({ recordType: searchIndexRecords.recordType, recordId: searchIndexRecords.recordId,
-			contentHash: searchIndexRecords.contentHash, status: searchIndexRecords.status })
+			contentHash: searchIndexRecords.contentHash, status: searchIndexRecords.status,
+			// Migration 0072 kept pre-Postgres hashes but initialized lexical fields to ''.
+			hasContent: sql<boolean>`${searchIndexRecords.content} <> ''` })
 			.from(searchIndexRecords)
 			.where(and(eq(searchIndexRecords.storyId, input.storyId), eq(searchIndexRecords.collection, collection))))
 			.map(marker => [`${marker.recordType}:${marker.recordId}`, marker]));
@@ -657,8 +575,7 @@ async function indexCanonicalRecordsUnlocked(
 						storyId: input.storyId,
 						type,
 						recordId,
-						target,
-						deletePoint: Boolean(input.recordId),
+						collection,
 					});
 					retired += 1;
 					continue;
@@ -666,7 +583,7 @@ async function indexCanonicalRecordsUnlocked(
 				const text = canonicalSearchRecordText(type, row);
 				const contentHash = hashText(text);
 				const marker = markers.get(`${type}:${recordId}`);
-				if (!input.recreate && marker?.status === 'skipped' && marker.contentHash === contentHash) {
+				if (!input.recreate && marker?.status === 'skipped' && marker.hasContent && marker.contentHash === contentHash) {
 					unchanged += 1;
 					continue;
 				}
@@ -677,10 +594,15 @@ async function indexCanonicalRecordsUnlocked(
 					recordId,
 					collection,
 					contentHash,
-					pointId: null,
 					model: null,
 					status: 'skipped',
 					error: 'Memory embeddings are not configured.',
+					title: recordTitle(type, row),
+					content: text,
+					entityType: indexEntityType(type, row),
+					visibility: canonicalSearchRecordVisibility(row),
+					embedding: null,
+					metadata: indexMetadata(row),
 					...refs,
 				});
 				skipped += 1;
@@ -690,8 +612,7 @@ async function indexCanonicalRecordsUnlocked(
 					storyId: input.storyId,
 					type,
 					recordId: input.recordId,
-					target,
-					deletePoint: true,
+					collection,
 				});
 				retired += 1;
 			}
@@ -699,21 +620,13 @@ async function indexCanonicalRecordsUnlocked(
 		return { indexed: 0, skipped, unchanged, retired, collection, reason: 'embeddings_not_configured' };
 	}
 
-	// The story collection also owns wiki chunks, so a full canonical rebuild must
-	// ensure the collection and filter-delete canonical points instead of dropping it.
-	const collectionReset = collectionLockHeld
-		? await ensureCanonicalSearchCollectionUnlocked(target, config.dimensions)
-		: await ensureCanonicalSearchCollection(collection, config.dimensions);
-	if (collectionReset || input.recreate) {
-		if (input.recreate && !collectionReset) {
-			await deleteCanonicalPoints(target, input.storyId, selectedTypes, input.recordId);
-		}
+	if (input.recreate) {
 		const markerFilters = [
 			eq(searchIndexRecords.storyId, input.storyId),
 			eq(searchIndexRecords.collection, collection),
 		];
-		if (!collectionReset && input.recordId) markerFilters.push(eq(searchIndexRecords.recordId, input.recordId));
-		if (!collectionReset && !recreateWholeCollection) markerFilters.push(inArray(searchIndexRecords.recordType, selectedTypes));
+		if (input.recordId) markerFilters.push(eq(searchIndexRecords.recordId, input.recordId));
+		if (!recreateWholeCollection) markerFilters.push(inArray(searchIndexRecords.recordType, selectedTypes));
 		await getDb().delete(searchIndexRecords).where(and(...markerFilters));
 	}
 	let indexed = 0;
@@ -722,7 +635,7 @@ async function indexCanonicalRecordsUnlocked(
 	let retired = 0;
 	let processed = 0;
 	const maxRecords = Math.max(1, Math.trunc(input.maxRecords ?? 40));
-	const freshness = input.recreate ? undefined : { collection, model: config.model, hashes: new Map<string, string>() };
+	const freshness = input.recreate ? undefined : { collection, model: config.model, dimensions: config.dimensions, hashes: new Map<string, string>() };
 	for (const type of selectedTypes) {
 		let foundTarget = false;
 		for await (const row of loadRows(input.storyId, type, input.recordId, freshness)) {
@@ -734,15 +647,13 @@ async function indexCanonicalRecordsUnlocked(
 					storyId: input.storyId,
 					type,
 					recordId,
-					target,
-					deletePoint: true,
+					collection,
 				});
 				retired += 1;
 				continue;
 			}
 			const text = canonicalSearchRecordText(type, row);
 			const contentHash = hashText(text);
-			const pointId = uuidFromHash(hashText(`${input.storyId}:${type}:${recordId}`));
 			const refs = sourceRefs(row);
 			if (freshness?.hashes.get(canonicalSearchIndexRecordId(input.storyId, type, recordId, collection)) === contentHash) {
 				skipped += 1;
@@ -752,41 +663,31 @@ async function indexCanonicalRecordsUnlocked(
 				return { indexed, failed, skipped, retired, partial: true, collection, model: config.model };
 			}
 			processed += 1;
+			const title = recordTitle(type, row);
+			const entityType = indexEntityType(type, row);
+			const visibility = canonicalSearchRecordVisibility(row);
+			const metadata = indexMetadata(row);
 			try {
 				const vector = validateMemoryEmbeddingVector(
 					// Indexing yields to a turn's query on the local model.
 					await embedMemoryText(canonicalSearchEmbeddingText(text), config, undefined, 'background'),
 					config.dimensions,
 				);
-				await upsertPoint(target, {
-					id: pointId,
-					vector,
-					payload: {
-						kind: 'canonical_record',
-						storyId: input.storyId,
-						recordType: type,
-						recordId,
-						title: recordTitle(type, row),
-						text: text.slice(0, 2400),
-						visibility: row.visibility ?? row.secrecy ?? 'player_known',
-						sourceEntryIds: refs.sourceEntryIds,
-						sourceEventIds: refs.sourceEventIds,
-						sourcePatchIds: refs.sourcePatchIds,
-						status: row.status ?? null,
-						entityType: row.type ?? null,
-						position: row.position ?? null,
-						updatedAt: row.updated_at ?? row.updatedAt ?? null,
-					},
-				});
 				await upsertIndexRow({
 					storyId: input.storyId,
 					type,
 					recordId,
 					collection,
 					contentHash,
-					pointId,
 					model: config.model,
 					status: 'indexed',
+					title,
+					content: text,
+					entityType,
+					visibility,
+					embedding: vector,
+					dimensions: config.dimensions,
+					metadata,
 					...refs,
 				});
 				indexed += 1;
@@ -797,10 +698,16 @@ async function indexCanonicalRecordsUnlocked(
 					recordId,
 					collection,
 					contentHash,
-					pointId,
 					model: config.model,
 					status: 'failed',
 					error: error instanceof Error ? error.message : String(error),
+					title,
+					content: text,
+					entityType,
+					visibility,
+					embedding: null,
+					dimensions: config.dimensions,
+					metadata,
 					...refs,
 				});
 				failed += 1;
@@ -811,13 +718,141 @@ async function indexCanonicalRecordsUnlocked(
 				storyId: input.storyId,
 				type,
 				recordId: input.recordId,
-				target,
-				deletePoint: true,
+				collection,
 			});
 			retired += 1;
 		}
 	}
 	return { indexed, failed, skipped, retired, partial: false, collection, model: config.model };
+}
+
+function indexRowValue(row: JsonRecord, camelKey: string, snakeKey: string): unknown {
+	return row[camelKey] ?? row[snakeKey];
+}
+
+function indexPayloadFromRow(row: JsonRecord): JsonRecord {
+	const existing = asRecord(row.payload);
+	if (Object.keys(existing).length > 0) return existing;
+	const metadata = asRecord(row.metadata);
+	return {
+		kind: 'canonical_record',
+		storyId: indexRowValue(row, 'storyId', 'story_id') ?? null,
+		recordType: indexRowValue(row, 'recordType', 'record_type') ?? '',
+		recordId: indexRowValue(row, 'recordId', 'record_id') ?? '',
+		title: typeof row.title === 'string' ? row.title : '',
+		text: typeof row.content === 'string' ? row.content : typeof row.text === 'string' ? row.text : '',
+		visibility: indexRowValue(row, 'visibility', 'visibility') ?? 'player_known',
+		sourceEntryIds: asStringArray(indexRowValue(row, 'sourceEntryIds', 'source_entry_ids')),
+		sourceEventIds: asStringArray(indexRowValue(row, 'sourceEventIds', 'source_event_ids')),
+		sourcePatchIds: asStringArray(indexRowValue(row, 'sourcePatchIds', 'source_patch_ids')),
+		status: metadata.status ?? null,
+		entityType: indexRowValue(row, 'entityType', 'entity_type') ?? null,
+		position: metadata.position ?? null,
+		updatedAt: metadata.updatedAt ?? metadata.updated_at ?? null,
+	};
+}
+
+function indexResultScore(row: JsonRecord): number {
+	const direct = row.score;
+	if (direct !== undefined && direct !== null && Number.isFinite(Number(direct))) return Number(direct);
+	const distance = row.distance ?? row.cosineDistance ?? row.cosine_distance;
+	if (distance !== undefined && distance !== null && Number.isFinite(Number(distance))) {
+		return Math.max(0, Math.min(1, 1 - Number(distance)));
+	}
+	return 0;
+}
+
+function indexSearchConditions(input: { storyId: string; type?: string | null; includeSecret?: boolean }) {
+	const conditions = [sql`story_id = ${input.storyId}`];
+	if (input.type) {
+		conditions.push(sql`record_type = ${indexTypeFor(input.type)}`);
+		const entityType = ENTITY_SECTION_TYPES[input.type];
+		if (entityType) conditions.push(sql`entity_type = ${entityType}`);
+	}
+	if (!input.includeSecret) conditions.push(sql`visibility <> 'secret'`);
+	return conditions;
+}
+
+async function searchIndexVectors(input: {
+	storyId: string;
+	type?: string | null;
+	includeSecret?: boolean;
+	vector: number[];
+	limit: number;
+	dimensions: number;
+}): Promise<JsonRecord[]> {
+	const vectorLiteral = `[${input.vector.join(',')}]`;
+	const conditions = [
+		...indexSearchConditions(input),
+		sql`status = 'indexed'`,
+		sql`embedding is not null`,
+		sql`vector_dims(embedding) = ${input.dimensions}`,
+	];
+	return await getDb().execute(sql`
+		select id, story_id, record_type, record_id, title, content, entity_type, visibility,
+			source_entry_ids, source_event_ids, source_patch_ids, metadata, indexed_at, updated_at,
+			1 - (embedding <=> ${vectorLiteral}::vector) as score
+		from search_index_records
+		where ${sql.join(conditions, sql` and `)}
+		order by embedding <=> ${vectorLiteral}::vector
+		limit ${input.limit}
+	`) as JsonRecord[];
+}
+
+async function searchIndexFullText(input: {
+	storyId: string;
+	type?: string | null;
+	includeSecret?: boolean;
+	query: string;
+	limit: number;
+}): Promise<JsonRecord[]> {
+	const tsQuery = englishTsQuery(input.query, 'plain');
+	const conditions = [
+		...indexSearchConditions(input),
+		sql`search_vector @@ ${tsQuery}`,
+	];
+	return await getDb().execute(sql`
+		select id, story_id, record_type, record_id, title, content, entity_type, visibility,
+			source_entry_ids, source_event_ids, source_patch_ids, metadata, indexed_at, updated_at,
+			ts_rank_cd(search_vector, ${tsQuery}) as score
+		from search_index_records
+		where ${sql.join(conditions, sql` and `)}
+		order by score desc, indexed_at desc nulls last, id
+		limit ${input.limit}
+	`) as JsonRecord[];
+}
+
+async function validateIndexCandidates(
+	rows: JsonRecord[],
+	input: { storyId: string; type?: string | null; includeSecret?: boolean },
+	source: 'semantic' | 'keyword',
+	warnings: string[],
+): Promise<JsonRecord[]> {
+	const candidates = rows
+		.map((row) => {
+			const payload = indexPayloadFromRow(row);
+			return {
+				source,
+				score: indexResultScore(row),
+				recordType: sectionTypeForSemanticPayload(payload, input.type),
+				recordId: payload.recordId,
+				title: payload.title,
+				payload,
+			};
+		})
+		.filter((row) => typeof row.recordId === 'string' && row.recordId.trim().length > 0)
+		.filter((row) => typeof row.recordType === 'string' && Boolean(WORLD_RECORD_TYPES[row.recordType]))
+		.filter((row) => semanticResultMatchesType(row, input.type))
+		.filter((row) => input.includeSecret || !payloadIsSecret(row.payload));
+	const live = await Promise.all(candidates.map((row) => liveCanonicalRecordIsUsable(
+		input.storyId,
+		String(row.recordType),
+		String(row.recordId),
+	)));
+	const results = candidates.filter((_, index) => live[index]);
+	const staleCount = candidates.length - results.length;
+	if (staleCount > 0) warnings.push(`Ignored ${staleCount} deleted or stale semantic result${staleCount === 1 ? '' : 's'}.`);
+	return results;
 }
 
 export async function searchCanonicalWorld(input: {
@@ -826,6 +861,7 @@ export async function searchCanonicalWorld(input: {
 	type?: string | null;
 	limit?: number;
 	includeSemantic?: boolean;
+	includeSecret?: boolean;
 }) {
 	const limit = Math.max(1, Math.min(50, Math.trunc(input.limit ?? 12)));
 	const query = input.query.trim();
@@ -846,6 +882,7 @@ export async function searchCanonicalWorld(input: {
 		for (const { type, page } of keywordPages) {
 			const record = page.records[recordIndex];
 			if (!record || !canonicalSearchRecordIsUsable(type, record)) continue;
+			if (!input.includeSecret && canonicalSearchRecordVisibility(record) === 'secret') continue;
 			keywordResults.push({
 				source: 'keyword',
 				score: 0.55,
@@ -861,37 +898,43 @@ export async function searchCanonicalWorld(input: {
 	let semanticResults: JsonRecord[] = [];
 	if (query && input.includeSemantic !== false) {
 		const config = memoryEmbeddingConfig();
+		const semanticCandidateLimit = Math.min(50, Math.max(limit, limit * 3));
+		let vectorRows: JsonRecord[] | null = null;
+		let vectorError: string | null = null;
 		if (config) {
 			try {
 				const vector = validateMemoryEmbeddingVector(await embedMemoryText(query, config), config.dimensions);
-				const semanticCandidateLimit = Math.min(50, Math.max(limit, limit * 3));
-				const candidates = (await searchPoints(canonicalTarget(input.storyId), vector, semanticCandidateLimit, input.storyId, input.type))
-					.map((row) => {
-						const payload = row.payload && typeof row.payload === 'object' ? row.payload as JsonRecord : {};
-						return {
-							source: 'semantic',
-							score: row.score ?? 0,
-							recordType: sectionTypeForSemanticPayload(payload, input.type),
-							recordId: payload.recordId,
-							title: payload.title,
-							payload,
-						};
-					})
-					.filter((row) => typeof row.recordId === 'string' && row.recordId.trim().length > 0)
-					.filter((row) => typeof row.recordType === 'string' && Boolean(WORLD_RECORD_TYPES[row.recordType]))
-					.filter((row) => semanticResultMatchesType(row, input.type));
-				const live = await Promise.all(candidates.map((row) => liveCanonicalRecordIsUsable(
-					input.storyId,
-					String(row.recordType),
-					String(row.recordId),
-				)));
-				semanticResults = candidates.filter((_, index) => live[index]);
-				const staleCount = candidates.length - semanticResults.length;
-				if (staleCount > 0) warnings.push(`Ignored ${staleCount} deleted or stale semantic result${staleCount === 1 ? '' : 's'}.`);
+				vectorRows = await searchIndexVectors({
+					storyId: input.storyId,
+					type: input.type,
+					includeSecret: input.includeSecret,
+					vector,
+					limit: semanticCandidateLimit,
+					dimensions: config.dimensions,
+				});
+			} catch (error) {
+				vectorError = error instanceof Error ? error.message : String(error);
+			}
+		}
+		if (!config || vectorRows === null || vectorRows.length === 0) {
+			let fallbackError: string | null = null;
+			try {
+				const textRows = await searchIndexFullText({
+					storyId: input.storyId,
+					type: input.type,
+					includeSecret: input.includeSecret,
+					query,
+					limit: semanticCandidateLimit,
+				});
+				semanticResults = await validateIndexCandidates(textRows, input, 'keyword', warnings);
 			} catch (error) {
 				semanticResults = [];
-				warnings.push(`Semantic search unavailable: ${error instanceof Error ? error.message : String(error)}`);
+				fallbackError = error instanceof Error ? error.message : String(error);
 			}
+			if (vectorError) warnings.push(`Semantic search unavailable: ${vectorError}`);
+			else if (!config && fallbackError) warnings.push(`Full-text search unavailable: ${fallbackError}`);
+		} else {
+			semanticResults = await validateIndexCandidates(vectorRows, input, 'semantic', warnings);
 		}
 	}
 
@@ -926,13 +969,19 @@ export async function searchRelevantCharacters(input: { storyId: string; query: 
 	const limit = Math.max(1, Math.min(12, Math.trunc(input.limit ?? 6)));
 	const minScore = input.minScore ?? 0.34;
 	const vector = validateMemoryEmbeddingVector(await embedMemoryText(query, config), config.dimensions);
-	const rows = await searchPoints(canonicalTarget(input.storyId), vector, limit * 2, input.storyId, 'characters');
+	const rows = await searchIndexVectors({
+		storyId: input.storyId,
+		type: 'characters',
+		vector,
+		limit: limit * 2,
+		dimensions: config.dimensions,
+	});
 	const seen = new Set<string>();
 	return rows.flatMap((row) => {
-		const payload = row.payload && typeof row.payload === 'object' ? row.payload as JsonRecord : {};
+		const payload = indexPayloadFromRow(row);
 		const id = payload.recordId;
-		const score = Number(row.score ?? 0);
-		if (typeof id !== 'string' || !id || seen.has(id) || !(score >= minScore)) return [];
+		const score = indexResultScore(row);
+		if (typeof id !== 'string' || !id || seen.has(id) || !(score >= minScore) || payloadIsSecret(payload)) return [];
 		seen.add(id);
 		return [{ id, name: typeof payload.title === 'string' ? payload.title : '', score }];
 	}).slice(0, limit);

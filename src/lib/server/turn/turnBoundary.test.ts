@@ -1,5 +1,13 @@
 import * as coordinator from './orchestrator';
 import { expect, it } from 'vitest';
+ it('queues a matching vault refresh in the transaction for faction and gardener version bumps', () => {
+  const source = readFileSync('src/lib/server/factions/workflow.ts','utf8');
+  for (const name of ['saveWorkflow','saveGardener']) {
+   const body = source.split(`async function ${name}(`)[1].split('return true;')[0];
+   expect(body).toContain('enqueueStoryVaultSyncJob({ storyId, serverVersion: story.serverVersion + 1');
+   expect(body).toContain('}, tx)');
+  }
+ });
 import { readFileSync } from 'node:fs';
 import { buildProviderPromptCacheKey, NARRATOR_CACHE_TTL } from './orchestrator';
 
@@ -37,6 +45,7 @@ it('applies GM state inside the narration transaction and never masks apply fail
 	expect(source).toMatch(/insideTransaction:\s*\(tx,\s*info\)\s*=>\s*applyGmTurnInTransaction\(tx,\s*info\.turnVersion\)/);
 	const atomic = source.slice(source.indexOf('async function applyGmTurnInTransaction'), source.indexOf('entriesCommitted = true'));
 	expect(atomic).toMatch(/await enqueueTurnProjectionJobs\(\{[^;]+\}, transaction\);/);
+	expect(atomic).toMatch(/await enqueueStoryVaultSyncJob\(\{[^;]+\}, transaction\);/);
 	expect(atomic).not.toContain('catch (');
 	expect(source.match(/await enqueueTurnProjectionJobs\(/g)).toHaveLength(1);
 	expect(source).not.toContain('The turn could not be resolved after the failed update');

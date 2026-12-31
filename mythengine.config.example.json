@@ -5,8 +5,6 @@
   "vaultRoot": "./vaults",
   "defaultVault": "./default",
   "databaseUrl": "postgres://mythengine:mythengine@127.0.0.1:5433/mythengine",
-  "qdrantUrl": "http://127.0.0.1:6335",
-  "qdrantCollection": "mythengine_wiki",
   "ollamaUrl": "http://127.0.0.1:11434",
   "localKevEnabled": false,
   "localEmbeddingsEnabled": false,

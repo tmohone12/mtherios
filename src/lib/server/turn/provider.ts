@@ -92,6 +92,8 @@ export interface ServerGenerationOptions {
 	model?: string;
 	temperature?: number;
 	maxTokens?: number;
+	/** Per-dispatch serialized input only. Output and model limits are separate. */
+	maxInputTokens?: number;
 	/** Narration may use the provider's output allowance instead of an app cap. */
 	providerOutputLimit?: boolean;
 	reasoningEffort?: string | null;
@@ -1169,6 +1171,11 @@ async function dispatchServerText(options: ServerGenerationOptions): Promise<Ser
 	for (let attempt = 0; attempt <= maxRetries + extraAttempts; attempt += 1) {
 		const errorResult = () => ({ model, endpoint, durationMs: Date.now() - startTime, promptChars: inputChars, retryCount: attempt, attempts: [...attempts] });
 		if (requestSignal?.aborted) throw new ServerGenerationError('Server LLM request cancelled.', errorResult());
+		if (options.maxInputTokens && requestTokens > options.maxInputTokens) {
+			throw new ServerGenerationError(`GM input limit exceeded: estimated ${requestTokens} tokens, limit ${options.maxInputTokens}. Reduce pinned text or recent dialogue.`, {
+				...errorResult(), statusCode: 413,
+			});
+		}
 		const coolingUntil = providerCooldowns.get(cooldownKey) ?? 0;
 		if (coolingUntil > Date.now()) throw new ServerGenerationError('Provider cooling down after a rate limit; retry later.', {
 			...errorResult(), statusCode: 429, retryAfterMs: coolingUntil - Date.now(),

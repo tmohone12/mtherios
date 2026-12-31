@@ -21,3 +21,14 @@ test('job stats failure is not a healthy empty queue', () => {
 	assert.match(output, /backlog:\s+unavailable/);
 	assert.doesNotMatch(output, /failed=0/);
 });
+
+test('Qdrant health is not reported and legacy status fields are ignored', () => {
+	const output = report({
+		config: { qdrantUrl: 'http://127.0.0.1:6335' },
+		services: { qdrant: { ok: false, error: 'down' }, ollama: { ok: false } },
+		wiki: { totalStories: 1, vaultFresh: 1, indexFresh: 0, indexMissing: 1, attention: [{ storyTitle: 'Story', vaultFresh: true, indexMissing: true }] },
+	});
+	assert.doesNotMatch(output, /qdrant/i);
+	assert.match(output, /story wiki:.*index fresh=0 stale=0 missing=1/);
+	assert.match(output, /Story: vault fresh; index missing/);
+});

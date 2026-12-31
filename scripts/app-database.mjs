@@ -264,7 +264,7 @@ function printWiki(payload, json) {
 	console.log('');
 	console.log(`Wiki projection ${payload.ok ? 'updated' : 'queued'} for ${payload.storyId ?? status.storyId ?? 'story'}`);
 	if (status.vaultPath) console.log(`  vault: ${status.vaultPath}`);
-	if (status.collection) console.log(`  qdrant: ${status.collection}`);
+	if (status.collection) console.log(`  collection: ${status.collection}`);
 	console.log('');
 }
 

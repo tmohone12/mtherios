@@ -19,8 +19,6 @@ function testConfig(root: string): MtheriosAppConfig {
 		vaultRoot: path.join(root, 'vaults'),
 		defaultVault: path.join(root, 'vaults', 'default'),
 		allowExternalVaults: false,
-		qdrantUrl: 'http://127.0.0.1:6333',
-		qdrantCollection: 'mtherios_wiki',
 		localKevEnabled: false, localEmbeddingsEnabled: false, ollamaUrl: 'http://127.0.0.1:11434',
 		wikiEmbedProvider: 'openrouter',
 		wikiEmbedModel: 'openai/text-embedding-3-small',

@@ -43,7 +43,7 @@ export const TERMINAL_WORLD_DATABASE_SCHEMA = {
 		database: 'Postgres stores the authoritative world database. Every write path must land here through the terminal engine.',
 		transcript: 'Transcript entries are evidence records. Structured records, events, patches, and memory nodes cite them through source refs.',
 		wiki: 'Markdown/Obsidian is a generated readable projection over the database.',
-		qdrant: 'Qdrant is a rebuildable semantic index over generated projections and retrieval text.',
+		search: 'PostgreSQL stores the rebuildable canonical search index with an optional pgvector embedding and a full-text fallback.',
 		clients: 'Browser, phone, MCP, and Codex clients are control surfaces. They render, inspect, queue, and request work through terminal APIs.',
 	},
 	buildDatabase: {
@@ -200,7 +200,7 @@ export const TERMINAL_WORLD_DATABASE_SCHEMA = {
 		syncWikiProjection: {
 			method: 'POST',
 			path: '/api/app/jobs/wiki',
-			description: 'Regenerates generated markdown/wiki and optionally Qdrant/lint projections from the database.',
+			description: 'Regenerates generated markdown/wiki and optionally search/lint projections from the database.',
 		},
 		listWorldRecords: {
 			method: 'GET',
@@ -220,7 +220,7 @@ export const TERMINAL_WORLD_DATABASE_SCHEMA = {
 		searchWorldDatabase: {
 			method: 'GET',
 			path: '/api/stories/<storyId>/search?q=&type=&semantic=',
-			description: 'Hybrid keyword/semantic search over canon and rebuildable Qdrant projections.',
+			description: 'Hybrid keyword/semantic search over canon and the rebuildable PostgreSQL search projection.',
 		},
 		runTurn: {
 			method: 'POST',
@@ -426,10 +426,10 @@ export const TERMINAL_WORLD_DATABASE_SCHEMA = {
 			fields: ['taskId', 'profileId', 'enabled', 'parameters', 'systemPromptOverride', 'fallbackProfileIds', 'budget', 'metadata', 'revision', 'updatedAt'],
 		},
 		searchIndexRecords: {
-			purpose: 'Qdrant/embedding index bookkeeping for canonical records and generated wiki pages. Rebuildable, never canon.',
+			purpose: 'PostgreSQL canonical search index: bookkeeping, derived text for full-text fallback and optional pgvector embeddings. Rebuildable, never canon.',
 			primaryKey: 'id',
 			foreignKeys: ['storyId -> stories.id'],
-			fields: ['id', 'storyId', 'recordType', 'recordId', 'pointId', 'collection', 'contentHash', 'model', 'status', 'error', 'sourceRefs', 'payload', 'metadata', 'indexedAt', 'createdAt', 'updatedAt'],
+			fields: ['id', 'storyId', 'recordType', 'recordId', 'collection', 'contentHash', 'model', 'title', 'content', 'entityType', 'visibility', 'embedding', 'status', 'error', 'sourceEntryIds', 'sourceEventIds', 'sourcePatchIds', 'metadata', 'indexedAt', 'createdAt', 'updatedAt'],
 		},
 		apiCallLogs: {
 			purpose: 'Provider/API timing, model, token, and error diagnostics for terminal engine work.',

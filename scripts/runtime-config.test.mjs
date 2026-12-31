@@ -24,8 +24,8 @@ test('fresh install has independent targets and no automatic background work', t
 	assert.equal(config.port, 5174);
 	assert.equal(config.appUrl, 'http://127.0.0.1:5174');
 	assert.equal(config.databaseUrl, 'postgres://mythengine:mythengine@127.0.0.1:5433/mythengine');
-	assert.equal(config.qdrantUrl, 'http://127.0.0.1:6335');
-	assert.equal(config.qdrantCollection, 'mythengine_wiki');
+	assert.equal('qdrantUrl' in config, false);
+	assert.equal('qdrantCollection' in config, false);
 	assert.equal(config.vaultRoot, path.join(context.cwd, 'data', 'vaults'));
 	assert.equal(config.defaultVault, path.join(config.vaultRoot, 'default'));
 	assert.equal(config.turnJobs, true);
@@ -111,7 +111,7 @@ test('inherited env cannot silently connect to Mtherios or its data', t => {
 	const context = fixture(t);
 	for (const env of [
 		{DATABASE_URL:'postgres://mtherios:private@127.0.0.1:5432/mtherios'},
-		{QDRANT_URL:'http://localhost:6333'}, {MTHERIOS_DATA_ROOT:path.dirname(context.cwd)},
+		{MTHERIOS_DATA_ROOT:path.dirname(context.cwd)},
 	]) assert.throws(() => resolveRuntimeOptions([], {...context, env}), /MythEngine isolation/);
 	const shared = resolveRuntimeOptions(['--allow-shared-runtime'], {...context, env:{PORT:'5173'}});
 	assert.equal(shared.port, 5173);
@@ -120,8 +120,21 @@ test('inherited env cannot silently connect to Mtherios or its data', t => {
 	assert.equal(replacement.appUrl, 'http://127.0.0.1:5173');
 	assert.equal(replacement.allowSharedRuntime, false);
 	assert.equal(new URL(replacement.databaseUrl).port, '5433');
-	assert.equal(new URL(replacement.qdrantUrl).port, '6335');
 	assert.throws(() => resolveRuntimeOptions(['--port', 'NaN'], context), /Invalid application port/);
+});
+
+test('legacy Qdrant settings are ignored without breaking startup', t => {
+	const context = fixture(t);
+	fs.writeFileSync(path.join(context.cwd, 'mythengine.config.json'), JSON.stringify({
+		qdrantUrl: 'http://localhost:6333', qdrantCollection: 'legacy_wiki', port: 5200,
+	}));
+	const config = resolveRuntimeOptions([], { ...context, env: { QDRANT_URL: 'http://localhost:6333', QDRANT_COLLECTION: 'legacy_wiki' } });
+	assert.equal(config.port, 5200);
+	assert.equal('qdrantUrl' in config, false);
+	assert.equal('qdrantCollection' in config, false);
+	const env = buildRuntimeEnv(config, {});
+	assert.equal('QDRANT_URL' in env, false);
+	assert.equal('QDRANT_COLLECTION' in env, false);
 });
 
 test('path isolation follows junctions and accepts nonexistent descendants', t => {
@@ -161,15 +174,20 @@ test('Compose owns only MythEngine resources and never drops volumes on down', t
 	assert.ok(!command.args.some(x=>x.includes('mtherios')));
 	assert.equal(command.env.MYTHENGINE_DB_PORT,'5433');
 	assert.equal(command.env.MYTHENGINE_DB_NAME,'mythengine');
-	assert.equal(command.env.MYTHENGINE_QDRANT_PORT,'6335');
+	assert.equal('MYTHENGINE_QDRANT_PORT' in command.env, false);
+	assert.ok(!command.args.includes('qdrant'));
 	assert.ok(!composeCommand('down',config).args.includes('--volumes'));
 	assert.throws(()=>composeCommand('prune',config),/Use backend/);
+	const localCompose=fs.readFileSync(new URL('../docker-compose.yml',import.meta.url),'utf8');
+	const vpsCompose=fs.readFileSync(new URL('../deploy/vps/compose.yaml',import.meta.url),'utf8');
+	for (const compose of [localCompose, vpsCompose]) assert.doesNotMatch(compose, /qdrant|vectors/i);
+	assert.match(localCompose, /mythengine-db/);
 });
 
 test('the transformers provider defaults to the local bekko model at its native width', t => {
 	const context = fixture(t);
 	fs.writeFileSync(path.join(context.cwd, 'mythengine.config.json'), JSON.stringify({
-		memoryEmbeddingProvider: 'transformers', wikiEmbedProvider: 'transformers', qdrantCollection: 'mythengine_wiki_bekko',
+		memoryEmbeddingProvider: 'transformers', wikiEmbedProvider: 'transformers',
 	}));
 	const config = resolveRuntimeOptions([], context);
 	assert.equal(config.memoryEmbeddingProvider, 'transformers');

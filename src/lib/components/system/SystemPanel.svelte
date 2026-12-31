@@ -43,11 +43,6 @@
 				value: appStatus ? (appStatus.ok === true ? 'connected' : 'error') : systemHealth.error ? 'unreachable' : 'unknown',
 				tone: appStatus ? (appStatus.ok === true ? 'success' : 'danger') : systemHealth.error ? 'danger' : 'neutral',
 			},
-			{
-				label: 'Vector search (Qdrant)',
-				value: projection ? (projection.qdrantOk ? 'ok' : 'down') : 'unknown',
-				tone: projection ? (projection.qdrantOk ? 'success' : 'danger') : 'neutral',
-			},
 			projection?.embeddingProvider === 'transformers'
 				// The in-process model has no separate service to probe; it loads in a worker thread on first use.
 				? { label: 'Embeddings', value: 'local model', tone: 'success' }

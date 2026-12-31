@@ -710,10 +710,14 @@ export const searchIndexRecords = pgTable('search_index_records', {
 	storyId: text('story_id').notNull().references(() => stories.id, { onDelete: 'cascade' }),
 	recordType: text('record_type').notNull(),
 	recordId: text('record_id').notNull(),
-	qdrantPointId: text('qdrant_point_id'),
 	collection: text('collection').notNull(),
 	contentHash: text('content_hash').notNull(),
 	model: text('model'),
+	title: text('title').notNull().default(''),
+	content: text('content').notNull().default(''),
+	entityType: text('entity_type'),
+	visibility: text('visibility').notNull().default('player_known'),
+	embedding: pgVector('embedding'),
 	status: text('status').notNull().default('queued'),
 	error: text('error'),
 	indexedAt: timestamp('indexed_at', { withTimezone: true, mode: 'string' }),
@@ -727,6 +731,7 @@ export const searchIndexRecords = pgTable('search_index_records', {
 	storyRecordIdx: index('search_index_records_story_record_idx').on(table.storyId, table.recordType, table.recordId, table.collection),
 	storyStatusIdx: index('search_index_records_story_status_idx').on(table.storyId, table.status),
 	typeStatusIdx: index('search_index_records_type_idx').on(table.recordType, table.status),
+	storyScopeIdx: index('search_index_records_story_scope_idx').on(table.storyId, table.recordType, table.entityType, table.status),
 }));
 
 export const campaignFiles = pgTable('campaign_files', {

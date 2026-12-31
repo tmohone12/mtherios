@@ -1,11 +1,11 @@
 import { describe, expect, it } from 'vitest';
 import { projectBackendStatus, verdict, verdictLabel, wikiRepairMessage } from './systemHealth';
 
-function status(overrides: { config?: Record<string, unknown>; ollamaOk?: boolean; qdrantOk?: boolean; ok?: boolean; jobs?: Record<string, unknown>; wiki?: Record<string, unknown> } = {}) {
+function status(overrides: { config?: Record<string, unknown>; ollamaOk?: boolean; ok?: boolean; jobs?: Record<string, unknown>; wiki?: Record<string, unknown> } = {}) {
 	return {
 		ok: overrides.ok ?? true,
 		config: { dataRoot: 'D:/mythengine-data', wikiEmbedProvider: 'transformers', memoryEmbeddingProvider: 'transformers', ...overrides.config },
-		services: { qdrant: { ok: overrides.qdrantOk ?? true }, ollama: { ok: overrides.ollamaOk ?? false } },
+		services: { ollama: { ok: overrides.ollamaOk ?? false } },
 		jobs: { queued: 2, running: 1, failed: 0, failureClasses: [], ...overrides.jobs },
 		wiki: { vaultStale: 0, vaultMissing: 0, indexStale: 0, indexMissing: 0, ...overrides.wiki },
 	};
@@ -53,6 +53,15 @@ describe('system health projection', () => {
 		]);
 	});
 
+	it('ignores legacy Qdrant service health fields', () => {
+		const projection = projectBackendStatus({
+			...status(),
+			services: { qdrant: { ok: false }, ollama: { ok: false } },
+		})!;
+		expect(projection).toMatchObject({ runtimeOk: true, ollamaOk: false, ollamaLabel: 'optional' });
+		expect(projection).not.toHaveProperty('qdrantOk');
+	});
+
 	it('returns null without a status body and falls back for a missing data root', () => {
 		expect(projectBackendStatus(null)).toBeNull();
 		expect(projectBackendStatus([])).toBeNull();
@@ -73,7 +82,7 @@ describe('system health verdict', () => {
 	});
 
 	it('is an error when the runtime is down or health is unconfigured', () => {
-		expect(verdict(projectBackendStatus(status({ qdrantOk: false })), healthy).state).toBe('error');
+		expect(verdict(projectBackendStatus(status({ ok: false })), healthy).state).toBe('error');
 		expect(verdict(projectBackendStatus(status({ config: { wikiEmbedProvider: 'ollama' } })), healthy).state).toBe('error');
 		expect(verdict(projectBackendStatus(status({ jobs: { failed: 1 } })), { ok: false, configured: false })).toEqual({ state: 'error', attentionCount: 2 });
 		expect(verdict(null, { configured: false })).toEqual({ state: 'error', attentionCount: 1 });

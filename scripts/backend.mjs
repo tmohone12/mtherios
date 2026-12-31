@@ -8,13 +8,12 @@ import { resolveRuntimeOptions, buildRuntimeEnv } from './runtime-config.mjs';
 export function composeCommand(action, options = resolveRuntimeOptions()) {
 	if (!['up', 'down', 'config'].includes(action)) throw new Error('Use backend up, down or config.');
 	const database = new URL(options.databaseUrl);
-	const qdrant = new URL(options.qdrantUrl);
-	if (!['localhost', '127.0.0.1', '[::1]'].includes(database.hostname) || !['localhost', '127.0.0.1', '[::1]'].includes(qdrant.hostname)) {
-		throw new Error('Local Compose cannot manage remote services. Start configured remote services independently.');
+	if (!['localhost', '127.0.0.1', '[::1]'].includes(database.hostname)) {
+		throw new Error('Local Compose cannot manage a remote database. Start the configured remote service independently.');
 	}
 	return {
 		args: ['compose', '--project-name', 'mythengine', '--file', path.join(options.cwd, 'docker-compose.yml'), ...(
-			action === 'up' ? ['up', '-d', '--wait', 'mythengine-db', 'qdrant'] : action === 'config' ? ['config', '--quiet'] : ['down']
+			action === 'up' ? ['up', '-d', '--wait', 'mythengine-db'] : action === 'config' ? ['config', '--quiet'] : ['down']
 		)],
 		env: {
 			...buildRuntimeEnv(options),
@@ -22,7 +21,6 @@ export function composeCommand(action, options = resolveRuntimeOptions()) {
 			MYTHENGINE_DB_NAME: decodeURIComponent(database.pathname.slice(1)),
 			MYTHENGINE_DB_USER: decodeURIComponent(database.username),
 			MYTHENGINE_DB_PASSWORD: decodeURIComponent(database.password),
-			MYTHENGINE_QDRANT_PORT: qdrant.port || '6333',
 		},
 	};
 }

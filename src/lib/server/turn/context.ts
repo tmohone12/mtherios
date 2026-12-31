@@ -6,7 +6,7 @@ import type { SceneCheckpoint } from '$lib/contracts/sceneCheckpoint';
 import { loadSceneCheckpoint } from '$lib/server/memory/sceneCheckpoint';
 import { loadLocationLore } from '$lib/server/memory/locationLore';
 import type { LocationLoreContext } from '$lib/contracts/locationLore';
-import { isParallelPovEntry, latestNarrationForPov, parseParallelPovCommand, type ParallelPovRequest } from '$lib/services/ai/context/parallelPov';
+import { continuesParallelPov, isOpenParallelPov, isParallelPovEntry, latestNarrationForPov, parseParallelPovCommand, type ParallelPovRequest } from '$lib/services/ai/context/parallelPov';
 import { isNarrativeCommandInput, isNarrativeControlInput } from '$lib/services/ai/context/controlInput';
 import { loadHistoryRetractions, RECENT_CHAPTERS } from './chapterEvidence';
 import { loadPovEvidence, loadPovReferences } from './povEvidence';
@@ -18,6 +18,7 @@ import { sceneEvidenceEnabled } from '../scene/selection';
 import { memoryQueryTokens, normalizeLookup } from '$lib/server/memory/ranking';
 import { recallNamePhrases } from '$lib/server/memory/retrieval';
 import { isEligibleNarrativeSource, resolvePovScene } from './sceneProjection';
+import { loadPersistedPovThread } from './povThread';
 import { selectProtagonistEntity } from './promptPacket';
 import { pendingTimeSkip, TIME_SKIP_PROPOSERS, type PendingTimeSkip } from './timeSkip';
 import {
@@ -63,6 +64,12 @@ export interface TurnContext {
 	plannedChapterEnd?: number;
 	locationLore?: LocationLoreContext;
 	scenePov?: ParallelPovRequest | null;
+	/** Narrator-only continuity, never an actor identity or evidence grant. */
+	povContinuation?: { id: string; content: string };
+	/** Public wiki background scoped to the resolved viewpoint. */
+	povWiki?: string;
+	/** Earlier beats of the same viewpoint thread, chronological. */
+	povEarlier?: Array<{ id: string; content: string }>;
 	/** Canonical actor for a cutaway, only when the request resolves unambiguously. */
 	sceneActorId?: string | null;
 	sceneLocationId?: string | null;
@@ -281,12 +288,38 @@ export async function loadTurnContext(storyId: string, presentNpcIds: string[] =
 	const retired = new Set(retractedSourceIds);
 	const sceneAfter = clockChangeRows[0]?.createdAt;
 	const primaryCutoff = compact && sceneAfter && !scenePov ? Date.parse(sceneAfter) : undefined;
-	const eligibleEntries = compact || scenePov
+	let eligibleEntries = compact || scenePov
 		? inheritPovMetadata(narrativeEntries.filter(row => isEligibleNarrativeSource(row, retired)), recentEntriesDesc)
 		: narrativeEntries;
 	// A primary narration closes earlier gaps even when a newer skip excludes it from dialogue.
-	const recentEntries = primaryCutoff === undefined ? eligibleEntries
+	let recentEntries = primaryCutoff === undefined ? eligibleEntries
 		: eligibleEntries.filter(row => Date.parse(row.createdAt) > primaryCutoff);
+	let rawSourceRows = recentEntriesDesc;
+	// A named return or Continue can point at a thread older than the bounded
+	// tail. Read that viewpoint's persisted rows without creating a second cursor.
+	if (scenePov && (continuesParallelPov(scenePov) || !isOpenParallelPov(scenePov))) {
+		const loaded = await loadPersistedPovThread({
+			storyId, pov: scenePov, knownEntries: recentEntries, retired,
+			beforePosition: recentEntriesDesc.at(-1)?.position,
+			position: recentEntriesDesc[0]?.position ?? 0,
+			turn: story.currentTurn,
+		});
+		if (loaded.rows.length) {
+			const raw = new Map(rawSourceRows.map(row => [row.id, row]));
+			for (const row of loaded.rows) if (!raw.has(row.id)) raw.set(row.id, row);
+			rawSourceRows = [...raw.values()].sort((a, b) => Number(b.position) - Number(a.position));
+		}
+		if (loaded.narrations.length) {
+			const eligibleLoaded = loaded.narrations.filter(row => isEligibleNarrativeSource(row, retired));
+			if (eligibleLoaded.length) {
+				const merged = new Map<string, typeof storyEntries.$inferSelect>();
+				for (const row of [...eligibleEntries, ...eligibleLoaded]) if (!merged.has(row.id)) merged.set(row.id, row);
+				eligibleEntries = inheritPovMetadata([...merged.values()].sort((a, b) => Number(a.position) - Number(b.position)), rawSourceRows);
+				recentEntries = primaryCutoff === undefined ? eligibleEntries
+					: eligibleEntries.filter(row => Date.parse(row.createdAt) > primaryCutoff);
+			}
+		}
+	}
 	// Plan the pending chapter windows from the raw rows the chapter job reads, before /pov filtering.
 	const lastChapterSourceIds = new Set(chapterRows.at(-1)?.sourceEntryIds ?? []);
 	const committedChapterEnd = recentEntriesDesc.reduce((end, entry) => lastChapterSourceIds.has(entry.id) ? Math.max(end, entry.position) : end,
@@ -386,7 +419,7 @@ export async function loadTurnContext(storyId: string, presentNpcIds: string[] =
 	return {
 		story,
 		recentEntries,
-		...(sceneEvidenceEnabled() ? {sceneSourceRows:recentEntriesDesc} : {}),
+		...(sceneEvidenceEnabled() ? {sceneSourceRows:rawSourceRows} : {}),
 		recentControlEntries,
 		plannedChapterEnd,
 		scenePov,

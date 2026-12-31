@@ -119,6 +119,74 @@ it.each(['sealed','revoked','future','other branch','retracted','sealed parent',
 		expect(wire.text).not.toMatch(/PARENT_ONLY|CHILD_ONLY/);
 	});
 
+it.each([compact,classic])('continues an unregistered cutaway from the last visible narration, not a fresh choice (%j)', async mode=>{
+ const x=feast();
+ const {ctx}=x;
+ const parent=ctx.recentEntries.at(-2)!;
+ const prior=ctx.recentEntries.at(-1)!;
+ parent.content='/pov Rina: approaching the harbor';
+ prior.content='[22:30 | Harbor]\n### Parallel POV — Rina Vale\nRina hears the HARBOR_BELL.';
+ parent.metadata=prior.metadata={parallelPov:{character:'Rina',direction:'approaching the harbor'},actionType:'pov',narrativeMode:'parallel_pov'};
+ ctx.sceneActorId=null;
+ ctx.sceneLocationId=null;
+ ctx.scenePov={character:"GM's choice",direction:'continue the latest parallel POV'};
+ const action='/pov Continue';
+ const run=async()=> (await capture(project(x,action).ctx,mode,action,x.memory(action))).text;
+ const text=await run();
+ expect(text.match(/HARBOR_BELL/g)??[]).toHaveLength(1);
+ expect(text).toContain('Rina Vale');
+ expect(text).not.toContain('none named. Choose');
+ expect(validationPrior(project(x,action),action)).not.toContain('HARBOR_BELL');
+ ctx.retractedSourceIds=[parent.id];
+ expect(await run()).not.toContain('HARBOR_BELL');
+ ctx.retractedSourceIds=[];
+ parent.metadata={...parent.metadata,private:true};
+ expect(await run()).not.toContain('HARBOR_BELL');
+ parent.metadata=prior.metadata;
+ ctx.scenePov={character:"GM's choice",direction:'show the coast'};
+ expect((await capture(project(x,'/pov show the coast').ctx,mode,'/pov show the coast')).text).not.toContain('HARBOR_BELL');
+});
+
+it('reopens an unregistered named thread without the intervening cutaway', async () => {
+	const x=feast();
+	const {ctx}=x;
+	const parent=ctx.recentEntries.at(-2)!;
+	const prior=ctx.recentEntries.at(-1)!;
+	parent.content='/pov Rina: approach';
+	prior.content='[Harbor]\n### Parallel POV — Rina Vale\nOLD_HARBOR';
+	parent.metadata=prior.metadata={parallelPov:{character:'Rina',direction:'approach'},narrativeMode:'parallel_pov'};
+	const metadata={parallelPov:{character:'Orin',direction:null},narrativeMode:'parallel_pov'};
+	ctx.recentEntries.push({...parent,id:'other',content:'/pov Orin',metadata,position:707},
+		{...prior,id:'other-answer',parentId:'other',metadata,position:708,content:'### Parallel POV — Orin\nNOT_HIS_SCENE'});
+	ctx.scenePov={character:'Rina',direction:'open the gates'};
+	ctx.sceneActorId=null;
+	ctx.sceneLocationId=null;
+	const action='/pov Rina: open the gates';
+	const wire=await capture(project(x,action).ctx,compact,action,x.memory(action));
+	expect(wire.text.match(/OLD_HARBOR/g)??[]).toHaveLength(1);
+	expect(wire.text).not.toContain('NOT_HIS_SCENE');
+});
+
+it('does not jump back to the first named cutaway on a second Continue', async () => {
+ const x=feast();
+ const {ctx}=x;
+ const parent=ctx.recentEntries.at(-2)!;
+ const prior=ctx.recentEntries.at(-1)!;
+ const action='/pov Continue';
+ ctx.scenePov={character:"GM's choice",direction:'continue the latest parallel POV'};
+ ctx.sceneActorId='mhea';
+ ctx.sceneLocationId=null;
+ parent.content='/pov Mhea';
+ prior.content='### Parallel POV — Mhea\nFIRST_BEAT';
+ parent.metadata=prior.metadata={parallelPov:{character:'Mhea',direction:null},narrativeMode:'parallel_pov'};
+ const metadata={parallelPov:ctx.scenePov,narrativeMode:'parallel_pov'};
+ ctx.recentEntries.push({...parent,id:'second',content:action,metadata,position:707},
+  {...prior,id:'second-answer',parentId:'second',metadata,position:708,content:'### Parallel POV — Mhea\nNEXT_BEAT'});
+ const wire=await capture(project(x,action).ctx,compact,action,x.memory(action));
+ expect(wire.text.match(/NEXT_BEAT/g)??[]).toHaveLength(1);
+ expect(wire.text).not.toContain('FIRST_BEAT');
+});
+
 it.each([compact,classic])('keeps a returning POV inside its own scene in the final messages (%j)', async mode=>{
 	const x=feast();
 	const {ctx}=x;
@@ -136,7 +204,8 @@ it.each([compact,classic])('keeps a returning POV inside its own scene in the fi
 	parent.metadata=narration.metadata={parallelPov:ctx.scenePov,narrativeMode:'parallel_pov'};
 	const action='/pov Mhea considers Aruaria and the two glass candles.';
 	const frame=project(x,action);
-	const wire=await capture(frame.ctx,{...mode,presentNpcIds:[]},action,x.memory(action));
+	const wire=await capture({...frame.ctx,povWiki:'PUBLIC_HARBOR_RECORD'},{...mode,presentNpcIds:[]},action,x.memory(action));
+	expect(wire.text.match(/PUBLIC_HARBOR_RECORD/g)??[]).toHaveLength(1);
 	expect(wire.text).toContain('FOCAL_GOAL');
 	expect(wire.text).toContain('PRIVATE_LANTERN');
 	expect(sceneFloorActors(frame.ctx)).toEqual([]);

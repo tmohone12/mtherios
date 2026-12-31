@@ -1,4 +1,5 @@
 import {reliefAdapter,projectInventory,settleProjectInventory,grainPool} from './reliefAdapter';
+import { enqueueStoryVaultSyncJob } from '../jobs/outbox';
 import { serviceTierOption } from '$lib/contracts/modelTasks';
 import { and, desc, eq, inArray, lt, lte, or, sql } from 'drizzle-orm';
 import { z } from 'zod';
@@ -107,6 +108,7 @@ async function saveWorkflow(storyId: string, baseVersion: number, workflow: Reco
   if (!story || story.serverVersion !== baseVersion) return false;
   await tx.update(stories).set({ metadata: { ...record(story.metadata), factionWorkflow: workflow },
    serverVersion: story.serverVersion + 1, updatedAt: new Date().toISOString() }).where(eq(stories.id, storyId));
+  await enqueueStoryVaultSyncJob({ storyId, serverVersion: story.serverVersion + 1, reason: 'faction-workflow' }, tx);
   return true;
  });
 }
@@ -264,6 +266,7 @@ async function saveGardener(storyId: string, patch: Record<string, unknown>) {
   const workflow = record(record(story.metadata).factionWorkflow);
   await tx.update(stories).set({ metadata: { ...record(story.metadata), factionWorkflow: { ...workflow, version: 1, ...patch } },
    serverVersion: story.serverVersion + 1, updatedAt: new Date().toISOString() }).where(eq(stories.id, storyId));
+  await enqueueStoryVaultSyncJob({ storyId, serverVersion: story.serverVersion + 1, reason: 'faction-workflow' }, tx);
   return true;
  });
 }
@@ -294,6 +297,7 @@ export async function initializeNegotiation(storyId: string, raw: unknown) {
    supplier: party(config.supplierId, config.supplierResourceId, 0), recipient: party(config.recipientId, config.recipientResourceId, config.maxTollDays), locationId: config.locationId,
    deliveryDays: config.deliveryDays, route: { blocked: config.blocked, sourceId: config.routeSourceId }, phase: 'idle', offer: null, agreement: null, events: [], receipts: [] });
   await tx.update(stories).set({ metadata: { ...record(story.metadata), factionWorkflow: { ...workflow, version: 1, negotiation: state, negotiationConfig: config } }, serverVersion: story.serverVersion + 1 }).where(eq(stories.id, storyId));
+  await enqueueStoryVaultSyncJob({ storyId, serverVersion: story.serverVersion + 1, reason: 'faction-workflow' }, tx);
   return { status: 'initialized', revision: 0 };
  });
 }
@@ -333,7 +337,8 @@ export async function advanceNegotiation(storyId: string, stepId: string, adapte
    const saved=await getDb().transaction(async tx=>{
     const [locked]=await tx.select().from(stories).where(eq(stories.id,storyId)).for('update').limit(1);if(!locked||locked.serverVersion!==story.serverVersion)return false;
     await tx.insert(syncOps).values({id:selectionId,storyId,type:'faction_relief_wake',status:'selected',payload:selectionPayload!});
-    if(rotateLegacy){await tx.update(stories).set({metadata:{...record(locked.metadata),factionWorkflow:{...storedWorkflow,reliefLegacyLastReviewSequence:Date.now()}},serverVersion:locked.serverVersion+1}).where(eq(stories.id,storyId));}
+    if(rotateLegacy){await tx.update(stories).set({metadata:{...record(locked.metadata),factionWorkflow:{...storedWorkflow,reliefLegacyLastReviewSequence:Date.now()}},serverVersion:locked.serverVersion+1}).where(eq(stories.id,storyId));
+     await enqueueStoryVaultSyncJob({ storyId, serverVersion: locked.serverVersion + 1, reason: 'faction-workflow' }, tx);}
     return true;
    });
    if(!saved){selectionPayload=null;return {status:'held',reason:'stale_relief_selection'};}
@@ -451,6 +456,7 @@ export async function advanceNegotiation(storyId: string, stepId: string, adapte
    if(persistent && projectGate)await writePersistentProject(tx,persistent,projectAfterNegotiation(persistent,projectGate,result.state,stepId),version);
    if(multi&&persistent){await tx.update(factionProjects).set({metadata:{...record(persistent.project.metadata),persistentProject:projectAfterNegotiation(persistent,projectGate!,result.state,stepId),reliefAdapter:{...multi,state:result.state,lastReviewSequence:Date.now()}}}).where(eq(factionProjects.id,selected!.id));}
    await tx.update(stories).set({ metadata: { ...record(locked.metadata), factionWorkflow: multi?storedWorkflow:{ ...workflow, version: 1, negotiation: result.state } }, serverVersion: version, updatedAt: new Date().toISOString() }).where(eq(stories.id, storyId));
+   await enqueueStoryVaultSyncJob({ storyId, serverVersion: version, reason: 'faction-workflow' }, tx);
    return true;
   });
   return { status: saved ? result.outcome : 'held', reason: saved ? result.receipt?.reason : 'stale_inventory_or_context', receipt: saved ? result.receipt : null,...(selected?{projectId:selected.id}:{}) };

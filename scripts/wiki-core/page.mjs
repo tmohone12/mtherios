@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 
 import { parseArgs, requireVaultAndRest } from './lib/cli.mjs';
-import { loadVault, resolvePage, stripMarkdown } from './lib/vault.mjs';
+import { loadVault, resolvePageResult, stripMarkdown } from './lib/vault.mjs';
 
 const usage = `Usage:
   node scripts/wiki-core/page.mjs <vaultPath> <page title or path...> [--json] [--raw]
@@ -19,7 +19,8 @@ if (!query) {
 }
 
 const vault = await loadVault(vaultPath);
-const page = resolvePage(vault, query);
+const resolution = resolvePageResult(vault, query);
+const page = resolution.page;
 if (!page) {
 	console.error(`Could not find page: ${query}`);
 	process.exit(2);
@@ -31,11 +32,17 @@ const result = {
 	title: page.title,
 	layer: page.layer,
 	type: page.frontmatter.type ?? null,
+	visibility: page.visibility ?? 'public',
+	gmOnly: Boolean(page.gmOnly),
+	aliases: page.aliases ?? [],
 	frontmatter: page.frontmatter,
 	headings: page.headings,
 	links: page.links,
 	resolvedLinks: page.resolvedLinks ?? [],
+	brokenLinks: page.brokenLinks ?? [],
+	ambiguousLinks: page.ambiguousLinks ?? [],
 	backlinks: page.backlinks ?? [],
+	resolution: { status: resolution.status, candidates: resolution.candidates },
 	updatedAt: page.updatedAt,
 	markdown: page.raw,
 	body: page.body,

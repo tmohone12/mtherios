@@ -1,4 +1,5 @@
-import { isParallelPovEntry } from '$lib/services/ai/context/parallelPov';
+import { selectPovThread } from '../turn/povThread';
+import { continuesParallelPov, isParallelPovEntry } from '$lib/services/ai/context/parallelPov';
 import { readCampaignState } from '$lib/contracts/campaignState';
 import { readNpcAgency } from '$lib/contracts/npcAgency';
 import { readCharacterConditions } from '$lib/contracts/gameplayEffects';
@@ -270,7 +271,11 @@ export function projectScene(input:SceneInput) {
 	const allowed = (id:string) => permits(id,unavailable) && permits(id,privateIds)
 		&& reviewedAccess(id) && reviewedAccess(pairs.get(id) ?? '');
 	const permittedHistory = publicHistory.filter(row=>allowed(row.id));
-	const last = latest(permittedHistory);
+	const thread = ctx.scenePov && (!ctx.timeSkip || (ctx.timeSkip.byParallelPov && !ctx.timeSkip.jobId))
+		? selectPovThread(ctx.recentEntries, ctx.scenePov) : [];
+	const prior = thread.at(-1);
+	// Never substitute an older named scene for a missing or withheld continuation.
+	const last = latest(continuesParallelPov(ctx.scenePov) ? permittedHistory.filter(row => row.id === prior?.id) : permittedHistory);
 	const history = focus.cutaway ? (last ? [last] : []) : permittedHistory;
 	const targets = exactMentions(exposed,action).matches.map(row => row.id);
 	const cards:SceneView['cards'] = [];
@@ -352,6 +357,33 @@ export function projectScene(input:SceneInput) {
 	});
 	const factions = registry.factions.filter(row=>visibleSource(row,focus) && (!row.entityId || byId.has(row.entityId)));
 	const factionIds = new Set(factions.map(row=>row.id));
+	// Keep unregistered viewpoints in the narrator thread, never the actor graph.
+	// Every saved cutaway creates a player-known transition. Its POV marker
+	// hides it from primary play, but must not seal its own narration.
+	const sealed = new Set(input.privateSourceIds);
+	if (prior) for (const event of [...ctx.events,...input.events ?? [],...ctx.beliefs]) {
+		if (event.storyId !== scope.storyId || visibleSource(event,scope)) continue;
+		if ('type' in event && event.type === 'scene_transition' && event.visibility === 'player_known'
+			&& event.status === 'committed' && event.metadata?.narrativeMode === 'parallel_pov') {
+			const { narrativeMode, ...metadata } = event.metadata;
+			if (visibleSource({...event,metadata},scope)) continue;
+		}
+		for (const id of event.sourceEntryIds) sealed.add(id);
+	}
+	const safeCutaway = (row: TurnContext['recentEntries'][number]) => {
+		const { parallelPov, actionType, narrativeMode, ...rest } = row.metadata ?? {};
+		return isParallelPovEntry(row) && actionType !== 'ooc' && narrativeMode !== 'ooc'
+			&& !sealed.has(row.id) && !restrictedEntries.has(row.id)
+			&& visibleSource({...row, content:'', metadata:rest},scope);
+	};
+	const safePair = (row: TurnContext['recentEntries'][number]) => {
+		const parent = row.parentId ? possible.get(row.parentId) : undefined;
+		return parent?.type === 'user_action' && safeCutaway(row) && safeCutaway(parent);
+	};
+	const povContinuation = prior && safePair(prior) && (continuesParallelPov(ctx.scenePov) || !ctx.sceneActorId)
+		? { id: prior.id, content: prior.content } : undefined;
+	const povEarlier = povContinuation && !ctx.sceneActorId && !continuesParallelPov(ctx.scenePov)
+		? thread.slice(0, -1).filter(safePair).map(({id,content}) => ({id,content})) : undefined;
 	const sceneEvidence:SceneView = {focus,cards};
 	const metadata = {...ctx.story.metadata,campaignState};
 	const entities = ctx.entities.filter(row => byId.has(row.id));
@@ -360,7 +392,7 @@ export function projectScene(input:SceneInput) {
 	const brief = ctx.gmBrief;
 	// Do not put a hidden link back via a history summary, generic edge, or
 	// anonymous NPC-event digest. Scoped graph paths carry their own sources.
-	const scoped:TurnContext = {...ctx,sceneEvidence,story:{...ctx.story,metadata},entities,recentEntries:history,sceneSourceRows:undefined,
+	const scoped:TurnContext = {...ctx,sceneEvidence,povContinuation,povEarlier,story:{...ctx.story,metadata},entities,recentEntries:history,sceneSourceRows:undefined,
 		povEvidence:[],povReferences:ctx.povReferences?.filter(r=>byId.has(r.id)),
 		retractedSourceIds:[...focus.retractedSourceIds ?? []],
 		sceneCheckpoint:ctx.sceneCheckpoint?.sourceEntryIds.every(id=>history.some(e=>e.id===id)) ? ctx.sceneCheckpoint : null,

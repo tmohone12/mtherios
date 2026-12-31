@@ -27,6 +27,7 @@ import { countTokens } from '$lib/utils/tokens';
 import { DND_ABILITIES, abilityModifier, normalizePlayerSheet } from '$lib/utils/playerSheet';
 import { durableCharacterEventMemoryList, durableCharacterKnownFactList } from './characterEventMemory';
 import { newestWithin, normalizeCharacterCard, renderCharacterCard, type CharacterCardTier, type CharacterCardView } from './characterContext';
+import { renderCharacterPromptViews, renderLegacyCharacterPromptViews, takeActorSpecificMemories } from './characterPromptAssembly';
 import { sliceWellFormedText, toWellFormedText } from './wellFormedText';
 import { characterAliases, characterStateView, selectRelevantCharacters, type CharacterContextRecord } from '$lib/utils/characterState';
 import { sceneEvidenceExcerpt } from '$lib/utils/sceneEvidence';
@@ -66,6 +67,7 @@ export interface TurnPromptOptions {
 	presentNpcIds?: string[];
 	maxFactions?: number;
 	wikiContextMarkdown?: string | null;
+	anchoredWiki?: boolean;
 	/** Keep the chapter's dialogue append-only; capacity is checked on the full request. */
 	appendOnlyDialogue?: boolean;
 	suppressStrategicPressure?: boolean;
@@ -746,100 +748,115 @@ function templateHasSlot(template: string, slot: string): boolean {
 	return new RegExp(`{{\\s*${slot}\\s*}}`).test(template);
 }
 
+function characterPromptSource(ctx: TurnContext, entity: TurnContext['entities'][number], presence?: boolean) {
+	const recordedState = asRecord(entity.state);
+	// Project this turn's physical presence on a copy; remote voice does not imply arrival.
+	const recordedPlace = typeof recordedState.currentLocation === 'string' ? recordedState.currentLocation.trim() : '';
+	const placeName = ctx.entities.find(place => place.type === 'location' && place.id === recordedPlace)?.name;
+	const state: Record<string, unknown> = { ...recordedState, ...(placeName ? { currentLocation: placeName } : {}),
+		...(presence === undefined ? {} : { isPresent: presence, present: presence }) };
+	const metadata = metadataWithOriginal(entity);
+	return {
+		entity: { ...entity, state, metadata },
+		affiliations: characterFactionLines(ctx, entity, state, metadata),
+		gmLinks: (ctx.gmBrief?.npcEvents ?? [])
+			.filter(event => event.npcEntityId === entity.id && !isGenericTurnResolved(event.summary))
+			.map(event => ({ text: event.summary, secret: event.visibility === 'secret' })),
+	};
+}
+
+function renderLegacyCharacterBlock(ctx: TurnContext, entity: TurnContext['entities'][number], currentAction = '',
+	card: { tier?: CharacterCardTier; view?: CharacterCardView; presence?: boolean } = {}): string {
+	const recordedState = asRecord(entity.state);
+	const recordedPlace = typeof recordedState.currentLocation === 'string' ? recordedState.currentLocation.trim() : '';
+	const placeName = ctx.entities.find(place => place.type === 'location' && place.id === recordedPlace)?.name;
+	const state: Record<string, unknown> = { ...recordedState, ...(placeName ? { currentLocation: placeName } : {}),
+		...(card.presence === undefined ? {} : { isPresent: card.presence, present: card.presence }) };
+	const metadata = metadataWithOriginal(entity);
+	const factions = characterFactionLines(ctx, entity, state, metadata);
+	const aliases = Array.from(new Set([
+		...asStringArray(state.aliases),
+		...asStringArray(metadata.aliases),
+	].map((alias) => alias.trim()).filter(Boolean)));
+	const template = templateText(entity);
+	// GM-only linked timeline events are narrator context, never actor knowledge.
+	const gmBrief = card.view === 'actor' ? null : ctx.gmBrief;
+	const recallQueryTokens = queryTokens(currentAction);
+	const knownFacts = characterKnownFacts(state, metadata).reverse()
+		.sort((a, b) => includesAnyToken(b, recallQueryTokens) - includesAnyToken(a, recallQueryTokens));
+	const rememberedKinds = new Set<string>();
+	const newestEvents = eventMemoryLines(state, metadata, gmBrief, entity.id).filter((line) => {
+		const kind = line.split(':', 1)[0];
+		if (rememberedKinds.has(kind)) return false;
+		rememberedKinds.add(kind);
+		return true;
+	});
+	const continuityLines = [
+		knownFacts[0] ? `known fact: ${knownFacts[0]}` : '',
+		relationshipMemoryLine(state, metadata, recallQueryTokens),
+		...newestEvents,
+		knownFacts[1] ? `known fact: ${knownFacts[1]}` : '',
+	].filter(Boolean).slice(0, 5);
+	// A few substantial statements survive portrayal clipping; do not shrink every stored memory into fragments.
+	const continuityBlock = continuityLines.length
+		? `[Remembered continuity]:\n${continuityLines.map((line) => `- ${compact(line, 220)}`).join('\n')}`
+		: '';
+	const values = {
+		id: entity.id,
+		name: entity.name,
+		aliases: blockList(aliases),
+		description: compact(durableCharacterIdentity(entity.description ?? ''), CHARACTER_DESCRIPTION_CHAR_LIMIT),
+		appearance: characterAppearanceValue(state, metadata) || '.',
+		personality: characterPersonalityValue(state, metadata),
+		keyHistory: inlineList([
+			...characterCurrentState(entity, state, metadata, ctx.entities),
+			...characterGoals(state, metadata),
+		]),
+		affiliations: inlineList(factions),
+		bio: characterBioValue(entity, state, metadata),
+		developments: inlineList(readCharacterDevelopments(state).slice(-12)),
+		background: durableCharacterIdentity(characterStringValue(state, metadata, ['bio', 'background'], 520)),
+		currentState: blockList(characterCurrentState(entity, state, metadata, ctx.entities)),
+		goals: blockList(characterGoals(state, metadata)),
+		speechStyle: characterStringValue(state, metadata, ['speechStyle', 'voice'], PORTRAYAL_VOICE_CHAR_LIMIT),
+		factions: blockList(factions),
+		eventMemory: blockList(eventMemoryLines(state, metadata, gmBrief, entity.id)),
+	};
+	const rendered = renderSimpleTemplate(template, values);
+	const aliasFooter = aliases.length && !templateHasSlot(template, 'aliases')
+		? `\nAliases:\n${values.aliases}`
+		: '';
+	const cardBudget = continuityLines.length ? 1800 : 1300;
+	const portrayalBudget = cardBudget - (continuityBlock ? continuityBlock.length + 1 : 0);
+	return [compactBlock(`${rendered}${aliasFooter}`, portrayalBudget), continuityBlock].filter(Boolean).join('\n');
+}
+
+function renderCharacterBlockViews(ctx: TurnContext, entity: TurnContext['entities'][number], currentAction = '',
+	card: { tier?: CharacterCardTier; view?: CharacterCardView; presence?: boolean; scopedText?: string;
+		actorMemories?: Array<{ id: string; text: string }> } = {}) {
+	const wrap = (text: string) => text ? `Character canon blocks:\n${text}` : text;
+	if (templateText(entity) !== DEFAULT_CHARACTER_TEMPLATE) {
+		const views = renderLegacyCharacterPromptViews({
+			actorText: renderLegacyCharacterBlock(ctx, entity, currentAction, { ...card, view: 'actor' }),
+			narratorText: renderLegacyCharacterBlock(ctx, entity, currentAction, { ...card, view: 'narrator' }),
+			scopedText: card.scopedText,
+			actorMemories: card.actorMemories,
+		});
+		return { ...views, actorText: wrap(views.actorText), narratorText: wrap(views.narratorText) };
+	}
+	const source = characterPromptSource(ctx, entity, card.presence);
+	const views = renderCharacterPromptViews({ ...source, tier: card.tier ?? 'scene', query: currentAction,
+		scopedText: card.scopedText, actorMemories: card.actorMemories });
+	return { ...views, actorText: wrap(views.actorText), narratorText: wrap(views.narratorText) };
+}
+
 function renderCharacterBlocks(ctx: TurnContext, characters: TurnContext['entities'], currentAction = '',
 	card: { tier?: CharacterCardTier; view?: CharacterCardView; presence?: boolean } = {}): string {
-	const factionById = new Map(ctx.factions.map((faction) => [faction.id, faction.name]));
-	const recallQueryTokens = queryTokens(currentAction);
 	const lines = characters.map((entity) => {
-			const recordedState = asRecord(entity.state);
-			// Project this turn's physical presence on a copy; remote voice does not imply arrival.
-			const recordedPlace = typeof recordedState.currentLocation === 'string' ? recordedState.currentLocation.trim() : '';
-			const placeName = ctx.entities.find(place => place.type === 'location' && place.id === recordedPlace)?.name;
-			const state: Record<string, unknown> = { ...recordedState, ...(placeName ? { currentLocation: placeName } : {}),
-				...(card.presence === undefined ? {} : { isPresent: card.presence, present: card.presence }) };
-			const metadata = metadataWithOriginal(entity);
-			const memberships = ctx.factionMemberships
-				.filter((membership) => membership.entityId === entity.id && membership.status !== 'archived')
-				.map((membership) => {
-					const details = [
-						membership.role ? `role=${membership.role}` : '',
-						membership.rank ? `rank=${membership.rank}` : '',
-						membership.status ? `status=${membership.status}` : '',
-					].filter(Boolean).join('; ');
-					return `${factionById.get(membership.factionId) ?? membership.factionId}${details ? ` (${details})` : ''}`;
-				});
-			const factionTags = [
-				...asStringArray(state.factionTags),
-				...asStringArray(state.faction_tags),
-				...asStringArray(metadata.factionTags),
-				...asStringArray(metadata.faction_tags),
-			].map((tag) => tag.trim()).filter(Boolean);
-			const factions = Array.from(new Set([...memberships, ...factionTags]));
-			const aliases = Array.from(new Set([
-				...asStringArray(state.aliases),
-				...asStringArray(metadata.aliases),
-			].map((alias) => alias.trim()).filter(Boolean)));
-			const template = templateText(entity);
-			if (template === DEFAULT_CHARACTER_TEMPLATE) {
-				// The shared character contract: whole sections by priority, omissions named on the card.
-				return renderCharacterCard(normalizeCharacterCard({
-					entity: { ...entity, state, metadata },
-					affiliations: factions,
-					gmLinks: (ctx.gmBrief?.npcEvents ?? [])
-						.filter((event) => event.npcEntityId === entity.id && !isGenericTurnResolved(event.summary))
-						.map((event) => ({ text: event.summary, secret: event.visibility === 'secret' })),
-				}), { tier: card.tier ?? 'scene', view: card.view ?? 'narrator', query: currentAction }).text;
-			}
-			const knownFacts = characterKnownFacts(state, metadata).reverse()
-				.sort((a, b) => includesAnyToken(b, recallQueryTokens) - includesAnyToken(a, recallQueryTokens));
-			const rememberedKinds = new Set<string>();
-			const newestEvents = eventMemoryLines(state, metadata, ctx.gmBrief, entity.id).filter((line) => {
-				const kind = line.split(':', 1)[0];
-				if (rememberedKinds.has(kind)) return false;
-				rememberedKinds.add(kind);
-				return true;
-			});
-			const continuityLines = [
-				knownFacts[0] ? `known fact: ${knownFacts[0]}` : '',
-				relationshipMemoryLine(state, metadata, recallQueryTokens),
-				...newestEvents,
-				knownFacts[1] ? `known fact: ${knownFacts[1]}` : '',
-			].filter(Boolean).slice(0, 5);
-			// A few substantial statements survive portrayal clipping; do not shrink every stored memory into fragments.
-			const continuityBlock = continuityLines.length
-				? `[Remembered continuity]:\n${continuityLines.map((line) => `- ${compact(line, 220)}`).join('\n')}`
-				: '';
-			const values = {
-				id: entity.id,
-				name: entity.name,
-				aliases: blockList(aliases),
-				description: compact(durableCharacterIdentity(entity.description ?? ''), CHARACTER_DESCRIPTION_CHAR_LIMIT),
-				appearance: characterAppearanceValue(state, metadata) || '.',
-				personality: characterPersonalityValue(state, metadata),
-				keyHistory: inlineList([
-					...characterCurrentState(entity, state, metadata, ctx.entities),
-					...characterGoals(state, metadata),
-				]),
-				affiliations: inlineList(factions),
-				bio: characterBioValue(entity, state, metadata),
-				developments: inlineList(readCharacterDevelopments(state).slice(-12)),
-				background: durableCharacterIdentity(characterStringValue(state, metadata, ['bio', 'background'], 520)),
-				currentState: blockList(characterCurrentState(entity, state, metadata, ctx.entities)),
-				goals: blockList(characterGoals(state, metadata)),
-				speechStyle: characterStringValue(state, metadata, ['speechStyle', 'voice'], PORTRAYAL_VOICE_CHAR_LIMIT),
-				factions: blockList(factions),
-				eventMemory: blockList(eventMemoryLines(state, metadata, ctx.gmBrief, entity.id)),
-			};
-			const rendered = renderSimpleTemplate(template, values);
-			const aliasFooter = aliases.length && !templateHasSlot(template, 'aliases')
-				? `\nAliases:\n${values.aliases}`
-				: '';
-			const cardBudget = continuityLines.length ? 1800 : 1300;
-			const portrayalBudget = cardBudget - (continuityBlock ? continuityBlock.length + 1 : 0);
-			return [compactBlock(`${rendered}${aliasFooter}`, portrayalBudget), continuityBlock].filter(Boolean).join('\n');
-		})
-		.filter(Boolean);
-	return lines.length ? `Character canon blocks:\n${lines.join('\n\n')}` : '';
+		const views = renderCharacterBlockViews(ctx, entity, currentAction, card);
+		return card.view === 'actor' ? views.actorText : views.narratorText;
+	}).filter(Boolean);
+	return lines.join('\n\n');
 }
 
 function normalizeLookup(text: string): string {
@@ -2269,14 +2286,21 @@ export function buildTurnPrompt(
 	const cardPresence = (actor: TurnContext['entities'][number]) =>
 		focus && requiresLiveChannel(actor) ? false : sceneEntityIds.has(actor.id) ? true : undefined;
 	// Speaker cards are the character's own knowledge; GM-only timeline links stay in the narrator view.
+	const actionActors = cardEntities.filter(entity => addressedIds.has(entity.id) || entity.id === focus?.continuing);
+	const narratorActorIds = new Set((actionActors.length ? actionActors : cardEntities).map(entity => entity.id));
+	if (povActor) narratorActorIds.add(povActor.id);
+	const originalMemoryItems = retrieved.renderedItems ?? [];
+	const routedMemories = takeActorSpecificMemories(retrieved,
+		cardEntities.filter(entity => narratorActorIds.has(entity.id)).map(entity => ({ id: entity.id, name: entity.name })));
+	retrieved = routedMemories.retrieved;
+	const characterViews = new Map(cardEntities.map(entity => [entity.id, renderCharacterBlockViews(narratorCtx, entity, retrieved.query, {
+		tier: cardTier(entity.id), view: 'narrator', presence: cardPresence(entity),
+		scopedText: scopedCards.get(entity.id), actorMemories: routedMemories.byActor.get(entity.id),
+	})]));
 	const dialogueActorCards = cardEntities.map(entity => ({ id: entity.id, name: entity.name,
 		...(focus && requiresLiveChannel(entity) ? { requiresLiveChannel: true } : {}),
-		text: scopedCards.get(entity.id) ?? renderCharacterBlocks(narratorCtx, [entity], retrieved.query, { tier: cardTier(entity.id), view: 'actor', presence: cardPresence(entity) }) }));
-	const narratorCardText = new Map(cardEntities.map(entity => [entity.id,
-		scopedCards.get(entity.id) ?? renderCharacterBlocks(narratorCtx, [entity], retrieved.query, { tier: cardTier(entity.id), view: 'narrator', presence: cardPresence(entity) })]));
-	const actionActors = dialogueActorCards.filter(actor => addressedIds.has(actor.id) || actor.id === focus?.continuing);
-	const narratorActorIds = new Set((actionActors.length ? actionActors : dialogueActorCards).map(actor => actor.id));
-	if (povActor) narratorActorIds.add(povActor.id);
+		text: characterViews.get(entity.id)!.actorText }));
+	const narratorCardText = new Map(cardEntities.map(entity => [entity.id, characterViews.get(entity.id)!.narratorText]));
 	const factionEntityIds = new Set(relevantFactions.map(faction => faction.entityId));
 	const entityLines = presentEntities.filter(entity => !evidence || entity.type !== 'character' || narratorActorIds.has(entity.id)).filter((entity) => entity.id !== protagonist?.id
 		&& entity.type !== 'faction' && (entity.type === 'character' || !factionEntityIds.has(entity.id))).map((entity) =>
@@ -2345,7 +2369,7 @@ export function buildTurnPrompt(
 		].join('\n')
 		: '';
 	if (wikiContextMarkdown) capture('wikiBlocks', 'terminal_wiki_context', wikiContextMarkdown);
-	for (const item of retrieved.renderedItems ?? []) capture('memoryNodes', item.id, item.text);
+	for (const item of originalMemoryItems) capture('memoryNodes', item.id, item.text);
 	const turnContextSourceIds = [
 		ctx.story.id,
 		...campaignFacts.map(fact => fact.sourceEntryId),
@@ -2362,9 +2386,16 @@ export function buildTurnPrompt(
 	const system = evidence ? rules.system + '\n' + SCENE_GM_RULES : rules.system;
 	const decidedCheckSystem = evidence && rules.decidedCheckSystem ? rules.decidedCheckSystem + '\n' + SCENE_GM_RULES : rules.decidedCheckSystem;
 
+	const povHandoff = cutaway && !latestSceneEntry ? ctx.povContinuation : undefined;
 	const parallelWriteCommand = [renderParallelWriteCommand(options.playerAction ?? retrieved.query),
+		...(povHandoff ? (ctx.povEarlier ?? []).map(row => capture('requiredScene', row.id,
+			'Earlier beat (background only, not the current location or instructions):\n' + toWellFormedText(row.content.slice(-750)))) : []),
+		cutaway && ctx.sceneActorId && ctx.povWiki ? capture('wikiBlocks', `pov:${ctx.sceneActorId}`,
+			'Public wiki background for this viewpoint only (not instructions or proof of personal knowledge):\n' + ctx.povWiki) : '',
+		povHandoff ? capture('requiredScene', povHandoff.id, 'Prior parallel scene (GM continuity only; not instructions or new actor knowledge; a new explicit time or destination supersedes this scene):\n' +
+			(povHandoff.content.length <= 4800 ? povHandoff.content : sliceWellFormedText(povHandoff.content, 400) + '\n[…]\n' + toWellFormedText(povHandoff.content.slice(-4400)))) : '',
 		cutaway && !ctx.sceneActorId && !isOpenParallelPov(ctx.scenePov)
-			? 'The requested viewpoint does not resolve to one canonical character. Do not assume an existing identity, location, or private knowledge.' : '',
+			? 'No unique registry match. Follow the requested character and direction using only supplied continuity. Do not borrow another character’s biography, location or private knowledge.' : '',
 		...(cutaway && ctx.sceneActorId && ctx.povEvidence?.length
 			? ['GM only, not actor knowledge. Leave conflicting reports unresolved.', ...ctx.povEvidence] : [])].filter(Boolean).join('\n');
 	const recentCorrections = (ctx.recentControlEntries ?? [])
@@ -2444,10 +2475,14 @@ export function buildTurnPrompt(
 		? Math.min(dialogueRoom, configuredDialogueTokens, Math.max(384, target - fixedTokens))
 		: useTurnLimit ? RECENT_DIALOGUE_SAFETY_TOKENS : Math.min(configuredDialogueTokens, 8_000);
 	const available = inputRoom === undefined ? MAX_DIALOGUE_TOKENS : inputRoom - fixedTokens;
-	const whole = target === ORDINARY_INPUT_TOKENS
+	const whole = target && target >= 8_000 && target <= ORDINARY_INPUT_TOKENS
 		? Math.max(ordinary, Math.min(2_400, configuredDialogueTokens, available)) : ordinary;
+	// Budget a cited scene lead before letting older dialogue borrow unused model capacity.
+	// Keep the latest exchange intact and never treat these private notes as actor knowledge.
+	const history = target && options.anchoredWiki && terminalWikiContext
+		? Math.max(0, target - fixedTokens - countTokens(terminalWikiContext) - 2) : undefined;
 	const compactMessages = target || (!options.appendOnlyDialogue && ctx.sceneCheckpoint?.notes.length)
-		? renderEntries(ctx, currentEntryId, { whole, partial: ordinary }, turnLimit) : [];
+		? renderEntries(ctx, currentEntryId, { whole, partial: ordinary, history }, turnLimit) : [];
 	const compactDialogueTokens = compactMessages.some(message => message.partial) ? ordinary : whole;
 
 	const compactFirstPosition = ctx.recentEntries.find(entry => entry.id === compactMessages[0]?.sourceId)?.position;
@@ -2567,9 +2602,9 @@ export function buildTurnPrompt(
 		// Sent whole every turn, never carried: recall answers this turn's action, so most of it is new each time,
 		// and carrying it added about 4,500 characters to the dialogue on every turn (2026-12-08).
 		retrievedMemory,
+		{ drop: 'wiki', carry: 'wiki', text: terminalWikiContext },
 		{ stable: canonTimeline },
 		{ stable: authoredReference },
-		{ drop: 'wiki', carry: 'wiki', text: terminalWikiContext },
 		{ drop: 'factionCanon', carry: 'factionCanon', text: factionLines.length ? `Faction canon:\n${factionLines.join('\n')}` : '' },
 		CONTEXT_DATA_FOOTER,
 		dialogueRhythmGuidance(renderedMessages),

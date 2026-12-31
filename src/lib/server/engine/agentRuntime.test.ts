@@ -197,6 +197,14 @@ it('a malformed or over-budget tool batch executes no effect', async () => {
   expect(restarted.reason).toBe('tool_budget_exhausted'); expect(executeTool).not.toHaveBeenCalled();
 });
 
+it.each([['length', 'provider_length'], ['max_tokens', 'provider_length'], ['stop', 'empty_assistant_response']])(
+  'classifies reasoning-only completion %s before checking visible text', async (finish, reason) => {
+    const requests = script([{ finish, reasoning: 'internal' }]);
+    const result = await runAgentRuntime(options({}));
+    expect(result.reason).toBe(reason);
+    expect(requests).toHaveLength(1);
+  });
+
 it('truncated tool decisions remain non-executable after restart', async () => {
   const requests = script([{ calls: [call('truncated')], finish: 'length' }]);
   const executeTool = vi.fn(async () => ({ content: 'Unsafe.' }));
@@ -339,6 +347,20 @@ it('cancellation settles ignored aborts and rejects late provider output', async
   const result = await promise; expect(result.status).toBe('cancelled'); expect(result.text).toBe('');
   release(new Response(JSON.stringify({ choices: [{ message: { content: 'LATE_ANSWER' } }] }), { status: 200 }));
   await Promise.resolve(); expect(result.messages.some(message => message.content.includes('LATE_ANSWER'))).toBe(false);
+});
+
+it('compacts old tool evidence before reaching a smaller per-request input ceiling', async () => {
+  const requests = script([{content:'Done.'}]);
+  const result = await runAgentRuntime(options({
+    generation:{...options().generation,maxInputTokens:4000},
+    messages:[{role:'user',content:'Research.'},{role:'assistant',content:'',toolCalls:[call('old')]},
+      {role:'tool',toolCallId:'old',toolName:'read',content:JSON.stringify({sourceRef:'source1',content:' copper'.repeat(5000)})},
+      {role:'user',content:'Current question.'},{role:'assistant',content:'',toolCalls:[call('new')]},
+      {role:'tool',toolCallId:'new',toolName:'read',content:'CURRENT_TRUTH'}],
+  }));
+  expect(result.status).toBe('completed');
+  expect(JSON.stringify(requests[0].messages)).toContain('CURRENT_TRUTH');
+  expect(JSON.stringify(requests[0].messages)).not.toContain(' copper'.repeat(1000));
 });
 
 it('compacts only older tool bodies while preserving source identity, applied receipts and raw history', () => {

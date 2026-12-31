@@ -16,7 +16,7 @@ import { verifyPostNarration } from './postNarrationVerification';
 import { applyWorldVerification, buildWorldVerificationCandidates } from './gmVerification';
 import { buildConversationCandidates, conversationChoiceMetadata } from '$lib/server/memory/sceneCheckpoint';
 import { checkCompactEvidence } from './gmLed';
-import { parseParallelPovCommand } from '$lib/services/ai/context/parallelPov';
+import { assertPovContinuation, continuesParallelPov, parseParallelPovCommand } from '$lib/services/ai/context/parallelPov';
 import { promoteDueTimelineEvents } from '$lib/server/events/timeline';
 import { saveContextCarry } from './contextCarryStore';
 import { preparedNarratorRules, selectProtagonistEntity } from './promptPacket';
@@ -27,12 +27,12 @@ import { playerRequestsPlotRetirement } from '$lib/server/plotBrain/lifecycle';
 import { retirePlotBrainFrame } from '$lib/server/plotBrain/reconciler';
 import { appendTurnEvidence } from '$lib/server/engine/campaignVault';
 import { getCampaignProjection } from '$lib/server/engine/projections';
-import { enqueueChapterSummaryJob, enqueuePlotBrainJob, enqueueTurnProjectionJobs, turnStateSourceFingerprint } from '$lib/server/jobs/outbox';
+import { enqueueChapterSummaryJob, enqueueStoryVaultSyncJob, shouldQueueTurnStoryVaultSync, enqueuePlotBrainJob, enqueueTurnProjectionJobs, turnStateSourceFingerprint } from '$lib/server/jobs/outbox';
 import { kickStoryJobs } from '$lib/server/jobs/turnJobs';
 import { createTimingRecorder } from '$lib/server/performance/timing';
 import { countTokens } from '$lib/utils/tokens';
 import { settledDecisionsCheck, withActionCheckMarker } from './actionCheck';
-import { buildContextSelection, promptRequestSummary, requestSourceSpansFromMappings, type RetainedRange } from './promptReceipt';
+import { applyWikiSpanAccounting, buildContextSelection, promptRequestSummary, requestSourceSpansFromMappings, type RetainedRange } from './promptReceipt';
 import { type ModelTaskProvenance } from '$lib/contracts/modelTasks';
 import { nowIso, monotonicNow, hashText, type GenerationTiming, throwIfAborted } from './turnValues';
 import { type ProcessTurnOptions, decideNarrationSpecialists, renderFloorPortrayalContext, renderNarrationSpecialistContext } from './turnDecisions';
@@ -199,7 +199,7 @@ export async function processTurn(input: unknown, options: ProcessTurnOptions = 
 		start: stableOffset + record.start, end: stableOffset + record.end,
 	}));
 	const requestSourceSpans = [...stableSourceSpans, ...requestSourceSpansFromMappings(narrativeContextRecords.filter(record =>
-		['contentPinned', 'contentPartial', 'playerCorrections', 'requiredPlayer', 'requiredScene', 'requiredActors', 'requiredBeliefs'].includes(record.kind)), finalRetainedMappings)];
+		['contentPinned', 'contentPartial', 'playerCorrections', 'requiredPlayer', 'requiredScene', 'requiredActors', 'requiredBeliefs', 'wikiBlocks'].includes(record.kind)), finalRetainedMappings)];
 	if (contextReceipt.selection) {
 		const finalSelection = buildContextSelection({ packet: prompt,
 			ranges: finalRetainedMappings.map(mapping => ({ start: mapping.sourceStart, end: mapping.sourceEnd })),
@@ -214,6 +214,10 @@ export async function processTurn(input: unknown, options: ProcessTurnOptions = 
 			prompt.messages, options.gmRequest?.action ?? effectiveNarrativePrompt, requestSourceSpans, contextAfterDialogue);
 		contextReceipt.selection.sections = primaryRequest.sections;
 		contextReceipt.selection.requests = [primaryRequest];
+		applyWikiSpanAccounting(contextReceipt, primaryRequest.sourceSpans ?? []);
+		const closing = options.gmRequest?.closing;
+		if (closing) contextReceipt.selection.requests.push(promptRequestSummary('update_continuation', primarySystem,
+			options.gmRequest!.dynamic, closing.messages, closing.prompt, requestSourceSpans, contextAfterDialogue));
 		contextReceipt.included.totalChars = primaryRequest.totalChars;
 		contextReceipt.included.totalTokens = primaryRequest.totalTokens;
 	}
@@ -224,6 +228,9 @@ export async function processTurn(input: unknown, options: ProcessTurnOptions = 
 
 	if (!narration.trim()) {
 		throw new Error('Terminal narrative generation returned an empty response. No backend turn was persisted.');
+	}
+	if (continuesParallelPov(parallelPov)) {
+		assertPovContinuation(ctxWithTimeline.povContinuation?.content, narration);
 	}
 	// A disconnected stream must not turn a completed provider response into a
 	// new canonical turn after the caller has explicitly cancelled the request.
@@ -390,6 +397,9 @@ export async function processTurn(input: unknown, options: ProcessTurnOptions = 
 				patchIds: applied.patchIds, serverVersion: turnVersion, chapterDedupeKey, memorySettings,
 			}, transaction);
 		} else {
+			if (shouldQueueTurnStoryVaultSync(turnVersion)) {
+				await enqueueStoryVaultSyncJob({ storyId: request.storyId, serverVersion: turnVersion, reason: 'narration' }, transaction);
+			}
 			await enqueueChapterSummaryJob({
 				storyId: request.storyId, serverVersion: turnVersion, dedupeKey: chapterDedupeKey, memorySettings,
 			}, transaction);
@@ -700,7 +710,7 @@ export { buildCampaignContinuityCachePayload, buildProviderPromptCacheKey, NARRA
 
 export { isOutOfCharacterTurn, isStoryDirectionTurn } from './turnSignals';
 
-export { type WikiPrefetchSignals, shouldPrefetchWikiContext, wikiContextMaxChars, buildSceneLoreQuery, buildAutomaticWikiQuery, loadServerWikiContextWithCache } from './wikiContext';
+export { type WikiPrefetchSignals, shouldPrefetchWikiContext, wikiContextMaxChars, buildSceneLoreQuery, loadServerWikiContextWithCache } from './wikiContext';
 
 export { shouldRunGmExploration, shouldRunActiveRecallInvestigation, GM_EXPLORATION_COMMANDS, type GmExplorationCommand, type GmExplorationToolCall, type GmActivity, type GmToolObservation, type DeterministicGmToolPlanInput, buildDeterministicGmToolCalls, type GmExplorationPlan, parseGmExplorationPlan, chooseDeterministicEvidenceFollowUp, GM_RECALL_COMMANDS, agentJevEvidenceHash, reusableAgentJevDecision, hasMatchingAgentJevAttempt, parseActorDecisionProposal, boundedRecallArgs, normalizeGmToolArgs, gmToolActivityLabel, buildGmTurnReceipt, compactWorldRecordsResult, compactWorldSearchResult, compactAffinityResult, runGmExplorationLoop, compactSceneCheck } from './gmExploration';
 
