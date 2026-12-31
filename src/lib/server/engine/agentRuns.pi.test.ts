@@ -1541,8 +1541,42 @@ describe('GM-led turns', () => {
     expect(mocks.provider).toHaveBeenCalledTimes(1);
   });
 
+  it('shares the GM output allowance with reasoning during update recovery', async () => {
+    const prepared = await mocks.prepare();
+    mocks.prepare.mockResolvedValue({ ...prepared, narrativeGeneration: { model: 'scripted-gm', maxTokens: 8192, reasoningEffort: 'low' } });
+    scripted(response(passage), response('<update_world>{}</update_world>'));
+    const done = await startAgentRun({ turn }, 'game');
+    expect(done.status, String(done.error)).toBe('completed');
+    const [first, closing] = mocks.provider.mock.calls.map(([request]) => request as ServerGenerationOptions);
+    expect(first.maxTokens).toBe(10192);
+    expect(closing.maxTokens).toBe(6096);
+  });
+
+  it('finishes a prose-only GM reply once without tools or rewriting the passage', async () => {
+    scripted(response(passage), response('<update_world>{"time_delta":"5 minutes"}</update_world>'));
+    const done = await startAgentRun({ turn }, 'game');
+    expect(done.status, String(done.error)).toBe('completed');
+    expect(mocks.provider).toHaveBeenCalledTimes(2);
+    const follow = mocks.provider.mock.calls[1][0] as ServerGenerationOptions;
+    expect(follow.tools ?? []).toHaveLength(0);
+    expect(follow.maxTokens).toBe(3024);
+    expect(JSON.stringify(follow.messages)).toContain('Keeper Odo lifts the bar');
+    expect(seen.generated.text).toBe(passage);
+    expect(seen.options.gmWorldUpdate.update.time_delta).toBe('5 minutes');
+    expect(mocks.process).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(['Still no block', 'Changed prose <update_world>{}</update_world>', '<update_world>bad</update_world>'])('rejects invalid GM follow-up: %s', async reply => {
+    scripted(response(passage), response(reply));
+    const failed = await startAgentRun({ turn }, 'game');
+    expect(failed.status).toBe('failed');
+    expect(failed.error).toContain('update_world');
+    expect(mocks.provider).toHaveBeenCalledTimes(2);
+    expect(mocks.process).not.toHaveBeenCalled();
+  });
+
   it.each(['', '<update_world>{'])('rejects missing or incomplete updates before committing: %s', async suffix => {
-    scripted(response(passage + suffix));
+    scripted(response(passage + suffix), response(passage));
     const failed = await startAgentRun({ turn }, 'game', { gmLed: false });
     expect(failed.status).toBe('failed');
     expect(failed.error).toContain('update_world');

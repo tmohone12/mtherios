@@ -20,6 +20,8 @@ import { sceneTopics } from './situationalRules';
 export const GM_UPDATE_TAG = 'update_world';
 /** Output kept for the update block on top of the narrator's own limit. */
 export const GM_LED_UPDATE_TOKEN_RESERVE = 2_000;
+// A standalone update also pays for reasoning, but shouldn't reserve another full passage.
+export const GM_UPDATE_RECOVERY_CAP = GM_LED_UPDATE_TOKEN_RESERVE + 4_096;
 const OPEN_TAG = /<\s*update_world\s*>/i;
 const CLOSE_TAG = /<\s*\/\s*update_world\s*>/i;
 const STREAM_MARKER = '<update_world';

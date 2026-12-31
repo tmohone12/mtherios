@@ -203,7 +203,7 @@ async function verifyTurn(origin, stub, sql, calls) {
 	assert.equal(calls.length,0,'Editing Lore unexpectedly invoked a model.');
 	const clientTurnId = randomUUID();
 	const args = {playerText:'I reach out to steady Aruaria as she stumbles.',actionType:'do',clientTurnId,
-		clientContext:{economyMode:true,deferStateExtraction:false}};
+		clientContext:{deferStateExtraction:false}};
 	const entry = 'narration_'+clientTurnId;
 	const state = async () => (await sql`select s.server_version, (e.state #>> '{playerSheet,hitPoints,current}')::int as hp,
 		(select count(*)::int from story_entries where story_id=s.id) as entries,

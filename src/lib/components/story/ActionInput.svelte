@@ -131,7 +131,6 @@
 			contextBudget: settings.contextBudget,
 			recentDialogueTurns: settings.uiSettings.recentDialogueTurns,
 			memoryTokenBudget: settings.uiSettings.backendMemoryTokenBudget,
-			economyMode: settings.uiSettings.economyMode,
 		});
 	}
 
@@ -753,7 +752,6 @@
 			promptEntries: story.promptEntries,
 			currentActionText,
 			backendMemoryTokenBudget: settings.uiSettings.backendMemoryTokenBudget,
-			economyMode: settings.uiSettings.economyMode,
 			contextBudget: settings.contextBudget,
 			recentDialogueTurns: settings.uiSettings.recentDialogueTurns,
 		});

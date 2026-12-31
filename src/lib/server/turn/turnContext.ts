@@ -6,9 +6,8 @@ import { factionCueCandidate } from '$lib/server/events/dueEventFeedback';
 import { turnRequestSchema, type RetrievedMemoryPacket, type TurnRequest } from '$lib/contracts/memory';
 import { retrieveMemoryPacket } from '$lib/server/memory/retrieval';
 import { DEFAULT_BACKEND_MEMORY_TOKEN_BUDGET, normalizeRecentDialogueTokens, normalizeRecentDialogueTurns, RECENT_DIALOGUE_SAFETY_TOKENS } from '$lib/services/memorySettings';
-import { applyEconomyLimits } from '$lib/contracts/economy';
 import { FIXED_CHAPTER_SETTINGS } from '$lib/services/chapterCadence';
-import { parseParallelPovCommand } from '$lib/services/ai/context/parallelPov';
+import { continuesParallelPov, parseParallelPovCommand } from '$lib/services/ai/context/parallelPov';
 import { loadGmTimelineBrief } from '$lib/server/events/timeline';
 import { loadTurnContext } from './context';
 import { focusScene, sceneEvidenceEnabled } from '../scene/selection';
@@ -31,13 +30,13 @@ import { countTokens } from '$lib/utils/tokens';
 import { applyNarrativePromptOverride } from '$lib/services/ai/context/gmAuthority';
 import { sliceWellFormedText } from './wellFormedText';
 import { loadAuthoredGmContext, type AuthoredGmContext } from './authoredContext';
-import { buildContextSelection, promptPayloadSections, retainedBlockUsage, type RetainedMapping, type RetainedRange } from './promptReceipt';
+import { applyWikiSpanAccounting, buildContextSelection, promptPayloadSections, retainedBlockUsage, requestSourceSpansFromMappings, type RetainedMapping, type RetainedRange } from './promptReceipt';
 import type { ContextSelection } from '$lib/contracts/memory';
 import { resolveStoryNarrativePreset } from '$lib/server/engine/promptPresets';
-import { nowIso, monotonicNow, stableJson, hashText, type ProviderProfile, type ResolvedGenerationService, type TurnPrompt, clampInt, withBudgetStatus } from './turnValues';
+import { nowIso, monotonicNow, stableJson, hashText, asRecord, type ProviderProfile, type ResolvedGenerationService, type TurnPrompt, clampInt, withBudgetStatus } from './turnValues';
 import { buildCampaignContinuityCachePayload, buildProviderPromptCacheKey, TURN_INPUT_CAP_RESERVED_CHARS, narrationContextBudget, readPreparedTurn, writePreparedTurn, calculateDynamicContextBudget, applyPromptContextBudget } from './turnPromptCache';
 import { MEMORY_LOOKBACK_PATTERN, STORY_OPENING_LOOKBACK_PATTERN, isOutOfCharacterTurn, isStoryDirectionTurn, textReferencesName, entityAliases } from './turnSignals';
-import { shouldPrefetchWikiContext, wikiContextMaxChars, type ServerWikiContext, type CuratedWikiAnchors, WIKI_CONTEXT_BUDGET_MS, emptyServerWikiContext, buildAutomaticWikiQuery, loadServerWikiContextWithCache } from './wikiContext';
+import { shouldPrefetchWikiContext, wikiContextMaxChars, type ServerWikiContext, type CuratedWikiAnchors, WIKI_CONTEXT_BUDGET_MS, emptyServerWikiContext, buildSceneLoreQuery, loadServerWikiContextWithCache, loadPovWikiForTurn, povWikiExcludedSourceIds, POV_WIKI_MAX_CHARS, POV_WIKI_BUDGET_MS } from './wikiContext';
 import { type TurnContextReceipt, countUnresolvedCharacterReferences, summarizeUnresolvedCharacterReferences, summarizeContinuityLedger, buildTurnContextReceipt } from './turnDiagnostics';
 
 
@@ -417,9 +416,7 @@ export function summarizePreparedTurnContext(
 }
 
 export function effectiveTurnRequest(input: unknown): TurnRequest {
-	const request = turnRequestSchema.parse(input);
-	if (request.clientContext) request.clientContext = applyEconomyLimits(request.clientContext);
-	return request;
+	return turnRequestSchema.parse(input);
 }
 
 /** A cutaway may revisit learned claims. Its actor and location come from
@@ -479,7 +476,7 @@ export async function prepareTurnContext(
 	const target = oocMode ? undefined : continuityTarget(process.env, modelInputRoom);
 	const continuityInputRoom = target;
 	// Keep the small preset for constrained windows, not every compact turn.
-	const constrained = Boolean(request.clientContext?.economyMode || (target && target <= 8_000));
+	const constrained = Boolean(target && target <= 8_000);
 	const memoryTokenBudget = Math.min(constrained ? DEFAULT_RECALL_TOKENS : 2400,
 		clampInt(request.clientContext?.memoryTokenBudget, 160, 2400, DEFAULT_BACKEND_MEMORY_TOKEN_BUDGET));
 	// Context search operates on the whole GM vault. Never supply its private notes to a parallel scene.
@@ -489,9 +486,10 @@ export async function prepareTurnContext(
 	const prefetchCuratedGraph = !oocMode && !parallelPov && (sceneMode || prefetchLore);
 	const wikiLimit = !prefetchCuratedGraph ? 0 : constrained ? 900
 		: Math.min(wikiContextMaxChars(request), target ? Math.floor(target / 4) : Infinity);
+	const povWikiLimit = parallelPov ? Math.min(POV_WIKI_MAX_CHARS, target ? Math.max(1200, Math.floor(target / 4)) : Infinity) : 0;
 	const wikiBudget = target ? 1_500 : WIKI_CONTEXT_BUDGET_MS;
-	const useSemanticRecall = !request.clientContext?.economyMode && (!target || prefetchLore
-		|| MEMORY_LOOKBACK_PATTERN.test(request.playerText) || STORY_OPENING_LOOKBACK_PATTERN.test(request.playerText));
+	const useSemanticRecall = !target || prefetchLore
+		|| MEMORY_LOOKBACK_PATTERN.test(request.playerText) || STORY_OPENING_LOOKBACK_PATTERN.test(request.playerText);
 	const memorySettings = {
 		...FIXED_CHAPTER_SETTINGS,
 	};
@@ -646,13 +644,78 @@ export async function prepareTurnContext(
 	const archive = !frame && target && ctx.chapterFocus && !parallelPov
 		? await recorder.time('turn.chapter_evidence', {}, () => loadChapterEvidence(ctx, retrieved))
 		: {};
-	const ctxWithTimeline: TurnContext & { gmBrief: NonNullable<TurnContext['gmBrief']> } = {
+	const ctxWithTimeline: TurnContext & { gmBrief: NonNullable<TurnContext['gmBrief']>; povWiki?: string } = {
 		...(frame?.ctx ?? ctx),
 		...archive,
 		events: frame?.ctx.events ?? (parallelPov ? ctx.events.filter(event => event.visibility === 'public' || event.visibility === 'player_known') : ctx.events),
 		gmBrief,
 	};
-	const graphAnchors = buildCuratedWikiAnchors({ ctx: ctxWithTimeline, request, frame });
+	if (parallelPov) {
+		// Even without general scene routing, use the same visibility and parent checks
+		// for cutaway history. Never copy the primary transcript into this channel.
+		if (!frame) {
+			const scoped = await loadSceneFrame(ctx, request.playerText, gmBrief, false);
+			ctxWithTimeline.povContinuation = scoped.ctx.povContinuation;
+			ctxWithTimeline.povEarlier = scoped.ctx.povEarlier;
+		}
+		// Parallel POV gets a separate actor-scoped public wiki context. Never
+		// use the GM-only curated synthesis path (wikiContextMarkdown).
+		if (continuesParallelPov(parallelPov) && !ctxWithTimeline.povContinuation && !options.inspection) {
+			throw new Error('No eligible parallel scene to continue. Use /pov followed by the character and scene.');
+		}
+		const povActorId = ctxWithTimeline.sceneActorId ?? null;
+		const povActor = povActorId
+			? ctxWithTimeline.entities.find((entity) => entity.id === povActorId)
+				?? ctx.entities.find((entity) => entity.id === povActorId)
+				?? null
+			: null;
+		const actorSafe = Boolean(povActor
+			&& povActor.storyId === ctxWithTimeline.story.id
+			&& povActor.status === 'active'
+			&& (povActor.visibility === 'public' || povActor.visibility === 'player_known')
+			&& !asRecord(povActor.metadata).mergedInto);
+		if (povActor && actorSafe) {
+			const retractedSourceIds = [...new Set([
+				...(ctxWithTimeline.retractedSourceIds ?? []),
+				...(frame?.view.focus.retractedSourceIds ?? []),
+				...(ctx.retractedSourceIds ?? []),
+			])];
+			const excludedPovWikiSourceIds = povWikiExcludedSourceIds({
+				actor: { id: povActor.id, name: povActor.name, aliases: entityAliases(povActor) },
+				recentEntries: ctx.recentEntries,
+				retractedSourceIds,
+				currentTurn: ctxWithTimeline.story.currentTurn,
+			});
+			const povWikiResult = await recorder.time('turn.pov_wiki', {
+				actorId: povActor.id,
+				budgetMs: POV_WIKI_BUDGET_MS,
+			}, async () => {
+				try {
+					return await withBudgetStatus(
+						() => loadPovWikiForTurn({
+							storyId: request.storyId,
+							actorId: povActor.id,
+							actorName: povActor.name,
+							actorAliases: entityAliases(povActor),
+							storyRevision: ctxWithTimeline.story.serverVersion,
+							excludedSourceIds: excludedPovWikiSourceIds,
+							entities: ctx.entities,
+							maxChars: povWikiLimit,
+						}),
+						POV_WIKI_BUDGET_MS,
+						'',
+					);
+				} catch {
+					return { value: '', budgetExceeded: false };
+				}
+			});
+			if (povWikiResult.budgetExceeded) contextSkipped.push({ source: 'pov_wiki', reason: 'budget_exceeded' });
+			const povWiki = povWikiResult.value.trim();
+			if (povWiki) ctxWithTimeline.povWiki = povWiki;
+		}
+	}
+	const { query: wikiQuery, ...topic } = buildSceneLoreQuery(ctxWithTimeline, request.playerText);
+	const graphAnchors = prefetchCuratedGraph ? { ...buildCuratedWikiAnchors({ ctx: ctxWithTimeline, request, frame }), topic } : undefined;
 	const excludedSourceIds = [...new Set([...(ctxWithTimeline.retractedSourceIds ?? []),
 		...(frame?.view.focus.retractedSourceIds ?? [])])];
 	const wikiContextResult = !prefetchCuratedGraph ? {
@@ -664,7 +727,6 @@ export async function prepareTurnContext(
 	}, async () => {
 		try {
 			const existingVersion = target ? ctxWithTimeline.story.serverVersion : undefined;
-			const wikiQuery = buildAutomaticWikiQuery(ctxWithTimeline, request.playerText);
 			const result = await withBudgetStatus(
 				() => coalesceActiveRead(
 					inFlightWikiContexts,
@@ -971,16 +1033,20 @@ export async function prepareTurnContext(
 			factionSheets: ctxWithTimeline.factions.length, beliefs: ctxWithTimeline.beliefs.length,
 			agreements: ctxWithTimeline.agreements.length, threads: ctxWithTimeline.threads.length,
 			...(target ? { relationships: ctxWithTimeline.relationships?.length ?? 0 } : {}),
-			wikiBlocks: wikiContext?.markdown.trim() ? 1 : 0,
+			wikiBlocks: wikiContext?.markdown.trim() || ctxWithTimeline.povWiki ? 1 : 0,
 			locationPlaces: ctxWithTimeline.locationLore?.chain.length ?? 0,
 			locationLore: ctxWithTimeline.locationLore?.facts.length ?? 0,
 		},
 	});
 	selection.sections = promptPayloadSections(narrativeSystem, narrativeSystemDynamic, prompt.messages, narrativePrompt, contextAfterDialogue);
-	selection.retrievals = wikiContext?.sourcePaths.length ? [{
-		kind: 'wikiBlocks', query: buildAutomaticWikiQuery(ctxWithTimeline, request.playerText),
-		reason: wikiContext.curatedGraph ? 'Graph-first curated GM synthesis leads anchored to selected actors, location and direct entities' : 'Bounded search for scene setting and the player action', sourceIds: wikiContext.sourcePaths,
-		sent: (selection.groups.find(group => group.kind === 'wikiBlocks')?.sent ?? 0) > 0,
+	selection.retrievals = ctxWithTimeline.povWiki && ctxWithTimeline.sceneActorId ? [{
+		kind: 'wikiBlocks', query: request.playerText, reason: 'Viewpoint-scoped public context from current wiki or canonical summaries',
+		sourceIds: [`pov:${ctxWithTimeline.sceneActorId}`],
+		sent: false,
+	}] : wikiContext?.sourcePaths.length ? [{
+		kind: 'wikiBlocks', query: wikiQuery,
+		reason: wikiContext.curatedGraph ? 'Curated wiki matched against the action, scene, selected actors and referenced entities' : 'Bounded search for scene setting and the player action', sourceIds: wikiContext.sourcePaths,
+		sent: false,
 	}] : [];
 	const sent = (kind: string) => selection.groups.find(group => group.kind === kind)?.sent ?? 0;
 	const sentIds = (kind: string) => selection.groups.find(group => group.kind === kind)?.sentIds ?? [];
@@ -1042,12 +1108,14 @@ export async function prepareTurnContext(
 				? normalizeRecentDialogueTurns(request.clientContext?.recentDialogueTurns) : undefined,
 			memoryTokensUsed: retainedBlockUsage(narrativeContextSource, retrieved.packet, oocMode ? [] : retainedRanges).tokens,
 			memoryTokensMax: memoryTokenBudget,
-			wikiCharsUsed: retainedBlockUsage(narrativeContextSource, wikiContext?.markdown ?? '', oocMode ? [] : retainedRanges).chars,
-			wikiCharsMax: wikiLimit,
+			wikiCharsUsed: 0,
+			wikiCharsMax: parallelPov ? povWikiLimit : wikiLimit,
 			...(prompt.continuity ? { continuity: prompt.continuity } : {}),
 			...(prompt.inputCap && !oocMode ? { inputCap: prompt.inputCap } : {}),
 		},
 	});
+	applyWikiSpanAccounting(contextReceipt, oocMode ? [] : requestSourceSpansFromMappings(
+		narrativeContextRecords.filter(record => record.kind === 'wikiBlocks'), promptBudget.mappings));
 	const prepared: PreparedTurnContext = {
 		...(frame ? {sceneRegistry:frame.registry, sceneRecallClaims:sceneRecallClaims(frame)} : {}),
 		request,
@@ -1164,7 +1232,6 @@ export async function previewTurnContext(input: unknown): Promise<PreparedTurnPr
 		model: modelId,
 		providerType: prepared.narrativeProfile.providerType,
 		generation: prepared.narrativeGeneration,
-		economyMode: request.clientContext?.economyMode ?? false,
 		contextBudget: request.clientContext?.contextBudget ?? 0,
 		recentDialogueTokens: request.clientContext?.recentDialogueTokens ?? null,
 		recentDialogueTurns: request.clientContext?.recentDialogueTurns ?? null,

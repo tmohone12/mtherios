@@ -1,6 +1,7 @@
 import { headerPlace, sameScenePlace } from './sceneCast';
 import { isNarrativeTimelineEvent } from '$lib/server/events/timeline';
-import { isOpenParallelPov, isParallelPovEntry } from '$lib/services/ai/context/parallelPov';
+import { isOpenParallelPov, isParallelPovEntry, parallelPovHeading } from '$lib/services/ai/context/parallelPov';
+import { povNamesMatch } from './povThread';
 import { characterAliases } from '$lib/utils/characterState';
 import { asRecord } from '$lib/server/values';
 import type { TurnContext } from './context';
@@ -24,11 +25,19 @@ export function resolvePovScene({ story, scenePov, entities, recentEntries }: Po
 	if (isOpenParallelPov(scenePov)) {
 		name = '';
 		if (scenePov?.direction?.startsWith('continue the latest parallel POV')) {
+			const headings: string[] = [];
 			for (const row of [...recentEntries].reverse()) {
 				if (row.type !== 'narration' || !isParallelPovEntry(row)) continue;
+				const heading = parallelPovHeading(row.content);
+				if (heading) headings.push(heading);
 				const prior = asRecord(row.metadata?.parallelPov);
 				if (typeof prior.character !== 'string') break;
-				if (!isOpenParallelPov({ character: prior.character })) { name = prior.character; break; }
+				if (!isOpenParallelPov({ character: prior.character })) {
+					// A heading can veto a stale identity but never grant actor access.
+					const named = prior.character;
+					if (headings.every(label => povNamesMatch(label, named) && povNamesMatch(label, headings[0]))) name = named;
+					break;
+				}
 				if (typeof prior.direction !== 'string' || !prior.direction.startsWith('continue the latest parallel POV')) break;
 			}
 		}

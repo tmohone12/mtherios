@@ -461,13 +461,13 @@ export async function runAgentRuntime(input: AgentRuntimeOptions): Promise<Agent
         if (input.generation.toolChoice === 'none' && ['tool_calls', 'tool_use', 'function_call'].includes(result.finishReason ?? '')) fail('tool_call_with_tool_choice_none');
         const completedPlanError=result.finishReason==='error'&&typeof native.providerContinuation?.chatgptError==='string'?native.providerContinuation.chatgptError:null;
         if(completedPlanError)fail(completedPlanError);
-        if (!callCount && !native.content.trim()) fail('empty_assistant_response');
         if (budget.consumedTokens > limits.maxTokens) fail('token_budget_exhausted');
         if (limits.maxCostUsd != null && budget.consumedCostUsd > limits.maxCostUsd) fail('cost_budget_exhausted');
         const stopReason = result.finishReason === 'length' || result.finishReason === 'max_tokens' ? 'length'
           : result.finishReason === 'error' ? 'error' : callCount ? 'toolUse' : 'stop';
         if (stopReason === 'length' || stopReason === 'error') fail(`provider_${stopReason}`);
         if (result.finishReason && !['stop', 'end_turn', 'tool_calls', 'tool_use', 'function_call', 'length', 'max_tokens', 'error'].includes(result.finishReason)) fail(`provider_${result.finishReason}`);
+        if (!callCount && !native.content.trim()) fail('empty_assistant_response');
         generations.push(result);
         state.messages.push(native);
         await save('assistant');

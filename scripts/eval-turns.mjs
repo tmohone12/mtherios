@@ -306,15 +306,20 @@ try {
 		if (clockCheck) {
 			const { materializeStoryVault } = await load('wiki/storyVault');
 			const { vaultPath } = await materializeStoryVault({ storyId, clean: false });
-			await writeFile(resolve(vaultPath,'curated','witness.md'), [
-				'---','type: "synthesis"','visibility: "gm"',`storyId: "${storyId}"`,'revision: 0',
-				'title: "Mara sealed letter Great Hall"', `sourceIds: ${JSON.stringify([data.ids.mara])}`, '---',
-				'Mara recorded the sealed letter under WIKI_WITNESS_729.'
+			const evidence = (name, title, body) => writeFile(resolve(vaultPath, 'curated', `${name}.md`), [
+				'---', 'type: "synthesis"', 'visibility: "gm"', `storyId: "${storyId}"`, 'revision: 0',
+				`title: ${JSON.stringify(title)}`, `sourceIds: ${JSON.stringify([data.ids.mara])}`, '---', body
 			].join('\n'));
+			await evidence('witness', 'Mara sealed letter Great Hall',
+				'Mara recorded the sealed letter under WIKI_WITNESS_729. [[curated/register|Dispatch register]] ' + 'Wax impression. '.repeat(180));
+			await evidence('register', 'Dispatch register',
+				'Routine patrol recorded.\n'.repeat(500) +
+				'WIKI_REGISTER_381: Mara countersigned the sealed letter.\n' + 'Routine patrol recorded.\n'.repeat(500));
 		}
 		const requests = [];
 		const costs = [];
 		const forbiddenRequests = [];
+		let povReply;
 		globalThis.fetch = async (input, init) => {
 			const url = input instanceof Request ? input.url : String(input);
 			if (modelConfig && url === `${modelConfig.baseUrl}/chat/completions`) {
@@ -341,12 +346,25 @@ try {
 			const body = JSON.parse(init.body);
 			assert.equal(body.model, 'replay-narrative', 'Unexpected model request');
 			requests.push(body);
-			const content = `${data.narration}\n\n<update_world>${JSON.stringify(data.extraction)}</update_world>`;
+			const update = `<update_world>${JSON.stringify(data.extraction)}</update_world>`;
+			let content = povReply ?? `${data.narration}\n\n${update}`;
+			if (clockCheck && !povReply) {
+				if (requests.length === 1) content = data.narration;
+				else {
+					assert.equal(requests.length, 2);
+					assert.equal(body.tools?.length ?? 0, 0);
+					assert.equal(body.messages.at(-2).content, data.narration);
+					content = update;
+				}
+			}
 			return Response.json({ id: `fake_${requests.length}`, model: body.model, choices: [{ message: { role: 'assistant', content }, finish_reason: 'stop' }], usage: { prompt_tokens: 100, completion_tokens: 40, total_tokens: 140, prompt_tokens_details: { cached_tokens: 20 }, input_tokens_details: { cache_creation_tokens: 5 }, cost: 0.0001 } });
 		};
 		const request = { storyId, clientTurnId: `replay_turn_${index}`, playerText: scenario.playerAction, actionType: 'do', localVersion: 0,
 			clientContext: { deferStateExtraction: false, contextBudget: 12000, chapterThreshold: 200, postChapterBuffer: 100 } };
-		if (clockCheck) request.playerText += ' Recall the customs of the hall.';
+		if (clockCheck) {
+			request.playerText += ' Recall the customs of the hall.';
+			request.clientContext.economyMode = true; // Old clients cannot shrink the current wiki budget.
+		}
 		const start = performance.now();
 		const response = await processTurn(request);
 		const totalLatencyMs = performance.now() - start;
@@ -366,11 +384,17 @@ try {
 		const narrationRequests = requests.filter((item) => !item.response_format);
 		const summaries = response.contextReceipt?.selection?.requests ?? [];
 		if (clockCheck) {
+			assert.equal(narrationRequests.length, 2, 'Expected one GM follow-up for missing update');
 			assert(JSON.stringify(narrationRequests[0].messages).includes('WIKI_WITNESS_729'), 'Missing private wiki witness in serialized GM messages');
 			assert(summaries[0].sourceSpans.some(s=>s.kind==='wikiBlocks' && s.end>s.start), 'Wiki span absent from the final request receipt');
 			const budgets = response.contextReceipt.budgets;
 			if (budgets.continuity?.target === 40_000) {
-				assert(budgets.wikiCharsMax >= 8000, '40k GM budget still uses tiny wiki allowance');
+				assert.equal(budgets.wikiCharsMax, 10000, 'Legacy client flags must not shrink 40k wiki allowance');
+				const wikiSpan = summaries[0].sourceSpans.find(s => s.kind === 'wikiBlocks');
+				assert.equal(budgets.wikiCharsUsed, wikiSpan.end - wikiSpan.start, 'Count only the delivered primary wiki excerpt');
+				const payload = JSON.stringify(narrationRequests[0].messages);
+				assert(payload.includes('WIKI_REGISTER_381'), 'Large second page was skipped despite spare wiki room');
+				assert(budgets.wikiCharsUsed <= budgets.wikiCharsMax, 'Wiki exceeded the character budget');
 				assert(budgets.memoryTokensMax >= 1200, '40k GM budget ignored ordinary memory settings');
 			}
 			console.log('PASS wiki witness in serialized GM request', budgets.continuity?.target, budgets.wikiCharsMax, budgets.memoryTokensMax);
@@ -421,6 +445,27 @@ try {
 			const hits = await db.execute(sql`select record_id from search_index_records where story_id=${storyId} and search_vector @@ plainto_tsquery('english','Mara')`);
 			assert(hits.some(row => row.record_id === data.ids.mara), 'Missing PostgreSQL full-text character hit');
 			console.log(`PASS linked wiki: ${graph.pages.length} pages, ${graph.edges.length} links, PostgreSQL character lookup`);
+			// Real saved POV pairs; the provider is synthetic. Never run these against a paid route.
+			const cutaway = async (id, playerText, name, beat) => {
+				povReply = `[00:10 | Outer Harbor]\n### Parallel POV — ${name}\n${beat}`;
+				const result = await processTurn({ ...request, clientTurnId: `parallel_${index}_${id}`, playerText, actionType: 'pov' });
+				assert(result.narration.includes(beat));
+				return JSON.stringify(requests.at(-1).messages);
+			};
+			await cutaway(1, '/pov Rina: approaching the gates', 'Rina Vale', 'The amber bell rings once.');
+			const continued = await cutaway(2, '/pov Continue', 'Rina Vale', 'The green pennant falls.');
+			assert.equal(continued.split('The amber bell rings once.').length, 2, 'Missing or repeated POV handoff');
+			assert(!/WIKI_WITNESS_729|WIKI_REGISTER_381/.test(continued), 'Private primary wiki leaked to unregistered POV');
+			const second = await cutaway(3, '/pov Continue', 'Rina Vale', 'A silver latch clicks.');
+			assert(second.includes('The green pennant falls.') && !second.includes('The amber bell rings once.'));
+			const beforeDrift = await db.select({ id: schema.storyEntries.id }).from(schema.storyEntries).where(eq(schema.storyEntries.storyId, storyId));
+			await assert.rejects(cutaway(4, '/pov Continue', 'Orin', 'The banker counts coins.'), /viewpoint/i);
+			const afterDrift = await db.select({ id: schema.storyEntries.id }).from(schema.storyEntries).where(eq(schema.storyEntries.storyId, storyId));
+			assert.deepEqual(afterDrift.map(row => row.id).sort(), beforeDrift.map(row => row.id).sort());
+			await cutaway(5, '/pov Orin: in the counting house', 'Orin', 'A bronze scale tips.');
+			const reopened = await cutaway(6, '/pov Rina: resume at the gates', 'Rina Vale', 'She pushes the gate.');
+			assert(reopened.includes('A silver latch clicks.') && !reopened.includes('A bronze scale tips.'), 'Named return picked the wrong thread');
+			console.log('PASS parallel POV: two continuations, no private wiki, mismatched viewpoint not persisted, named return isolated');
 		}
 		results.push({ ...score, mutation: values.mutation, observed, idempotencyPassed: true, contextReceiptPassed: true, contextReceipt: response.contextReceipt, providerRequests: requests, narration: response.narration, warnings: response.warnings });
 		console.log(`${score.passed ? 'PASS' : 'FAIL'} ${scenario.id}: ${score.findings.map((finding) => `${finding.passed ? 'ok' : 'FAIL'} ${finding.label}`).join(', ')}`);

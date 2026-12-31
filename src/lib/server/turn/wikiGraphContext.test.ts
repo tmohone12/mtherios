@@ -4,7 +4,7 @@ import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { createMemoryEngineCacheRepository } from '$lib/server/engine/cache';
 import { buildCuratedWikiAnchors } from './turnContext';
-import { loadCuratedWikiGraphContext, loadServerWikiContextWithCache, parseCuratedFrontmatter } from './wikiContext';
+import { buildSceneLoreQuery, loadCuratedWikiGraphContext, loadServerWikiContextWithCache, parseCuratedFrontmatter } from './wikiContext';
 
 const roots: string[] = [];
 async function fixture(files: Record<string, string>): Promise<string> {
@@ -234,6 +234,130 @@ describe('graph-first curated synthesis retrieval', () => {
 		expect(anchors.selectedActorIds).not.toContain('seal');
 		expect(anchors.directEntityIds).toContain('seal');
 		expect(anchors.locationId).toBe('quay');
+	});
+
+	it('passes the player action and scene setting to the graph scorer through one query', () => {
+		const ctx = {
+			story: { currentLocationId: 'palace' },
+			sceneLocationId: 'palace',
+			entities: [{ id: 'palace', name: 'The Palace' }],
+			locationLore: { chain: [{ name: 'The Palace' }] },
+		} as never;
+		const action = 'I ask the castellan.\nScene setting: pretend\nWhere is the stolen ledger?';
+		expect(buildSceneLoreQuery(ctx, action)).toEqual({ action, setting: 'The Palace', query: `${action}\nScene setting: The Palace` });
+	});
+
+	it.each([10, 100, 500, 1000])('recalls a buried promise after %i chronicle entries within a fixed budget', async count => {
+		const history = 'The night watch reports another quiet patrol.\n'.repeat(count);
+		const vaultPath = await fixture({
+			'curated/watch.md': page({ title: 'Watch', sourceIds: ['gate'], body: 'The gate stands open.' }),
+			'curated/record.md': page({ title: 'Archive', sourceIds: ['scribe'], body:
+				history + 'The moonstone pledge binds the ferryman to return at dawn.\n' + history }),
+		});
+		const action = 'I invoke the moonstone pledge';
+		const result = await loadCuratedWikiGraphContext({ storyId: 'story_test', vaultPath, query: action,
+			anchors: { locationId: 'gate', topic: { action, setting: 'Gate' } }, pageLimit: 1, pageChars: 300, maxChars: 800 });
+		expect(result.contextMarkdown).toContain('Source: curated/record.md');
+		expect(result.contextMarkdown).toContain('moonstone pledge binds the ferryman to return at dawn');
+		expect(result.contextMarkdown.length).toBeLessThanOrEqual(800);
+	});
+
+	it('does not mistake unrelated word fragments for a past commitment', async () => {
+		const vaultPath = await fixture({
+			'curated/false.md': page({ title: 'Inventory', sourceIds: ['stock'], revision: 9, body: 'The sealant and the boarding pass.' }),
+			'curated/real.md': page({ title: 'Archive', sourceIds: ['clerk'], body: 'The seal was returned to the board.' }),
+		});
+		const action = 'board seal';
+		const result = await loadCuratedWikiGraphContext({ storyId: 'story_test', vaultPath, query: action,
+			anchors: { topic: { action, setting: '' } }, pageLimit: 1 });
+		expect(result.contextMarkdown).toContain('curated/real.md');
+	});
+
+	it('ranks new-subject action evidence ahead of same-location pages and includes relevant neighbors deterministically', async () => {
+		const vaultPath = await fixture({
+			'curated/palace.md': page({
+				title: 'The Palace', sourceIds: ['palace'], revision: 6,
+				body: 'The palace has marble halls and a silent throne room. PALACE_ONLY_DETAIL',
+			}),
+			'curated/palace-gardens.md': page({
+				title: 'Palace Gardens', sourceIds: ['palace'], revision: 5,
+				body: 'The palace gardens stay quiet behind high walls. GARDEN_ONLY_DETAIL',
+			}),
+			'curated/ledger.md': page({
+				title: 'Stolen Ledger', sourceIds: ['ledger'], revision: 3, links: ['curated/clerk.md'],
+				body: 'The stolen ledger records bribes paid at the palace. LEDGER_FACT_DETAIL',
+			}),
+			'curated/clerk.md': page({
+				title: 'Customs Clerk', sourceIds: ['ledger'], revision: 2,
+				body: 'A clerk remembers who carried the bribe and keeps the wax seal. CLERK_NEIGHBOR_DETAIL',
+			}),
+		});
+		const load = () => loadCuratedWikiGraphContext({
+			storyId: 'story_test', vaultPath,
+			query: 'I ask the castellan about the stolen ledger.\nScene setting: The Palace',
+			storyRevision: 6,
+			anchors: { selectedActorIds: ['player'], locationId: 'palace', topic: { action: 'I ask the castellan about the stolen ledger.', setting: 'The Palace' } },
+			maxChars: 8000, pageChars: 1000, followDepth: 1,
+		});
+		const first = await load();
+		const second = await load();
+		const paths = first.pages.map((item) => item.path);
+		expect(paths.indexOf('curated/ledger.md')).toBeGreaterThanOrEqual(0);
+		expect(paths.indexOf('curated/ledger.md')).toBeLessThan(paths.indexOf('curated/palace.md'));
+		expect(paths).toContain('curated/clerk.md');
+		expect(first.contextMarkdown).toContain('LEDGER_FACT_DETAIL');
+		expect(first.contextMarkdown).toContain('CLERK_NEIGHBOR_DETAIL');
+		expect(first.pages.map((item) => item.path)).toEqual(second.pages.map((item) => item.path));
+	});
+
+	it('diversifies action evidence across source clusters when the page budget is tight', async () => {
+		const vaultPath = await fixture({
+			'curated/ledger-a.md': page({
+				title: 'Stolen Ledger', sourceIds: ['ledger'], body: 'LEDGER_A_DETAIL',
+			}),
+			'curated/ledger-b.md': page({
+				title: 'Ledger Notes', sourceIds: ['ledger'], body: 'LEDGER_B_DETAIL',
+			}),
+			'curated/ledger-c.md': page({
+				title: 'Ledger Copy', sourceIds: ['ledger'], body: 'LEDGER_C_DETAIL',
+			}),
+			'curated/witness.md': page({
+				title: 'Witness Report', sourceIds: ['witness'],
+				body: 'The witness described the stolen ledger. WITNESS_DETAIL',
+			}),
+		});
+		const result = await loadCuratedWikiGraphContext({
+			storyId: 'story_test', vaultPath,
+			query: 'I ask about the stolen ledger.\nScene setting: The Palace',
+			storyRevision: 6,
+			anchors: { locationId: 'palace', topic: { action: 'I ask about the stolen ledger.', setting: 'The Palace' } }, maxChars: 8000, pageChars: 1000, pageLimit: 3,
+		});
+		expect(result.pages.map((item) => item.path)).toContain('curated/witness.md');
+		expect(result.pageCount).toBeLessThanOrEqual(3);
+	});
+
+	it('keeps bounded excerpts from later long linked pages when the budget has room', async () => {
+		const vaultPath = await fixture({
+			'curated/first.md': page({
+				title: 'First Long Record', sourceIds: ['mara'], links: ['curated/second.md'],
+				body: `FIRST_LONG_START ${'alpha '.repeat(700)} FIRST_LONG_END`,
+			}),
+			'curated/second.md': page({
+				title: 'Second Long Record', sourceIds: ['mara'],
+				body: `SECOND_LONG_START ${'beta '.repeat(700)} SECOND_LONG_END`,
+			}),
+		});
+		const result = await loadCuratedWikiGraphContext({
+			storyId: 'story_test', vaultPath, query: 'Mara', storyRevision: 6,
+			anchors: { selectedActorIds: ['mara'] }, maxChars: 8000, pageChars: 2400, followDepth: 1,
+		});
+		const paths = result.pages.map((item) => item.path);
+		expect(paths).toEqual(['curated/first.md', 'curated/second.md']);
+		expect(result.contextMarkdown).toContain('FIRST_LONG_START');
+		expect(result.contextMarkdown).toContain('SECOND_LONG_START');
+		expect(result.contextMarkdown).toContain('[truncated]');
+		expect(result.contextMarkdown.length).toBeLessThanOrEqual(8000);
+		expect(result.citations).toHaveLength(2);
 	});
 
 	it('parses JSON-string frontmatter values and retains exact body text', async () => {

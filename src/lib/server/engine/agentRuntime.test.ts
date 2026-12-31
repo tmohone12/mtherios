@@ -197,6 +197,14 @@ it('a malformed or over-budget tool batch executes no effect', async () => {
   expect(restarted.reason).toBe('tool_budget_exhausted'); expect(executeTool).not.toHaveBeenCalled();
 });
 
+it.each([['length', 'provider_length'], ['max_tokens', 'provider_length'], ['stop', 'empty_assistant_response']])(
+  'classifies reasoning-only completion %s before checking visible text', async (finish, reason) => {
+    const requests = script([{ finish, reasoning: 'internal' }]);
+    const result = await runAgentRuntime(options({}));
+    expect(result.reason).toBe(reason);
+    expect(requests).toHaveLength(1);
+  });
+
 it('truncated tool decisions remain non-executable after restart', async () => {
   const requests = script([{ calls: [call('truncated')], finish: 'length' }]);
   const executeTool = vi.fn(async () => ({ content: 'Unsafe.' }));

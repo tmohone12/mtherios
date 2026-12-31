@@ -29,6 +29,33 @@ export function retainedBlockUsage(prompt: string, block: string, ranges: Retain
 		tokens: fragments.reduce((sum, fragment) => sum + (fragment ? countTokens(fragment) : 0), 0) };
 }
 
+/** Characters of delivered wiki blocks; overlapping or repeated spans count once. */
+export function wikiSpanChars(spans: Array<{ kind: string; start: number; end: number }>): number {
+	const intervals = spans
+		.filter(span => span.kind === 'wikiBlocks' && span.end > span.start)
+		.sort((a, b) => a.start - b.start);
+	let chars = 0;
+	let covered = 0;
+	for (const { start, end } of intervals) {
+		chars += Math.max(0, end - Math.max(start, covered));
+		covered = Math.max(covered, end);
+	}
+	return chars;
+}
+
+/** Charge the wiki budget and retrieval flags from the actual primary request spans. */
+export function applyWikiSpanAccounting(
+	receipt: { budgets: { wikiCharsUsed: number }; selection?: { retrievals?: Array<{ kind: string; sent: boolean }> } | null },
+	spans: Array<{ kind: string; start: number; end: number }>,
+): number {
+	const chars = wikiSpanChars(spans);
+	receipt.budgets.wikiCharsUsed = chars;
+	for (const retrieval of receipt.selection?.retrievals ?? []) {
+		if (retrieval.kind === 'wikiBlocks') retrieval.sent = chars > 0;
+	}
+	return chars;
+}
+
 /** Compare known renderer spans with the ranges retained by the final budget pass. */
 export function buildContextSelection(input: {
 	packet: TurnPromptPacket;
@@ -96,13 +123,18 @@ export function promptPayloadSections(system: string, dynamic: string, messages:
 }
 
 /** Provider-independent text segments; excludes wire framing and provider token overhead. */
-export function promptRequestSummary(id: 'primary' | 'roll_continuation', system: string, dynamic: string, messages: Array<{ content: string }>, action: string, sourceSpans: Array<{ kind: string; id: string; section: 'system' | 'context'; start: number; end: number }> = [], contextAfterDialogue = false) {
+export function promptRequestSummary(id: 'primary' | 'roll_continuation' | 'update_continuation', system: string, dynamic: string, messages: Array<{ content: string }>, action: string, sourceSpans: Array<{ kind: string; id: string; section: 'system' | 'context'; start: number; end: number }> = [], contextAfterDialogue = false) {
 	const sections = promptPayloadSections(system, dynamic, messages, action, contextAfterDialogue);
 	if (id === 'roll_continuation') {
 		sections.find(section => section.id === 'history')!.label = 'Recent dialogue and pre-roll narration';
 		sections.find(section => section.id === 'action')!.label = 'Resolved roll and continuation instruction';
 	}
-	return { id, label: id === 'primary' ? 'Primary narration request' : 'Roll continuation request', sections, sourceSpans,
+	if (id === 'update_continuation') {
+		sections.find(section => section.id === 'history')!.label = 'Dialogue and original GM passage';
+		sections.find(section => section.id === 'action')!.label = 'Missing world update instruction';
+	}
+	const label = id === 'primary' ? 'Primary narration request' : id === 'update_continuation' ? 'World update continuation' : 'Roll continuation request';
+	return { id, label, sections, sourceSpans,
 		totalChars: sections.reduce((sum, section) => sum + section.chars, 0),
 		totalTokens: sections.reduce((sum, section) => sum + section.tokens, 0) };
 }

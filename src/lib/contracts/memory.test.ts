@@ -12,10 +12,32 @@ import {
 	npcEventLinkSchema,
 	storyEventSchema,
 	storyEventTypeSchema,
+	turnRequestSchema,
 	turnResponseSchema,
 } from './memory';
 
 describe('timeline contracts', () => {
+	it('accepts legacy economy mode requests but drops the retired field and keeps custom limits', () => {
+		const parsed = turnRequestSchema.parse({
+			storyId: 'story_1',
+			clientTurnId: 'turn_1',
+			playerText: 'I open the door.',
+			clientContext: {
+				economyMode: true,
+				memoryTokenBudget: 1800,
+				contextBudget: 32000,
+				recentDialogueTurns: 20,
+			},
+		});
+
+		expect(parsed.clientContext).toMatchObject({
+			memoryTokenBudget: 1800,
+			contextBudget: 32000,
+			recentDialogueTurns: 20,
+		});
+		expect(parsed.clientContext).not.toHaveProperty('economyMode');
+	});
+
 	it('accepts stored patch history with server-defined op names', () => {
 		const operations = ['item_acquire', 'item_equip', 'item_unequip', 'condition_add', 'condition_remove', 'annul', 'review']
 			.map(op => ({ op, path: '/state' }));

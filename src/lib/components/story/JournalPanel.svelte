@@ -5,7 +5,6 @@
 	import { storyUi } from '$lib/stores/storyUi.svelte';
 	import { settings } from '$lib/stores/settings.svelte';
 	import { Avatar } from '$lib/components/ui';
-	import { applyEconomyLimits } from '$lib/contracts/economy';
 	import { sceneCast } from './sceneCast';
 	import { entityVisibilityIndex, isPlayerVisible } from './world/playerVisibility';
 	import WorldClockChip from './WorldClockChip.svelte';
@@ -15,11 +14,6 @@
 	const visibility = $derived(entityVisibilityIndex(story.campaignProjection?.entities));
 	const place = $derived(story.locations.find(location => location.current && isPlayerVisible(location, visibility)));
 	const cast = $derived(sceneCast(story.characters, visibility, place));
-	const limits = $derived(applyEconomyLimits({
-		economyMode: settings.uiSettings.economyMode,
-		memoryTokenBudget: settings.uiSettings.backendMemoryTokenBudget,
-		recentDialogueTurns: settings.uiSettings.recentDialogueTurns,
-	}));
 	const turn = $derived(Number(story.campaignProjection?.story.currentTurn ?? 0));
 	const people = $derived(new Map(story.characters.map(person => [person.id, person])));
 	let expanded = $state(false);
@@ -66,8 +60,8 @@
 	<section class="recall">
 		<h2><Feather size={16} aria-hidden="true" /> Agent memory</h2>
 		<button class="budget" type="button" onclick={() => app.openSettings('memory')}>
-			<span>{limits.economyMode ? 'Economy' : 'Custom limits'} <Settings size={14} aria-hidden="true" /></span>
-			<small>Up to {limits.recentDialogueTurns} recent turns<br />{limits.memoryTokenBudget.toLocaleString()} recall tokens</small>
+			<span>Custom limits <Settings size={14} aria-hidden="true" /></span>
+			<small>Up to {settings.uiSettings.recentDialogueTurns} recent turns<br />{settings.uiSettings.backendMemoryTokenBudget.toLocaleString()} recall tokens</small>
 		</button>
 		<button class="jump" type="button" onclick={() => app.selectStoryTab('memory')}>
 			<Network size={16} aria-hidden="true" /> Explore memory <ArrowUpRight size={14} aria-hidden="true" />

@@ -8,6 +8,23 @@ export const OPEN_POV_CHARACTER = "GM's choice";
 const CONTINUE_POV = /^(?:continue|carry\s+on|keep\s+going|resume|go\s+on)\b/i;
 const OPEN_POV_OPENER = /^(?:continue|carry\s+on|keep\s+going|resume|go\s+on|how|what|why|where|when|which|who|meanwhile|elsewhere|show|tell|give|describe|(?:a\s+|the\s+)?gods?['’]?s?[\s-]+eyes?)\b/i;
 
+/** A rendered heading identifies a narrative thread, never a database actor. */
+export function parallelPovHeading(text: string): string | undefined {
+	return /^(?:\s*\[[^\]\r\n]+\])?\s*###\s*Parallel POV[ \t]*[—–:-][ \t]*([^\r\n]{1,140})/iu.exec(text)?.[1].trim().replace(/\s+/g, ' ');
+}
+
+export function assertPovContinuation(prior: string | undefined, result: string) {
+	if (!prior) throw new Error('No eligible parallel scene to continue. Use /pov followed by the character and scene.');
+	const expected = parallelPovHeading(prior);
+	if (expected && parallelPovHeading(result)?.normalize('NFKC').toLowerCase() !== expected.normalize('NFKC').toLowerCase()) {
+		throw new Error('The GM changed or omitted the requested viewpoint. This continuation was not saved. Retry or name the viewpoint with /pov.');
+	}
+}
+
+export function continuesParallelPov(request?: ParallelPovRequest | null): boolean {
+	return request?.character === OPEN_POV_CHARACTER && !!request.direction?.startsWith('continue the latest parallel POV');
+}
+
 export function isOpenParallelPov(request: Pick<ParallelPovRequest, 'character'> | null | undefined): boolean {
 	return request?.character === OPEN_POV_CHARACTER;
 }
@@ -84,7 +101,9 @@ export function renderParallelPovDirective(input: string): string {
 
 	return [
 		'PARALLEL WRITE COMMAND — ONE TURN ONLY:',
-		isOpenParallelPov(request)
+		continuesParallelPov(request)
+			? 'Requested POV character: none named. Repeat the exact prior Parallel POV heading and resume that scene from its last beat. Do not change viewpoint or restart. If no prior scene is supplied, ask which scene to resume instead of inventing one.'
+			: isOpenParallelPov(request)
 			? 'Requested POV character: none named. Choose the character, or a wider god\'s-eye view across several, that best serves the requested focus; when asked to continue, keep the latest parallel POV character and scene.'
 			: `Requested POV character: ${request.character}.`,
 		request.direction ? `Requested focus: ${request.direction}` : '',

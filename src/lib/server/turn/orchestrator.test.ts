@@ -10,7 +10,6 @@ import { GM_OUTCOME_AUTHORITY_BLOCK } from '$lib/services/ai/context/gmAuthority
 import {
 	applyPromptContextBudget,
 	actorDecisionCandidates,
-	buildAutomaticWikiQuery,
 	buildMemoryRetrievalQuery,
 	buildSceneLoreQuery,
 	buildCampaignContinuityCachePayload,
@@ -99,14 +98,8 @@ describe('turn-mode routing', () => {
 	});
 	it('anchors ordinary lore searches to the current POV location and parent setting', () => {
 		const ctx = { story: { currentLocationId: 'home' }, sceneLocationId: 'market', entities: [{ id: 'home', name: 'Winterfell' }, { id: 'market', name: 'Fish Market' }], locationLore: { chain: [{ name: 'Fish Market' }, { name: 'Volantis' }] } } as any;
-		expect(buildSceneLoreQuery(ctx, 'I walk through the market.')).toBe('I walk through the market.\nScene setting: Fish Market; Volantis');
-		expect(buildSceneLoreQuery({ ...ctx, sceneLocationId: null, locationLore: { chain: [] } }, 'I wait.')).not.toContain('Winterfell');
-		expect(buildAutomaticWikiQuery(ctx, 'I wait.')).toBe('Scene setting: Fish Market; Volantis');
-		expect(buildAutomaticWikiQuery(ctx, 'I talk to the merchant.')).toBe(buildAutomaticWikiQuery(ctx, 'I wait.'));
-		expect(buildAutomaticWikiQuery(ctx, 'I examine the seal.')).toContain('I examine the seal.');
-		expect(buildAutomaticWikiQuery(ctx, 'I travel to Asshai.')).toContain('I travel to Asshai.');
-		expect(buildAutomaticWikiQuery({ ...ctx, entities: [...ctx.entities, { id: 'seal', type: 'item', name: 'Obsidian Seal' }] }, 'I touch the Obsidian Seal.')).toContain('I touch the Obsidian Seal.');
-		expect(buildAutomaticWikiQuery({ ...ctx, sceneLocationId: null, locationLore: { chain: [] } }, 'I wait.')).toBe('I wait.');
+		expect(buildSceneLoreQuery(ctx, 'I talk to the merchant.').query).toBe('I talk to the merchant.\nScene setting: Fish Market; Volantis');
+		expect(buildSceneLoreQuery({ ...ctx, sceneLocationId: null, locationLore: { chain: [] } }, 'I wait.').query).toBe('I wait.');
 	});
 
 	it('can search lore and then read a discovered page without losing record types or paths', async () => {

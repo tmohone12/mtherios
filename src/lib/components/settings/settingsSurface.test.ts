@@ -112,6 +112,19 @@ describe('settings modal', () => {
 		expect(modal).toContain('<MemoryProcessingStatus storyId={story.currentStory.serverStoryId} />');
 		for (const filler of ['Your workspace', 'Make it your own', 'settings-eyebrow', 'settings-sidebar-note']) expect(modal).not.toContain(filler);
 	});
+
+	it('removes the retired economy mode preference and labels', () => {
+		expect(modal).not.toContain('Economy mode');
+		const contextWindow = read('story/ContextWindow.svelte');
+		expect(contextWindow).not.toContain('Economy');
+		expect(contextWindow).not.toContain('contracts/economy');
+		const journal = read('story/JournalPanel.svelte');
+		expect(journal).not.toContain('Economy');
+		expect(journal).not.toContain('contracts/economy');
+		const memory = read('memory/MemoryEvidence.svelte');
+		expect(memory).not.toContain('Economy');
+		expect(read('story/ActionInput.svelte')).not.toContain('economyMode');
+	});
 });
 
 describe('context window', () => {

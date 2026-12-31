@@ -755,8 +755,8 @@ async function optionalRecall({ db, schema, load }) {
 		assert(indirect.nodes.some(node => node.id === 'semantic' && node.metadata?.retrieval?.vectorScore > 0.99),
 			'The semantic hit was lost or omitted: ' + JSON.stringify(indirect.retrievalDebug));
 		await recall('evacuation signal', false);
-		assert.equal(calls.length, 1, 'Economy mode still requested an embedding');
-		console.log('PASS optional embedding, hidden hit and economy mode');
+		assert.equal(calls.length, 1, 'Disabled semantic recall still requested an embedding');
+		console.log('PASS optional embedding, hidden hit and lexical-only recall');
 		return { id: 'optional-embeddings', passed: true, directCalls: 0, fallbackCalls: 1, disabledCalls: 0 };
 	} finally {
 		globalThis.fetch = original;

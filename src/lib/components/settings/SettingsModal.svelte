@@ -341,11 +341,6 @@
 						<MemoryProcessingStatus storyId={story.currentStory.serverStoryId} />
 					{/if}
 					<section class="models-section" aria-labelledby="memory-live-title">
-						<Switch class="setting-switch" label="Economy mode"
-							description="Skip automatic memory embeddings and limit wiki searches to lore questions. Use up to six recent turns, 680 memory tokens and 8,000 scene tokens. Smaller limits still apply."
-							bind:checked={() => settings.uiSettings.economyMode === true, (on) => { settings.uiSettings.economyMode = on; }}
-							onchange={() => { void saveInterface(() => settings.saveUISettings()); }} />
-						{#if interfaceError}<p role="alert" class="ui-error">{interfaceError}</p>{/if}
 						<div class="section-top">
 							<div class="models-section-head">
 								<h4 id="memory-live-title">Live context</h4>

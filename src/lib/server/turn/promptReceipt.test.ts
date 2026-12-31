@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { buildContextSelection, promptPayloadSections, promptRequestSummary, requestSourceSpansFromMappings, retainedBlockUsage, type RetainedRange } from './promptReceipt';
+import { applyWikiSpanAccounting, buildContextSelection, promptPayloadSections, promptRequestSummary, requestSourceSpansFromMappings, retainedBlockUsage, wikiSpanChars, type RetainedRange } from './promptReceipt';
 import { applyPromptContextBudget, buildTurnContextReceipt } from './orchestrator';
 import { countTokens } from '$lib/utils/tokens';
 import type { TurnPromptPacket } from './promptPacket';
@@ -93,6 +93,35 @@ describe('final prompt receipts', () => {
 		expect(primary.sections.map(section => section.id)).toEqual(['system', 'history', 'context', 'action']);
 		expect(roll.sections.find(section => section.id === 'history')?.label).toBe('Recent dialogue and pre-roll narration');
 		expect(roll.sections.find(section => section.id === 'action')?.label).toBe('Resolved roll and continuation instruction');
+	});
+	it('counts only wiki block spans once, even when split or overlapping', () => {
+		expect(wikiSpanChars([])).toBe(0);
+		expect(wikiSpanChars([{ kind: 'requiredScene', start: 0, end: 50 }])).toBe(0);
+		expect(wikiSpanChars([
+			{ kind: 'wikiBlocks', start: 10, end: 25 },
+			{ kind: 'requiredScene', start: 0, end: 100 },
+			{ kind: 'wikiBlocks', start: 20, end: 35 },
+			{ kind: 'wikiBlocks', start: 40, end: 50 },
+			{ kind: 'wikiBlocks', start: 50, end: 50 },
+			{ kind: 'wikiBlocks', start: 70, end: 60 },
+		])).toBe(35);
+	});
+	it('accounts wiki chars from the primary request without double counting the recovery continuation', () => {
+		const spans = [{ kind: 'wikiBlocks', id: 'terminal_wiki_context', section: 'context' as const, start: 100, end: 160 }];
+		const primary = promptRequestSummary('primary', 'Rules', 'Dynamic', [{ content: 'history' }], 'action', spans, true);
+		const recovery = promptRequestSummary('update_continuation', 'Rules', 'Dynamic', [{ content: 'history' }], 'missing update', spans, true);
+		const retrieval = { kind: 'wikiBlocks', query: 'harbor', reason: 'lore', sourceIds: ['wiki/harbor.md'], sent: false };
+		const receipt = buildTurnContextReceipt({ turnId: 't', storyId: 's',
+			selection: { version: 1, groups: [], sections: primary.sections, requests: [primary, recovery], retrievals: [retrieval] }, budgets: {} });
+		expect(applyWikiSpanAccounting(receipt, primary.sourceSpans ?? [])).toBe(60);
+		expect(receipt.budgets.wikiCharsUsed).toBe(60);
+		expect(receipt.selection?.retrievals?.[0].sent).toBe(true);
+		expect(wikiSpanChars(recovery.sourceSpans ?? [])).toBe(60);
+		const absent = buildTurnContextReceipt({ turnId: 't', storyId: 's',
+			selection: { version: 1, groups: [], sections: primary.sections,
+				requests: [primary], retrievals: [{ ...retrieval, sent: true }] }, budgets: {} });
+		expect(applyWikiSpanAccounting(absent, [{ kind: 'requiredScene', start: 0, end: 10 }])).toBe(0);
+		expect(absent.selection?.retrievals?.[0].sent).toBe(false);
 	});
 	it('measures only the surviving parts of a compiler-produced memory or wiki block', () => {
 		const prompt = 'Header\nMemory begins here and ends here.\nFooter';

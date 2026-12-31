@@ -1,7 +1,14 @@
 import { describe, expect, it } from 'vitest';
-import { isParallelPovEntry, latestNarrationForPov, OPEN_POV_CHARACTER, parseParallelPovCommand, renderParallelPovDirective } from './parallelPov';
+import { assertPovContinuation, isParallelPovEntry, latestNarrationForPov, OPEN_POV_CHARACTER, parseParallelPovCommand, renderParallelPovDirective } from './parallelPov';
 
 describe('persisted parallel POV scope', () => {
+	it('rejects a new viewpoint or absent scene before saving Continue', () => {
+		const prior = '[Night | Harbor]\n### Parallel POV — Rina Vale\nA bell rings.';
+		expect(() => assertPovContinuation(prior, '### Parallel POV — Orin\nA coin drops.')).toThrow(/viewpoint/i);
+		expect(() => assertPovContinuation(prior, 'No heading')).toThrow(/viewpoint/i);
+		expect(() => assertPovContinuation(undefined, prior)).toThrow(/no eligible/i);
+		expect(() => assertPovContinuation(prior, '[Night | Harbor]\n### Parallel POV — Rina Vale  \nShe listens.')).not.toThrow();
+	});
 	it.each(['/pov In the courtyard', '/pov The city wakes'])('keeps scene direction out of the actor name: %s', input => {
 		expect(parseParallelPovCommand(input)?.character).toBe(OPEN_POV_CHARACTER);
 	});

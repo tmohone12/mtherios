@@ -16,7 +16,7 @@ import { verifyPostNarration } from './postNarrationVerification';
 import { applyWorldVerification, buildWorldVerificationCandidates } from './gmVerification';
 import { buildConversationCandidates, conversationChoiceMetadata } from '$lib/server/memory/sceneCheckpoint';
 import { checkCompactEvidence } from './gmLed';
-import { parseParallelPovCommand } from '$lib/services/ai/context/parallelPov';
+import { assertPovContinuation, continuesParallelPov, parseParallelPovCommand } from '$lib/services/ai/context/parallelPov';
 import { promoteDueTimelineEvents } from '$lib/server/events/timeline';
 import { saveContextCarry } from './contextCarryStore';
 import { preparedNarratorRules, selectProtagonistEntity } from './promptPacket';
@@ -32,7 +32,7 @@ import { kickStoryJobs } from '$lib/server/jobs/turnJobs';
 import { createTimingRecorder } from '$lib/server/performance/timing';
 import { countTokens } from '$lib/utils/tokens';
 import { settledDecisionsCheck, withActionCheckMarker } from './actionCheck';
-import { buildContextSelection, promptRequestSummary, requestSourceSpansFromMappings, type RetainedRange } from './promptReceipt';
+import { applyWikiSpanAccounting, buildContextSelection, promptRequestSummary, requestSourceSpansFromMappings, type RetainedRange } from './promptReceipt';
 import { type ModelTaskProvenance } from '$lib/contracts/modelTasks';
 import { nowIso, monotonicNow, hashText, type GenerationTiming, throwIfAborted } from './turnValues';
 import { type ProcessTurnOptions, decideNarrationSpecialists, renderFloorPortrayalContext, renderNarrationSpecialistContext } from './turnDecisions';
@@ -206,9 +206,6 @@ export async function processTurn(input: unknown, options: ProcessTurnOptions = 
 			loaded: Object.fromEntries(contextReceipt.selection.groups.map(group => [group.kind, group.loaded])),
 			includeDialogue: !oocMode, includeStable: Boolean(stableContextSent), dynamicRecords: narrativeContextRecords });
 		contextReceipt.selection.groups = finalSelection.groups;
-		for (const retrieval of contextReceipt.selection.retrievals ?? []) {
-			if (retrieval.kind === 'wikiBlocks') retrieval.sent = finalSelection.groups.some(group => group.kind === 'wikiBlocks' && group.sent > 0);
-		}
 		for (const [kind, key] of [['recentEntries', 'recentEntries'], ['memoryNodes', 'memoryNodes'],
 			['wikiBlocks', 'wikiChunks'], ['timelineEvents', 'timelineEvents'], ['chapters', 'chapters'], ['arcs', 'arcs']] as const) {
 			contextReceipt.included[key] = finalSelection.groups.find(group => group.kind === kind)?.sent ?? 0;
@@ -217,6 +214,10 @@ export async function processTurn(input: unknown, options: ProcessTurnOptions = 
 			prompt.messages, options.gmRequest?.action ?? effectiveNarrativePrompt, requestSourceSpans, contextAfterDialogue);
 		contextReceipt.selection.sections = primaryRequest.sections;
 		contextReceipt.selection.requests = [primaryRequest];
+		applyWikiSpanAccounting(contextReceipt, primaryRequest.sourceSpans ?? []);
+		const closing = options.gmRequest?.closing;
+		if (closing) contextReceipt.selection.requests.push(promptRequestSummary('update_continuation', primarySystem,
+			options.gmRequest!.dynamic, closing.messages, closing.prompt, requestSourceSpans, contextAfterDialogue));
 		contextReceipt.included.totalChars = primaryRequest.totalChars;
 		contextReceipt.included.totalTokens = primaryRequest.totalTokens;
 	}
@@ -227,6 +228,9 @@ export async function processTurn(input: unknown, options: ProcessTurnOptions = 
 
 	if (!narration.trim()) {
 		throw new Error('Terminal narrative generation returned an empty response. No backend turn was persisted.');
+	}
+	if (continuesParallelPov(parallelPov)) {
+		assertPovContinuation(ctxWithTimeline.povContinuation?.content, narration);
 	}
 	// A disconnected stream must not turn a completed provider response into a
 	// new canonical turn after the caller has explicitly cancelled the request.
@@ -706,7 +710,7 @@ export { buildCampaignContinuityCachePayload, buildProviderPromptCacheKey, NARRA
 
 export { isOutOfCharacterTurn, isStoryDirectionTurn } from './turnSignals';
 
-export { type WikiPrefetchSignals, shouldPrefetchWikiContext, wikiContextMaxChars, buildSceneLoreQuery, buildAutomaticWikiQuery, loadServerWikiContextWithCache } from './wikiContext';
+export { type WikiPrefetchSignals, shouldPrefetchWikiContext, wikiContextMaxChars, buildSceneLoreQuery, loadServerWikiContextWithCache } from './wikiContext';
 
 export { shouldRunGmExploration, shouldRunActiveRecallInvestigation, GM_EXPLORATION_COMMANDS, type GmExplorationCommand, type GmExplorationToolCall, type GmActivity, type GmToolObservation, type DeterministicGmToolPlanInput, buildDeterministicGmToolCalls, type GmExplorationPlan, parseGmExplorationPlan, chooseDeterministicEvidenceFollowUp, GM_RECALL_COMMANDS, agentJevEvidenceHash, reusableAgentJevDecision, hasMatchingAgentJevAttempt, parseActorDecisionProposal, boundedRecallArgs, normalizeGmToolArgs, gmToolActivityLabel, buildGmTurnReceipt, compactWorldRecordsResult, compactWorldSearchResult, compactAffinityResult, runGmExplorationLoop, compactSceneCheck } from './gmExploration';
 
