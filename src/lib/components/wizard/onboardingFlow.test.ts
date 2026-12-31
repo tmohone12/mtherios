@@ -31,8 +31,8 @@ describe('onboardingCanContinue', () => {
 		expect(onboardingCanContinue({ ...state, step: 2, storyTitle: 'The Ashen Court' })).toBe(true);
 	});
 
-	it('keeps the provider setup gate on the Connect step', () => {
-		expect(onboardingCanContinue({ step: 0, onboardedBefore: false, serverReady: false, storyTitle: '' })).toBe(false);
+	it('lets Continue leave the Connect step before a narrator is ready', () => {
+		expect(onboardingCanContinue({ step: 0, onboardedBefore: false, serverReady: false, storyTitle: '' })).toBe(true);
 		expect(onboardingCanContinue({ step: 0, onboardedBefore: false, serverReady: true, storyTitle: '' })).toBe(true);
 		expect(onboardingCanContinue({ step: 0, onboardedBefore: true, serverReady: false, storyTitle: '' })).toBe(true);
 	});

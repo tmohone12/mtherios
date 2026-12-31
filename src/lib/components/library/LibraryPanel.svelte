@@ -1,8 +1,9 @@
 <script lang="ts">
 	import { ArchiveRestore, ArrowRight, BookOpen, Network, FileText, Plus, RefreshCw, Search, Trash2, Upload } from 'lucide-svelte';
 	import { app } from '$lib/stores/app.svelte';
+	import { runnerDesk } from '$lib/stores/runnerDesk.svelte';
 	import CompassRose from '$lib/components/ui/CompassRose.svelte';
-	import { postEngineCommand } from '$lib/services/backendMemory';
+	import { openSampleStory } from './openSampleStory';
 	import {
 		createBackendShelf,
 		deleteStoryEverywhere,
@@ -267,22 +268,14 @@
 		if (creatingSample) return;
 		creatingSample = true;
 		try {
-			const { saltLanternBundle } = await import('./saltLantern');
-			const result = await postEngineCommand('__app__', 'database.importWorldBundle', {
-				bundle: saltLanternBundle,
-				options: { preserveIds: false, replaceExisting: false, syncWiki: false },
-			}) as { storyId: string; projectId: string };
-			// Build the readable vault only. A full import sync can enqueue paid embeddings.
-			void postEngineCommand(result.storyId, 'wiki.storyVault.materialize', { clean: false, index: false })
-				.catch(() => { if (alive) notify('warning', 'The story is saved. You can retry wiki sync from System.'); });
+			const storyId = await openSampleStory();
 			await loadLibrary();
 			if (!alive) return;
-			const sample = stories.find(row => row.serverStoryId === result.storyId || row.id === result.storyId);
-			app.openShelf(result.projectId);
-			app.completeOnboarding(sample?.id ?? result.storyId);
+			const sample = stories.find(row => row.serverStoryId === storyId || row.id === storyId);
+			app.completeOnboarding(sample?.id ?? storyId);
 		} catch {
 			if (alive) {
-				pageNotice = { tone: 'danger', message: 'The sample could not be opened. Check your library and connection before retrying.' };
+				pageNotice = { tone: 'danger', message: 'The sample could not be opened. Check your library, then try Read the sample again.' };
 				await loadLibrary();
 			}
 		} finally {
@@ -354,7 +347,7 @@
 					<div class="cover-actions">
 						<Button variant="primary" icon={BookOpen} iconEnd={ArrowRight} aria-label="Continue {latest.title}" onclick={() => openStory(latest)}>Continue</Button>
 						{#if latest.serverStoryId}
-							<button class="cover-link" type="button" onclick={() => openMemory(latest)}><Network size={16} aria-hidden="true" /> Memory</button>
+							<button class="cover-link" type="button" onclick={() => openMemory(latest)}><Network size={16} aria-hidden="true" /> What I remember</button>
 						{/if}
 					</div>
 				</div>
@@ -407,7 +400,9 @@
 					</div>
 				</div>
 				<div class="project-banner-actions">
-					<Button variant="secondary" size="sm" icon={FileText} onclick={() => app.selectWorkspace('content')}>Documents</Button>
+					{#if runnerDesk.toolsVisible}
+						<Button variant="secondary" size="sm" icon={FileText} onclick={() => app.selectWorkspace('content')}>Documents</Button>
+					{/if}
 					<Button variant="primary" size="sm" icon={Plus} onclick={() => app.startNewStory(selectedShelf.id)}>New story</Button>
 				</div>
 			</section>
@@ -448,9 +443,9 @@
 				<div>
 					<p class="sample-label">Illustrated sample</p>
 					<h2>The Salt Lantern</h2>
-					<p>Read a scene on the drowned coast and trace what each witness remembers. Adds a copy to your library.</p>
+					<p>Read a scene on the drowned coast. You can read it before a narrator is connected. Adds a copy to your library.</p>
 				</div>
-				<Button variant="secondary" iconEnd={ArrowRight} loading={creatingSample} onclick={() => void createSample()}>Explore sample</Button>
+				<Button variant="secondary" iconEnd={ArrowRight} loading={creatingSample} onclick={() => void createSample()}>Read the sample</Button>
 			</section>
 		{:else if visibleStories.length === 0}
 			<EmptyState
@@ -510,7 +505,7 @@
 	.library-page { display: grid; gap: var(--space-5); max-width: 80rem; margin: 0 auto; padding: var(--space-8) var(--gutter) var(--space-12); }
 
 
-	.project-banner { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--space-4); padding: var(--space-5); background: var(--surface-hero); }
+	.project-banner { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--space-4); padding: var(--space-4) 0; background: transparent; }
 	.project-banner-body { display: grid; flex: 1 1 20rem; gap: var(--space-2); min-width: 0; }
 	.project-banner-head { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); }
 	.project-banner-title { color: var(--text-primary); font: var(--weight-medium) var(--fs-18) / var(--lh-tight) var(--font-display); }
@@ -555,13 +550,13 @@
 	.continue {
 		position: relative; isolation: isolate; display: flex; align-items: center; overflow: hidden;
 		min-height: clamp(300px, 27vw, 400px); background: var(--cover-ink); border-radius: 18px;
-		border: 1px solid var(--story-rule); box-shadow: var(--elevation-card); color: var(--cover-text);
+		border: 0; box-shadow: none; color: var(--cover-text);
 	}
 	.continue.welcome { min-height: clamp(340px, 32vw, 452px); }
 	.cover, .continue::before, .continue::after { position: absolute; inset: 0; width: 100%; height: 100%; }
 	.cover { z-index: -3; object-fit: cover; object-position: 68% 53%; }
 	.continue::before { content: ''; z-index: -2; background: linear-gradient(90deg, color-mix(in srgb, var(--cover-ink) 97%, transparent), color-mix(in srgb, var(--cover-ink) 72%, transparent) 37%, transparent 72%), linear-gradient(0deg, color-mix(in srgb, var(--cover-ink) 56%, transparent), transparent 58%); }
-	.continue::after { content: ''; pointer-events: none; inset: 9px; border-radius: 11px; width: auto; height: auto; border: 1px solid color-mix(in srgb, var(--cover-gold) 26%, transparent); }
+	.continue::after { content: none; }
 	.continue-text { min-width: 0; width: min(62%, 620px); padding: clamp(32px, 4vw, 64px); padding-right: 0; }
 	.continue-eyebrow, .cover-actions, .cover-link { display: flex; align-items: center; gap: 10px; }
 	.continue-eyebrow { color: var(--cover-gold); font-size: var(--fs-13); font-weight: var(--weight-medium); flex-wrap: wrap; }
@@ -572,7 +567,7 @@
 	.cover-actions { flex-wrap: wrap; gap: 12px; margin-top: 24px; }
 	.cover-link { min-height: 40px; padding: 0 15px; border-radius: var(--r-md); font-size: var(--fs-13); color: var(--cover-title); border: 1px solid var(--accent-line); background: color-mix(in srgb, var(--cover-ink) 55%, transparent); }
 	.cover-link:hover { color: var(--cover-gold); border-color: var(--cover-gold); }
-	.sample { display: flex; align-items: center; gap: 24px; border: 1px solid var(--border-primary); background: var(--bg-secondary); padding: 16px 24px 16px 16px; border-radius: 16px; }
+	.sample { display: flex; align-items: center; gap: 24px; border: 0; background: transparent; padding: 8px 0; }
 	.sample > div { flex: 1; }
 	.sample img { border-radius: 9px; width: 24%; height: 138px; object-fit: cover; object-position: 73% center; }
 	.sample p { max-width: 62ch; color: var(--text-muted); line-height: 1.6; font-size: var(--fs-14); }

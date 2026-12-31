@@ -1,6 +1,8 @@
 <script lang="ts">
 	import { story } from '$lib/stores/story.svelte';
-	import { app, type StoryTab } from '$lib/stores/app.svelte';
+	import { app, storyTabLabels, type StoryTab } from '$lib/stores/app.svelte';
+	import { runnerDesk } from '$lib/stores/runnerDesk.svelte';
+	import { playerProblemLine } from '$lib/utils/playerProblem';
 	import { settings } from '$lib/stores/settings.svelte';
 	import { storyUi } from '$lib/stores/storyUi.svelte';
 	import { displayText } from '$lib/utils/displayText';
@@ -31,7 +33,7 @@
 	import { formatNarrative, type FormatNarrativeOptions } from '$lib/utils/narrativeHtml';
 	import { gmTurnReceiptSchema, turnContextReceiptSchema, type GmTurnReceipt } from '$lib/contracts/memory';
 	import { Button, ConfirmDialog, Field, IconButton, Menu, MenuItem, MenuLabel, MenuSeparator, Meter, Notice, Sheet, Splash, media, sentinel } from '$lib/components/ui';
-	import { ArrowLeft, ArrowDown, PanelRight, Compass, Dices, Loader2, Image, Download, FileArchive, Focus, Minimize2, PenLine, Trash2, EllipsisVertical, ScrollText, Settings, Sparkles } from 'lucide-svelte';
+	import { Activity, ArrowLeft, ArrowDown, PanelRight, Compass, Dices, Loader2, Image, Download, FileArchive, Focus, Minimize2, PenLine, Trash2, EllipsisVertical, ScrollText, Settings, Sparkles } from 'lucide-svelte';
 	import { MediaQuery } from 'svelte/reactivity';
 	import { tick, onDestroy, onMount, untrack } from 'svelte';
 	import type { StoryEntry } from '$lib/types';
@@ -767,6 +769,7 @@
 					<MenuItem label="Illustrate this passage" icon={Image} disabled={!newestNarrationId || !historyGameId} onselect={openIllustration} />
 					<MenuItem label="Focus mode" icon={Focus} checked={storyUi.focusMode} onselect={toggleFocusMode} />
 					{#if media.phone}<MenuItem label="Settings" icon={Settings} onselect={() => app.openSettings()} />{/if}
+					<MenuItem label="Running the game" icon={Activity} onselect={() => runnerDesk.openPanel()} />
 					<MenuSeparator />
 					<MenuLabel text="Export" />
 					<MenuItem label="Story file (.json)" icon={Download} disabled={exporting} onselect={() => void handleExport('json')} />
@@ -788,7 +791,7 @@
 		<div class="story-notices">
 			{#if stateTracking}<Notice tone="warning">{stateTracking.message}</Notice>{/if}
 			{#if navigationNotice}<Notice tone="warning">{navigationNotice}</Notice>{/if}
-			{#if storyActionError}<Notice tone="danger" onDismiss={() => { storyActionError = ''; }}>{storyActionError}</Notice>{/if}
+			{#if storyActionError}<Notice tone="danger" onDismiss={() => { storyActionError = ''; }}>{playerProblemLine(storyActionError)}</Notice>{/if}
 		</div>
 	{/if}
 	{#if workspaceTab === 'memory'}
@@ -812,11 +815,11 @@
 	{:else if workspaceTab === 'lore'}
 		<div class="min-h-0 flex-1 overflow-hidden">
 			{#await import('$lib/components/database/WorldExplorer.svelte')}
-				<div class="reader-loading" role="status"><Loader2 size={22} class="animate-spin" aria-hidden="true" /> Loading Lore</div>
+				<div class="reader-loading" role="status"><Loader2 size={22} class="animate-spin" aria-hidden="true" /> Loading people and places</div>
 			{:then panel}
-				<panel.default storyId={story.currentStory?.serverStoryId ?? story.currentStory?.id ?? null} shelfId={story.currentStory?.shelfId} title="Lore" onDirtyChange={updateLoreDirty} />
+				<panel.default storyId={story.currentStory?.serverStoryId ?? story.currentStory?.id ?? null} shelfId={story.currentStory?.shelfId} title={storyTabLabels.lore} onDirtyChange={updateLoreDirty} />
 			{:catch}
-				<Notice tone="danger">Could not load Lore. Refresh to try again.</Notice>
+				<Notice tone="danger">Could not load people and places. Refresh to try again.</Notice>
 			{/await}
 		</div>
 	{:else if workspaceTab === 'map'}
@@ -1128,7 +1131,7 @@
 
 	.journal-spread, .journal-leaf { display: flex; min-height: 0; min-width: 0; flex: 1 1 auto; }
 	.journal-leaf { flex-direction: column; position: relative; }
-	.story-header { min-height: 74px; border-bottom: 1px solid var(--border-secondary); background: linear-gradient(115deg, var(--bg-secondary), var(--well) 65%); }
+	.story-header { min-height: 68px; background: var(--bg-primary); }
 	.story-title { font-weight: 600; font-size: 27px; }
 	.story-subline { font-size: var(--fs-13); }
 	.subline-location { color: var(--text-accent); }
@@ -1138,7 +1141,7 @@
 	.header-clock :global(.clock-summary:hover) { background: var(--bg-tertiary); }
 	.header-clock :global(.clock-caret), .header-clock :global(.clock-text) { display: none; }
 	.header-clock :global(.clock-panel) { position: absolute; top: 100%; right: 0; }
-	.reader-frame { background: radial-gradient(ellipse at 50% 0, color-mix(in srgb, var(--text-accent) 2.5%, transparent), transparent 65%); }
+	.reader-frame { background: var(--bg-primary); }
 	.reader-pages { gap: 23px; padding-top: 30px; }
 	.story-frontispiece { position: relative; display: flex; align-items: end; isolation: isolate; border-radius: 12px; overflow: hidden; min-height: 185px; background: var(--cover-ink); }
 	.story-frontispiece img, .story-frontispiece::after { width: 100%; height: 100%; inset: 0; object-fit: cover; object-position: 72% center; position: absolute; z-index: -2; }
@@ -1147,11 +1150,11 @@
 	.story-frontispiece span :global(svg) { color: var(--cover-gold); flex-shrink: 0; }
 	.opening-art { width: 100%; max-height: 26vh; min-height: 105px; object-fit: cover; object-position: 72% center; border-radius: 14px; margin-bottom: 18px; }
 	.reader-opening-title { font: 600 clamp(30px, 4vw, 50px)/1.1 var(--font-display); }
-	.player-move { position: relative; padding: 13px 12px 15px 18px; background: linear-gradient(105deg, color-mix(in srgb, var(--text-accent) 7%, transparent), var(--tint-1)); border-left: 2px solid var(--accent-line); border-radius: 0 10px 10px 0; }
+	.player-move { position: relative; padding: 4px 0 4px 14px; background: transparent; border-left: 2px solid var(--accent-line); }
 	.player-move-text { box-shadow: none; padding: 0; color: var(--text-secondary); font-size: var(--fs-16); line-height: 1.65; }
 	.move-label { display: flex; gap: 7px; align-items: center; color: var(--text-accent); margin-bottom: 5px; font-weight: var(--weight-medium); font-size: var(--fs-12); }
 	.passage-footer { align-items: center; }
-	.passage-footer-spacer { height: 1px; background: linear-gradient(90deg, var(--story-rule), transparent 92%); }
+	.passage-footer-spacer { height: 1px; background: transparent; }
 	.streaming-passage { opacity: 0.96; }
 	.streaming-cursor { display: inline-block; width: 2px; height: 1.05em; margin-left: 2px; vertical-align: -0.15em; background: var(--text-accent); animation: streaming-blink 1s steps(2, start) infinite; }
 	@keyframes streaming-blink { to { opacity: 0; } }

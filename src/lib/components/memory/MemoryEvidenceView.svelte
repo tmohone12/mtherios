@@ -137,7 +137,7 @@
 					{#if focused}
 						<div class="inspector-meta"><span class="entity-badge">{@render emblem(focused)}</span>{focused.type}</div>
 						<h3>{focused.name}</h3>
-						<Button size="sm" iconEnd={ArrowUpRight} onclick={() => onOpenRecord(loreSection(focused), focused.id)}>Open in Lore</Button>
+						<Button size="sm" iconEnd={ArrowUpRight} onclick={() => onOpenRecord(loreSection(focused), focused.id)}>Open in people and places</Button>
 						{#if focused.type === 'character' && focused.id !== actorId && focused.id !== protagonistId}
 							<Button variant="secondary" size="sm" icon={Eye} onclick={() => onSeeThrough(focused)}>View their memories</Button>
 						{/if}

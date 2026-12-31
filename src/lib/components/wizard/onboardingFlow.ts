@@ -31,10 +31,10 @@ export interface OnboardingStepState {
 	storyTitle: string;
 }
 
-/** Whether Continue is available on a wizard step. Character and Lore are optional; only the Story title is required. */
+/** Whether Continue is available on a wizard step. Connecting a narrator is optional: a story can be read first. Character and Lore are optional; only the Story title is required. */
 export function onboardingCanContinue({ step, onboardedBefore, serverReady, storyTitle }: OnboardingStepState): boolean {
 	switch (step) {
-		case 0: return !shouldRequireProviderSetup({ onboardingComplete: onboardedBefore, serverReady });
+		case 0: return true;
 		case 2: return Boolean(storyTitle.trim());
 		default: return true;
 	}

@@ -10,6 +10,7 @@
 	import { Lock } from 'lucide-svelte';
 	import { Segmented, Sheet } from '$lib/components/ui';
 	import { storyUi, type WorldView } from '$lib/stores/storyUi.svelte';
+	import { runnerDesk } from '$lib/stores/runnerDesk.svelte';
 	import WorldSheet from './WorldSheet.svelte';
 	import WorldDrawer from './WorldDrawer.svelte';
 
@@ -28,11 +29,13 @@
 	}
 </script>
 
-<Sheet open={storyUi.worldOpen} onClose={close} title="World" side="auto" size={storyUi.worldView === 'gm' ? 'xl' : 'lg'} class={storyUi.worldView === 'gm' ? 'gm-journal' : ''}>
+<Sheet open={storyUi.worldOpen} onClose={close} title="World" side="auto" size={runnerDesk.toolsVisible && storyUi.worldView === 'gm' ? 'xl' : 'lg'} class={runnerDesk.toolsVisible && storyUi.worldView === 'gm' ? 'gm-journal' : ''}>
 	{#snippet headerActions()}
-		<Segmented label="World view" size="sm" options={viewOptions} bind:value={() => storyUi.worldView, (view) => { storyUi.worldView = view as WorldView; }} />
+		{#if runnerDesk.toolsVisible}
+			<Segmented label="World view" size="sm" options={viewOptions} bind:value={() => storyUi.worldView, (view) => { storyUi.worldView = view as WorldView; }} />
+		{/if}
 	{/snippet}
-	{#if storyUi.worldView === 'gm'}
+	{#if runnerDesk.toolsVisible && storyUi.worldView === 'gm'}
 		<WorldDrawer {illustrations} {onIllustrate} open={storyUi.worldOpen} bind:tab={storyUi.worldTab.gm} focus={storyUi.worldFocus} />
 	{:else}
 		<WorldSheet bind:tab={storyUi.worldTab.player} />

@@ -1,7 +1,9 @@
 <script lang="ts">
 	import { Activity, BookOpen, Compass, Network, Database, Ellipsis, FileText, LibraryBig, LogOut, Map as MapIcon, PanelLeft, Plus, ScrollText, Settings } from 'lucide-svelte';
 	import { MediaQuery } from 'svelte/reactivity';
-	import { app, workspaceLabels, type StoryTab, type WorkspacePanel } from '$lib/stores/app.svelte';
+	import { app, storyTabLabels, workspaceLabels, type StoryTab, type WorkspacePanel } from '$lib/stores/app.svelte';
+	import { runnerDesk } from '$lib/stores/runnerDesk.svelte';
+	import RunnerDesk from '$lib/components/system/RunnerDesk.svelte';
 	import { story } from '$lib/stores/story.svelte';
 	import { storyUi } from '$lib/stores/storyUi.svelte';
 	import { repository } from '$lib/components/pwa/updates.svelte';
@@ -22,6 +24,7 @@
 	});
 	onMount(() => app.registerNavigationGuard(canLeaveLore));
 	onMount(() => systemHealth.start());
+	onMount(() => runnerDesk.hydrate());
 	let libraryVisit = $state(0);
 	let mobileToolsOpen = $state(false);
 	let loreDirty = $state(false);
@@ -42,17 +45,17 @@
 	const systemStatus = $derived(verdictLabel(systemHealth.verdict));
 	const storyTitle = $derived(storyReady ? story.currentStory?.title || 'Untitled story' : '');
 
-	const workspaceItems: Array<{ id: Panel; icon: IconComponent }> = [
+	const workspaceItems = $derived<Array<{ id: Panel; icon: IconComponent }>>([
 		{ id: 'library', icon: LibraryBig },
 		{ id: 'database', icon: Database },
-		{ id: 'content', icon: FileText },
-	];
+		...(runnerDesk.toolsVisible ? [{ id: 'content' as Panel, icon: FileText }] : []),
+	]);
 	const storyItems: Array<{ id: StoryTab; label: string; icon: IconComponent }> = [
-		{ id: 'play', label: 'Story', icon: BookOpen },
-		{ id: 'lore', label: 'Lore', icon: Database },
-		{ id: 'memory', label: 'Memory', icon: Network },
-		{ id: 'chapters', label: 'Chapters', icon: ScrollText },
-		{ id: 'map', label: 'Map', icon: MapIcon },
+		{ id: 'play', label: storyTabLabels.play, icon: BookOpen },
+		{ id: 'lore', label: storyTabLabels.lore, icon: Database },
+		{ id: 'memory', label: storyTabLabels.memory, icon: Network },
+		{ id: 'chapters', label: storyTabLabels.chapters, icon: ScrollText },
+		{ id: 'map', label: storyTabLabels.map, icon: MapIcon },
 	];
 	const workspaceTabs = $derived([
 		...workspaceItems.map(item => ({ id: item.id, label: workspaceLabels[item.id], icon: item.icon, active: activePanel === item.id, onclick: () => selectPanel(item.id) })),
@@ -141,7 +144,9 @@
 						<NavItem icon={item.icon} label={item.label} compact={compactRail} active={app.storyTab === item.id} onclick={() => openStoryTab(item.id)} />
 					{/each}
 				</div>
-				<NavItem icon={FileText} label={workspaceLabels.content} compact={compactRail} onclick={() => selectPanel('content')} />
+				{#if runnerDesk.toolsVisible}
+					<NavItem icon={FileText} label={workspaceLabels.content} compact={compactRail} onclick={() => selectPanel('content')} />
+				{/if}
 			{:else}
 				<div class="rail-create">
 					{#if compactRail}
@@ -155,8 +160,11 @@
 				{/each}
 			{/if}
 			<div class="rail-spacer"></div>
-			<NavItem icon={Activity} label={workspaceLabels.engine} compact={compactRail} active={!inStory && activePanel === 'engine'} dot={systemDot} onclick={() => selectPanel('engine')} />
+			{#if runnerDesk.toolsVisible}
+				<NavItem icon={Activity} label={workspaceLabels.engine} compact={compactRail} active={!inStory && activePanel === 'engine'} dot={systemDot} onclick={() => selectPanel('engine')} />
+			{/if}
 			<NavItem icon={Settings} label="Settings" dot={repository.value?.state === 'available' || repository.value?.state === 'different' ? 'warn' : null} compact={compactRail} onclick={() => app.openSettings()} />
+			<NavItem icon={Activity} label="Running the game" compact={compactRail} active={runnerDesk.panelOpen || (!inStory && activePanel === 'engine')} onclick={() => runnerDesk.openPanel()} />
 			{#if privateLibrary}
 				<NavItem icon={LogOut} label="Sign out" compact={compactRail} onclick={() => { if (canLeaveLore()) signOut(); }} />
 			{/if}
@@ -188,11 +196,11 @@
 				{/await}
 			{:else if activePanel === 'database'}
 				{#await import('$lib/components/database/WorldExplorer.svelte')}
-					{@render opening('Lore')}
+					{@render opening('people and places')}
 				{:then panel}
 					<panel.default title={workspaceLabels.database} onDirtyChange={updateLoreDirty} />
 				{:catch}
-					{@render loadError('Lore')}
+					{@render loadError('people and places')}
 				{/await}
 			{:else if activePanel === 'engine'}
 				{#await import('$lib/components/system/SystemPanel.svelte')}
@@ -213,11 +221,16 @@
 {#if media.phone && !inStory}
 	<Menu label="More" bind:open={mobileToolsOpen}>
 		{#snippet trigger()}{/snippet}
-		<MenuItem label={workspaceLabels.engine} icon={Activity} hint={systemStatus} onselect={() => selectPanel('engine')} />
+		<MenuItem label="Running the game" icon={Activity} hint={runnerDesk.toolsVisible ? systemStatus : 'For the person running the game'} onselect={() => runnerDesk.openPanel()} />
+		{#if runnerDesk.toolsVisible}
+			<MenuItem label={workspaceLabels.engine} icon={Activity} hint={systemStatus} onselect={() => selectPanel('engine')} />
+		{/if}
 		<MenuItem label="Settings" hint={repository.value?.state === 'available' || repository.value?.state === 'different' ? 'GitHub update' : undefined} icon={Settings} onselect={() => { settingsReturnFocus = moreOpener; app.openSettings(); }} />
 		{#if privateLibrary}<MenuItem label="Sign out" icon={LogOut} onselect={() => { if (canLeaveLore()) signOut(); }} />{/if}
 	</Menu>
 {/if}
+
+<RunnerDesk onOpenSystem={() => selectPanel('engine')} onOpenDocuments={() => selectPanel('content')} />
 
 {#if settingsRequested || app.settingsOpen}
 	{#await import('$lib/components/settings/SettingsModal.svelte')}
@@ -254,12 +267,12 @@
 	.story-loading { display: flex; height: 100%; flex-direction: column; }
 
 	.app-rail {
-		background: linear-gradient(170deg, var(--bg-secondary), var(--well) 62%, var(--bg-secondary));
+		background: var(--bg-primary);
 		border-right: 1px solid var(--border-secondary);
-		gap: 5px;
+		gap: 4px;
 	}
-	.rail-top { margin: 4px 0 14px; padding-bottom: 18px; border-bottom: 1px solid var(--story-rule); }
-	.rail-group { gap: 5px; margin-block: var(--space-2); padding-block: 12px; border-block: 1px solid var(--border-secondary); }
+	.rail-top { margin: 4px 0 12px; padding-bottom: 12px; }
+	.rail-group { gap: 4px; margin-block: var(--space-2); padding-block: 8px; }
 	.rail-story-title { padding-bottom: 8px; font: 600 var(--fs-18)/1.3 var(--font-display); color: var(--text-accent); }
 	.app-rail.is-compact .rail-top { padding-bottom: 12px; }
 	@media (max-height: 680px) {

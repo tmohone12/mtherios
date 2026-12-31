@@ -154,13 +154,13 @@ describe('memory evidence states', () => {
 	it('renders linked-record details, connected memories, Lore and see-through actions', () => {
 		const entity = render(MemoryEvidenceView, { props: props({ entityId: 'keeper' }) });
 		expect(entity.body).toContain('Connected memories');
-		expect(entity.body).toContain('Open in Lore');
+		expect(entity.body).toContain('Open in people and places');
 		expect(entity.body).toContain('View their memories');
 		expect(entity.body).toContain('The bell');
 		expect(entity.body).toContain('Ysra’s belief');
 		const actorEntity = render(MemoryEvidenceView, { props: props({ entityId: 'keeper', actorId: 'keeper' }) });
 		expect(actorEntity.body).not.toContain('View their memories');
-		expect(actorEntity.body).toContain('Open in Lore');
+		expect(actorEntity.body).toContain('Open in people and places');
 	});
 
 	it.each([

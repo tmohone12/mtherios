@@ -52,6 +52,8 @@
 	import PrivateImagePreview from './PrivateImagePreview.svelte';
 	import { imageUsageCostLabel } from '$lib/utils/imageUsage';
 	import { Button, CodeBlock, Disclosure, EmptyState, IconButton, Notice, Pill, StatusDot } from '$lib/components/ui';
+	import { runnerDesk } from '$lib/stores/runnerDesk.svelte';
+	import { playerProblemLine } from '$lib/utils/playerProblem';
 
 	type Conversation = { id: string; title: string; project_id: string; game_id: string | null };
 	type Usage = { model?: string | null; totalTokens?: number | null; providerCostUsd?: number | null; estimatedCostUsd?: number | null; attemptedCalls?: number; completedCalls?: number; unaccountedCalls?: number };
@@ -395,7 +397,7 @@
 				<span class="sr-only">{message.role === 'user' ? 'You' : 'Assistant'}:</span>
 				{#if message.status === 'failed'}<span class="invalid" role="alert"><Pill tone="warning">Invalidated reply</Pill></span>{/if}
 				<p class="message-text">{message.content}</p>
-				{#if message.role === 'assistant' && message.usage}
+				{#if runnerDesk.toolsVisible && message.role === 'assistant' && message.usage}
 					{@const calls = message.usage.attemptedCalls ?? message.usage.completedCalls ?? 1}
 					<Disclosure quiet summary={usageLine(message.usage)} class="message-meta">
 						<p class="ui-hint">{message.usage.model ?? 'Model'} · {message.usage.totalTokens ?? 'unknown'} tokens · {calls} provider {calls === 1 ? 'call' : 'calls'} · {costLabel(message.usage)}</p>
@@ -413,7 +415,7 @@
 				{/if}
 				{#if message.role === 'user'}
 					{@const breakdown = snapshot?.costBreakdowns?.find(row => row.userMessageId === message.id)}
-					{#if breakdown}
+					{#if runnerDesk.toolsVisible && breakdown}
 						<Disclosure quiet summary="Cost breakdown" class="message-meta">
 							<p class="ui-hint">Assistant · {breakdown.assistant.attemptedCalls ?? 0} provider calls · {breakdown.assistant.totalTokens ?? 'unknown'} tokens · {costLabel(breakdown.assistant)}</p>
 							<p class="ui-hint">Subagents · {breakdown.subagents.attemptedCalls ?? 0} provider calls · {breakdown.subagents.totalTokens ?? 'unknown'} tokens · {costLabel(breakdown.subagents)}</p>
@@ -429,7 +431,7 @@
 							</div>
 							<p class="batch-objective">{batch.objective}</p>
 							<p class="ui-hint">{batchCount(batch, 'applied')} applied · {batchCount(batch, 'conflict')} conflicted · {batchCount(batch, 'failed')} failed · {batchCount(batch, 'skipped')} skipped · {batchCount(batch, 'cancelled')} cancelled · {batchCount(batch, 'pending') + batchCount(batch, 'running')} pending</p>
-							<p class="ui-hint">{batch.model} · {compactTokens(batch.usage.totalTokens)} tokens · {costLabel(batch.usage)}{#if batch.budget?.maxCostUsd != null}{' · cap $'}{batch.budget.maxCostUsd}{/if}</p>
+							{#if runnerDesk.toolsVisible}<p class="ui-hint">{batch.model} · {compactTokens(batch.usage.totalTokens)} tokens · {costLabel(batch.usage)}{#if batch.budget?.maxCostUsd != null}{' · cap $'}{batch.budget.maxCostUsd}{/if}</p>{/if}
 							{#if batch.finalReport}
 								<p class="batch-report"><strong>Final report</strong> · {batch.finalReport}</p>
 								{#if batch.reportSources?.length}
@@ -459,20 +461,20 @@
 							{#if tool.tool === 'generateImage' && tool.result?.jobId}
 								<p class="ui-hint">Image job {tool.job_status ?? 'queued'} · {tool.result.jobId}</p>
 								{#if tool.image_result?.url}<img src={tool.image_result.url} alt="Assistant artwork" class="generated-image" />{:else if tool.image_result?.assetId}<PrivateImagePreview assetId={tool.image_result.assetId} {projectId} {gameId} alt="Assistant artwork" />{/if}
-								{#if tool.job_status === 'complete'}<p class="ui-hint">{#if tool.image_usage?.total_tokens != null || tool.image_usage?.totalTokens != null}{tool.image_usage?.total_tokens ?? tool.image_usage?.totalTokens} image tokens · {/if}{imageUsageCostLabel(tool.image_usage)}</p>{/if}
-								{#if tool.job_error}<p class="ui-error" role="alert">{tool.job_error}</p>{/if}
+								{#if runnerDesk.toolsVisible && tool.job_status === 'complete'}<p class="ui-hint">{#if tool.image_usage?.total_tokens != null || tool.image_usage?.totalTokens != null}{tool.image_usage?.total_tokens ?? tool.image_usage?.totalTokens} image tokens · {/if}{imageUsageCostLabel(tool.image_usage)}</p>{/if}
+								{#if tool.job_error}<p class="ui-error" role="alert">{playerProblemLine(tool.job_error)}</p>{/if}
 							{/if}
 							{#if tool.tool === 'subagent' && tool.result?.batchId}<p class="ui-hint">Batch {tool.result.batchId} · {tool.result.status}{#if tool.result.targetCount != null} · {tool.result.targetCount} targets in {tool.result.childCount} children{/if}</p>{/if}
-							{#if tool.result}<CodeBlock value={tool.result} label="Raw" />{/if}
-							{#if tool.error}<p class="ui-error" role="alert">{tool.error}</p>{/if}
+							{#if runnerDesk.toolsVisible && tool.result}<CodeBlock value={tool.result} label="Raw" />{/if}
+							{#if tool.error}<p class="ui-error" role="alert">{playerProblemLine(tool.error)}</p>{/if}
 						</div>
 					{/each}
 					{#each childBatches as batch (batch.id)}
 						<p class="activity-group">Subagents · {batch.objective}</p>
 						{#each batch.children as child (child.id)}
 							<Disclosure quiet summary={`Child ${child.ordinal + 1} · ${child.status} · ${child.targets.filter(target => target.status === 'applied').length}/${child.targets.length} applied${child.targets.some(target => target.status === 'conflict') ? ` · ${child.targets.filter(target => target.status === 'conflict').length} conflicted` : ''}${child.targets.some(target => target.status === 'skipped') ? ` · ${child.targets.filter(target => target.status === 'skipped').length} skipped` : ''}`}>
-								<p class="ui-hint">{compactTokens(child.usage?.totalTokens)} tokens · {child.usage ? costLabel(child.usage) : 'cost unknown'}{#if child.started_at} · started {new Date(child.started_at).toLocaleString()}{/if}{#if child.finished_at} · finished {new Date(child.finished_at).toLocaleString()}{/if}</p>
-								{#if child.error}<p class="ui-error" role="alert">{child.error}</p>{/if}
+								{#if runnerDesk.toolsVisible}<p class="ui-hint">{compactTokens(child.usage?.totalTokens)} tokens · {child.usage ? costLabel(child.usage) : 'cost unknown'}{#if child.started_at} · started {new Date(child.started_at).toLocaleString()}{/if}{#if child.finished_at} · finished {new Date(child.finished_at).toLocaleString()}{/if}</p>{/if}
+								{#if child.error}<p class="ui-error" role="alert">{playerProblemLine(child.error)}</p>{/if}
 								<ul class="target-list">
 									{#each child.targets as target (target.item_id)}
 										{@const url = sourceUrl({ kind: 'content', id: target.item_id, revision: target.committed_revision ?? target.expected_revision })}
@@ -525,7 +527,7 @@
 				<p class="request-title">{approval.kind === 'story_edit' ? `Edit ${approval.preview.title ?? 'story entry'}` : approval.kind === 'layout_clear' ? `Clear layout of ${approval.preview.title ?? 'type'} (${approval.request.id})` : `Restore ${approval.preview.title ?? approval.request.targetKind} (${approval.request.id}) to revision ${approval.request.targetRevision}`}</p>
 				{#if approval.kind === 'story_edit'}<p class="ui-hint">{approval.preview.kind} · {selectedStoryTitle ?? approval.preview.storyTitle ?? 'Selected story'}</p>{#if approval.preview.reason}<p class="request-text">{approval.preview.reason}</p>{/if}{/if}
 				<p class="ui-hint">Current revision {typeof approval.preview.currentRevision === 'number' ? approval.preview.currentRevision : `${approval.preview.currentRevision.recordVersion} / workspace ${approval.preview.currentRevision.metadataRevision}`}. {approval.status === 'pending' ? 'Review the proposed changes before applying.' : approval.result?.undone ? 'Undone as a new revision.' : `Review ${approval.status}.`}</p>
-				{#if approval.kind === 'layout_clear' && approval.preview.impact}<p class="ui-hint">{approval.preview.impact.inherited} documents inherit this type’s context mode; estimated preload {approval.preview.impact.estimatedTokens} tokens.</p>{/if}
+				{#if runnerDesk.toolsVisible && approval.kind === 'layout_clear' && approval.preview.impact}<p class="ui-hint">{approval.preview.impact.inherited} documents inherit this type’s context mode; estimated preload {approval.preview.impact.estimatedTokens} tokens.</p>{/if}
 				{#each approval.preview.changes as change, index (`${index}:${change.field}`)}
 					<Disclosure summary={change.field} open={approval.kind === 'story_edit'}>
 						<div class="diff">
@@ -547,13 +549,13 @@
 				{/if}
 			</section>
 		{/each}
-		{#if snapshot?.run?.status === 'failed'}<p class="ui-error" role="alert">{snapshot.run.error}</p>{/if}
-		{#if (snapshot?.run?.status === 'failed' || snapshot?.run?.status === 'cancelled') && snapshot.run.usage.attemptedCalls}<p class="ui-hint">{snapshot.run.usage.completedCalls ?? 0} of {snapshot.run.usage.attemptedCalls} provider attempts have recorded usage · {snapshot.run.usage.totalTokens ?? 'unknown'} total tokens · {costLabel(snapshot.run.usage)}</p>{/if}
+		{#if snapshot?.run?.status === 'failed'}<p class="ui-error" role="alert">{playerProblemLine(snapshot.run.error)}</p>{/if}
+		{#if runnerDesk.toolsVisible && (snapshot?.run?.status === 'failed' || snapshot?.run?.status === 'cancelled') && snapshot.run.usage.attemptedCalls}<p class="ui-hint">{snapshot.run.usage.completedCalls ?? 0} of {snapshot.run.usage.attemptedCalls} provider attempts have recorded usage · {snapshot.run.usage.totalTokens ?? 'unknown'} total tokens · {costLabel(snapshot.run.usage)}</p>{/if}
 	</div>
 
 	{#if error || authoringDirty}
 		<div class="assistant-notices">
-			{#if error}<Notice tone="danger">{error}</Notice>{/if}
+			{#if error}<Notice tone="danger">{playerProblemLine(error)}</Notice>{/if}
 			{#if authoringDirty}<Notice tone="warning">Save or discard your editor changes before sending an Assistant request or applying or undoing a change.</Notice>{/if}
 		</div>
 	{/if}
@@ -564,7 +566,7 @@
 			{#if connectionReady}
 				<span class="ui-hint">Messages stay with {gameId ? 'this story' : 'these shelf documents'}.</span>
 			{:else}
-				<span class="ui-hint">Sending is blocked until the connection is ready. <button type="button" class="ui-link" onclick={() => connectionOpen = true}>Check the connection</button></span>
+				<span class="ui-hint">The assistant cannot send yet. <button type="button" class="ui-link" onclick={() => connectionOpen = true}>Check the connection</button>, then try again.</span>
 			{/if}
 			<Button type="submit" variant="primary" iconEnd={ArrowUp} disabled={busy || !connectionReady || authoringDirty || !draft.trim() || snapshot?.run?.status === 'running' || snapshot?.run?.status === 'awaiting_input' || snapshot?.run?.status === 'committing'}>Send</Button>
 		</div>

@@ -65,23 +65,23 @@
 :root,
 :root[data-theme='dark'] {
 	color-scheme: dark;
-	--bg-primary: #0c141b; /* canvas, reader, page; same colour as theme-color and the manifest */
-	--bg-secondary: #111d25; /* rail, tab bar, composer field, quiet cards */
-	--bg-tertiary: #1a2933; /* hover, selected row, input fill, chips */
-	--bg-elevated: #20313b; /* menus, popovers, sheets, dialogs */
+	--bg-primary: #000000; /* canvas, reader, page; same colour as theme-color and the manifest */
+	--bg-secondary: #0c0c0c; /* rail, tab bar, composer field, quiet cards */
+	--bg-tertiary: #161616; /* hover, selected row, input fill, chips */
+	--bg-elevated: #1c1c1c; /* menus, popovers, sheets, dialogs */
 	--bg-reader: var(--bg-primary);
-	--bg-scrim: rgb(3 8 13 / 0.68);
-	--text-primary: #f0ebe0;
-	--text-secondary: #c0c9ca;
-	--text-muted: #96a9b1; /* ~5.9:1 on canvas: smallest text that must be read */
-	--text-faint: #738691; /* ~3.5:1: placeholders, disabled, touch-visible icon hints only, never body text */
-	--text-reader: #e7dfcd;
-	--text-accent: #e1bc77; /* brass: one primary action per view, focus ring, brand, current item icon */
-	--accent-hover: #f1cf91;
-	--text-on-accent: #21190e;
-	--dialogue: #efd19b;
-	--border-primary: rgb(198 214 223 / 0.17); /* inputs, overlay ring */
-	--border-secondary: rgb(198 214 223 / 0.095); /* the rare hairline */
+	--bg-scrim: rgb(0 0 0 / 0.72);
+	--text-primary: #f5f5f5;
+	--text-secondary: #d4d4d4;
+	--text-muted: #a3a3a3; /* ~8.3:1 on black: smallest text that must be read */
+	--text-faint: #8a8a8a; /* ~6.1:1: placeholders, disabled, touch-visible icon hints */
+	--text-reader: #ffffff;
+	--text-accent: #e4c07a; /* gold: one primary action per view, focus ring, brand, current item icon */
+	--accent-hover: #f0d09a;
+	--text-on-accent: #1a1408;
+	--dialogue: #e8c27a; /* spoken lines; narration stays white */
+	--border-primary: rgb(255 255 255 / 0.12); /* inputs, overlay ring */
+	--border-secondary: rgb(255 255 255 / 0.07); /* the rare hairline */
 	--success: #86c9af;
 	--warning: #dba65e;
 	--danger: #e58e89; /* text-safe: 4.8:1 on --danger-soft over --bg-elevated */
@@ -90,10 +90,10 @@
 	--info: #96c4df;
 	--elevation-overlay: 0 18px 44px -14px rgb(0 0 0 / 0.6), 0 0 0 1px var(--border-primary);
 	--elevation-sheet: 0 -12px 48px -12px rgb(0 0 0 / 0.65);
-	--elevation-card: 0 2px 10px -4px rgb(0 0 0 / 0.45), inset 0 0 0 1px var(--border-secondary);
-	--elevation-card-hover: 0 10px 26px -12px rgb(0 0 0 / 0.65), inset 0 0 0 1px var(--accent-line);
-	--surface-hero: linear-gradient(135deg, color-mix(in srgb, var(--text-accent) 9%, var(--bg-secondary)) 0%, var(--bg-secondary) 55%, color-mix(in srgb, var(--bg-tertiary) 80%, var(--bg-secondary)) 100%);
-	--scrollbar-thumb: rgb(198 214 223 / 0.2);
+	--elevation-card: 0 1px 0 rgb(255 255 255 / 0.04);
+	--elevation-card-hover: 0 0 0 1px var(--accent-line);
+	--surface-hero: var(--bg-secondary);
+	--scrollbar-thumb: rgb(255 255 255 / 0.18);
 	--scrollbar-thumb-hover: color-mix(in srgb, var(--text-accent) 50%, transparent);
 }
 

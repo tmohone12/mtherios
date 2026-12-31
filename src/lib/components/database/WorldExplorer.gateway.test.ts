@@ -117,7 +117,7 @@ describe('WorldExplorer control-surface boundary', () => {
 	it('surfaces chapter-important NPC candidates as reviewable character proposals', () => {
 		const source = readFileSync(resolve('src/lib/components/database/WorldExplorer.svelte'), 'utf8');
 
-		expect(source).toContain("{ id: 'npcCandidates', label: 'NPC Candidates' }");
+		expect(source).toContain("{ id: 'npcCandidates', label: 'NPC Candidates', isAdvanced: true }");
 		expect(source).toContain('Important NPC Candidates');
 		expect(source).toContain('isNpcCandidateProposal');
 		expect(source).toContain('character_reference_review');
@@ -130,7 +130,7 @@ describe('WorldExplorer control-surface boundary', () => {
 		const source = readFileSync(resolve('src/lib/components/database/WorldExplorer.svelte'), 'utf8');
 
 		expect(source).toContain('Review Proposal');
-		expect(source).toContain("{ id: 'patchProposals', label: 'Reviews' }");
+		expect(source).toContain("{ id: 'patchProposals', label: 'Reviews', isAdvanced: true }");
 		expect(source).toContain("{ id: 'patches', label: 'Patch Log', isAdvanced: true }");
 		expect(source).toContain('patchProposal.review');
 		expect(source).toContain('formatProposalSummary');

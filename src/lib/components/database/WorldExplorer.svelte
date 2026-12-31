@@ -16,6 +16,7 @@
 	import FactionProfileEditor from '$lib/components/content/FactionProfileEditor.svelte';
 	import LocationWorkspace from './LocationWorkspace.svelte';
 	import { app, type LoreTarget } from '$lib/stores/app.svelte';
+	import { runnerDesk } from '$lib/stores/runnerDesk.svelte';
 	import WorldPlanningView from './WorldPlanningView.svelte';
 	import { usablePortrait } from '../story/sceneCast';
 	import { Avatar, Button, CodeBlock, Disclosure, EmptyState, Field, IconButton, Menu, MenuItem, MenuSeparator, NavItem, Notice, PageHeader, Pill, SearchInput, Sheet, Switch } from '$lib/components/ui';
@@ -107,7 +108,7 @@
 		updatedAt?: string | null;
 	};
 
-	let { storyId: fixedStoryId = null, shelfId = null, title = 'Lore', onDirtyChange } = $props<{
+	let { storyId: fixedStoryId = null, shelfId = null, title = 'People and places', onDirtyChange } = $props<{
 		storyId?: string | null;
 		shelfId?: string | null;
 		title?: string;
@@ -134,9 +135,9 @@
 		{ id: 'events', label: 'Events' },
 		{ id: 'chapters', label: 'Chapters' },
 		{ id: 'arcs', label: 'Arcs' },
-		{ id: 'memoryNodes', label: 'Memory' },
-		{ id: 'npcCandidates', label: 'NPC Candidates' },
-		{ id: 'patchProposals', label: 'Reviews' },
+		{ id: 'memoryNodes', label: 'What I remember' },
+		{ id: 'npcCandidates', label: 'NPC Candidates', isAdvanced: true },
+		{ id: 'patchProposals', label: 'Reviews', isAdvanced: true },
 		{ id: 'patches', label: 'Patch Log', isAdvanced: true },
 		{ id: 'searchIndex', label: 'Index', isAdvanced: true },
 		{ id: 'apiCallLogs', label: 'API Calls', isAdvanced: true },
@@ -1381,8 +1382,10 @@
 <svelte:window onbeforeunload={protectDraft} />
 
 {#snippet toolkitButtons()}
-	<Button icon={Sparkles} class="lore-tool-btn" aria-label="GM Toolkit" onclick={() => openGmToolkit()} disabled={!selectedStoryId || hasUnsavedChanges || saving}>GM Toolkit</Button>
-	<Button variant="ghost" icon={Settings2} class="lore-tool-btn" aria-label="Advanced" aria-pressed={showDiagnostics} onclick={toggleAdvanced} disabled={hasUnsavedChanges || saving}>Advanced</Button>
+	{#if runnerDesk.toolsVisible}
+		<Button icon={Sparkles} class="lore-tool-btn" aria-label="GM Toolkit" onclick={() => openGmToolkit()} disabled={!selectedStoryId || hasUnsavedChanges || saving}>GM Toolkit</Button>
+		<Button variant="ghost" icon={Settings2} class="lore-tool-btn" aria-label="Advanced" aria-pressed={showDiagnostics} onclick={toggleAdvanced} disabled={hasUnsavedChanges || saving}>Advanced</Button>
+	{/if}
 {/snippet}
 
 {#snippet createStoryForm()}
@@ -1478,7 +1481,7 @@
 	{/if}
 
 	<div class="lore-body">
-		<nav class="lore-navigation" aria-label="Lore categories">
+		<nav class="lore-navigation" aria-label="People and places categories">
 			{#each sectionGroups as group (group.label)}
 				{@const items = sectionsIn(group.ids)}
 				{#if items.length}
@@ -2087,16 +2090,18 @@
 								</div>
 							{/if}
 
-							<Disclosure summary={isReviewSection() ? 'Proposed changes & record' : 'Raw record'} meta="JSON" open={isReviewSection()}>
-								{#if editMode}<p class="ui-hint raw-hint">Advanced editing. Changes here are saved with this entry.</p>{/if}
-								<textarea
-									aria-label="Raw record JSON"
-									bind:value={editorText}
-									spellcheck="false"
-									readonly={isReadOnlySection || markdownBaseline !== null || (!editMode && activeSection !== 'llmSettings')}
-									class="ui-code raw-json"
-								></textarea>
-							</Disclosure>
+							{#if runnerDesk.toolsVisible}
+								<Disclosure summary={isReviewSection() ? 'Proposed changes & record' : 'Raw record'} meta="JSON" open={isReviewSection()}>
+									{#if editMode}<p class="ui-hint raw-hint">Advanced editing. Changes here are saved with this entry.</p>{/if}
+									<textarea
+										aria-label="Raw record JSON"
+										bind:value={editorText}
+										spellcheck="false"
+										readonly={isReadOnlySection || markdownBaseline !== null || (!editMode && activeSection !== 'llmSettings')}
+										class="ui-code raw-json"
+									></textarea>
+								</Disclosure>
+							{/if}
 							</div>
 
 							{#if sourceLinks.length > 0}

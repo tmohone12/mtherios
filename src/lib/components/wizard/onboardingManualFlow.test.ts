@@ -72,7 +72,8 @@ describe('manual onboarding without browser AI helpers', () => {
 	it('renders the wizard first paint with Import instead and no lorebook file import', () => {
 		const { body } = render(OnboardingWizard, { props: { onComplete: () => {} } });
 		expect(body).toContain('Import instead');
-		expect(body).toContain('Connect a model provider');
+		expect(body).toContain('Connect a narrator');
+		expect(body).toContain('Read the sample');
 		expect(body).not.toContain('Import a lorebook');
 	});
 
