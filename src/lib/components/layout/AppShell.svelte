@@ -267,12 +267,12 @@
 	.story-loading { display: flex; height: 100%; flex-direction: column; }
 
 	.app-rail {
-		background: linear-gradient(170deg, var(--bg-secondary), var(--well) 62%, var(--bg-secondary));
+		background: var(--bg-primary);
 		border-right: 1px solid var(--border-secondary);
-		gap: 5px;
+		gap: 4px;
 	}
-	.rail-top { margin: 4px 0 14px; padding-bottom: 18px; border-bottom: 1px solid var(--story-rule); }
-	.rail-group { gap: 5px; margin-block: var(--space-2); padding-block: 12px; border-block: 1px solid var(--border-secondary); }
+	.rail-top { margin: 4px 0 12px; padding-bottom: 12px; }
+	.rail-group { gap: 4px; margin-block: var(--space-2); padding-block: 8px; }
 	.rail-story-title { padding-bottom: 8px; font: 600 var(--fs-18)/1.3 var(--font-display); color: var(--text-accent); }
 	.app-rail.is-compact .rail-top { padding-bottom: 12px; }
 	@media (max-height: 680px) {

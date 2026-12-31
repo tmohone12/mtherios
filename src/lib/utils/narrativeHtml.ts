@@ -283,13 +283,92 @@ function portraitMarkup(displayName: string, src: string | null | undefined): st
 	return `<span class="speaker-portrait">${initials}<img src="${escapeHtmlAttribute(src)}" alt="${name}" width="${SPEAKER_PORTRAIT_SIZE}" height="${SPEAKER_PORTRAIT_SIZE}" loading="lazy" decoding="async"/></span>&#8288;`;
 }
 
-function renderDialogueSpan(quote: string, speaker: SpeakerCandidate | null, portraits: PassagePortraits | null): string {
+function renderDialogueSpan(quote: string, speaker: SpeakerCandidate | null, portraits: PassagePortraits | null, marks: { open?: boolean; close?: boolean } = {}): string {
 	const speakerAttrs = speaker
 		? ` data-speaker="${escapeHtmlAttribute(speaker.displayName)}" title="${escapeHtmlAttribute(speaker.displayName)}"`
 		: '';
-	const portrait = speaker && portraits ? renderSpeakerPortrait(speaker, portraits) : '';
+	const portrait = speaker && portraits && marks.open !== false ? renderSpeakerPortrait(speaker, portraits) : '';
+	const open = marks.open === false ? '' : '&ldquo;';
+	const close = marks.close === false ? '' : '&rdquo;';
 
-	return `${portrait}<span class="dialogue"${speakerAttrs}>&ldquo;${escapeHtml(quote)}&rdquo;</span>`;
+	return `${portrait}<span class="dialogue"${speakerAttrs}>${open}${escapeHtml(quote)}${close}</span>`;
+}
+
+const QUOTE_ENTITY = '&quot;';
+
+/** Straight quotes open after a break, including Markdown markers, and never after a digit (12"). */
+function straightQuoteOpens(text: string, index: number): boolean {
+	if (index === 0) return true;
+	const prev = text[index - 1] ?? '';
+	if (/\d/.test(prev)) return false;
+	return /\s/.test(prev) || /[([{<*_>:;\u2014\u2013-]/.test(prev);
+}
+
+function quoteMarkAt(text: string, index: number): { length: number; curlyOpen: boolean; curlyClose: boolean; straight: boolean } | null {
+	if (text.startsWith(QUOTE_ENTITY, index)) return { length: QUOTE_ENTITY.length, curlyOpen: false, curlyClose: false, straight: true };
+	const ch = text[index];
+	if (ch === '\u201c') return { length: 1, curlyOpen: true, curlyClose: false, straight: false };
+	if (ch === '\u201d') return { length: 1, curlyOpen: false, curlyClose: true, straight: false };
+	if (ch === '"') return { length: 1, curlyOpen: false, curlyClose: false, straight: true };
+	return null;
+}
+
+type QuoteSpan = { start: number; end: number; open: boolean; close: boolean; inner: string };
+
+/**
+ * Finds spoken lines in one paragraph. A speech may start in an earlier paragraph
+ * (`startsInside`) or continue past this one. Curly quotes, straight quotes, and a
+ * curly line closed by a straight quote all count. Apostrophes and inch marks do not.
+ */
+function scanParagraphQuotes(paragraph: string, startsInside: boolean): { spans: QuoteSpan[]; endsInside: boolean } {
+	const spans: QuoteSpan[] = [];
+	let index = 0;
+	let openAt = startsInside ? 0 : -1;
+	let innerStart = startsInside ? 0 : -1;
+	let openedHere = !startsInside;
+
+	while (index < paragraph.length) {
+		const mark = quoteMarkAt(paragraph, index);
+		if (!mark) {
+			index += 1;
+			continue;
+		}
+		if (openAt >= 0) {
+			const closes = mark.curlyClose || mark.straight;
+			if (closes) {
+				spans.push({
+					start: openAt,
+					end: index + mark.length,
+					open: openedHere,
+					close: true,
+					inner: paragraph.slice(innerStart, index),
+				});
+				openAt = -1;
+				innerStart = -1;
+				openedHere = false;
+			}
+			index += mark.length;
+			continue;
+		}
+		const opens = mark.curlyOpen || (mark.straight && straightQuoteOpens(paragraph, index));
+		if (opens) {
+			openAt = index;
+			innerStart = index + mark.length;
+			openedHere = true;
+		}
+		index += mark.length;
+	}
+
+	if (openAt >= 0) {
+		spans.push({
+			start: openAt,
+			end: paragraph.length,
+			open: openedHere,
+			close: false,
+			inner: paragraph.slice(innerStart),
+		});
+	}
+	return { spans, endsInside: openAt >= 0 };
 }
 
 const pronounTag = new RegExp(String.raw`^\s*[,;:—–-]*\s*(?:she|he|they)\s+(?:${SPEECH_VERB_PATTERN})\b`, 'iu');
@@ -319,21 +398,26 @@ function singleFocus(text: string, speakers: readonly SpeakerCandidate[], leadin
 	return focus;
 }
 
-function renderParagraphWithDialogue(paragraph: string, speakers: readonly SpeakerCandidate[], portraits: PassagePortraits | null, previous = ''): string {
-	let continuation: SpeakerCandidate | null = null;
-	const quoteRegex = /\u201c([^\u201d]+)\u201d|"([^"]+)"|&quot;([\s\S]*?)&quot;/g;
+function renderParagraphWithDialogue(
+	paragraph: string,
+	speakers: readonly SpeakerCandidate[],
+	portraits: PassagePortraits | null,
+	previous = '',
+	startsInside = false,
+	carriedSpeaker: SpeakerCandidate | null = null,
+): { html: string; endsInside: boolean; speaker: SpeakerCandidate | null } {
+	let continuation: SpeakerCandidate | null = carriedSpeaker;
+	const { spans, endsInside } = scanParagraphQuotes(paragraph, startsInside);
 	let html = '';
 	let lastIndex = 0;
-	let match: RegExpExecArray | null;
 
-	while ((match = quoteRegex.exec(paragraph)) !== null) {
-		const quote = match[1] ?? match[2] ?? match[3] ?? '';
-		const quoteStart = match.index;
-		const quoteEnd = quoteStart + match[0].length;
+	for (const [spanIndex, span] of spans.entries()) {
+		const quoteStart = span.start;
+		const quoteEnd = span.end;
 		const between = paragraph.slice(lastIndex, quoteStart);
 		const after = paragraph.slice(quoteEnd);
 		const tagged = pronounTag.test(after);
-		let speaker = inferSpeaker(paragraph, quoteStart, quoteEnd, speakers);
+		let speaker = span.open ? inferSpeaker(paragraph, quoteStart, quoteEnd, speakers) : carriedSpeaker;
 		if (!speaker && tagged && lastIndex === 0) {
 			speaker = singleFocus(between.trim() || previous, speakers);
 		}
@@ -348,16 +432,17 @@ function renderParagraphWithDialogue(paragraph: string, speakers: readonly Speak
 				speaker = continuation;
 			}
 		}
+		if (!speaker && !span.open) speaker = carriedSpeaker;
 		continuation = speaker;
 
 		html += renderNarrativeText(paragraph.slice(lastIndex, quoteStart));
-		html += renderDialogueSpan(quote, speaker, portraits);
-
+		html += renderDialogueSpan(span.inner, speaker, portraits, { open: span.open, close: span.close });
 		lastIndex = quoteEnd;
+		if (spanIndex === spans.length - 1 && !span.close) continuation = speaker;
 	}
 
 	html += renderNarrativeText(paragraph.slice(lastIndex));
-	return html;
+	return { html, endsInside, speaker: continuation };
 }
 
 /** Lucide 'dices', inline because narrative HTML is a string. */
@@ -449,6 +534,8 @@ export function formatNarrative(text: string, speakers: readonly DialogueSpeaker
 		speakerCandidateCache.set(speakers, speakerCandidates);
 	}
 	const portraits: PassagePortraits | null = options.speakerPortrait ? { lookup: options.speakerPortrait, markup: new Map() } : null;
+	let speechOpen = false;
+	let speechSpeaker: SpeakerCandidate | null = null;
 
 	return text
 		.split(/\n{2,}/)
@@ -457,16 +544,27 @@ export function formatNarrative(text: string, speakers: readonly DialogueSpeaker
 			if (!trimmed) return '';
 
 			if (trimmed.startsWith('{{dice:')) {
+				speechOpen = false;
+				speechSpeaker = null;
 				return renderDiceCard(trimmed);
 			}
 			if (trimmed.startsWith('{{odds:')) {
+				speechOpen = false;
+				speechSpeaker = null;
 				return renderOddsCard(trimmed);
 			}
 
 			const aside = asideText(trimmed);
-			if (aside !== null) return `<p class="aside">${renderParagraphWithDialogue(aside, speakerCandidates, portraits)}</p>`;
+			if (aside !== null) {
+				speechOpen = false;
+				speechSpeaker = null;
+				return `<p class="aside">${renderParagraphWithDialogue(aside, speakerCandidates, portraits).html}</p>`;
+			}
 
-			return `<p>${renderParagraphWithDialogue(trimmed, speakerCandidates, portraits, paragraphs[index - 1]?.trim())}</p>`;
+			const rendered = renderParagraphWithDialogue(trimmed, speakerCandidates, portraits, paragraphs[index - 1]?.trim(), speechOpen, speechSpeaker);
+			speechOpen = rendered.endsInside;
+			speechSpeaker = rendered.endsInside ? rendered.speaker : null;
+			return `<p>${rendered.html}</p>`;
 		})
 		.join('');
 }

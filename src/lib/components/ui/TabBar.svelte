@@ -54,7 +54,7 @@
 		align-items: stretch;
 		min-height: calc(var(--tabbar-h) + env(safe-area-inset-bottom, 0px));
 		padding-bottom: env(safe-area-inset-bottom, 0px);
-		background: var(--bg-secondary);
+		background: var(--bg-primary);
 		box-shadow: inset 0 1px 0 var(--border-secondary);
 	}
 	.tabbar[hidden] { display: none; }

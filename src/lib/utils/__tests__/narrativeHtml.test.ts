@@ -34,6 +34,36 @@ describe('formatNarrative', () => {
 		expect(html).toContain('&ldquo;Needle first.&rdquo;');
 	});
 
+	it('keeps a speech gold across a paragraph break, with curly or straight quotes', () => {
+		const curly = formatNarrative('Ysra said, \u201cThe lamp burns for places we have forgotten.\n\nSpeak a name it knows.\u201d Then she waited.', ['Ysra Vale']);
+		expect(curly).toContain('<span class="dialogue" data-speaker="Ysra Vale" title="Ysra Vale">&ldquo;The lamp burns for places we have forgotten.</span>');
+		expect(curly).toContain('<p><span class="dialogue" data-speaker="Ysra Vale" title="Ysra Vale">Speak a name it knows.&rdquo;</span> Then she waited.</p>');
+
+		const straight = formatNarrative('Orren said, "Keep the scrap.\n\nThe council paid me."', ['Orren']);
+		expect(straight.match(/class="dialogue"/g)).toHaveLength(2);
+		expect(straight).toContain('Keep the scrap.');
+		expect(straight).toContain('The council paid me.');
+	});
+
+	it('closes a curly speech that a narrator ends with a straight quote', () => {
+		const html = formatNarrative('She said, \u201cStay close."');
+		expect(html).toContain('<span class="dialogue">&ldquo;Stay close.&rdquo;</span>');
+	});
+
+	it('marks an unfinished spoken line while the narrator is still writing it', () => {
+		const html = formatNarrative('Ysra lifts the shutter. \u201cThe lamp burns');
+		expect(html).toContain('Ysra lifts the shutter. <span class="dialogue">&ldquo;The lamp burns</span>');
+		expect(html).not.toContain('&rdquo;');
+	});
+
+	it('leaves apostrophes, inch marks, and Markdown emphasis outside speech', () => {
+		expect(formatNarrative("Orren's boat is 12\" long.")).toBe("<p>Orren's boat is 12\" long.</p>");
+		expect(formatNarrative('She was *very* tired.')).toBe('<p>She was <em>very</em> tired.</p>');
+		const marked = formatNarrative('**"Run,"** she said.');
+		expect(marked).toContain('<span class="dialogue">&ldquo;Run,&rdquo;</span>');
+		expect(marked).toContain('**');
+	});
+
 	it('escapes prose, dialogue, and dice descriptions before returning html', () => {
 		const html = formatNarrative(
 			'<img src=x onerror=alert(1)> "A <sharp> word."\n\n{{dice:1d20|12|14|10|pass|Stealth|<b>Quiet</b>}}',
