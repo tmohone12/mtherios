@@ -3,6 +3,8 @@
 	import type { GmTurnReceipt, TurnContextReceipt } from '$lib/contracts/memory';
 	import type { BackendAgentRun } from '$lib/services/backendAgentRuns';
 	import { Disclosure } from '$lib/components/ui';
+	import { runnerDesk } from '$lib/stores/runnerDesk.svelte';
+	import { playerProblemLine } from '$lib/utils/playerProblem';
 	import ContextSelection from './ContextSelection.svelte';
 	import RunActivity from './RunActivity.svelte';
 
@@ -50,7 +52,7 @@
 				<span>Turn details</span>
 				<span>{receipt.tools.length} {receipt.tools.length === 1 ? 'tool' : 'tools'}</span>
 				<span>{changeCount} {changeCount === 1 ? 'change' : 'changes'}</span>
-				{#if receipt.context.totalTokens !== null}<span>{compactTokens(receipt.context.totalTokens)}<span class="sr-only"> tokens</span></span>{/if}
+				{#if runnerDesk.toolsVisible && receipt.context.totalTokens !== null}<span>{compactTokens(receipt.context.totalTokens)}<span class="sr-only"> tokens</span></span>{/if}
 				{#if stateFailed}<span class="is-warning">State update failed</span>{/if}
 			</span>
 		{/snippet}
@@ -72,13 +74,17 @@
 				<section>
 					<h3 class="turn-details-label">Context</h3>
 					<p>{receipt.context.recentEntries} recent · {receipt.context.memoryNodes} memories · {receipt.context.wikiChunks} lore · {receipt.context.timelineEvents} timeline</p>
-					<p class="is-muted">{tokenLabel(receipt.context.totalTokens)} · {receipt.context.truncated ? 'budget trimmed' : 'full selection'}</p>
+					{#if runnerDesk.toolsVisible}
+						<p class="is-muted">{tokenLabel(receipt.context.totalTokens)} · {receipt.context.truncated ? 'budget trimmed' : 'full selection'}</p>
+					{:else if receipt.context.truncated}
+						<p class="is-muted">Some older notes were left out so the narrator could stay with this scene.</p>
+					{/if}
 				</section>
 				<section>
 					<h3 class="turn-details-label">Canon</h3>
 					<p>{receipt.changes.statePatches} patches · {receipt.changes.events} events · {receipt.changes.memoryNodes} memories</p>
 					<p class={stateFailed ? 'is-warning' : 'is-muted'}>{stateExtractionLabel(receipt)}{receipt.warningCount ? ` · ${receipt.warningCount} notices` : ''}</p>
-					{#if stateFailed && receipt.stateExtractionError}<p class="is-muted line-clamp-3">{receipt.stateExtractionError}</p>{/if}
+					{#if stateFailed && receipt.stateExtractionError}<p class="is-muted line-clamp-3">{playerProblemLine(receipt.stateExtractionError)}</p>{/if}
 					{#if receipt.floor?.status === 'decided'}
 						{@const floor = receipt.floor}
 						{@const nameOf = (actorId: string) => floor.actors.find(actor => actor.id === actorId)?.name ?? actorId}

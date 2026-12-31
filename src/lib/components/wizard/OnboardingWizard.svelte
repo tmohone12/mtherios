@@ -15,6 +15,7 @@
 	import ConnectionForm from '$lib/components/settings/models/ConnectionForm.svelte';
 	import ModelPicker, { connectionSummary, modelListCache, rememberProbe } from '$lib/components/settings/models/ModelPicker.svelte';
 	import { onboardingCanContinue, shouldRequireProviderSetup } from './onboardingFlow';
+	import { openSampleStory } from '$lib/components/library/openSampleStory';
 	import { addManualLoreDraft, buildManualLoreEntries, removeManualLoreDraft, type ManualLoreDraft } from './onboardingLore';
 	import { DEFAULT_ONBOARDING_GENRE_PROMPT_PACK_ID, buildGenrePromptPack, getOnboardingGenreOption, getOnboardingGenreOptions } from './storyPromptPacks';
 	import ImportDialog from '$lib/components/library/ImportDialog.svelte';
@@ -168,6 +169,8 @@
 	let createdStoryId = $state<string | null>(null);
 	let saving = $state(false);
 	let saveError = $state<string | null>(null);
+	let readingSample = $state(false);
+	let sampleError = $state('');
 
 	async function loadShelves() {
 		try {
@@ -197,11 +200,11 @@
 	}
 
 	const steps = [
-		{ title: 'Connect', heading: 'Connect a model provider', subtitle: 'Turns run on the server, so it needs a provider key. The key is stored on the server, never in this browser.' },
+		{ title: 'Connect', heading: 'Connect a narrator', subtitle: 'You can read a story before this. Playing new turns needs a narrator. The key stays on the server, never in this browser.' },
 		{ title: 'Mode', heading: 'Choose how to play', subtitle: 'Play the protagonist, or write the story as its author.' },
 		{ title: 'Story', heading: 'Name your story', subtitle: 'Only the title is required. The rest can grow as you play.' },
 		{ title: 'Character', heading: 'Your character', subtitle: 'The character you play in this world. Optional; the story can introduce someone instead.' },
-		{ title: 'Lore', heading: 'Starting lore', subtitle: 'Optional. Add entries the story should remember.' },
+		{ title: 'People and places', heading: 'Starting people and places', subtitle: 'Optional. Add entries the story should remember.' },
 	];
 	/** Creative writing follows a main character rather than playing one. */
 	const authorCharacter = $derived(currentStep === 3 && storyMode !== 'adventure');
@@ -214,6 +217,21 @@
 		if (currentStep < steps.length - 1) {
 			direction = 1;
 			currentStep++;
+		}
+	}
+
+	async function readSample() {
+		if (readingSample || saving) return;
+		readingSample = true;
+		sampleError = '';
+		try {
+			const storyId = await openSampleStory();
+			app.completeOnboarding(storyId);
+			onComplete(storyId);
+		} catch {
+			sampleError = 'The sample could not be opened. Try again, or continue and open it from the library.';
+		} finally {
+			readingSample = false;
 		}
 	}
 
@@ -377,6 +395,7 @@
 		<Brand compact />
 		<div class="wizard-header-actions">
 			<Button variant="ghost" icon={Upload} onclick={() => (importOpen = true)}>Import instead</Button>
+			<Button variant="secondary" loading={readingSample} onclick={() => void readSample()}>Read the sample</Button>
 			{#if onSkip}<Button variant="ghost" onclick={onSkip}>{exitLabel}</Button>{/if}
 		</div>
 	</header>
@@ -410,6 +429,7 @@
 						<h1 class="step-title">{stepHeading}</h1>
 						<p class="step-subtitle">{stepSubtitle}</p>
 					</header>
+					{#if sampleError}<Notice tone="danger">{sampleError}</Notice>{/if}
 
 					{#key currentStep}
 						<div class="step-body" in:fly={{ x: direction * 24, duration: media.reducedMotion ? 0 : 180 }}>

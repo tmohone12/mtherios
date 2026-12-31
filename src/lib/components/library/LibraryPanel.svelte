@@ -1,8 +1,9 @@
 <script lang="ts">
 	import { ArchiveRestore, ArrowRight, BookOpen, Network, FileText, Plus, RefreshCw, Search, Trash2, Upload } from 'lucide-svelte';
 	import { app } from '$lib/stores/app.svelte';
+	import { runnerDesk } from '$lib/stores/runnerDesk.svelte';
 	import CompassRose from '$lib/components/ui/CompassRose.svelte';
-	import { postEngineCommand } from '$lib/services/backendMemory';
+	import { openSampleStory } from './openSampleStory';
 	import {
 		createBackendShelf,
 		deleteStoryEverywhere,
@@ -267,22 +268,14 @@
 		if (creatingSample) return;
 		creatingSample = true;
 		try {
-			const { saltLanternBundle } = await import('./saltLantern');
-			const result = await postEngineCommand('__app__', 'database.importWorldBundle', {
-				bundle: saltLanternBundle,
-				options: { preserveIds: false, replaceExisting: false, syncWiki: false },
-			}) as { storyId: string; projectId: string };
-			// Build the readable vault only. A full import sync can enqueue paid embeddings.
-			void postEngineCommand(result.storyId, 'wiki.storyVault.materialize', { clean: false, index: false })
-				.catch(() => { if (alive) notify('warning', 'The story is saved. You can retry wiki sync from System.'); });
+			const storyId = await openSampleStory();
 			await loadLibrary();
 			if (!alive) return;
-			const sample = stories.find(row => row.serverStoryId === result.storyId || row.id === result.storyId);
-			app.openShelf(result.projectId);
-			app.completeOnboarding(sample?.id ?? result.storyId);
+			const sample = stories.find(row => row.serverStoryId === storyId || row.id === storyId);
+			app.completeOnboarding(sample?.id ?? storyId);
 		} catch {
 			if (alive) {
-				pageNotice = { tone: 'danger', message: 'The sample could not be opened. Check your library and connection before retrying.' };
+				pageNotice = { tone: 'danger', message: 'The sample could not be opened. Check your library, then try Read the sample again.' };
 				await loadLibrary();
 			}
 		} finally {
@@ -354,7 +347,7 @@
 					<div class="cover-actions">
 						<Button variant="primary" icon={BookOpen} iconEnd={ArrowRight} aria-label="Continue {latest.title}" onclick={() => openStory(latest)}>Continue</Button>
 						{#if latest.serverStoryId}
-							<button class="cover-link" type="button" onclick={() => openMemory(latest)}><Network size={16} aria-hidden="true" /> Memory</button>
+							<button class="cover-link" type="button" onclick={() => openMemory(latest)}><Network size={16} aria-hidden="true" /> What I remember</button>
 						{/if}
 					</div>
 				</div>
@@ -407,7 +400,9 @@
 					</div>
 				</div>
 				<div class="project-banner-actions">
-					<Button variant="secondary" size="sm" icon={FileText} onclick={() => app.selectWorkspace('content')}>Documents</Button>
+					{#if runnerDesk.toolsVisible}
+						<Button variant="secondary" size="sm" icon={FileText} onclick={() => app.selectWorkspace('content')}>Documents</Button>
+					{/if}
 					<Button variant="primary" size="sm" icon={Plus} onclick={() => app.startNewStory(selectedShelf.id)}>New story</Button>
 				</div>
 			</section>
@@ -448,9 +443,9 @@
 				<div>
 					<p class="sample-label">Illustrated sample</p>
 					<h2>The Salt Lantern</h2>
-					<p>Read a scene on the drowned coast and trace what each witness remembers. Adds a copy to your library.</p>
+					<p>Read a scene on the drowned coast. You can read it before a narrator is connected. Adds a copy to your library.</p>
 				</div>
-				<Button variant="secondary" iconEnd={ArrowRight} loading={creatingSample} onclick={() => void createSample()}>Explore sample</Button>
+				<Button variant="secondary" iconEnd={ArrowRight} loading={creatingSample} onclick={() => void createSample()}>Read the sample</Button>
 			</section>
 		{:else if visibleStories.length === 0}
 			<EmptyState

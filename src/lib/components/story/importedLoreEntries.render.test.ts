@@ -116,6 +116,6 @@ describe('existing imported lore entries remain readable', () => {
 		expect(feed).toContain('Lore change');
 
 		const factions = render(WorldSheet, { props: { tab: 'factions' } }).body;
-		expect(factions).toContain('1 faction-like lore references remain available in Lore');
+		expect(factions).toContain('1 faction notes are in people and places');
 	});
 });

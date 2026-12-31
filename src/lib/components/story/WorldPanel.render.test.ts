@@ -384,6 +384,7 @@ describe('World panel visibility', () => {
 		const open = render(WorldPanel).body;
 		expect(open).toContain('Player sections');
 		expect(open).not.toContain('GM sections');
-		expect(open).toContain('Includes hidden plot information');
+		expect(open).not.toContain('Includes hidden plot information');
+		expect(open).not.toContain('GM view');
 	});
 });

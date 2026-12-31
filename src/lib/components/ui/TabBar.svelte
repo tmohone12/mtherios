@@ -78,5 +78,5 @@
 	.tabbar-item:focus-visible { outline-offset: -4px; }
 	.tabbar-icon { position: relative; display: inline-flex; }
 	.tabbar-dot { position: absolute; top: -2px; right: -4px; width: 8px; height: 8px; box-shadow: 0 0 0 2px var(--bg-secondary); }
-	.tabbar-label { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+	.tabbar-label { max-width: 100%; text-align: center; white-space: normal; overflow-wrap: anywhere; }
 </style>

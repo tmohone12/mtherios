@@ -10,8 +10,8 @@ describe('WorldExplorer layout by scope', () => {
 		expect(body).toContain('aria-haspopup="menu"');
 		expect(body).toContain('Story: ');
 		expect(body).toContain('Loading characters…');
-		expect(body).toContain('GM Toolkit');
-		expect(body).toContain('aria-label="Lore categories"');
+		expect(body).not.toContain('GM Toolkit');
+		expect(body).toContain('aria-label="People and places categories"');
 		expect(body).toContain('aria-expanded="false"');
 	});
 
@@ -23,7 +23,7 @@ describe('WorldExplorer layout by scope', () => {
 		expect(body).toMatch(/<h2 class="sr-only[^"]*">Lore/);
 		expect(body.indexOf('lore-toolbar')).toBeGreaterThan(-1);
 		expect(body.indexOf('lore-toolbar')).toBeLessThan(body.indexOf('lore-body'));
-		expect(body).toContain('GM Toolkit');
+		expect(body).not.toContain('GM Toolkit');
 		expect(body).toContain('Story records');
 	});
 });

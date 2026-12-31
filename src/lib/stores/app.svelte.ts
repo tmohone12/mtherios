@@ -21,7 +21,16 @@ const panelAliases: Record<WorkspacePanelAlias, WorkspacePanel> = { terminal: 'e
 const storyTabs: StoryTab[] = ['play', 'lore', 'chapters', 'memory', 'map'];
 
 /** Display names for the workspace panels (rail, tab bar and document titles). */
-export const workspaceLabels: Record<WorkspacePanel, string> = { library: 'Library', database: 'Lore', content: 'Documents', engine: 'System' };
+export const workspaceLabels: Record<WorkspacePanel, string> = { library: 'Library', database: 'People and places', content: 'Documents', engine: 'System' };
+
+/** Story tabs a player sees. The tab ids stay the same so old links still open. */
+export const storyTabLabels: Record<StoryTab, string> = {
+	play: 'Story',
+	lore: 'People and places',
+	memory: 'What I remember',
+	chapters: 'Chapters',
+	map: 'Map',
+};
 
 function resolvePanel(value: string | null | undefined): WorkspacePanel | null {
 	if (!value) return null;

@@ -15,6 +15,7 @@
 	import { buildMapRoster, characterPlaces } from '$lib/components/map/mapFramework';
 	import { publicCharacterDescription } from '$lib/utils/characterText';
 	import { app } from '$lib/stores/app.svelte';
+	import { runnerDesk } from '$lib/stores/runnerDesk.svelte';
 	import { story } from '$lib/stores/story.svelte';
 	import { storyUi } from '$lib/stores/storyUi.svelte';
 	import type { Character, CharacterEntryState, Entry, FactionEntryState } from '$lib/types';
@@ -396,8 +397,10 @@
 				<div class="dossier-bar">
 					<Segmented label="Dossier section" size="sm" options={[{ value: 'overview', label: 'Overview' }, { value: 'relationships', label: 'Relations' }]} bind:value={npcSection} />
 					<div class="dossier-links">
-						<IconButton label="Open {selectedNpc.name} in Lore" icon={Database} size="sm" onclick={() => openInLore('characters', selectedNpc)} />
-						<Button variant="ghost" size="sm" icon={Lock} onclick={() => editInGmView(selectedNpc)}>Edit in GM view</Button>
+						<IconButton label="Open {selectedNpc.name} in people and places" icon={Database} size="sm" onclick={() => openInLore('characters', selectedNpc)} />
+						{#if runnerDesk.toolsVisible}
+							<Button variant="ghost" size="sm" icon={Lock} onclick={() => editInGmView(selectedNpc)}>Edit in GM view</Button>
+						{/if}
 					</div>
 				</div>
 
@@ -632,7 +635,9 @@
 					{/each}
 				</div>
 				<div class="panel-footer">
-					<Button variant="ghost" size="sm" icon={Lock} onclick={() => storyUi.openWorld('gm', 'cast')}>Add or edit characters in GM view</Button>
+					{#if runnerDesk.toolsVisible}
+						<Button variant="ghost" size="sm" icon={Lock} onclick={() => storyUi.openWorld('gm', 'cast')}>Add or edit characters in GM view</Button>
+					{/if}
 				</div>
 			</div>
 		{:else if currentTab === 'places'}
@@ -647,14 +652,14 @@
 								<MapPin size={16} aria-hidden="true" />
 							{/if}
 						{/snippet}
-						{#snippet trailing()}<IconButton label="Open {location.name} in Lore" icon={Database} size="sm" onclick={() => openInLore('locations', location)} />{/snippet}
+							{#snippet trailing()}<IconButton label="Open {location.name} in people and places" icon={Database} size="sm" onclick={() => openInLore('locations', location)} />{/snippet}
 						{#if location.description}<p class="line-clamp-3">{location.description}</p>{/if}
 					</ListRow>
 				{/each}
 			</div>
 		{:else if currentTab === 'factions'}
 			{#if factionEntries.length === 0}
-				<EmptyState title="No active faction engines yet" description="{factionReferences.length} faction-like lore references remain available in Lore, but they will not make background moves until they have a tracked goal, project, member, territory or resource, or are explicitly enabled." />
+				<EmptyState title="No active factions yet" description="{factionReferences.length} faction notes are in people and places. They will not act on their own until someone gives them a goal." />
 			{:else}
 				<div class="faction-list">
 					{#each factionEntries as entry (entry.id)}
@@ -678,7 +683,7 @@
 							people={factionPeople(state)}
 							move={move ? { action: move.action, motivation: move.motivation } : null}
 						>
-							{#snippet actions()}<IconButton label="Open {entry.name} in Lore" icon={Database} size="sm" onclick={() => openInLore('factions', entry)} />{/snippet}
+							{#snippet actions()}<IconButton label="Open {entry.name} in people and places" icon={Database} size="sm" onclick={() => openInLore('factions', entry)} />{/snippet}
 						</FactionCard>
 					{/each}
 				</div>
@@ -724,7 +729,9 @@
 				</Section>
 			{/if}
 			<div class="panel-footer">
-				<Button variant="ghost" size="sm" icon={Lock} onclick={() => storyUi.openWorld('gm', 'plot')}>Manage in GM view</Button>
+				{#if runnerDesk.toolsVisible}
+					<Button variant="ghost" size="sm" icon={Lock} onclick={() => storyUi.openWorld('gm', 'plot')}>Manage in GM view</Button>
+				{/if}
 			</div>
 		{:else if currentTab === 'inventory'}
 			<div class="row-list">

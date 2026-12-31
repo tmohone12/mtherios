@@ -1,6 +1,8 @@
 <script lang="ts">
 	import { story } from '$lib/stores/story.svelte';
-	import { app, type StoryTab } from '$lib/stores/app.svelte';
+	import { app, storyTabLabels, type StoryTab } from '$lib/stores/app.svelte';
+	import { runnerDesk } from '$lib/stores/runnerDesk.svelte';
+	import { playerProblemLine } from '$lib/utils/playerProblem';
 	import { settings } from '$lib/stores/settings.svelte';
 	import { storyUi } from '$lib/stores/storyUi.svelte';
 	import { displayText } from '$lib/utils/displayText';
@@ -31,7 +33,7 @@
 	import { formatNarrative, type FormatNarrativeOptions } from '$lib/utils/narrativeHtml';
 	import { gmTurnReceiptSchema, turnContextReceiptSchema, type GmTurnReceipt } from '$lib/contracts/memory';
 	import { Button, ConfirmDialog, Field, IconButton, Menu, MenuItem, MenuLabel, MenuSeparator, Meter, Notice, Sheet, Splash, media, sentinel } from '$lib/components/ui';
-	import { ArrowLeft, ArrowDown, PanelRight, Compass, Dices, Loader2, Image, Download, FileArchive, Focus, Minimize2, PenLine, Trash2, EllipsisVertical, ScrollText, Settings, Sparkles } from 'lucide-svelte';
+	import { Activity, ArrowLeft, ArrowDown, PanelRight, Compass, Dices, Loader2, Image, Download, FileArchive, Focus, Minimize2, PenLine, Trash2, EllipsisVertical, ScrollText, Settings, Sparkles } from 'lucide-svelte';
 	import { MediaQuery } from 'svelte/reactivity';
 	import { tick, onDestroy, onMount, untrack } from 'svelte';
 	import type { StoryEntry } from '$lib/types';
@@ -767,6 +769,7 @@
 					<MenuItem label="Illustrate this passage" icon={Image} disabled={!newestNarrationId || !historyGameId} onselect={openIllustration} />
 					<MenuItem label="Focus mode" icon={Focus} checked={storyUi.focusMode} onselect={toggleFocusMode} />
 					{#if media.phone}<MenuItem label="Settings" icon={Settings} onselect={() => app.openSettings()} />{/if}
+					<MenuItem label="Running the game" icon={Activity} onselect={() => runnerDesk.openPanel()} />
 					<MenuSeparator />
 					<MenuLabel text="Export" />
 					<MenuItem label="Story file (.json)" icon={Download} disabled={exporting} onselect={() => void handleExport('json')} />
@@ -788,7 +791,7 @@
 		<div class="story-notices">
 			{#if stateTracking}<Notice tone="warning">{stateTracking.message}</Notice>{/if}
 			{#if navigationNotice}<Notice tone="warning">{navigationNotice}</Notice>{/if}
-			{#if storyActionError}<Notice tone="danger" onDismiss={() => { storyActionError = ''; }}>{storyActionError}</Notice>{/if}
+			{#if storyActionError}<Notice tone="danger" onDismiss={() => { storyActionError = ''; }}>{playerProblemLine(storyActionError)}</Notice>{/if}
 		</div>
 	{/if}
 	{#if workspaceTab === 'memory'}
@@ -812,11 +815,11 @@
 	{:else if workspaceTab === 'lore'}
 		<div class="min-h-0 flex-1 overflow-hidden">
 			{#await import('$lib/components/database/WorldExplorer.svelte')}
-				<div class="reader-loading" role="status"><Loader2 size={22} class="animate-spin" aria-hidden="true" /> Loading Lore</div>
+				<div class="reader-loading" role="status"><Loader2 size={22} class="animate-spin" aria-hidden="true" /> Loading people and places</div>
 			{:then panel}
-				<panel.default storyId={story.currentStory?.serverStoryId ?? story.currentStory?.id ?? null} shelfId={story.currentStory?.shelfId} title="Lore" onDirtyChange={updateLoreDirty} />
+				<panel.default storyId={story.currentStory?.serverStoryId ?? story.currentStory?.id ?? null} shelfId={story.currentStory?.shelfId} title={storyTabLabels.lore} onDirtyChange={updateLoreDirty} />
 			{:catch}
-				<Notice tone="danger">Could not load Lore. Refresh to try again.</Notice>
+				<Notice tone="danger">Could not load people and places. Refresh to try again.</Notice>
 			{/await}
 		</div>
 	{:else if workspaceTab === 'map'}
